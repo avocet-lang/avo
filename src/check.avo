@@ -1,5 +1,6 @@
-// Multi-module semantic checker driver: item collection, public API visibility (E4028),
-// const evaluation, function/test body lowering to typed HIR, and HIR invariant verification.
+// Multi-module semantic checker driver: item collection, generics/traits/impls,
+// attributes validation (E4020-E4024, W4025-W4026), public API visibility (E4028),
+// scope-bound safety (E2044/E6010), monomorphization collection, and HIR verification.
 
 use source
 use diag
@@ -8,6 +9,9 @@ use ast
 use hir
 use loader
 use check_env
+use check_attr
+use check_gen
+use check_safety
 use check_expr
 
 // --- Public signature privacy check (E4028) ---
@@ -28,6 +32,7 @@ fn collect_private_types_in_ast(
     a: ast.Ast,
     ty_id: i64,
     private_map: {str: str},
+    gparams: {str: bool},
     out: mut [ast.Ident],
 ) {
     if ty_id < 0 {
@@ -39,40 +44,75 @@ fn collect_private_types_in_ast(
             let pnode = a.paths[tn.path_id]
             if pnode.segs_len == 1 {
                 let seg = a.ident_pool[pnode.segs_start]
-                if not is_builtin_type_name(seg.name, tn.list_len) and private_map.contains(seg.name) {
+                if not gparams.contains(seg.name)
+                    and not is_builtin_type_name(seg.name, tn.list_len)
+                    and private_map.contains(seg.name)
+                {
                     out.push(seg)
                 }
             }
             let mut i: i64 = 0
             while i < tn.list_len {
-                collect_private_types_in_ast(a, a.type_id_pool[tn.list_start + i], private_map, out)
+                collect_private_types_in_ast(a, a.type_id_pool[tn.list_start + i], private_map, gparams, out)
                 i += 1
             }
         }
-        ast.TypeKind.List => collect_private_types_in_ast(a, tn.child0, private_map, out)
-        ast.TypeKind.Optional => collect_private_types_in_ast(a, tn.child0, private_map, out)
+        ast.TypeKind.List => collect_private_types_in_ast(a, tn.child0, private_map, gparams, out)
+        ast.TypeKind.Optional => collect_private_types_in_ast(a, tn.child0, private_map, gparams, out)
         ast.TypeKind.Map => {
-            collect_private_types_in_ast(a, tn.child0, private_map, out)
-            collect_private_types_in_ast(a, tn.child1, private_map, out)
+            collect_private_types_in_ast(a, tn.child0, private_map, gparams, out)
+            collect_private_types_in_ast(a, tn.child1, private_map, gparams, out)
         }
         ast.TypeKind.Tuple => {
             let mut i: i64 = 0
             while i < tn.list_len {
-                collect_private_types_in_ast(a, a.type_id_pool[tn.list_start + i], private_map, out)
+                collect_private_types_in_ast(a, a.type_id_pool[tn.list_start + i], private_map, gparams, out)
                 i += 1
             }
         }
         ast.TypeKind.Fn => {
             let mut i: i64 = 0
             while i < tn.list_len {
-                collect_private_types_in_ast(a, a.type_id_pool[tn.list_start + i], private_map, out)
+                collect_private_types_in_ast(a, a.type_id_pool[tn.list_start + i], private_map, gparams, out)
                 i += 1
             }
             if tn.child0 >= 0 {
-                collect_private_types_in_ast(a, tn.child0, private_map, out)
+                collect_private_types_in_ast(a, tn.child0, private_map, gparams, out)
             }
         }
         _ => {}
+    }
+}
+
+fn gparams_set(a: ast.Ast, start: i64, len: i64) -> {str: bool} {
+    let mut s: {str: bool} = {:}
+    let mut i: i64 = 0
+    while i < len {
+        s[a.ident_pool[start + i].name] = true
+        i += 1
+    }
+    return s
+}
+
+fn report_private_sig_types(
+    c: mut check_env.Checker,
+    owner_desc: str,
+    found: [ast.Ident],
+    private_map: {str: str},
+) {
+    let mut seen: {str: bool} = {:}
+    for id in found {
+        if not seen.contains(id.name) {
+            seen[id.name] = true
+            let kw = private_map.get(id.name) ?? "type"
+            check_env.emit_error(
+                c,
+                "E4028",
+                "{owner_desc} uses private {kw} '{id.name}' in its signature.",
+                id.span,
+                "'{id.name}' is private",
+            )
+        }
     }
 }
 
@@ -99,30 +139,83 @@ fn check_module_public_signatures(c: mut check_env.Checker, mod_id: i64) {
         if item.kind == ast.ItemKind.Fn {
             let d = a.fn_decls[item.decl_idx]
             if d.is_pub {
+                let gp = gparams_set(a, d.gparams_start, d.gparams_len)
                 let mut found: [ast.Ident] = []
                 let mut pi: i64 = 0
                 while pi < d.params_len {
                     let p = a.params[d.params_start + pi]
                     if not p.is_self {
-                        collect_private_types_in_ast(a, p.ty, private_map, found)
+                        collect_private_types_in_ast(a, p.ty, private_map, gp, found)
                     }
                     pi += 1
                 }
                 if d.ret_ty >= 0 {
-                    collect_private_types_in_ast(a, d.ret_ty, private_map, found)
+                    collect_private_types_in_ast(a, d.ret_ty, private_map, gp, found)
                 }
-                let mut seen: {str: bool} = {:}
-                for id in found {
-                    if not seen.contains(id.name) {
-                        seen[id.name] = true
-                        let kw = private_map.get(id.name) ?? "type"
-                        check_env.emit_error(
-                            c,
-                            "E4028",
-                            "Public function '{d.name.name}' uses private {kw} '{id.name}' in its signature.",
-                            id.span,
-                            "'{id.name}' is private",
-                        )
+                report_private_sig_types(c, "Public function '{d.name.name}'", found, private_map)
+            }
+        } else if item.kind == ast.ItemKind.Trait {
+            let d = a.trait_decls[item.decl_idx]
+            if d.is_pub {
+                let tgp = gparams_set(a, d.gparams_start, d.gparams_len)
+                let mut mi: i64 = 0
+                while mi < d.methods_len {
+                    let sig = a.fn_sigs[a.id_pool[d.methods_start + mi]]
+                    let mut gp = tgp
+                    let mut gi: i64 = 0
+                    while gi < sig.gparams_len {
+                        gp[a.ident_pool[sig.gparams_start + gi].name] = true
+                        gi += 1
+                    }
+                    let mut found: [ast.Ident] = []
+                    let mut pi: i64 = 0
+                    while pi < sig.params_len {
+                        let p = a.params[sig.params_start + pi]
+                        if not p.is_self {
+                            collect_private_types_in_ast(a, p.ty, private_map, gp, found)
+                        }
+                        pi += 1
+                    }
+                    if sig.ret_ty >= 0 {
+                        collect_private_types_in_ast(a, sig.ret_ty, private_map, gp, found)
+                    }
+                    report_private_sig_types(c, "Public trait method '{d.name.name}.{sig.name.name}'", found, private_map)
+                    mi += 1
+                }
+            }
+        } else if item.kind == ast.ItemKind.Impl {
+            let d = a.impl_decls[item.decl_idx]
+            if d.trait_path < 0 {
+                // Exempt impl blocks whose target type is private or contains a private type argument (spec §2).
+                let igp = gparams_set(a, d.gparams_start, d.gparams_len)
+                let mut target_priv: [ast.Ident] = []
+                collect_private_types_in_ast(a, d.target_ty, private_map, igp, target_priv)
+                if target_priv.is_empty() {
+                    let mut mi: i64 = 0
+                    while mi < d.methods_len {
+                        let md = a.fn_decls[a.id_pool[d.methods_start + mi]]
+                        if md.is_pub {
+                            let mut gp = igp
+                            let mut gi: i64 = 0
+                            while gi < md.gparams_len {
+                                gp[a.ident_pool[md.gparams_start + gi].name] = true
+                                gi += 1
+                            }
+                            let mut found: [ast.Ident] = []
+                            let mut pi: i64 = 0
+                            while pi < md.params_len {
+                                let p = a.params[md.params_start + pi]
+                                if not p.is_self {
+                                    collect_private_types_in_ast(a, p.ty, private_map, gp, found)
+                                }
+                                pi += 1
+                            }
+                            if md.ret_ty >= 0 {
+                                collect_private_types_in_ast(a, md.ret_ty, private_map, gp, found)
+                            }
+                            report_private_sig_types(c, "Public method '{md.name.name}'", found, private_map)
+                        }
+                        mi += 1
                     }
                 }
             }
@@ -130,9 +223,56 @@ fn check_module_public_signatures(c: mut check_env.Checker, mod_id: i64) {
     }
 }
 
+// --- Generic parameter scope helpers ---
+
+fn build_gparam_map(a: ast.Ast, start: i64, count: i64, base_idx: i64) -> ({str: i64}, [str]) {
+    let mut m: {str: i64} = {:}
+    let mut names: [str] = []
+    let mut i: i64 = 0
+    while i < count {
+        let nm = a.ident_pool[start + i].name
+        m[nm] = base_idx + i
+        names.push(nm)
+        i += 1
+    }
+    return (m, names)
+}
+
+fn clear_gparams(c: mut check_env.Checker) {
+    c.active_gparam_idx = {:}
+    c.active_gbounds = []
+}
+
+fn enter_item_gparams_from_meta(c: mut check_env.Checker, names_start: i64, names_len: i64, bounds_start: i64, bounds_len: i64) {
+    let mut m: {str: i64} = {:}
+    let mut i: i64 = 0
+    while i < names_len {
+        m[c.gparam_names_pool[names_start + i]] = i
+        i += 1
+    }
+    let mut bs: [check_env.GenericBoundSpec] = []
+    let mut bi: i64 = 0
+    while bi < bounds_len {
+        bs.push(c.gbounds_pool[bounds_start + bi])
+        bi += 1
+    }
+    c.active_gparam_idx = m
+    c.active_gbounds = bs
+}
+
 // --- Multi-pass item collection across all loaded modules ---
 
 fn register_module_imports(c: mut check_env.Checker, mod_id: i64) {
+    check_env.set_current_module(c, mod_id)
+    let a = c.cur_ast
+    for item in a.items {
+        if item.kind == ast.ItemKind.Use {
+            let u = a.use_decls[item.decl_idx]
+            if u.attrs_len > 0 {
+                let _ = check_attr.validate_decl_attrs(c, u.attrs_start, u.attrs_len, check_attr.AttrTarget.Use, "use", u.span)
+            }
+        }
+    }
     let m = c.prog.modules[mod_id]
     let mut imps: {str: check_env.ImportBinding} = {:}
     let mut i: i64 = 0
@@ -171,7 +311,7 @@ fn register_module_imports(c: mut check_env.Checker, mod_id: i64) {
     c.mod_imports[mod_id] = imps
 }
 
-// Pass 1a: register struct and enum names (nominal TypeIds) across all modules so cross-module and mutual types resolve.
+// Pass 1a: register struct, enum, and trait names (with generic param counts) across all modules.
 fn collect_module_type_names(c: mut check_env.Checker, mod_id: i64) {
     check_env.set_current_module(c, mod_id)
     let a = c.cur_ast
@@ -180,14 +320,18 @@ fn collect_module_type_names(c: mut check_env.Checker, mod_id: i64) {
         let item = a.items[idx]
         if item.kind == ast.ItemKind.Struct {
             let d = a.struct_decls[item.decl_idx]
-            if d.attrs_len > 0 {
-                check_env.emit_unsupported(c, "Declaration attributes", d.span)
-            }
-            if d.gparams_len > 0 {
-                check_env.emit_unsupported(c, "Generic struct '{d.name.name}'", d.span)
+            let vattrs = check_attr.validate_decl_attrs(c, d.attrs_start, d.attrs_len, check_attr.AttrTarget.Struct, d.name.name, d.name.span)
+            let mut gp_tys: [i64] = []
+            let mut gp_names: [str] = []
+            let mut gi: i64 = 0
+            while gi < d.gparams_len {
+                let gn = a.ident_pool[d.gparams_start + gi].name
+                gp_names.push(gn)
+                gp_tys.push(types.type_param(c.hir.types, gi, gn))
+                gi += 1
             }
             let canon = check_env.canonical_type_name(c, mod_id, d.name.name)
-            let ty = types.type_struct(c.hir.types, canon, [])
+            let ty = types.type_struct(c.hir.types, canon, gp_tys)
             let st_id = c.hir.structs.len
             c.hir.structs.push(hir.HirStruct {
                 id: st_id,
@@ -196,36 +340,39 @@ fn collect_module_type_names(c: mut check_env.Checker, mod_id: i64) {
                 canonical_name: canon,
                 ty: ty,
                 is_pub: d.is_pub,
+                gparams_count: d.gparams_len,
                 fields_start: 0,
                 fields_len: 0,
                 span: d.span,
             })
+            let (ns, nl) = check_env.push_gparam_names(c, gp_names)
+            c.struct_gen_meta.push(check_env.TypeGenericMeta {
+                gparam_names_start: ns,
+                gparam_names_len: nl,
+                bounds_start: 0,
+                bounds_len: 0,
+            })
+            check_attr.store_api_status(c, "struct:" + st_id.to_str(), vattrs.status)
             c.struct_by_name[canon] = st_id
             if check_env.lookup_current_scope(c, d.name.name) >= 0 {
                 check_env.emit_error(c, "E4004", "Duplicate top-level definition '{d.name.name}'.", d.name.span, "duplicate definition")
             } else {
-                let _ = check_env.define_symbol(
-                    c,
-                    d.name.name,
-                    check_env.SymbolKind.Struct,
-                    ty,
-                    false,
-                    d.is_pub,
-                    st_id,
-                    d.name.span,
-                    idx,
-                )
+                let _ = check_env.define_symbol(c, d.name.name, check_env.SymbolKind.Struct, ty, false, d.is_pub, st_id, d.name.span, idx)
             }
         } else if item.kind == ast.ItemKind.Enum {
             let d = a.enum_decls[item.decl_idx]
-            if d.attrs_len > 0 {
-                check_env.emit_unsupported(c, "Declaration attributes", d.span)
-            }
-            if d.gparams_len > 0 {
-                check_env.emit_unsupported(c, "Generic enum '{d.name.name}'", d.span)
+            let vattrs = check_attr.validate_decl_attrs(c, d.attrs_start, d.attrs_len, check_attr.AttrTarget.Enum, d.name.name, d.name.span)
+            let mut gp_tys: [i64] = []
+            let mut gp_names: [str] = []
+            let mut gi: i64 = 0
+            while gi < d.gparams_len {
+                let gn = a.ident_pool[d.gparams_start + gi].name
+                gp_names.push(gn)
+                gp_tys.push(types.type_param(c.hir.types, gi, gn))
+                gi += 1
             }
             let canon = check_env.canonical_type_name(c, mod_id, d.name.name)
-            let ty = types.type_enum(c.hir.types, canon, [])
+            let ty = types.type_enum(c.hir.types, canon, gp_tys)
             let en_id = c.hir.enums.len
             c.hir.enums.push(hir.HirEnum {
                 id: en_id,
@@ -234,46 +381,54 @@ fn collect_module_type_names(c: mut check_env.Checker, mod_id: i64) {
                 canonical_name: canon,
                 ty: ty,
                 is_pub: d.is_pub,
+                gparams_count: d.gparams_len,
                 variants_start: 0,
                 variants_len: 0,
                 span: d.span,
             })
+            let (ns, nl) = check_env.push_gparam_names(c, gp_names)
+            c.enum_gen_meta.push(check_env.TypeGenericMeta {
+                gparam_names_start: ns,
+                gparam_names_len: nl,
+                bounds_start: 0,
+                bounds_len: 0,
+            })
+            check_attr.store_api_status(c, "enum:" + en_id.to_str(), vattrs.status)
             c.enum_by_name[canon] = en_id
             if check_env.lookup_current_scope(c, d.name.name) >= 0 {
                 check_env.emit_error(c, "E4004", "Duplicate top-level definition '{d.name.name}'.", d.name.span, "duplicate definition")
             } else {
-                let _ = check_env.define_symbol(
-                    c,
-                    d.name.name,
-                    check_env.SymbolKind.Enum,
-                    ty,
-                    false,
-                    d.is_pub,
-                    en_id,
-                    d.name.span,
-                    idx,
-                )
+                let _ = check_env.define_symbol(c, d.name.name, check_env.SymbolKind.Enum, ty, false, d.is_pub, en_id, d.name.span, idx)
+            }
+        } else if item.kind == ast.ItemKind.Trait {
+            let d = a.trait_decls[item.decl_idx]
+            let vattrs = check_attr.validate_decl_attrs(c, d.attrs_start, d.attrs_len, check_attr.AttrTarget.Trait, d.name.name, d.name.span)
+            let canon = check_env.canonical_type_name(c, mod_id, d.name.name)
+            let tr_id = c.hir.traits.len
+            c.hir.traits.push(hir.HirTrait {
+                id: tr_id,
+                module_id: mod_id,
+                name: d.name.name,
+                canonical_name: canon,
+                is_pub: d.is_pub,
+                gparams_count: d.gparams_len,
+                methods_start: 0,
+                methods_len: 0,
+                span: d.span,
+            })
+            check_attr.store_api_status(c, "trait:" + tr_id.to_str(), vattrs.status)
+            c.trait_by_name[canon] = tr_id
+            if check_env.lookup_current_scope(c, d.name.name) >= 0 {
+                check_env.emit_error(c, "E4004", "Duplicate top-level definition '{d.name.name}'.", d.name.span, "duplicate definition")
+            } else {
+                let _ = check_env.define_symbol(c, d.name.name, check_env.SymbolKind.Trait, types.TY_UNIT, false, d.is_pub, tr_id, d.name.span, idx)
             }
         }
         idx += 1
     }
 }
 
-fn enter_gparams(c: mut check_env.Checker, a: ast.Ast, start: i64, count: i64) {
-    let mut gp: {str: bool} = {:}
-    let mut i: i64 = 0
-    while i < count {
-        gp[a.ident_pool[start + i].name] = true
-        i += 1
-    }
-    c.active_gparams = gp
-}
-
-fn clear_gparams(c: mut check_env.Checker) {
-    c.active_gparams = {:}
-}
-
-// Pass 1b: resolve struct fields, enum variant payloads, const types, and fn signatures.
+// Pass 1b: resolve struct fields, enum variants, trait method signatures, const types, and free fn signatures.
 fn collect_module_signatures(c: mut check_env.Checker, mod_id: i64) {
     check_env.set_current_module(c, mod_id)
     let a = c.cur_ast
@@ -283,19 +438,34 @@ fn collect_module_signatures(c: mut check_env.Checker, mod_id: i64) {
         match item.kind {
             ast.ItemKind.Struct => {
                 let d = a.struct_decls[item.decl_idx]
-                enter_gparams(c, a, d.gparams_start, d.gparams_len)
+                let (gp_map, _) = build_gparam_map(a, d.gparams_start, d.gparams_len, 0)
+                c.active_gparam_idx = gp_map
+                let bounds = check_gen.resolve_generic_bounds(c, d.gbounds_start, d.gbounds_len, gp_map)
+                c.active_gbounds = bounds
                 let canon = check_env.canonical_type_name(c, mod_id, d.name.name)
                 let st_id = c.struct_by_name[canon]
+                let (bs, bl) = check_env.push_gbounds(c, bounds)
+                let mut smeta = c.struct_gen_meta[st_id]
+                smeta.bounds_start = bs
+                smeta.bounds_len = bl
+                c.struct_gen_meta[st_id] = smeta
+
                 let f_start = c.hir.struct_fields.len
                 let mut seen_fields: {str: bool} = {:}
                 let mut fi: i64 = 0
                 while fi < d.fields_len {
                     let f = a.struct_fields[d.fields_start + fi]
+                    if f.attrs_len > 0 {
+                        let _ = check_attr.validate_decl_attrs(c, f.attrs_start, f.attrs_len, check_attr.AttrTarget.StructField, f.name.name, f.name.span)
+                    }
                     if seen_fields.contains(f.name.name) {
                         check_env.emit_error(c, "E4004", "Duplicate field '{f.name.name}' in struct '{d.name.name}'.", f.name.span, "duplicate field")
                     }
                     seen_fields[f.name.name] = true
                     let fty = check_env.resolve_type_expr(c, f.ty)
+                    if not types.type_contains_param(c.hir.types, fty) {
+                        check_safety.check_scope_bound_field(c, fty, "Field '{d.name.name}.{f.name.name}'", f.span)
+                    }
                     c.hir.struct_fields.push(hir.HirStructField {
                         name: f.name.name,
                         ty: fty,
@@ -315,26 +485,42 @@ fn collect_module_signatures(c: mut check_env.Checker, mod_id: i64) {
             }
             ast.ItemKind.Enum => {
                 let d = a.enum_decls[item.decl_idx]
-                enter_gparams(c, a, d.gparams_start, d.gparams_len)
+                let (gp_map, _) = build_gparam_map(a, d.gparams_start, d.gparams_len, 0)
+                c.active_gparam_idx = gp_map
+                let bounds = check_gen.resolve_generic_bounds(c, d.gbounds_start, d.gbounds_len, gp_map)
+                c.active_gbounds = bounds
                 let canon = check_env.canonical_type_name(c, mod_id, d.name.name)
                 let en_id = c.enum_by_name[canon]
+                let (bs, bl) = check_env.push_gbounds(c, bounds)
+                let mut emeta = c.enum_gen_meta[en_id]
+                emeta.bounds_start = bs
+                emeta.bounds_len = bl
+                c.enum_gen_meta[en_id] = emeta
+
                 let v_start = c.hir.enum_variants.len
                 let mut seen_vars: {str: bool} = {:}
                 let mut vi: i64 = 0
                 while vi < d.variants_len {
                     let v = a.enum_variants[d.variants_start + vi]
+                    if v.attrs_len > 0 {
+                        let _ = check_attr.validate_decl_attrs(c, v.attrs_start, v.attrs_len, check_attr.AttrTarget.EnumVariant, v.name.name, v.name.span)
+                    }
                     if seen_vars.contains(v.name.name) {
                         check_env.emit_error(c, "E4004", "Duplicate variant '{v.name.name}' in enum '{d.name.name}'.", v.name.span, "duplicate variant")
                     }
                     seen_vars[v.name.name] = true
-                    let mut p_start = c.hir.variant_payload_tys.len
+                    let p_start = c.hir.variant_payload_tys.len
                     let mut p_len: i64 = 0
-                    let mut vf_start = c.hir.variant_fields.len
+                    let vf_start = c.hir.variant_fields.len
                     let mut vf_len: i64 = 0
                     if v.kind == ast.EnumVariantKind.Tuple {
                         let mut pi: i64 = 0
                         while pi < v.tuple_len {
-                            let pt = check_env.resolve_type_expr(c, a.type_id_pool[v.tuple_start + pi])
+                            let pt_node = a.type_id_pool[v.tuple_start + pi]
+                            let pt = check_env.resolve_type_expr(c, pt_node)
+                            if not types.type_contains_param(c.hir.types, pt) {
+                                check_safety.check_scope_bound_field(c, pt, "Enum variant '{d.name.name}.{v.name.name}'", v.span)
+                            }
                             c.hir.variant_payload_tys.push(pt)
                             pi += 1
                         }
@@ -344,6 +530,9 @@ fn collect_module_signatures(c: mut check_env.Checker, mod_id: i64) {
                         while fi < v.fields_len {
                             let f = a.struct_fields[v.fields_start + fi]
                             let fty = check_env.resolve_type_expr(c, f.ty)
+                            if not types.type_contains_param(c.hir.types, fty) {
+                                check_safety.check_scope_bound_field(c, fty, "Enum variant field '{d.name.name}.{v.name.name}.{f.name.name}'", f.span)
+                            }
                             c.hir.variant_fields.push(hir.HirStructField {
                                 name: f.name.name,
                                 ty: fty,
@@ -374,28 +563,92 @@ fn collect_module_signatures(c: mut check_env.Checker, mod_id: i64) {
                 c.hir.enums[en_id] = en
                 clear_gparams(c)
             }
+            ast.ItemKind.Trait => {
+                let d = a.trait_decls[item.decl_idx]
+                let canon = check_env.canonical_type_name(c, mod_id, d.name.name)
+                let tr_id = c.trait_by_name[canon]
+                let (tgp_map, _) = build_gparam_map(a, d.gparams_start, d.gparams_len, 0)
+                let self_ty = types.type_param(c.hir.types, d.gparams_len, "Self")
+                let saved_self = c.current_self_ty
+                c.current_self_ty = self_ty
+
+                let m_start = c.hir.trait_methods.len
+                let mut seen_methods: {str: bool} = {:}
+                let mut mi: i64 = 0
+                while mi < d.methods_len {
+                    let sig = a.fn_sigs[a.id_pool[d.methods_start + mi]]
+                    let vattrs = check_attr.validate_decl_attrs(
+                        c,
+                        sig.attrs_start,
+                        sig.attrs_len,
+                        check_attr.AttrTarget.TraitMethod,
+                        d.name.name + "." + sig.name.name,
+                        sig.name.span,
+                    )
+                    if seen_methods.contains(sig.name.name) {
+                        check_env.emit_error(c, "E4004", "Duplicate method '{sig.name.name}' in trait '{d.name.name}'.", sig.name.span, "duplicate method")
+                    }
+                    seen_methods[sig.name.name] = true
+                    let mut mgp = tgp_map
+                    let mut gi: i64 = 0
+                    while gi < sig.gparams_len {
+                        let gn = a.ident_pool[sig.gparams_start + gi].name
+                        mgp[gn] = d.gparams_len + 1 + gi
+                        gi += 1
+                    }
+                    c.active_gparam_idx = mgp
+
+                    let mut has_self = false
+                    let mut is_mut_self = false
+                    let p_start = c.hir.trait_method_param_tys.len
+                    let mut p_len: i64 = 0
+                    let mut pi: i64 = 0
+                    while pi < sig.params_len {
+                        let p = a.params[sig.params_start + pi]
+                        if p.is_self {
+                            has_self = true
+                            is_mut_self = p.is_mut
+                        } else {
+                            let pty = check_env.resolve_type_expr(c, p.ty)
+                            c.hir.trait_method_param_tys.push(pty)
+                            p_len += 1
+                        }
+                        pi += 1
+                    }
+                    let ret_ty = if sig.ret_ty >= 0 { check_env.resolve_type_expr(c, sig.ret_ty) } else { types.TY_UNIT }
+                    let tm_idx = c.hir.trait_methods.len - m_start
+                    check_attr.store_api_status(c, "trait_method:" + tr_id.to_str() + "." + tm_idx.to_str(), vattrs.status)
+                    c.hir.trait_methods.push(hir.HirTraitMethod {
+                        name: sig.name.name,
+                        has_self: has_self,
+                        is_mut_self: is_mut_self,
+                        gparams_count: sig.gparams_len,
+                        params_start: p_start,
+                        params_len: p_len,
+                        ret_ty: ret_ty,
+                        span: sig.span,
+                    })
+                    mi += 1
+                }
+                let mut tr = c.hir.traits[tr_id]
+                tr.methods_start = m_start
+                tr.methods_len = d.methods_len
+                c.hir.traits[tr_id] = tr
+                c.current_self_ty = saved_self
+                clear_gparams(c)
+            }
             ast.ItemKind.Const => {
                 let d = a.const_decls[item.decl_idx]
-                if d.attrs_len > 0 {
-                    check_env.emit_unsupported(c, "Declaration attributes", d.span)
-                }
+                let vattrs = check_attr.validate_decl_attrs(c, d.attrs_start, d.attrs_len, check_attr.AttrTarget.Const, d.name.name, d.name.span)
                 let ty = check_env.resolve_type_expr(c, d.ty)
+                check_safety.check_scope_bound_field(c, ty, "Constant '{d.name.name}'", d.span)
                 if check_env.lookup_current_scope(c, d.name.name) >= 0 {
                     check_env.emit_error(c, "E4004", "Duplicate top-level definition '{d.name.name}'.", d.name.span, "duplicate definition")
                 } else {
                     let const_id = c.hir.consts.len
-                    let sym_id = check_env.define_symbol(
-                        c,
-                        d.name.name,
-                        check_env.SymbolKind.Const,
-                        ty,
-                        false,
-                        d.is_pub,
-                        const_id,
-                        d.name.span,
-                        idx,
-                    )
+                    let sym_id = check_env.define_symbol(c, d.name.name, check_env.SymbolKind.Const, ty, false, d.is_pub, const_id, d.name.span, idx)
                     c.const_by_sym[sym_id] = const_id
+                    check_attr.store_api_status(c, "const:" + const_id.to_str(), vattrs.status)
                     c.hir.consts.push(hir.HirConst {
                         id: const_id,
                         module_id: mod_id,
@@ -410,15 +663,14 @@ fn collect_module_signatures(c: mut check_env.Checker, mod_id: i64) {
             }
             ast.ItemKind.Fn => {
                 let d = a.fn_decls[item.decl_idx]
-                enter_gparams(c, a, d.gparams_start, d.gparams_len)
-                if d.attrs_len > 0 {
-                    check_env.emit_unsupported(c, "Declaration attributes", d.span)
-                }
+                let vattrs = check_attr.validate_decl_attrs(c, d.attrs_start, d.attrs_len, check_attr.AttrTarget.Fn, d.name.name, d.name.span)
+                let (gp_map, gp_names) = build_gparam_map(a, d.gparams_start, d.gparams_len, 0)
+                c.active_gparam_idx = gp_map
+                let bounds = check_gen.resolve_generic_bounds(c, d.gbounds_start, d.gbounds_len, gp_map)
+                c.active_gbounds = bounds
+
                 if d.is_async {
                     check_env.emit_unsupported(c, "'async fn'", d.span)
-                }
-                if d.gparams_len > 0 {
-                    check_env.emit_unsupported(c, "Generic function '{d.name.name}'", d.span)
                 }
                 if d.contracts_len > 0 {
                     check_env.emit_unsupported(c, "Contract clauses ('requires'/'ensures')", d.span)
@@ -429,9 +681,12 @@ fn collect_module_signatures(c: mut check_env.Checker, mod_id: i64) {
                 while pi < d.params_len {
                     let p = a.params[d.params_start + pi]
                     if p.is_self {
-                        check_env.emit_unsupported(c, "'self' parameter", p.span)
+                        check_env.emit_error(c, "E4001", "'self' parameter is only allowed in 'impl' methods.", p.span, "invalid 'self'")
                     }
                     let pty = check_env.resolve_type_expr(c, p.ty)
+                    if not types.type_contains_param(c.hir.types, pty) {
+                        check_safety.check_scope_bound_param(c, pty, p.name.name, p.span)
+                    }
                     param_tys.push(pty)
                     c.hir.fn_params.push(hir.HirParam {
                         name: p.name.name,
@@ -445,10 +700,9 @@ fn collect_module_signatures(c: mut check_env.Checker, mod_id: i64) {
                     c.fn_param_decl_mod.push(mod_id)
                     pi += 1
                 }
-                let ret_ty = if d.ret_ty >= 0 {
-                    check_env.resolve_type_expr(c, d.ret_ty)
-                } else {
-                    types.TY_UNIT
+                let ret_ty = if d.ret_ty >= 0 { check_env.resolve_type_expr(c, d.ret_ty) } else { types.TY_UNIT }
+                if not types.type_contains_param(c.hir.types, ret_ty) {
+                    check_safety.check_scope_bound_return(c, ret_ty, d.name.name, d.name.span)
                 }
                 clear_gparams(c)
                 let fn_ty = types.type_fn(c.hir.types, param_tys, ret_ty)
@@ -456,27 +710,36 @@ fn collect_module_signatures(c: mut check_env.Checker, mod_id: i64) {
                     check_env.emit_error(c, "E4004", "Duplicate top-level definition '{d.name.name}'.", d.name.span, "duplicate definition")
                 } else {
                     let fn_id = c.hir.fns.len
-                    let sym_id = check_env.define_symbol(
-                        c,
-                        d.name.name,
-                        check_env.SymbolKind.Fn,
-                        fn_ty,
-                        false,
-                        d.is_pub,
-                        fn_id,
-                        d.name.span,
-                        idx,
-                    )
+                    let sym_id = check_env.define_symbol(c, d.name.name, check_env.SymbolKind.Fn, fn_ty, false, d.is_pub, fn_id, d.name.span, idx)
                     c.fn_by_sym[sym_id] = fn_id
+                    let (ns, nl) = check_env.push_gparam_names(c, gp_names)
+                    let (bs, bl) = check_env.push_gbounds(c, bounds)
+                    c.fn_gen_meta.push(check_env.FnGenericMeta {
+                        gparam_names_start: ns,
+                        gparam_names_len: nl,
+                        bounds_start: bs,
+                        bounds_len: bl,
+                        ast_fn_idx: item.decl_idx,
+                        decl_mod_id: mod_id,
+                        trait_id: -1,
+                        trait_method_idx: -1,
+                    })
+                    check_attr.store_api_status(c, "fn:" + fn_id.to_str(), vattrs.status)
                     c.hir.fns.push(hir.HirFn {
                         id: fn_id,
                         module_id: mod_id,
                         sym_id: sym_id,
+                        impl_id: hir.NO_ID,
                         name: d.name.name,
                         ty: fn_ty,
                         ret_ty: ret_ty,
                         is_pub: d.is_pub,
                         is_async: d.is_async,
+                        is_inline: vattrs.is_inline,
+                        has_self: false,
+                        is_mut_self: false,
+                        impl_gparams_count: 0,
+                        gparams_count: d.gparams_len,
                         params_start: p_start,
                         params_len: d.params_len,
                         locals_start: 0,
@@ -489,50 +752,330 @@ fn collect_module_signatures(c: mut check_env.Checker, mod_id: i64) {
             ast.ItemKind.Test => {
                 let d = a.test_decls[item.decl_idx]
                 if d.attrs_len > 0 {
-                    check_env.emit_unsupported(c, "Declaration attributes", d.span)
+                    let _ = check_attr.validate_decl_attrs(c, d.attrs_start, d.attrs_len, check_attr.AttrTarget.Test, d.name, d.span)
                 }
+            }
+            ast.ItemKind.ExternFn => {
+                let d = a.extern_fn_decls[item.decl_idx]
+                let sig = a.fn_sigs[d.sig_id]
+                let _ = check_attr.validate_decl_attrs(c, sig.attrs_start, sig.attrs_len, check_attr.AttrTarget.ExternFn, sig.name.name, sig.name.span)
+                check_env.emit_unsupported(c, "'extern fn' declaration", item.span)
             }
             ast.ItemKind.Use => {}
-            ast.ItemKind.Trait => check_env.emit_unsupported(c, "'trait' declaration", item.span)
-            ast.ItemKind.Impl => {
-                let imp = a.impl_decls[item.decl_idx]
-                check_env.emit_unsupported(c, "'impl' block", item.span)
-                if imp.target_ty >= 0 {
-                    let tn = a.types[imp.target_ty]
-                    if tn.kind == ast.TypeKind.Named {
-                        let pnode = a.paths[tn.path_id]
-                        if pnode.segs_len == 1 {
-                            let seg = a.ident_pool[pnode.segs_start]
-                            let canon = check_env.canonical_type_name(c, mod_id, seg.name)
-                            c.types_with_unsupported_impl[canon] = true
-                        } else if pnode.segs_len == 2 {
-                            let s0 = a.ident_pool[pnode.segs_start]
-                            let s1 = a.ident_pool[pnode.segs_start + 1]
-                            match check_env.lookup_import(c, s0.name) {
-                                Some(ib) => {
-                                    if ib.target_mod_id >= 0 {
-                                        let canon = check_env.canonical_type_name(c, ib.target_mod_id, s1.name)
-                                        c.types_with_unsupported_impl[canon] = true
-                                    }
-                                }
-                                none => {}
-                            }
-                        }
-                    }
-                }
-            }
-            ast.ItemKind.ExternFn => check_env.emit_unsupported(c, "'extern fn' declaration", item.span)
+            ast.ItemKind.Impl => {}
         }
         idx += 1
     }
 }
 
-// Pass 2: check struct field defaults & invariants, enum variant defaults, const bodies, fn bodies, and test blocks.
+// Pass 1c: collect impl blocks (after all traits & types exist across all modules!) and validate trait conformance.
+fn collect_module_impls(c: mut check_env.Checker, mod_id: i64) {
+    check_env.set_current_module(c, mod_id)
+    let a = c.cur_ast
+    let mut idx: i64 = 0
+    while idx < a.items.len {
+        let item = a.items[idx]
+        if item.kind == ast.ItemKind.Impl {
+            let d = a.impl_decls[item.decl_idx]
+            if d.attrs_len > 0 {
+                let _ = check_attr.validate_decl_attrs(c, d.attrs_start, d.attrs_len, check_attr.AttrTarget.Impl, "impl", d.span)
+            }
+            let (igp_map, igp_names) = build_gparam_map(a, d.gparams_start, d.gparams_len, 0)
+            c.active_gparam_idx = igp_map
+            let ibounds = check_gen.resolve_generic_bounds(c, d.gbounds_start, d.gbounds_len, igp_map)
+            c.active_gbounds = ibounds
+
+            let target_ty = check_env.resolve_type_expr(c, d.target_ty)
+            let saved_self = c.current_self_ty
+            c.current_self_ty = target_ty
+
+            let mut trait_id: i64 = -1
+            let is_trait_impl = d.trait_path >= 0
+            if is_trait_impl {
+                trait_id = check_gen.resolve_trait_path(c, d.trait_path)
+            }
+
+            let target_canon = if target_ty >= 0 and target_ty < c.hir.types.entries.len {
+                let te = c.hir.types.entries[target_ty]
+                if te.tag == types.TypeTag.Struct or te.tag == types.TypeTag.Enum { te.name } else { types.type_display(c.hir.types, target_ty) }
+            } else {
+                ""
+            }
+
+            // Check duplicate trait impl for same (trait_id, target_ty).
+            if is_trait_impl and trait_id >= 0 and target_ty != types.TY_ERROR {
+                let mut dup_reported = false
+                for existing in c.hir.impls {
+                    if not dup_reported and existing.trait_id == trait_id and existing.target_ty == target_ty {
+                        let tr = c.hir.traits[trait_id]
+                        let ts = types.type_display(c.hir.types, target_ty)
+                        check_env.emit_error(c, "E4004", "Duplicate implementation of trait '{tr.name}' for '{ts}'.", d.span, "duplicate trait impl")
+                        dup_reported = true
+                    }
+                }
+            }
+
+            let impl_id = c.hir.impls.len
+            let mut method_fn_ids: [i64] = []
+            let mut implemented_trait_methods: {str: bool} = {:}
+            let mut seen_impl_methods: {str: bool} = {:}
+
+            let mut mi: i64 = 0
+            while mi < d.methods_len {
+                let fn_ast_idx = a.id_pool[d.methods_start + mi]
+                let md = a.fn_decls[fn_ast_idx]
+                let attr_tgt = if is_trait_impl { check_attr.AttrTarget.TraitImplMethod } else { check_attr.AttrTarget.InherentMethod }
+                let vattrs = check_attr.validate_decl_attrs(c, md.attrs_start, md.attrs_len, attr_tgt, md.name.name, md.name.span)
+
+                if md.is_async {
+                    check_env.emit_unsupported(c, "'async fn' method", md.span)
+                }
+                if md.contracts_len > 0 {
+                    check_env.emit_unsupported(c, "Contract clauses ('requires'/'ensures')", md.span)
+                }
+
+                if seen_impl_methods.contains(md.name.name) {
+                    check_env.emit_error(c, "E4004", "Duplicate method '{md.name.name}' in 'impl' block.", md.name.span, "duplicate method")
+                }
+                seen_impl_methods[md.name.name] = true
+
+                // Check conflict with function-value field on target struct (spec §2: E4004).
+                if not is_trait_impl and check_gen.struct_has_fn_value_field(c, target_ty, md.name.name) {
+                    check_env.emit_error(
+                        c,
+                        "E4004",
+                        "Method '{md.name.name}' conflicts with function-value field of the same name.",
+                        md.name.span,
+                        "conflicts with function-value field",
+                    )
+                }
+
+                // Combined generic params: impl params [0..impl_g-1], method own params [impl_g..impl_g+own_g-1].
+                let mut combined_map = igp_map
+                let mut combined_names: [str] = []
+                for n in igp_names {
+                    combined_names.push(n)
+                }
+                let mut gi: i64 = 0
+                while gi < md.gparams_len {
+                    let gn = a.ident_pool[md.gparams_start + gi].name
+                    combined_map[gn] = d.gparams_len + gi
+                    combined_names.push(gn)
+                    gi += 1
+                }
+                c.active_gparam_idx = combined_map
+                let mbounds = check_gen.resolve_generic_bounds(c, md.gbounds_start, md.gbounds_len, combined_map)
+                let mut combined_bounds: [check_env.GenericBoundSpec] = []
+                for b in ibounds { combined_bounds.push(b) }
+                for b in mbounds { combined_bounds.push(b) }
+                c.active_gbounds = combined_bounds
+
+                let p_start = c.hir.fn_params.len
+                let mut param_tys: [i64] = []
+                let mut has_self = false
+                let mut is_mut_self = false
+                let mut pi: i64 = 0
+                while pi < md.params_len {
+                    let p = a.params[md.params_start + pi]
+                    let pty = if p.is_self {
+                        has_self = true
+                        is_mut_self = p.is_mut
+                        target_ty
+                    } else {
+                        let rty = check_env.resolve_type_expr(c, p.ty)
+                        if not types.type_contains_param(c.hir.types, rty) {
+                            check_safety.check_scope_bound_param(c, rty, p.name.name, p.span)
+                        }
+                        rty
+                    }
+                    param_tys.push(pty)
+                    c.hir.fn_params.push(hir.HirParam {
+                        name: if p.is_self { "self" } else { p.name.name },
+                        local_id: hir.NO_ID,
+                        ty: pty,
+                        is_mut: p.is_mut,
+                        default_expr: hir.NO_ID,
+                        span: p.span,
+                    })
+                    c.fn_param_ast_default.push(p.default_expr)
+                    c.fn_param_decl_mod.push(mod_id)
+                    pi += 1
+                }
+                let ret_ty = if md.ret_ty >= 0 { check_env.resolve_type_expr(c, md.ret_ty) } else { types.TY_UNIT }
+                if not types.type_contains_param(c.hir.types, ret_ty) {
+                    check_safety.check_scope_bound_return(c, ret_ty, md.name.name, md.name.span)
+                }
+
+                // Validate method against trait declaration (E4008 extra method, E4001 signature mismatch).
+                let mut matched_tm_idx: i64 = -1
+                if is_trait_impl and trait_id >= 0 {
+                    let tr = c.hir.traits[trait_id]
+                    let mut tmi: i64 = 0
+                    while tmi < tr.methods_len {
+                        let tm = c.hir.trait_methods[tr.methods_start + tmi]
+                        if tm.name == md.name.name {
+                            matched_tm_idx = tmi
+                        }
+                        tmi += 1
+                    }
+                    if matched_tm_idx < 0 {
+                        check_env.emit_error(
+                            c,
+                            "E4008",
+                            "Method '{md.name.name}' is not a member of trait '{tr.name}'.",
+                            md.name.span,
+                            "not in trait '{tr.name}'",
+                        )
+                    } else {
+                        implemented_trait_methods[md.name.name] = true
+                        let tm = c.hir.trait_methods[tr.methods_start + matched_tm_idx]
+                        let mut tsubst: [i64] = []
+                        let mut si: i64 = 0
+                        while si < tr.gparams_count {
+                            tsubst.push(types.TY_ERROR)
+                            si += 1
+                        }
+                        tsubst.push(target_ty)
+                        let exp_ret = types.type_substitute(c.hir.types, tm.ret_ty, tsubst)
+                        let non_self_actual = if has_self { md.params_len - 1 } else { md.params_len }
+                        let mut sig_ok = true
+                        if tm.has_self != has_self or tm.is_mut_self != is_mut_self or tm.params_len != non_self_actual {
+                            sig_ok = false
+                        } else {
+                            let mut k: i64 = 0
+                            let off = if has_self { 1 } else { 0 }
+                            while k < tm.params_len {
+                                let exp_p = types.type_substitute(c.hir.types, c.hir.trait_method_param_tys[tm.params_start + k], tsubst)
+                                if not types.type_is_compatible(c.hir.types, exp_p, param_tys[off + k])
+                                    or not types.type_is_compatible(c.hir.types, param_tys[off + k], exp_p)
+                                {
+                                    sig_ok = false
+                                }
+                                k += 1
+                            }
+                            if not types.type_is_compatible(c.hir.types, exp_ret, ret_ty)
+                                or not types.type_is_compatible(c.hir.types, ret_ty, exp_ret)
+                            {
+                                sig_ok = false
+                            }
+                        }
+                        if not sig_ok {
+                            let er_s = types.type_display(c.hir.types, exp_ret)
+                            let ar_s = types.type_display(c.hir.types, ret_ty)
+                            check_env.emit_error(
+                                c,
+                                "E4001",
+                                "Method '{md.name.name}' signature does not match trait '{tr.name}' (expected return '{er_s}', found '{ar_s}').",
+                                md.name.span,
+                                "signature does not match trait",
+                            )
+                        }
+                    }
+                }
+
+                let fn_ty = types.type_fn(c.hir.types, param_tys, ret_ty)
+                let fn_id = c.hir.fns.len
+                let (ns, nl) = check_env.push_gparam_names(c, combined_names)
+                let (bs, bl) = check_env.push_gbounds(c, combined_bounds)
+                c.fn_gen_meta.push(check_env.FnGenericMeta {
+                    gparam_names_start: ns,
+                    gparam_names_len: nl,
+                    bounds_start: bs,
+                    bounds_len: bl,
+                    ast_fn_idx: fn_ast_idx,
+                    decl_mod_id: mod_id,
+                    trait_id: trait_id,
+                    trait_method_idx: matched_tm_idx,
+                })
+                if not is_trait_impl {
+                    check_attr.store_api_status(c, "fn:" + fn_id.to_str(), vattrs.status)
+                }
+                c.hir.fns.push(hir.HirFn {
+                    id: fn_id,
+                    module_id: mod_id,
+                    sym_id: hir.NO_ID,
+                    impl_id: impl_id,
+                    name: md.name.name,
+                    ty: fn_ty,
+                    ret_ty: ret_ty,
+                    is_pub: md.is_pub,
+                    is_async: md.is_async,
+                    is_inline: vattrs.is_inline,
+                    has_self: has_self,
+                    is_mut_self: is_mut_self,
+                    impl_gparams_count: d.gparams_len,
+                    gparams_count: d.gparams_len + md.gparams_len,
+                    params_start: p_start,
+                    params_len: md.params_len,
+                    locals_start: 0,
+                    locals_len: 0,
+                    body_block: hir.NO_ID,
+                    span: md.span,
+                })
+                method_fn_ids.push(fn_id)
+                mi += 1
+            }
+
+            // Check missing required trait methods (E4010).
+            if is_trait_impl and trait_id >= 0 {
+                let tr = c.hir.traits[trait_id]
+                let mut missing: [str] = []
+                let mut tmi: i64 = 0
+                while tmi < tr.methods_len {
+                    let tm = c.hir.trait_methods[tr.methods_start + tmi]
+                    if not implemented_trait_methods.contains(tm.name) {
+                        missing.push("'{tm.name}'")
+                    }
+                    tmi += 1
+                }
+                if not missing.is_empty() {
+                    let ms = missing.join(", ")
+                    let ts = types.type_display(c.hir.types, target_ty)
+                    check_env.emit_error(
+                        c,
+                        "E4010",
+                        "Implementation of trait '{tr.name}' for '{ts}' is missing method(s): {ms}.",
+                        d.span,
+                        "missing trait method(s): {ms}",
+                    )
+                }
+            }
+
+            let (ims, iml) = hir.hir_push_ids(c.hir, method_fn_ids)
+            let (ins, inl) = check_env.push_gparam_names(c, igp_names)
+            let (ibs, ibl) = check_env.push_gbounds(c, ibounds)
+            c.impl_gen_meta.push(check_env.ImplGenericMeta {
+                gparam_names_start: ins,
+                gparam_names_len: inl,
+                bounds_start: ibs,
+                bounds_len: ibl,
+                target_canon_name: target_canon,
+                ast_impl_idx: item.decl_idx,
+            })
+            c.hir.impls.push(hir.HirImpl {
+                id: impl_id,
+                module_id: mod_id,
+                trait_id: trait_id,
+                target_ty: target_ty,
+                gparams_count: d.gparams_len,
+                methods_start: ims,
+                methods_len: iml,
+                span: d.span,
+            })
+
+            c.current_self_ty = saved_self
+            clear_gparams(c)
+        }
+        idx += 1
+    }
+}
+
+// Pass 2: check const bodies, struct/enum defaults & invariants, free fn bodies, impl method bodies, and test blocks.
 fn check_module_bodies(c: mut check_env.Checker, mod_id: i64) {
     check_env.set_current_module(c, mod_id)
     let a = c.cur_ast
 
-    // 2a. Top-level const initializers first so functions and defaults can read them.
+    // 2a. Top-level const initializers first.
     let mut idx: i64 = 0
     while idx < a.items.len {
         let item = a.items[idx]
@@ -550,7 +1093,7 @@ fn check_module_bodies(c: mut check_env.Checker, mod_id: i64) {
         idx += 1
     }
 
-    // 2b. Struct field defaults, struct invariants, and enum struct-variant defaults.
+    // 2b. Struct field defaults & invariants, enum struct-variant defaults.
     idx = 0
     while idx < a.items.len {
         let item = a.items[idx]
@@ -559,6 +1102,8 @@ fn check_module_bodies(c: mut check_env.Checker, mod_id: i64) {
             let canon = check_env.canonical_type_name(c, mod_id, d.name.name)
             let st_id = c.struct_by_name[canon]
             let st = c.hir.structs[st_id]
+            let smeta = c.struct_gen_meta[st_id]
+            enter_item_gparams_from_meta(c, smeta.gparam_names_start, smeta.gparam_names_len, smeta.bounds_start, smeta.bounds_len)
             let mut fi: i64 = 0
             while fi < st.fields_len {
                 let f_idx = st.fields_start + fi
@@ -591,11 +1136,14 @@ fn check_module_bodies(c: mut check_env.Checker, mod_id: i64) {
                 }
                 check_env.pop_scope(c)
             }
+            clear_gparams(c)
         } else if item.kind == ast.ItemKind.Enum {
             let d = a.enum_decls[item.decl_idx]
             let canon = check_env.canonical_type_name(c, mod_id, d.name.name)
             let en_id = c.enum_by_name[canon]
             let en = c.hir.enums[en_id]
+            let emeta = c.enum_gen_meta[en_id]
+            enter_item_gparams_from_meta(c, emeta.gparam_names_start, emeta.gparam_names_len, emeta.bounds_start, emeta.bounds_len)
             let mut vi: i64 = 0
             while vi < en.variants_len {
                 let v = c.hir.enum_variants[en.variants_start + vi]
@@ -615,11 +1163,12 @@ fn check_module_bodies(c: mut check_env.Checker, mod_id: i64) {
                 }
                 vi += 1
             }
+            clear_gparams(c)
         }
         idx += 1
     }
 
-    // 2c. Function bodies and inline tests.
+    // 2c. Free function bodies, impl method bodies, and inline tests.
     let mut j: i64 = 0
     while j < a.items.len {
         let item = a.items[j]
@@ -627,15 +1176,17 @@ fn check_module_bodies(c: mut check_env.Checker, mod_id: i64) {
             let d = a.fn_decls[item.decl_idx]
             let sym_id = check_env.lookup_module_global(c, mod_id, d.name.name)
             if sym_id >= 0 and c.symbols[sym_id].decl_node == j {
-                check_fn_body(c, item.decl_idx, sym_id)
+                let fn_id = c.fn_by_sym[sym_id]
+                check_hir_fn_body(c, fn_id, item.decl_idx, -1)
             } else {
-                // Still check duplicate function body for inner errors (matches err_duplicate_and_missing_return.avo).
                 check_duplicate_fn_body(c, item.decl_idx)
             }
         } else if item.kind == ast.ItemKind.Test {
             let d = a.test_decls[item.decl_idx]
             let saved_ret = c.current_ret_ty
+            let saved_fn = c.current_fn_id
             c.current_ret_ty = types.TY_UNIT
+            c.current_fn_id = -1
             check_env.reset_fn_open_state(c)
             let loc_start = c.hir.locals.len
             let body_blk = check_expr.check_block(c, d.body_block, -1)
@@ -652,18 +1203,42 @@ fn check_module_bodies(c: mut check_env.Checker, mod_id: i64) {
                 span: d.span,
             })
             c.current_ret_ty = saved_ret
+            c.current_fn_id = saved_fn
         }
         j += 1
     }
+
+    // Check all impl method bodies belonging to this module.
+    let mut imi: i64 = 0
+    while imi < c.hir.impls.len {
+        let im = c.hir.impls[imi]
+        if im.module_id == mod_id {
+            let mut mi: i64 = 0
+            while mi < im.methods_len {
+                let fid = c.hir.id_pool[im.methods_start + mi]
+                let fmeta = c.fn_gen_meta[fid]
+                check_hir_fn_body(c, fid, fmeta.ast_fn_idx, im.target_ty)
+                mi += 1
+            }
+        }
+        imi += 1
+    }
 }
 
-fn check_fn_body(c: mut check_env.Checker, fn_ast_idx: i64, sym_id: i64) {
+fn check_hir_fn_body(c: mut check_env.Checker, fn_id: i64, fn_ast_idx: i64, self_ty: i64) {
     let d = c.cur_ast.fn_decls[fn_ast_idx]
-    if d.gparams_len > 0 {
-        return
-    }
-    let fn_id = c.fn_by_sym[sym_id]
     let f = c.hir.fns[fn_id]
+    let fmeta = c.fn_gen_meta[fn_id]
+
+    let saved_ret = c.current_ret_ty
+    let saved_in_fn = c.in_fn
+    let saved_self = c.current_self_ty
+    let saved_fn_id = c.current_fn_id
+    c.current_ret_ty = f.ret_ty
+    c.in_fn = true
+    c.current_self_ty = self_ty
+    c.current_fn_id = fn_id
+    enter_item_gparams_from_meta(c, fmeta.gparam_names_start, fmeta.gparam_names_len, fmeta.bounds_start, fmeta.bounds_len)
 
     // Check parameter default expressions in module scope (cannot reference other params).
     let mut di: i64 = 0
@@ -681,11 +1256,10 @@ fn check_fn_body(c: mut check_env.Checker, fn_ast_idx: i64, sym_id: i64) {
         di += 1
     }
 
-    let saved_ret = c.current_ret_ty
-    let saved_in_fn = c.in_fn
-    c.current_ret_ty = f.ret_ty
-    c.in_fn = true
     check_env.reset_fn_open_state(c)
+    if types.type_contains_error(c.hir.types, f.ty) {
+        c.had_error_in_fn = true
+    }
 
     let loc_start = c.hir.locals.len
     check_env.push_scope(c)
@@ -693,23 +1267,25 @@ fn check_fn_body(c: mut check_env.Checker, fn_ast_idx: i64, sym_id: i64) {
     while pi < d.params_len {
         let p = c.cur_ast.params[d.params_start + pi]
         let pinfo = c.hir.fn_params[f.params_start + pi]
-        let lid = hir.hir_add_local(c.hir, p.name.name, pinfo.ty, pinfo.is_mut, p.name.span)
+        let pname = if p.is_self { "self" } else { p.name.name }
+        let pspan = if p.is_self { p.span } else { p.name.span }
+        let lid = hir.hir_add_local(c.hir, pname, pinfo.ty, pinfo.is_mut, pspan)
         let mut up = c.hir.fn_params[f.params_start + pi]
         up.local_id = lid
         c.hir.fn_params[f.params_start + pi] = up
-        if p.name.name != "_" {
-            if check_env.lookup_current_scope(c, p.name.name) >= 0 {
-                check_env.emit_error(c, "E4004", "Duplicate parameter '{p.name.name}'.", p.name.span, "duplicate parameter")
+        if pname != "_" {
+            if check_env.lookup_current_scope(c, pname) >= 0 {
+                check_env.emit_error(c, "E4004", "Duplicate parameter '{pname}'.", pspan, "duplicate parameter")
             } else {
                 let _ = check_env.define_symbol(
                     c,
-                    p.name.name,
+                    pname,
                     check_env.SymbolKind.Param,
                     pinfo.ty,
                     pinfo.is_mut,
                     false,
                     lid,
-                    p.name.span,
+                    pspan,
                     pi,
                 )
             }
@@ -723,8 +1299,6 @@ fn check_fn_body(c: mut check_env.Checker, fn_ast_idx: i64, sym_id: i64) {
     if needs_ret {
         let hblk = c.hir.blocks[body_blk]
         if hblk.tail_expr >= 0 {
-            // Week 05 diff #2 fix: if body ends in an expression (even `if` without `else`),
-            // check tail compatibility directly -> E4001 at tail span when incompatible!
             if not check_expr.hir_expr_diverges(c.hir, hblk.tail_expr) {
                 let tail_sp = c.hir.exprs[hblk.tail_expr].span
                 let (_, coerced) = check_env.expect_compatible(c, f.ret_ty, hblk.tail_expr, tail_sp, "return value")
@@ -755,12 +1329,17 @@ fn check_fn_body(c: mut check_env.Checker, fn_ast_idx: i64, sym_id: i64) {
     uf.body_block = body_blk
     c.hir.fns[fn_id] = uf
 
+    clear_gparams(c)
     c.current_ret_ty = saved_ret
     c.in_fn = saved_in_fn
+    c.current_self_ty = saved_self
+    c.current_fn_id = saved_fn_id
 }
 
 fn check_duplicate_fn_body(c: mut check_env.Checker, fn_ast_idx: i64) {
     let d = c.cur_ast.fn_decls[fn_ast_idx]
+    let (gp_map, _) = build_gparam_map(c.cur_ast, d.gparams_start, d.gparams_len, 0)
+    c.active_gparam_idx = gp_map
     let ret_ty = if d.ret_ty >= 0 { check_env.resolve_type_expr(c, d.ret_ty) } else { types.TY_UNIT }
     let saved_ret = c.current_ret_ty
     let saved_in_fn = c.in_fn
@@ -801,6 +1380,7 @@ fn check_duplicate_fn_body(c: mut check_env.Checker, fn_ast_idx: i64) {
         }
     }
     check_env.pop_scope(c)
+    clear_gparams(c)
     c.current_ret_ty = saved_ret
     c.in_fn = saved_in_fn
 }
@@ -810,10 +1390,20 @@ fn check_duplicate_fn_body(c: mut check_env.Checker, fn_ast_idx: i64) {
 pub fn check_loaded_program(loaded: loader.LoadedProgram) -> check_env.CheckResult {
     let mut c = check_env.checker_new(loaded)
 
-    // Collect parse diagnostics from all loaded modules first.
     for m in c.prog.modules {
         for d in m.parse_diags {
             c.diagnostics.push(d)
+        }
+    }
+
+    // Stop before semantic analysis if any loaded module has syntax/lex errors,
+    // matching the pinned compiler and avoiding bogus cascading semantic diagnostics.
+    if diag.diag_has_errors(c.diagnostics) {
+        let sorted_diags = diag.diag_sort_by_files(c.hir.sources, c.diagnostics)
+        return check_env.CheckResult {
+            hir: c.hir,
+            diagnostics: sorted_diags,
+            verify_errors: [],
         }
     }
 
@@ -824,21 +1414,18 @@ pub fn check_loaded_program(loaded: loader.LoadedProgram) -> check_env.CheckResu
         mi += 1
     }
 
-    // Pass 1a: register struct & enum names across all modules.
+    // Pass 1a: register struct, enum, and trait names across all modules.
     mi = 0
     while mi < c.prog.modules.len {
         collect_module_type_names(c, mi)
         mi += 1
     }
 
-    // Pass 1b: resolve fields, variants, const types, fn signatures, and E4028 public API checks.
+    // Pass 1b: resolve struct fields, enum variants, trait methods, const types, and free fn signatures.
     mi = 0
     while mi < c.prog.modules.len {
-        let st_start = c.hir.structs.len
-        let en_start = c.hir.enums.len
         let co_start = c.hir.consts.len
         let fn_start = c.hir.fns.len
-        let te_start = c.hir.tests.len
         collect_module_signatures(c, mi)
         check_module_public_signatures(c, mi)
         let m = c.prog.modules[mi]
@@ -846,17 +1433,33 @@ pub fn check_loaded_program(loaded: loader.LoadedProgram) -> check_env.CheckResu
             id: mi,
             name: m.name,
             file_id: m.src.id,
-            structs_start: st_start,
+            structs_start: 0,
             structs_len: 0,
-            enums_start: en_start,
+            enums_start: 0,
             enums_len: 0,
+            traits_start: 0,
+            traits_len: 0,
+            impls_start: 0,
+            impls_len: 0,
             consts_start: co_start,
             consts_len: c.hir.consts.len - co_start,
             fns_start: fn_start,
             fns_len: c.hir.fns.len - fn_start,
-            tests_start: te_start,
+            tests_start: 0,
             tests_len: 0,
         })
+        mi += 1
+    }
+
+    // Pass 1c: collect impl blocks and validate trait conformance across all modules.
+    mi = 0
+    while mi < c.prog.modules.len {
+        let im_start = c.hir.impls.len
+        collect_module_impls(c, mi)
+        let mut hm = c.hir.modules[mi]
+        hm.impls_start = im_start
+        hm.impls_len = c.hir.impls.len - im_start
+        c.hir.modules[mi] = hm
         mi += 1
     }
 
@@ -872,17 +1475,25 @@ pub fn check_loaded_program(loaded: loader.LoadedProgram) -> check_env.CheckResu
         mi += 1
     }
 
-    // Populate per-module struct/enum counts for clean HIR dumps (structs/enums added in Pass 1a in module order).
+    // Pass 3: monomorphization instance collection, per-instance equality/scope-bound verification, and API status warnings.
+    check_safety.collect_monomorphization_instances(c)
+    check_attr.emit_api_use_warnings(c)
+
+    // Populate per-module struct/enum/trait counts for clean HIR dumps.
     let mut ms_counts: [i64] = []
     let mut ms_starts: [i64] = []
     let mut me_counts: [i64] = []
     let mut me_starts: [i64] = []
+    let mut mt_counts: [i64] = []
+    let mut mt_starts: [i64] = []
     mi = 0
     while mi < c.hir.modules.len {
         ms_counts.push(0)
         ms_starts.push(-1)
         me_counts.push(0)
         me_starts.push(-1)
+        mt_counts.push(0)
+        mt_starts.push(-1)
         mi += 1
     }
     let mut si: i64 = 0
@@ -903,6 +1514,15 @@ pub fn check_loaded_program(loaded: loader.LoadedProgram) -> check_env.CheckResu
         }
         ei += 1
     }
+    let mut tri: i64 = 0
+    while tri < c.hir.traits.len {
+        let tm = c.hir.traits[tri].module_id
+        if tm >= 0 and tm < c.hir.modules.len {
+            if mt_starts[tm] < 0 { mt_starts[tm] = tri }
+            mt_counts[tm] += 1
+        }
+        tri += 1
+    }
     mi = 0
     while mi < c.hir.modules.len {
         let mut hm = c.hir.modules[mi]
@@ -910,6 +1530,8 @@ pub fn check_loaded_program(loaded: loader.LoadedProgram) -> check_env.CheckResu
         hm.structs_len = ms_counts[mi]
         hm.enums_start = if me_starts[mi] >= 0 { me_starts[mi] } else { 0 }
         hm.enums_len = me_counts[mi]
+        hm.traits_start = if mt_starts[mi] >= 0 { mt_starts[mi] } else { 0 }
+        hm.traits_len = mt_counts[mi]
         c.hir.modules[mi] = hm
         mi += 1
     }
@@ -921,6 +1543,7 @@ pub fn check_loaded_program(loaded: loader.LoadedProgram) -> check_env.CheckResu
             check_env.SymbolKind.Const => hir.HirSymbolKind.Const
             check_env.SymbolKind.Struct => hir.HirSymbolKind.Struct
             check_env.SymbolKind.Enum => hir.HirSymbolKind.Enum
+            check_env.SymbolKind.Trait => hir.HirSymbolKind.Trait
             check_env.SymbolKind.Param => hir.HirSymbolKind.Param
             check_env.SymbolKind.Local => hir.HirSymbolKind.Local
         }
@@ -1013,45 +1636,38 @@ test "checks composites: structs with defaults, enums, tuples, lists, maps, matc
 }
 
 test "nested types, exhaustiveness, let refutability, E4028, E4009, E4008, E4015, E4016, and inference failures" {
-    // Nested missing match witness: Some(Ev.Key(_))
     let s_nest = source.source_new(0, "nest.avo", "enum Ev \{ Key(i64)\n Click \}\nfn f(e: Ev?) -> i64 \{\n    return match e \{\n        Some(Ev.Click) => 1\n        none => 0\n    \}\n\}\n")
     let r_nest = check_source(s_nest)
     assert has_code(r_nest.diagnostics, "E4012")
     let d0 = r_nest.diagnostics[0]
     assert d0.message.contains("Some(Ev.Key(_))")
 
-    // Unreachable match arm W4013
     let s_w4013 = source.source_new(0, "w4013.avo", "fn f(b: bool) -> i64 \{\n    return match b \{\n        true => 1\n        _ => 0\n        false => 2\n    \}\n\}\n")
     assert has_code(check_source(s_w4013).diagnostics, "W4013")
 
-    // Refutable let pattern E4012
     let s_let = source.source_new(0, "refut.avo", "fn f(x: i64?) \{ let Some(v) = x \}\n")
     assert has_code(check_source(s_let).diagnostics, "E4012")
 
-    // Missing struct field E4009 & unknown field E4008
     let s_st = source.source_new(0, "st.avo", "struct S \{ a: i64\n b: str \}\nfn f() \{ let _ = S \{ a: 1, c: 2 \} \}\n")
     let r_st = check_source(s_st)
     assert has_code(r_st.diagnostics, "E4009")
     assert has_code(r_st.diagnostics, "E4008")
 
-    // Private type in pub fn signature E4028
     let s_pub = source.source_new(0, "priv.avo", "struct Row \{ id: i64 \}\npub fn first(rows: [Row]) -> i64 \{ return rows[0].id \}\n")
     assert has_code(check_source(s_pub).diagnostics, "E4028")
 
-    // Inline closure escape E4015 & bad format spec E4016
     let s_esc = source.source_new(0, "esc.avo", "fn f(xs: [i64]) -> i64 \{\n    let _ = xs.map(|x| \{ return x \})\n    return 0\n\}\n")
     assert has_code(check_source(s_esc).diagnostics, "E4015")
 
     let s_fmt = source.source_new(0, "fmt.avo", "fn f(s: str) -> str \{ return \"\{s:+5\}\" \}\n")
     assert has_code(check_source(s_fmt).diagnostics, "E4016")
 
-    // Unresolved open binding inference failure (E4001)
     let s_inf = source.source_new(0, "inf.avo", "fn f() \{ let x = none \}\n")
     assert has_code(check_source(s_inf).diagnostics, "E4001")
 
-    // Unsupported generics/traits still E4017
-    let s_gen = source.source_new(0, "gen.avo", "struct Box<T> \{ v: T \}\ntrait Show \{ fn show(self) -> str \}\n")
-    assert has_code(check_source(s_gen).diagnostics, "E4017")
+    // Async fn still rejected with E4017
+    let s_async = source.source_new(0, "as.avo", "async fn f() -> i64 \{ return 1 \}\n")
+    assert has_code(check_source(s_async).diagnostics, "E4017")
 }
 
 test "deeply nested composite types, function values, delayed inference chains, and HIR invariants" {
@@ -1069,14 +1685,12 @@ test "deeply nested composite types, function values, delayed inference chains, 
 }
 
 test "unresolved names and inference failure diagnostics" {
-    // Unresolved module, type, qualified type, function, variable, struct literal, field, variant, std fn, method
     let s1 = source.source_new(0, "unres.avo", "use no_such.mod\nuse std.fs\nstruct S \{ a: i64 \}\nenum E \{ A \}\nfn f(a: MissingType, b: fs.NoType, s: S, e: E) -> i64 \{\n    let _ = missing_fn(missing_var)\n    let _ = NoStruct \{ x: 1 \}\n    let _ = s.no_field\n    let _ = E.NoVar\n    let _ = fs.no_std_fn(\"x\")\n    let _ = \"hi\".no_method()\n    let _ = match e \{\n        E.A => 1\n        E.BadPat => 2\n    \}\n    return 0\n\}\n")
     let r1 = check_source(s1)
     assert has_code(r1.diagnostics, "E4002")
     assert has_code(r1.diagnostics, "E4008")
     assert r1.diagnostics.len >= 10
 
-    // Inference failures: open list, open map, open Ok, lambda param without context
     let s_list = source.source_new(0, "inf_list.avo", "fn f() \{ let xs = [] \}\n")
     assert has_code(check_source(s_list).diagnostics, "E4001")
 
@@ -1086,7 +1700,6 @@ test "unresolved names and inference failure diagnostics" {
     let s_lam = source.source_new(0, "inf_lam.avo", "fn f() \{ let g = |x| x + 1 \}\n")
     assert has_code(check_source(s_lam).diagnostics, "E4001")
 
-    // Invalid map key type and non-comparable fn equality
     let s_mkey = source.source_new(0, "mkey.avo", "fn f(m: \{f64: i64\}) \{\}\n")
     assert has_code(check_source(s_mkey).diagnostics, "E4001")
 
@@ -1101,7 +1714,6 @@ test "HIR invariants verified on lowered code and catch injected corruption" {
     assert res.diagnostics.is_empty()
     assert res.verify_errors.is_empty()
 
-    // Inspect lowered HIR nodes directly to verify concrete types and explicit coercions/casts/defaults.
     let mut saw_coerce = false
     let mut saw_cast = false
     let mut saw_struct_default = false
@@ -1128,7 +1740,6 @@ test "HIR invariants verified on lowered code and catch injected corruption" {
     }
     assert saw_coerce and saw_cast and saw_struct_default
 
-    // Corrupting a lowered HIR expression type must be caught by hir_verify (H-01).
     let mut broken = res.hir
     let mut e0 = broken.exprs[0]
     e0.ty = types.TY_ERROR
@@ -1138,24 +1749,19 @@ test "HIR invariants verified on lowered code and catch injected corruption" {
 }
 
 test "review fixes: W4013 trailing wildcard, E4003 tuple arity, E4008 bad index, E4001 before E2042" {
-    // Trailing `_` after exhaustive true/false gives NO W4013
     let s_ok_wild = source.source_new(0, "wild.avo", "fn f(b: bool) -> i64 \{\n    return match b \{ true => 1\n false => 2\n _ => 3 \}\n\}\n")
     let r_ok_wild = check_source(s_ok_wild)
     assert r_ok_wild.diagnostics.is_empty()
 
-    // Duplicate literal arm DOES give W4013
     let s_dup_arm = source.source_new(0, "dup_arm.avo", "fn f(b: bool) -> i64 \{\n    return match b \{ true => 1\n true => 2\n false => 3 \}\n\}\n")
     assert has_code(check_source(s_dup_arm).diagnostics, "W4013")
 
-    // Tuple pattern arity mismatch is E4003
     let s_tup = source.source_new(0, "tup.avo", "fn f() \{ let (a, b, c) = (1, 2) \}\n")
     assert has_code(check_source(s_tup).diagnostics, "E4003")
 
-    // Indexing non-indexable value ("abc"[0]) is E4008
     let s_idx = source.source_new(0, "idx.avo", "fn f() \{ let _ = \"abc\"[0] \}\n")
     assert has_code(check_source(s_idx).diagnostics, "E4008")
 
-    // Compound assign on immutable str emits E4001 before E2042 at the same position
     let s_ord = source.source_new(0, "ord.avo", "fn f() \{\n    let k = \"a\"\n    k += 1\n\}\n")
     let r_ord = check_source(s_ord)
     assert r_ord.diagnostics.len >= 2

@@ -1,0 +1,1011 @@
+// Scope-bound type storage checks (E2044 / E6010) at any nesting depth including generic
+// instantiations, monomorphization instance collection with infinite recursion depth limit,
+// and per-instance generic equality & scope-bound obligation verification.
+
+use source
+use types
+use ast
+use hir
+use check_env
+use check_gen
+
+pub const MAX_MONO_DEPTH: i64 = 64
+
+// --- Scope-bound storage analysis (E2044 for TaskHandle/TaskScope, E6010 for ffi.View/PinGuard) ---
+
+pub struct ScopeBoundHit {
+    pub kind: i64          // 0 = none, 1 = E2044 (task), 2 = E6010 (ffi)
+    pub bad_type: str
+    pub path: str
+}
+
+fn no_scope_hit() -> ScopeBoundHit {
+    return ScopeBoundHit { kind: 0, bad_type: "", path: "" }
+}
+
+fn prepend_path(step: str, rest: str) -> str {
+    if rest.is_empty() {
+        return step
+    }
+    return step + " -> " + rest
+}
+
+// Finds any scope-bound type stored inside a container at arbitrary nesting depth.
+// When `inside_container` is false, top-level plain TaskHandle<T>/TaskScope/ffi.View<T>/ffi.PinGuard<T>
+// is allowed (and TaskHandle<T>'s own T is its result, not storage).
+pub fn find_stored_scope_bound(
+    c: mut check_env.Checker,
+    ty: i64,
+    inside_container: bool,
+    depth: i64,
+) -> ScopeBoundHit {
+    if depth > 32 or ty < 0 or ty >= c.hir.types.entries.len or ty == types.TY_ERROR or ty == types.TY_NEVER {
+        return no_scope_hit()
+    }
+    let sb_kind = types.type_scope_bound_kind(c.hir.types, ty)
+    if sb_kind != 0 {
+        if inside_container {
+            return ScopeBoundHit {
+                kind: sb_kind,
+                bad_type: types.type_display(c.hir.types, ty),
+                path: "",
+            }
+        }
+        // Top-level plain TaskHandle<T>/TaskScope/ffi.View<T>/ffi.PinGuard<T> is allowed.
+        return no_scope_hit()
+    }
+
+    let e = c.hir.types.entries[ty]
+    return match e.tag {
+        types.TypeTag.Option => {
+            let h = find_stored_scope_bound(c, e.arg0, true, depth + 1)
+            if h.kind != 0 {
+                return ScopeBoundHit { kind: h.kind, bad_type: h.bad_type, path: prepend_path("optional payload", h.path) }
+            }
+            return no_scope_hit()
+        }
+        types.TypeTag.List => {
+            let h = find_stored_scope_bound(c, e.arg0, true, depth + 1)
+            if h.kind != 0 {
+                return ScopeBoundHit { kind: h.kind, bad_type: h.bad_type, path: prepend_path("list element", h.path) }
+            }
+            return no_scope_hit()
+        }
+        types.TypeTag.Map => {
+            let hk = find_stored_scope_bound(c, e.arg0, true, depth + 1)
+            if hk.kind != 0 {
+                return ScopeBoundHit { kind: hk.kind, bad_type: hk.bad_type, path: prepend_path("map key", hk.path) }
+            }
+            let hv = find_stored_scope_bound(c, e.arg1, true, depth + 1)
+            if hv.kind != 0 {
+                return ScopeBoundHit { kind: hv.kind, bad_type: hv.bad_type, path: prepend_path("map value", hv.path) }
+            }
+            return no_scope_hit()
+        }
+        types.TypeTag.Result => {
+            let ho = find_stored_scope_bound(c, e.arg0, true, depth + 1)
+            if ho.kind != 0 {
+                return ScopeBoundHit { kind: ho.kind, bad_type: ho.bad_type, path: prepend_path("Result ok value", ho.path) }
+            }
+            let he = find_stored_scope_bound(c, e.arg1, true, depth + 1)
+            if he.kind != 0 {
+                return ScopeBoundHit { kind: he.kind, bad_type: he.bad_type, path: prepend_path("Result error value", he.path) }
+            }
+            return no_scope_hit()
+        }
+        types.TypeTag.Tuple => {
+            let args = types.type_args_of(c.hir.types, ty)
+            let mut i: i64 = 0
+            while i < args.len {
+                let h = find_stored_scope_bound(c, args[i], true, depth + 1)
+                if h.kind != 0 {
+                    return ScopeBoundHit { kind: h.kind, bad_type: h.bad_type, path: prepend_path("tuple element {i}", h.path) }
+                }
+                i += 1
+            }
+            return no_scope_hit()
+        }
+        types.TypeTag.Struct => {
+            let args = types.type_args_of(c.hir.types, ty)
+            let disp_name = match c.struct_by_name.get(e.name) {
+                Some(sid) => c.hir.structs[sid].name
+                none => e.name
+            }
+            let mut ai: i64 = 0
+            while ai < args.len {
+                let h = find_stored_scope_bound(c, args[ai], true, depth + 1)
+                if h.kind != 0 {
+                    return ScopeBoundHit {
+                        kind: h.kind,
+                        bad_type: h.bad_type,
+                        path: prepend_path("type argument {ai} of '{disp_name}'", h.path),
+                    }
+                }
+                ai += 1
+            }
+            match c.struct_by_name.get(e.name) {
+                Some(st_id) => {
+                    let st = c.hir.structs[st_id]
+                    let mut fi: i64 = 0
+                    while fi < st.fields_len {
+                        let f = c.hir.struct_fields[st.fields_start + fi]
+                        let ft = if args.is_empty() { f.ty } else { types.type_substitute(c.hir.types, f.ty, args) }
+                        let h = find_stored_scope_bound(c, ft, true, depth + 1)
+                        if h.kind != 0 {
+                            return ScopeBoundHit {
+                                kind: h.kind,
+                                bad_type: h.bad_type,
+                                path: prepend_path("field '{f.name}' of '{st.name}'", h.path),
+                            }
+                        }
+                        fi += 1
+                    }
+                }
+                none => {}
+            }
+            return no_scope_hit()
+        }
+        types.TypeTag.Enum => {
+            let args = types.type_args_of(c.hir.types, ty)
+            let disp_name = match c.enum_by_name.get(e.name) {
+                Some(eid) => c.hir.enums[eid].name
+                none => e.name
+            }
+            let mut ai: i64 = 0
+            while ai < args.len {
+                let h = find_stored_scope_bound(c, args[ai], true, depth + 1)
+                if h.kind != 0 {
+                    return ScopeBoundHit {
+                        kind: h.kind,
+                        bad_type: h.bad_type,
+                        path: prepend_path("type argument {ai} of '{disp_name}'", h.path),
+                    }
+                }
+                ai += 1
+            }
+            match c.enum_by_name.get(e.name) {
+                Some(en_id) => {
+                    let en = c.hir.enums[en_id]
+                    let mut vi: i64 = 0
+                    while vi < en.variants_len {
+                        let v = c.hir.enum_variants[en.variants_start + vi]
+                        let mut pi: i64 = 0
+                        while pi < v.payload_len {
+                            let pt = c.hir.variant_payload_tys[v.payload_start + pi]
+                            let cpt = if args.is_empty() { pt } else { types.type_substitute(c.hir.types, pt, args) }
+                            let h = find_stored_scope_bound(c, cpt, true, depth + 1)
+                            if h.kind != 0 {
+                                return ScopeBoundHit {
+                                    kind: h.kind,
+                                    bad_type: h.bad_type,
+                                    path: prepend_path("variant '{en.name}.{v.name}'", h.path),
+                                }
+                            }
+                            pi += 1
+                        }
+                        let mut fi: i64 = 0
+                        while fi < v.fields_len {
+                            let vf = c.hir.variant_fields[v.fields_start + fi]
+                            let cft = if args.is_empty() { vf.ty } else { types.type_substitute(c.hir.types, vf.ty, args) }
+                            let h = find_stored_scope_bound(c, cft, true, depth + 1)
+                            if h.kind != 0 {
+                                return ScopeBoundHit {
+                                    kind: h.kind,
+                                    bad_type: h.bad_type,
+                                    path: prepend_path("field '{vf.name}' of '{en.name}.{v.name}'", h.path),
+                                }
+                            }
+                            fi += 1
+                        }
+                        vi += 1
+                    }
+                }
+                none => {}
+            }
+            return no_scope_hit()
+        }
+        _ => no_scope_hit()
+    }
+}
+
+fn emit_scope_bound_hit(
+    c: mut check_env.Checker,
+    hit: ScopeBoundHit,
+    context: str,
+    full_ty: i64,
+    span: source.Span,
+) {
+    let code = if hit.kind == 1 { "E2044" } else { "E6010" }
+    let full_s = types.type_display(c.hir.types, full_ty)
+    let path_note = if hit.path.is_empty() { "" } else { " ({hit.path})" }
+    check_env.emit_error(
+        c,
+        code,
+        "{context} cannot have type '{full_s}': cannot store scope-bound '{hit.bad_type}'{path_note}.",
+        span,
+        "scope-bound type cannot be stored here",
+    )
+}
+
+pub fn check_scope_bound_field(c: mut check_env.Checker, ty: i64, context: str, span: source.Span) {
+    let hit = find_stored_scope_bound(c, ty, true, 0)
+    if hit.kind != 0 {
+        emit_scope_bound_hit(c, hit, context, ty, span)
+    }
+}
+
+pub fn check_scope_bound_param(c: mut check_env.Checker, ty: i64, param_name: str, span: source.Span) {
+    let hit = find_stored_scope_bound(c, ty, false, 0)
+    if hit.kind != 0 {
+        emit_scope_bound_hit(c, hit, "Parameter '{param_name}'", ty, span)
+    }
+}
+
+pub fn check_scope_bound_return(c: mut check_env.Checker, ty: i64, fn_name: str, span: source.Span) {
+    if ty < 0 or ty >= c.hir.types.entries.len or ty == types.TY_ERROR or ty == types.TY_NEVER {
+        return
+    }
+    let e = c.hir.types.entries[ty]
+    if e.tag == types.TypeTag.Struct {
+        if e.name == "TaskHandle" or e.name == "TaskScope" {
+            let ts = types.type_display(c.hir.types, ty)
+            check_env.emit_error(
+                c,
+                "E2044",
+                "Function '{fn_name}' cannot return scope-bound task type '{ts}'.",
+                span,
+                "cannot return scope-bound task type",
+            )
+            return
+        }
+        if e.name == "ffi.View" {
+            let ts = types.type_display(c.hir.types, ty)
+            check_env.emit_error(
+                c,
+                "E6010",
+                "Function '{fn_name}' cannot return scope-bound FFI view '{ts}'.",
+                span,
+                "cannot return ffi.View",
+            )
+            return
+        }
+        // Returning `ffi.PinGuard<T>` by itself is allowed (moves to caller, spec §3 rule 8).
+        if e.name == "ffi.PinGuard" {
+            return
+        }
+    }
+    let hit = find_stored_scope_bound(c, ty, false, 0)
+    if hit.kind != 0 {
+        emit_scope_bound_hit(c, hit, "Return type of '{fn_name}'", ty, span)
+    }
+}
+
+pub fn check_scope_bound_value(c: mut check_env.Checker, ty: i64, context: str, span: source.Span) -> bool {
+    let hit = find_stored_scope_bound(c, ty, false, 0)
+    if hit.kind != 0 {
+        emit_scope_bound_hit(c, hit, context, ty, span)
+        return false
+    }
+    return true
+}
+
+// --- Monomorphization instance collector, infinite recursion guard, and per-instance checks ---
+
+struct MonoWorkItem {
+    fn_id: i64
+    subst: [i64]
+    depth: i64
+    origin_span: source.Span
+}
+
+struct MonoCollector {
+    seen_fns: {str: bool}
+    seen_structs: {str: bool}
+    seen_enums: {str: bool}
+    seen_sb_diags: {str: bool}
+    seen_eq_diags: {str: bool}
+    queue: [MonoWorkItem]
+}
+
+fn targs_key(def_id: i64, targs: [i64]) -> str {
+    let mut parts: [str] = [def_id.to_str()]
+    for t in targs {
+        parts.push(t.to_str())
+    }
+    return parts.join(":")
+}
+
+fn has_concrete_targs(tt: types.TypeTable, targs: [i64]) -> bool {
+    for t in targs {
+        if t < 0 or t >= tt.entries.len or types.type_contains_error(tt, t) or types.type_contains_param(tt, t) {
+            return false
+        }
+    }
+    return true
+}
+
+fn record_concrete_type_instances(
+    c: mut check_env.Checker,
+    mc: mut MonoCollector,
+    ty: i64,
+    origin_span: source.Span,
+    depth: i64,
+) {
+    if depth > 24 or ty < 0 or ty >= c.hir.types.entries.len {
+        return
+    }
+    if types.type_contains_error(c.hir.types, ty) or types.type_contains_param(c.hir.types, ty) {
+        return
+    }
+    let e = c.hir.types.entries[ty]
+    match e.tag {
+        types.TypeTag.List => record_concrete_type_instances(c, mc, e.arg0, origin_span, depth + 1)
+        types.TypeTag.Option => record_concrete_type_instances(c, mc, e.arg0, origin_span, depth + 1)
+        types.TypeTag.Map => {
+            record_concrete_type_instances(c, mc, e.arg0, origin_span, depth + 1)
+            record_concrete_type_instances(c, mc, e.arg1, origin_span, depth + 1)
+        }
+        types.TypeTag.Result => {
+            record_concrete_type_instances(c, mc, e.arg0, origin_span, depth + 1)
+            record_concrete_type_instances(c, mc, e.arg1, origin_span, depth + 1)
+        }
+        types.TypeTag.Tuple => {
+            let args = types.type_args_of(c.hir.types, ty)
+            for a in args {
+                record_concrete_type_instances(c, mc, a, origin_span, depth + 1)
+            }
+        }
+        types.TypeTag.Fn => {
+            let args = types.type_args_of(c.hir.types, ty)
+            for a in args {
+                record_concrete_type_instances(c, mc, a, origin_span, depth + 1)
+            }
+            record_concrete_type_instances(c, mc, e.arg0, origin_span, depth + 1)
+        }
+        types.TypeTag.Struct => {
+            let args = types.type_args_of(c.hir.types, ty)
+            for a in args {
+                record_concrete_type_instances(c, mc, a, origin_span, depth + 1)
+            }
+            if not args.is_empty() {
+                match c.struct_by_name.get(e.name) {
+                    Some(st_id) => {
+                        let st = c.hir.structs[st_id]
+                        if st.module_id >= 0 and st.gparams_count == args.len {
+                            let key = targs_key(st_id, args)
+                            if not mc.seen_structs.contains(key) {
+                                mc.seen_structs[key] = true
+                                let (ts, tl) = hir.hir_push_ids(c.hir, args)
+                                let mid = c.hir.mono_instances.len
+                                c.hir.mono_instances.push(hir.HirMonoInstance {
+                                    id: mid,
+                                    kind: hir.HirMonoKind.Struct,
+                                    def_id: st_id,
+                                    targs_start: ts,
+                                    targs_len: tl,
+                                    origin_span: origin_span,
+                                })
+                            }
+                        }
+                    }
+                    none => {}
+                }
+            }
+        }
+        types.TypeTag.Enum => {
+            let args = types.type_args_of(c.hir.types, ty)
+            for a in args {
+                record_concrete_type_instances(c, mc, a, origin_span, depth + 1)
+            }
+            if not args.is_empty() {
+                match c.enum_by_name.get(e.name) {
+                    Some(en_id) => {
+                        let en = c.hir.enums[en_id]
+                        if en.module_id >= 0 and en.gparams_count == args.len {
+                            let key = targs_key(en_id, args)
+                            if not mc.seen_enums.contains(key) {
+                                mc.seen_enums[key] = true
+                                let (ts, tl) = hir.hir_push_ids(c.hir, args)
+                                let mid = c.hir.mono_instances.len
+                                c.hir.mono_instances.push(hir.HirMonoInstance {
+                                    id: mid,
+                                    kind: hir.HirMonoKind.Enum,
+                                    def_id: en_id,
+                                    targs_start: ts,
+                                    targs_len: tl,
+                                    origin_span: origin_span,
+                                })
+                            }
+                        }
+                    }
+                    none => {}
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn enqueue_fn_instance(
+    c: mut check_env.Checker,
+    mc: mut MonoCollector,
+    fn_id: i64,
+    concrete_targs: [i64],
+    depth: i64,
+    origin_span: source.Span,
+) {
+    if fn_id < 0 or fn_id >= c.hir.fns.len {
+        return
+    }
+    let f = c.hir.fns[fn_id]
+    if f.gparams_count == 0 or concrete_targs.len != f.gparams_count {
+        return
+    }
+    if not has_concrete_targs(c.hir.types, concrete_targs) {
+        return
+    }
+    let key = targs_key(fn_id, concrete_targs)
+    if mc.seen_fns.contains(key) {
+        return
+    }
+    if depth > MAX_MONO_DEPTH {
+        let mut arg_strs: [str] = []
+        for t in concrete_targs {
+            arg_strs.push(types.type_display_bounded(c.hir.types, t, 5))
+        }
+        let args_s = arg_strs.join(", ")
+        check_env.emit_error(
+            c,
+            "E4001",
+            "Monomorphization recursion depth limit ({MAX_MONO_DEPTH}) exceeded while instantiating '{f.name}<{args_s}>'.",
+            origin_span,
+            "infinite generic instantiation",
+        )
+        return
+    }
+    mc.seen_fns[key] = true
+    let (ts, tl) = hir.hir_push_ids(c.hir, concrete_targs)
+    let mid = c.hir.mono_instances.len
+    c.hir.mono_instances.push(hir.HirMonoInstance {
+        id: mid,
+        kind: hir.HirMonoKind.Fn,
+        def_id: fn_id,
+        targs_start: ts,
+        targs_len: tl,
+        origin_span: origin_span,
+    })
+    mc.queue.push(MonoWorkItem {
+        fn_id: fn_id,
+        subst: concrete_targs,
+        depth: depth,
+        origin_span: origin_span,
+    })
+
+    // Per-instance generic equality obligation verification.
+    let mut oi: i64 = 0
+    while oi < c.eq_obligations.len {
+        let ob = c.eq_obligations[oi]
+        if ob.fn_id == fn_id {
+            let concrete_ty = types.type_substitute(c.hir.types, ob.ty, concrete_targs)
+            if not types.type_contains_error(c.hir.types, concrete_ty)
+                and not types.type_contains_param(c.hir.types, concrete_ty)
+                and not check_env.is_type_comparable_deep(c, concrete_ty, 0)
+            {
+                let dkey = ob.span.file_id.to_str() + ":" + ob.span.start.to_str() + ":" + concrete_ty.to_str()
+                if not mc.seen_eq_diags.contains(dkey) {
+                    mc.seen_eq_diags[dkey] = true
+                    let ts_s = types.type_display(c.hir.types, concrete_ty)
+                    check_env.emit_error(
+                        c,
+                        "E4001",
+                        "Type '{ts_s}' does not support equality comparison (instantiated in '{f.name}').",
+                        ob.span,
+                        "type is not comparable",
+                    )
+                }
+            }
+        }
+        oi += 1
+    }
+}
+
+fn check_mono_scope_bound_once(
+    c: mut check_env.Checker,
+    mc: mut MonoCollector,
+    ty: i64,
+    context: str,
+    span: source.Span,
+) -> bool {
+    let hit = find_stored_scope_bound(c, ty, false, 0)
+    if hit.kind != 0 {
+        let code = if hit.kind == 1 { "E2044" } else { "E6010" }
+        let line_key = if span.file_id >= 0 and span.file_id < c.hir.sources.len {
+            source.source_line_col(c.hir.sources[span.file_id], span.start).line.to_str()
+        } else {
+            span.start.to_str()
+        }
+        let dkey = span.file_id.to_str() + ":" + line_key + ":" + code + ":" + hit.bad_type
+        if not mc.seen_sb_diags.contains(dkey) {
+            mc.seen_sb_diags[dkey] = true
+            emit_scope_bound_hit(c, hit, context, ty, span)
+            return true
+        }
+        return true
+    }
+    return false
+}
+
+// Finds the inner argument span of a container construction that introduces a scope-bound value.
+fn scope_bound_report_span(c: mut check_env.Checker, e: hir.HirExpr, subst: [i64]) -> source.Span {
+    if e.kind == hir.HirExprKind.Some or e.kind == hir.HirExprKind.Ok or e.kind == hir.HirExprKind.Err or e.kind == hir.HirExprKind.CoerceSome {
+        if e.node0 >= 0 and e.node0 < c.hir.exprs.len {
+            return c.hir.exprs[e.node0].span
+        }
+    }
+    if e.kind == hir.HirExprKind.ListLit or e.kind == hir.HirExprKind.TupleLit or e.kind == hir.HirExprKind.EnumTuple {
+        let mut i: i64 = 0
+        while i < e.list0_len {
+            let cid = c.hir.id_pool[e.list0_start + i]
+            let ct = if subst.is_empty() { c.hir.exprs[cid].ty } else { types.type_substitute(c.hir.types, c.hir.exprs[cid].ty, subst) }
+            if types.type_scope_bound_kind(c.hir.types, ct) != 0 or find_stored_scope_bound(c, ct, false, 0).kind != 0 {
+                return c.hir.exprs[cid].span
+            }
+            i += 1
+        }
+    }
+    if e.kind == hir.HirExprKind.MapLit {
+        let mut i: i64 = 0
+        while i < e.list0_len {
+            let ent = c.hir.map_entries[e.list0_start + i]
+            let vt = if subst.is_empty() { c.hir.exprs[ent.val_expr].ty } else { types.type_substitute(c.hir.types, c.hir.exprs[ent.val_expr].ty, subst) }
+            if types.type_scope_bound_kind(c.hir.types, vt) != 0 or find_stored_scope_bound(c, vt, false, 0).kind != 0 {
+                return c.hir.exprs[ent.val_expr].span
+            }
+            i += 1
+        }
+    }
+    if e.kind == hir.HirExprKind.CallFn or e.kind == hir.HirExprKind.CallMethod {
+        let mut i: i64 = 0
+        while i < e.list0_len {
+            let cid = c.hir.id_pool[e.list0_start + i]
+            let ct = if subst.is_empty() { c.hir.exprs[cid].ty } else { types.type_substitute(c.hir.types, c.hir.exprs[cid].ty, subst) }
+            if types.type_scope_bound_kind(c.hir.types, ct) != 0 or find_stored_scope_bound(c, ct, false, 0).kind != 0 {
+                return c.hir.exprs[cid].span
+            }
+            i += 1
+        }
+    }
+    return e.span
+}
+
+fn walk_hir_expr_mono(
+    c: mut check_env.Checker,
+    mc: mut MonoCollector,
+    expr_id: i64,
+    subst: [i64],
+    depth: i64,
+    in_generic_inst: bool,
+) {
+    if expr_id < 0 or expr_id >= c.hir.exprs.len {
+        return
+    }
+    let e = c.hir.exprs[expr_id]
+    let concrete_ty = if subst.is_empty() { e.ty } else { types.type_substitute(c.hir.types, e.ty, subst) }
+    record_concrete_type_instances(c, mc, concrete_ty, e.span, 0)
+
+    if e.kind == hir.HirExprKind.Some
+        or e.kind == hir.HirExprKind.Ok
+        or e.kind == hir.HirExprKind.Err
+        or e.kind == hir.HirExprKind.CoerceSome
+        or e.kind == hir.HirExprKind.TupleLit
+        or e.kind == hir.HirExprKind.ListLit
+        or e.kind == hir.HirExprKind.MapLit
+        or e.kind == hir.HirExprKind.StructLit
+        or e.kind == hir.HirExprKind.EnumTuple
+        or e.kind == hir.HirExprKind.EnumStruct
+        or e.kind == hir.HirExprKind.CallFn
+        or e.kind == hir.HirExprKind.CallMethod
+    {
+        if not types.type_contains_param(c.hir.types, concrete_ty) {
+            // Skip empty list/map literals here so explicit `let mut empty: [T] = []` reports on the `let` span.
+            let is_empty_lit = (e.kind == hir.HirExprKind.ListLit or e.kind == hir.HirExprKind.MapLit) and e.list0_len == 0
+            if not is_empty_lit {
+                let rep_sp = scope_bound_report_span(c, e, subst)
+                let _ = check_mono_scope_bound_once(c, mc, concrete_ty, "Value", rep_sp)
+            }
+        }
+    }
+
+    match e.kind {
+        hir.HirExprKind.CallFn => {
+            if e.targs_len > 0 {
+                let mut targs: [i64] = []
+                let mut i: i64 = 0
+                while i < e.targs_len {
+                    let raw = c.hir.id_pool[e.targs_start + i]
+                    targs.push(if subst.is_empty() { raw } else { types.type_substitute(c.hir.types, raw, subst) })
+                    i += 1
+                }
+                enqueue_fn_instance(c, mc, e.extra_id, targs, depth + 1, e.span)
+            }
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                walk_hir_expr_mono(c, mc, c.hir.id_pool[e.list0_start + i], subst, depth, in_generic_inst)
+                i += 1
+            }
+        }
+        hir.HirExprKind.FnRef => {
+            if e.extra_id >= 0 and e.targs_len > 0 {
+                let mut targs: [i64] = []
+                let mut i: i64 = 0
+                while i < e.targs_len {
+                    let raw = c.hir.id_pool[e.targs_start + i]
+                    targs.push(if subst.is_empty() { raw } else { types.type_substitute(c.hir.types, raw, subst) })
+                    i += 1
+                }
+                enqueue_fn_instance(c, mc, e.extra_id, targs, depth + 1, e.span)
+            }
+        }
+        hir.HirExprKind.CallMethod => {
+            walk_hir_expr_mono(c, mc, e.node0, subst, depth, in_generic_inst)
+            if e.extra_id >= 0 and e.targs_len > 0 {
+                let mut targs: [i64] = []
+                let mut i: i64 = 0
+                while i < e.targs_len {
+                    let raw = c.hir.id_pool[e.targs_start + i]
+                    targs.push(if subst.is_empty() { raw } else { types.type_substitute(c.hir.types, raw, subst) })
+                    i += 1
+                }
+                enqueue_fn_instance(c, mc, e.extra_id, targs, depth + 1, e.span)
+            }
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                walk_hir_expr_mono(c, mc, c.hir.id_pool[e.list0_start + i], subst, depth, in_generic_inst)
+                i += 1
+            }
+        }
+        hir.HirExprKind.CallTrait => {
+            walk_hir_expr_mono(c, mc, e.node0, subst, depth, in_generic_inst)
+            if not subst.is_empty() and e.node0 >= 0 {
+                let raw_recv = c.hir.exprs[e.node0].ty
+                let conc_recv = types.type_substitute(c.hir.types, raw_recv, subst)
+                if not types.type_contains_param(c.hir.types, conc_recv) and not types.type_contains_error(c.hir.types, conc_recv) {
+                    let ml = check_gen.lookup_user_method(c, conc_recv, e.text)
+                    if ml.kind == check_gen.MethodLookupKind.ImplFn {
+                        let mut full_targs: [i64] = []
+                        for s in ml.impl_subst {
+                            full_targs.push(s)
+                        }
+                        let mut ti: i64 = 0
+                        while ti < e.targs_len {
+                            let raw = c.hir.id_pool[e.targs_start + ti]
+                            full_targs.push(types.type_substitute(c.hir.types, raw, subst))
+                            ti += 1
+                        }
+                        enqueue_fn_instance(c, mc, ml.fn_id, full_targs, depth + 1, e.span)
+                    }
+                }
+            }
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                walk_hir_expr_mono(c, mc, c.hir.id_pool[e.list0_start + i], subst, depth, in_generic_inst)
+                i += 1
+            }
+        }
+        hir.HirExprKind.CallStd => {
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                walk_hir_expr_mono(c, mc, c.hir.id_pool[e.list0_start + i], subst, depth, in_generic_inst)
+                i += 1
+            }
+        }
+        hir.HirExprKind.CallIndirect => {
+            walk_hir_expr_mono(c, mc, e.node0, subst, depth, in_generic_inst)
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                walk_hir_expr_mono(c, mc, c.hir.id_pool[e.list0_start + i], subst, depth, in_generic_inst)
+                i += 1
+            }
+        }
+        hir.HirExprKind.CallPrint => walk_hir_expr_mono(c, mc, e.node0, subst, depth, in_generic_inst)
+        hir.HirExprKind.StringInterp => {
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                let sp = c.hir.string_parts[e.list0_start + i]
+                if sp.is_expr {
+                    walk_hir_expr_mono(c, mc, sp.expr_id, subst, depth, in_generic_inst)
+                }
+                i += 1
+            }
+        }
+        hir.HirExprKind.ListLit => {
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                walk_hir_expr_mono(c, mc, c.hir.id_pool[e.list0_start + i], subst, depth, in_generic_inst)
+                i += 1
+            }
+        }
+        hir.HirExprKind.TupleLit => {
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                walk_hir_expr_mono(c, mc, c.hir.id_pool[e.list0_start + i], subst, depth, in_generic_inst)
+                i += 1
+            }
+        }
+        hir.HirExprKind.MapLit => {
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                let ent = c.hir.map_entries[e.list0_start + i]
+                walk_hir_expr_mono(c, mc, ent.key_expr, subst, depth, in_generic_inst)
+                walk_hir_expr_mono(c, mc, ent.val_expr, subst, depth, in_generic_inst)
+                i += 1
+            }
+        }
+        hir.HirExprKind.StructLit => {
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                let fi = c.hir.struct_inits[e.list0_start + i]
+                walk_hir_expr_mono(c, mc, fi.val_expr, subst, depth, in_generic_inst)
+                i += 1
+            }
+        }
+        hir.HirExprKind.EnumTuple => {
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                walk_hir_expr_mono(c, mc, c.hir.id_pool[e.list0_start + i], subst, depth, in_generic_inst)
+                i += 1
+            }
+        }
+        hir.HirExprKind.EnumStruct => {
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                let fi = c.hir.struct_inits[e.list0_start + i]
+                walk_hir_expr_mono(c, mc, fi.val_expr, subst, depth, in_generic_inst)
+                i += 1
+            }
+        }
+        hir.HirExprKind.Some => walk_hir_expr_mono(c, mc, e.node0, subst, depth, in_generic_inst)
+        hir.HirExprKind.Ok => walk_hir_expr_mono(c, mc, e.node0, subst, depth, in_generic_inst)
+        hir.HirExprKind.Err => walk_hir_expr_mono(c, mc, e.node0, subst, depth, in_generic_inst)
+        hir.HirExprKind.CoerceSome => walk_hir_expr_mono(c, mc, e.node0, subst, depth, in_generic_inst)
+        hir.HirExprKind.Cast => walk_hir_expr_mono(c, mc, e.node0, subst, depth, in_generic_inst)
+        hir.HirExprKind.Unary => walk_hir_expr_mono(c, mc, e.node0, subst, depth, in_generic_inst)
+        hir.HirExprKind.Try => walk_hir_expr_mono(c, mc, e.node0, subst, depth, in_generic_inst)
+        hir.HirExprKind.Field => walk_hir_expr_mono(c, mc, e.node0, subst, depth, in_generic_inst)
+        hir.HirExprKind.TupleIndex => walk_hir_expr_mono(c, mc, e.node0, subst, depth, in_generic_inst)
+        hir.HirExprKind.Len => walk_hir_expr_mono(c, mc, e.node0, subst, depth, in_generic_inst)
+        hir.HirExprKind.Return => walk_hir_expr_mono(c, mc, e.node0, subst, depth, in_generic_inst)
+        hir.HirExprKind.Lambda => walk_hir_expr_mono(c, mc, e.node0, subst, depth, in_generic_inst)
+        hir.HirExprKind.Binary => {
+            walk_hir_expr_mono(c, mc, e.node0, subst, depth, in_generic_inst)
+            walk_hir_expr_mono(c, mc, e.node1, subst, depth, in_generic_inst)
+        }
+        hir.HirExprKind.Coalesce => {
+            walk_hir_expr_mono(c, mc, e.node0, subst, depth, in_generic_inst)
+            walk_hir_expr_mono(c, mc, e.node1, subst, depth, in_generic_inst)
+        }
+        hir.HirExprKind.Index => {
+            walk_hir_expr_mono(c, mc, e.node0, subst, depth, in_generic_inst)
+            walk_hir_expr_mono(c, mc, e.node1, subst, depth, in_generic_inst)
+        }
+        hir.HirExprKind.If => {
+            walk_hir_expr_mono(c, mc, e.node0, subst, depth, in_generic_inst)
+            walk_hir_block_mono(c, mc, e.node1, subst, depth, in_generic_inst)
+            if e.node2 >= 0 {
+                walk_hir_expr_mono(c, mc, e.node2, subst, depth, in_generic_inst)
+            }
+        }
+        hir.HirExprKind.Match => {
+            walk_hir_expr_mono(c, mc, e.node0, subst, depth, in_generic_inst)
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                let arm = c.hir.match_arms[e.list0_start + i]
+                if arm.guard_expr >= 0 {
+                    walk_hir_expr_mono(c, mc, arm.guard_expr, subst, depth, in_generic_inst)
+                }
+                walk_hir_expr_mono(c, mc, arm.body_expr, subst, depth, in_generic_inst)
+                i += 1
+            }
+        }
+        hir.HirExprKind.Block => walk_hir_block_mono(c, mc, e.node0, subst, depth, in_generic_inst)
+        _ => {}
+    }
+}
+
+fn walk_hir_stmt_mono(
+    c: mut check_env.Checker,
+    mc: mut MonoCollector,
+    stmt_id: i64,
+    subst: [i64],
+    depth: i64,
+    in_generic_inst: bool,
+) {
+    if stmt_id < 0 or stmt_id >= c.hir.stmts.len {
+        return
+    }
+    let s = c.hir.stmts[stmt_id]
+    match s.kind {
+        hir.HirStmtKind.Let => {
+            walk_hir_expr_mono(c, mc, s.node1, subst, depth, in_generic_inst)
+            if s.node0 >= 0 and s.node0 < c.hir.pats.len {
+                let raw_pty = c.hir.pats[s.node0].ty
+                let pty = if subst.is_empty() { raw_pty } else { types.type_substitute(c.hir.types, raw_pty, subst) }
+                if not types.type_contains_param(c.hir.types, pty) {
+                    let _ = check_mono_scope_bound_once(c, mc, pty, "Binding", s.span)
+                }
+            }
+        }
+        hir.HirStmtKind.Return => {
+            if s.node0 >= 0 {
+                walk_hir_expr_mono(c, mc, s.node0, subst, depth, in_generic_inst)
+            }
+        }
+        hir.HirStmtKind.Assert => {
+            walk_hir_expr_mono(c, mc, s.node0, subst, depth, in_generic_inst)
+            if s.node1 >= 0 {
+                walk_hir_expr_mono(c, mc, s.node1, subst, depth, in_generic_inst)
+            }
+        }
+        hir.HirStmtKind.While => {
+            walk_hir_expr_mono(c, mc, s.node0, subst, depth, in_generic_inst)
+            walk_hir_block_mono(c, mc, s.node1, subst, depth, in_generic_inst)
+        }
+        hir.HirStmtKind.ForRange => {
+            walk_hir_expr_mono(c, mc, s.node1, subst, depth, in_generic_inst)
+            walk_hir_expr_mono(c, mc, s.node2, subst, depth, in_generic_inst)
+            if s.node3 >= 0 {
+                walk_hir_expr_mono(c, mc, s.node3, subst, depth, in_generic_inst)
+            }
+            walk_hir_block_mono(c, mc, s.extra_id, subst, depth, in_generic_inst)
+        }
+        hir.HirStmtKind.ForList => {
+            walk_hir_expr_mono(c, mc, s.node1, subst, depth, in_generic_inst)
+            walk_hir_block_mono(c, mc, s.extra_id, subst, depth, in_generic_inst)
+        }
+        hir.HirStmtKind.ForMap => {
+            walk_hir_expr_mono(c, mc, s.node1, subst, depth, in_generic_inst)
+            walk_hir_block_mono(c, mc, s.extra_id, subst, depth, in_generic_inst)
+        }
+        hir.HirStmtKind.ForStr => {
+            walk_hir_expr_mono(c, mc, s.node1, subst, depth, in_generic_inst)
+            walk_hir_block_mono(c, mc, s.extra_id, subst, depth, in_generic_inst)
+        }
+        hir.HirStmtKind.Assign => {
+            walk_hir_expr_mono(c, mc, s.node0, subst, depth, in_generic_inst)
+            walk_hir_expr_mono(c, mc, s.node1, subst, depth, in_generic_inst)
+        }
+        hir.HirStmtKind.Expr => walk_hir_expr_mono(c, mc, s.node0, subst, depth, in_generic_inst)
+        hir.HirStmtKind.Const => {}
+    }
+}
+
+fn walk_hir_block_mono(
+    c: mut check_env.Checker,
+    mc: mut MonoCollector,
+    blk_id: i64,
+    subst: [i64],
+    depth: i64,
+    in_generic_inst: bool,
+) {
+    if blk_id < 0 or blk_id >= c.hir.blocks.len {
+        return
+    }
+    let b = c.hir.blocks[blk_id]
+    let mut i: i64 = 0
+    while i < b.stmts_len {
+        walk_hir_stmt_mono(c, mc, c.hir.id_pool[b.stmts_start + i], subst, depth, in_generic_inst)
+        i += 1
+    }
+    if b.tail_expr >= 0 {
+        walk_hir_expr_mono(c, mc, b.tail_expr, subst, depth, in_generic_inst)
+    }
+}
+
+pub fn collect_monomorphization_instances(c: mut check_env.Checker) {
+    let mut mc = MonoCollector {
+        seen_fns: {:},
+        seen_structs: {:},
+        seen_enums: {:},
+        seen_sb_diags: {:},
+        seen_eq_diags: {:},
+        queue: [],
+    }
+
+    // Roots: non-generic structs, enums, consts, functions/methods, and tests.
+    let mut si: i64 = 0
+    while si < c.hir.structs.len {
+        let st = c.hir.structs[si]
+        if st.module_id >= 0 and st.gparams_count == 0 {
+            let mut fi: i64 = 0
+            while fi < st.fields_len {
+                let f = c.hir.struct_fields[st.fields_start + fi]
+                record_concrete_type_instances(c, mc, f.ty, f.span, 0)
+                if f.default_expr >= 0 {
+                    walk_hir_expr_mono(c, mc, f.default_expr, [], 0, false)
+                }
+                fi += 1
+            }
+        }
+        si += 1
+    }
+
+    let mut ei: i64 = 0
+    while ei < c.hir.enums.len {
+        let en = c.hir.enums[ei]
+        if en.module_id >= 0 and en.gparams_count == 0 {
+            let mut vi: i64 = 0
+            while vi < en.variants_len {
+                let v = c.hir.enum_variants[en.variants_start + vi]
+                let mut pi: i64 = 0
+                while pi < v.payload_len {
+                    record_concrete_type_instances(c, mc, c.hir.variant_payload_tys[v.payload_start + pi], v.span, 0)
+                    pi += 1
+                }
+                let mut fi: i64 = 0
+                while fi < v.fields_len {
+                    let vf = c.hir.variant_fields[v.fields_start + fi]
+                    record_concrete_type_instances(c, mc, vf.ty, vf.span, 0)
+                    if vf.default_expr >= 0 {
+                        walk_hir_expr_mono(c, mc, vf.default_expr, [], 0, false)
+                    }
+                    fi += 1
+                }
+                vi += 1
+            }
+        }
+        ei += 1
+    }
+
+    let mut ci: i64 = 0
+    while ci < c.hir.consts.len {
+        let co = c.hir.consts[ci]
+        record_concrete_type_instances(c, mc, co.ty, co.span, 0)
+        if co.init_expr >= 0 {
+            walk_hir_expr_mono(c, mc, co.init_expr, [], 0, false)
+        }
+        ci += 1
+    }
+
+    let mut fi: i64 = 0
+    while fi < c.hir.fns.len {
+        let f = c.hir.fns[fi]
+        if f.gparams_count == 0 and f.body_block >= 0 {
+            record_concrete_type_instances(c, mc, f.ty, f.span, 0)
+            let mut pi: i64 = 0
+            while pi < f.params_len {
+                let p = c.hir.fn_params[f.params_start + pi]
+                if p.default_expr >= 0 {
+                    walk_hir_expr_mono(c, mc, p.default_expr, [], 0, false)
+                }
+                pi += 1
+            }
+            walk_hir_block_mono(c, mc, f.body_block, [], 0, false)
+        }
+        fi += 1
+    }
+
+    let mut ti: i64 = 0
+    while ti < c.hir.tests.len {
+        let t = c.hir.tests[ti]
+        if t.body_block >= 0 {
+            walk_hir_block_mono(c, mc, t.body_block, [], 0, false)
+        }
+        ti += 1
+    }
+
+    // BFS worklist expansion of generic function/method instantiations.
+    let mut head: i64 = 0
+    while head < mc.queue.len {
+        let item = mc.queue[head]
+        head += 1
+        let f = c.hir.fns[item.fn_id]
+        let inst_ret = types.type_substitute(c.hir.types, f.ret_ty, item.subst)
+        record_concrete_type_instances(c, mc, inst_ret, item.origin_span, 0)
+        // If the call itself already reported a scope-bound return type (e.g. wrap(v) -> ffi.View<u8>?),
+        // skip re-reporting the same storage inside the generic callee body.
+        let ret_has_sb = find_stored_scope_bound(c, inst_ret, false, 0).kind != 0
+        if f.body_block >= 0 and not ret_has_sb {
+            walk_hir_block_mono(c, mc, f.body_block, item.subst, item.depth, true)
+        }
+    }
+}

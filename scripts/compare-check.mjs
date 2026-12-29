@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Compares `avo check` against the pinned `avocet check` across tests/check (including modules/
-// entry files), src/main.avo, and tests/ui/{pass, fail_hir, fail_mir, modules}.
+// entry files), src/main.avo, and tests/ui/{pass, fail_hir, fail_mir, fail_syntax, modules}.
 // Enforces tests/check/expected-differences.json: fails on any unlisted mismatch or stale entry.
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -158,6 +158,7 @@ async function main() {
     { name: "pass", dir: path.join(ctx.testsRoot, "pass") },
     { name: "fail_hir", dir: path.join(ctx.testsRoot, "fail_hir") },
     { name: "fail_mir", dir: path.join(ctx.testsRoot, "fail_mir") },
+    { name: "fail_syntax", dir: path.join(ctx.testsRoot, "fail_syntax") },
     { name: "modules", dir: path.join(ctx.testsRoot, "modules") },
   ];
 
@@ -318,7 +319,7 @@ async function main() {
     console.log(selfRes.stderr.trim());
   }
 
-  for (const sName of ["check", "pass", "fail_hir", "fail_mir", "modules"]) {
+  for (const sName of ["check", "pass", "fail_hir", "fail_mir", "fail_syntax", "modules"]) {
     const group = results.filter((r) => r.suite === sName);
     const m = group.filter((r) => r.status === "match").length;
     const u = group.filter((r) => r.status === "unsupported").length;

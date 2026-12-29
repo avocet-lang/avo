@@ -1,0 +1,76 @@
+// Week 07 error cases for generics, traits, bounds, Display, equality, and E4028.
+
+trait Showable {
+    fn show_it(self) -> str
+    fn tag(self) -> str
+}
+
+struct Plain {
+    x: i64
+}
+
+struct HasFnField {
+    run: fn(i64) -> i64
+}
+
+impl HasFnField {
+    fn run(self) -> i64 {
+        return 0
+    }
+}
+
+impl Showable for Plain {
+    fn show_it(self) -> i64 {
+        return self.x
+    }
+
+    fn bogus(self) -> str {
+        return ""
+    }
+}
+
+impl NoSuchTrait for Plain {
+    fn f(self) {}
+}
+
+fn need_show<T: Showable>(v: T) -> str {
+    return v.show_it()
+}
+
+fn make_empty<T>() -> [T] {
+    return []
+}
+
+fn same<T>(a: T, b: T) -> bool {
+    return a == b
+}
+
+struct Priv {
+    v: i64
+}
+
+pub struct PubBox {
+    pub x: i64
+}
+
+impl PubBox {
+    pub fn leak(self) -> Priv {
+        return Priv { v: self.x }
+    }
+}
+
+pub trait PubTrait {
+    fn bad(self, p: Priv) -> i64
+}
+
+fn inc(x: i64) -> i64 {
+    return x + 1
+}
+
+fn check_all() {
+    let _ = need_show(123)
+    let _ = make_empty()
+    let h = HasFnField { run: inc }
+    let _ = same(h, h)
+    println(Plain { x: 1 })
+}

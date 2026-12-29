@@ -1,0 +1,48 @@
+struct Box<T> {
+    v: T
+}
+
+enum Maybe<T> {
+    Just(T)
+    Named { v: T }
+    Empty
+}
+
+fn id<T>(x: T) -> T {
+    return x
+}
+
+fn first<T>(xs: [T]) -> T? {
+    return xs.get(0)
+}
+
+fn take_str(s: str) {
+}
+
+fn ret_box() -> Box<str> {
+    return Box { v: id(3) }
+}
+
+fn ret_enum() -> Maybe<str> {
+    return Maybe.Just(id(3))
+}
+
+fn ret_named() -> Maybe<str> {
+    return Maybe.Named { v: id(3) }
+}
+
+fn main() {
+    let a: Box<i64> = Box { v: id(3) }
+    let b: Box<str> = Box { v: id(3) }
+    let b2: Box<str> = Box { v: 3 }
+    let c = first([])
+    let d: str? = first([1, 2])
+    let e = id<str>(4)
+    let f = id<i64, str>(4)
+    let m1: Maybe<str> = Maybe.Just(id(3))
+    let m2: Maybe<str> = Maybe.Just(3)
+    let m3: Maybe<str> = Maybe.Named { v: id(3) }
+    let xs: [Box<str>] = [Box { v: id(3) }]
+    take_str(id(id(3)))
+    println("{a.v}")
+}

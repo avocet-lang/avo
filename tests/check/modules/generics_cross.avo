@@ -1,0 +1,21 @@
+use genlib
+
+struct LocalItem {
+    title: str
+}
+
+impl genlib.Named for LocalItem {
+    fn name(self) -> str {
+        return self.title
+    }
+}
+
+pub fn demo() -> i64 {
+    let items = [LocalItem { title: "a" }]
+    let s = genlib.first_name(items)
+    let w = genlib.Widget { id: s.len }
+    let a = w.show_id()
+    let b = w.secret_id()
+    let c = genlib.old_helper()
+    return a + b + c
+}

@@ -1,0 +1,8 @@
+// Imported module has a syntax error; checker must report only the syntax
+// diagnostics and stop before semantic checking (no E4001 on `bad`).
+use syntax_err_dep
+
+fn main() {
+    let bad: str = 123
+    println("{bad}")
+}

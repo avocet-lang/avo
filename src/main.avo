@@ -12,6 +12,7 @@ use ast_dump
 use parser
 use hir
 use check
+use check_test
 
 fn escape_single_line(s: str) -> str {
     let mut parts: [str] = []

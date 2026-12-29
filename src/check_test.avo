@@ -1,0 +1,253 @@
+// Consistency tests (AST <-> checker <-> HIR type representation),
+// monomorphization instance collection & infinite depth limit tests,
+// and malformed input recovery tests (Week 07 / W07-03).
+
+use source
+use diag
+use types
+use ast
+use parser
+use hir
+use check
+
+fn has_diag_code(diags: [diag.Diagnostic], code: str) -> bool {
+    for d in diags {
+        if d.code == code {
+            return true
+        }
+    }
+    return false
+}
+
+fn count_diag_code(diags: [diag.Diagnostic], code: str) -> i64 {
+    let mut n: i64 = 0
+    for d in diags {
+        if d.code == code {
+            n += 1
+        }
+    }
+    return n
+}
+
+// Converts an AST TypeNode back to canonical display string to cross-check against TypeTable.
+fn ast_type_canonical_str(a: ast.Ast, tid: i64) -> str {
+    if tid < 0 {
+        return "()"
+    }
+    let tn = a.types[tid]
+    return match tn.kind {
+        ast.TypeKind.Named => {
+            let name = ast.ast_path_string(a, tn.path_id)
+            if name == "Option" and tn.list_len == 1 {
+                let inner_id = a.type_id_pool[tn.list_start]
+                let inner_s = ast_type_canonical_str(a, inner_id)
+                if a.types[inner_id].kind == ast.TypeKind.Fn {
+                    return "(" + inner_s + ")?"
+                }
+                return inner_s + "?"
+            }
+            if tn.list_len == 0 {
+                return name
+            }
+            let mut args: [str] = []
+            let mut i: i64 = 0
+            while i < tn.list_len {
+                args.push(ast_type_canonical_str(a, a.type_id_pool[tn.list_start + i]))
+                i += 1
+            }
+            return name + "<" + args.join(", ") + ">"
+        }
+        ast.TypeKind.List => "[" + ast_type_canonical_str(a, tn.child0) + "]"
+        ast.TypeKind.Map => "\{" + ast_type_canonical_str(a, tn.child0) + ": " + ast_type_canonical_str(a, tn.child1) + "\}"
+        ast.TypeKind.Optional => {
+            let inner_s = ast_type_canonical_str(a, tn.child0)
+            if a.types[tn.child0].kind == ast.TypeKind.Fn {
+                return "(" + inner_s + ")?"
+            }
+            return inner_s + "?"
+        }
+        ast.TypeKind.Tuple => {
+            if tn.list_len == 0 {
+                return "()"
+            }
+            let mut parts: [str] = []
+            let mut i: i64 = 0
+            while i < tn.list_len {
+                parts.push(ast_type_canonical_str(a, a.type_id_pool[tn.list_start + i]))
+                i += 1
+            }
+            if tn.list_len == 1 {
+                return "(" + parts[0] + ",)"
+            }
+            return "(" + parts.join(", ") + ")"
+        }
+        ast.TypeKind.Fn => {
+            let mut ps: [str] = []
+            let mut i: i64 = 0
+            while i < tn.list_len {
+                ps.push(ast_type_canonical_str(a, a.type_id_pool[tn.list_start + i]))
+                i += 1
+            }
+            let head = "fn(" + ps.join(", ") + ")"
+            if tn.child0 < 0 {
+                return head
+            }
+            let ret_s = ast_type_canonical_str(a, tn.child0)
+            if ret_s == "()" {
+                return head
+            }
+            return head + " -> " + ret_s
+        }
+        ast.TypeKind.SelfType => "Self"
+        ast.TypeKind.Error => "<error>"
+    }
+}
+
+test "AST <-> checker <-> HIR type representation consistency across all type forms" {
+    let code = "struct Box<T> \{\n    pub value: T\n\}\nenum Maybe<T> \{\n    Just(T)\n    Nothing\n\}\nfn roundtrip(\n    a: i8,\n    b: u64,\n    c: f32,\n    d: bool,\n    e: str,\n    f: (),\n    g: (i64,),\n    h: (i64, str),\n    i: [Box<i64>],\n    j: \{str: Maybe<u8>\},\n    k: Result<Box<Box<i64>>, str>,\n    l: Option<i64>,\n    m: (fn(i64, str) -> bool)?,\n    n: fn(i64),\n) -> Box<Maybe<(i64, str)?>> \{\n    let _ = (a, b, c, d, e, f, g, h, i, j, k, l, m, n)\n    return Box \{ value: Maybe.Nothing \}\n\}\n"
+    let src = source.source_new(0, "consistency.avo", code)
+    let parsed = parser.parse(src)
+    assert parsed.diagnostics.is_empty()
+    let res = check.check_source(src)
+    assert res.diagnostics.is_empty()
+    assert res.verify_errors.is_empty()
+
+    // Find `roundtrip` in both AST and HIR and verify every param type and return type matches identically.
+    let mut ast_fn_idx: i64 = -1
+    for item in parsed.ast.items {
+        if item.kind == ast.ItemKind.Fn {
+            let fd = parsed.ast.fn_decls[item.decl_idx]
+            if fd.name.name == "roundtrip" {
+                ast_fn_idx = item.decl_idx
+            }
+        }
+    }
+    assert ast_fn_idx >= 0
+    let afd = parsed.ast.fn_decls[ast_fn_idx]
+
+    let mut hir_fn_idx: i64 = -1
+    let mut fi: i64 = 0
+    while fi < res.hir.fns.len {
+        let hf = res.hir.fns[fi]
+        if hf.name == "roundtrip" {
+            hir_fn_idx = fi
+        }
+        fi += 1
+    }
+    assert hir_fn_idx >= 0
+    let hfn = res.hir.fns[hir_fn_idx]
+    assert hfn.params_len == afd.params_len
+
+    let mut pi: i64 = 0
+    while pi < afd.params_len {
+        let ap = parsed.ast.params[afd.params_start + pi]
+        let hp = res.hir.fn_params[hfn.params_start + pi]
+        let loc = res.hir.locals[hp.local_id]
+        let ast_s = ast_type_canonical_str(parsed.ast, ap.ty)
+        let hir_p_s = types.type_display(res.hir.types, hp.ty)
+        let hir_l_s = types.type_display(res.hir.types, loc.ty)
+        assert ast_s == hir_p_s
+        assert hp.ty == loc.ty
+        assert hir_p_s == hir_l_s
+        pi += 1
+    }
+
+    let ast_ret_s = ast_type_canonical_str(parsed.ast, afd.ret_ty)
+    let hir_ret_s = types.type_display(res.hir.types, hfn.ret_ty)
+    assert ast_ret_s == hir_ret_s
+
+    // Verify Option<i64> and i64? intern to the exact same TypeId.
+    let p_opt = res.hir.fn_params[hfn.params_start + 11]
+    let mut tt_copy = res.hir.types
+    assert p_opt.ty == types.type_option(tt_copy, types.TY_I64)
+}
+
+test "monomorphization instance collection records concrete targs and diagnoses infinite recursion" {
+    // 1. Concrete monomorphization collection across nested generics & methods
+    let code = "struct Pair<A, B> \{ a: A\n b: B \}\nimpl<A, B> Pair<A, B> \{\n    fn swap(self) -> Pair<B, A> \{ return Pair \{ a: self.b, b: self.a \} \}\n    fn tag<C>(self, c: C) -> (A, C) \{ return (self.a, c) \}\n\}\nfn id<T>(x: T) -> T \{ return x \}\nfn wrap<T>(x: T) -> [T] \{ return [id(x)] \}\nfn main() \{\n    let p = Pair \{ a: 1, b: \"x\" \}\n    let q = p.swap()\n    let _ = q.tag(true)\n    let _ = wrap(42)\n    let _ = wrap(\"hi\")\n\}\n"
+    let src = source.source_new(0, "mono_ok.avo", code)
+    let res = check.check_source(src)
+    assert res.diagnostics.is_empty()
+    assert res.verify_errors.is_empty()
+    assert res.hir.mono_instances.len >= 6
+
+    let dumped = hir.hir_dump(res.hir)
+    assert dumped.contains("MonoFn id#")
+    assert dumped.contains("<i64>")
+    assert dumped.contains("<str>")
+    assert dumped.contains("MonoFn wrap#")
+    assert dumped.contains("MonoFn swap#")
+    assert dumped.contains("MonoFn tag#")
+    assert dumped.contains("MonoStruct Pair#")
+
+    // 2. Infinite generic instantiation depth limit (fn inf<T>(x: T) { inf([x]) })
+    let inf_code = "fn inf<T>(x: T) -> i64 \{\n    return inf([x])\n\}\nfn main() \{\n    let _ = inf(1)\n\}\n"
+    let inf_src = source.source_new(0, "mono_inf.avo", inf_code)
+    let inf_res = check.check_source(inf_src)
+    assert has_diag_code(inf_res.diagnostics, "E4001")
+    let mut saw_depth_msg = false
+    for d in inf_res.diagnostics {
+        if d.message.contains("depth limit") {
+            saw_depth_msg = true
+        }
+    }
+    assert saw_depth_msg
+}
+
+test "generic equality obligation fails on non-comparable instantiation and passes on == none" {
+    let bad_code = "struct FnHolder \{ f: fn(i64) -> i64 \}\nfn same<T>(a: T, b: T) -> bool \{ return a == b \}\nfn id(x: i64) -> i64 \{ return x \}\nfn main() \{\n    let h = FnHolder \{ f: id \}\n    let _ = same(h, h)\n\}\n"
+    let r_bad = check.check_source(source.source_new(0, "gen_eq_bad.avo", bad_code))
+    assert has_diag_code(r_bad.diagnostics, "E4001")
+
+    let ok_code = "struct FnHolder \{ f: fn(i64) -> i64 \}\nfn is_none<T>(v: T?) -> bool \{ return v == none \}\nfn id(x: i64) -> i64 \{ return x \}\nfn main() \{\n    let h: FnHolder? = Some(FnHolder \{ f: id \})\n    assert not is_none(h)\n\}\n"
+    let r_ok = check.check_source(source.source_new(0, "gen_eq_ok.avo", ok_code))
+    assert r_ok.diagnostics.is_empty()
+    assert r_ok.verify_errors.is_empty()
+}
+
+test "scope-bound types rejected at arbitrary nesting depth and generic instantiations" {
+    let code = "struct Box<T> \{ v: T \}\nfn keep<T>(x: T) -> i64 \{\n    let _b = Box \{ v: x \}\n    return 0\n\}\nfn test_sb(h: TaskHandle<i64>, s: TaskScope, v: ffi.View<u8>, g: ffi.PinGuard<u8>) -> i64 \{\n    let _ = keep(h)\n    let _ = keep(s)\n    let _ = keep(v)\n    let _ = keep(g)\n    return 0\n\}\n"
+    let res = check.check_source(source.source_new(0, "sb_gen.avo", code))
+    assert count_diag_code(res.diagnostics, "E2044") == 2
+    assert count_diag_code(res.diagnostics, "E6010") == 2
+}
+
+test "malformed inputs recover cleanly without panics across parser and checker" {
+    let cases: [str] = [
+        "struct Bad<T \{\n    x: T\n\}\nfn f() \{ let _ = Bad<i64 \{ x: 1 \} \}\n",
+        "trait Broken \{\n    fn m(self -> \n\}\nimpl Broken for \{\n    fn m(self) \{ return \}\n\}\n",
+        "fn g<T: Unknown + >(x: T) -> T \{\n    return x.missing(\n\}\n",
+        "@inline(\n@deprecated(since: 123, note: \"\{x\}\")\nfn bad_attr() \{ let = \}\n",
+        "enum E<A, B> \{\n    V(A, Missing)\n\}\nfn m(e: E<i64>) -> i64 \{\n    return match e \{ E.V(a) => a \}\n\}\n",
+    ]
+    let mut i: i64 = 0
+    while i < cases.len {
+        let src = source.source_new(0, "malformed_{i}.avo", cases[i])
+        let res = check.check_source(src)
+        assert diag.diag_has_errors(res.diagnostics)
+        i += 1
+    }
+}
+
+test "syntax errors stop checker before cascading semantic diagnostics" {
+    let code = "fn b(mut x: [i64]) \{\n    x.push(1)\n\}\nfn main() \{\n    let bad: str = 123\n    b(1)\n\}\n"
+    let res = check.check_source(source.source_new(0, "syn_stop.avo", code))
+    assert diag.diag_has_errors(res.diagnostics)
+    for d in res.diagnostics {
+        assert d.code.starts_with("E1")
+    }
+}
+
+test "monomorphization depth limit shortens deeply nested type display" {
+    let code = "fn rec<T>(x: T, n: i64) -> i64 \{\n    if n == 0 \{ return 0 \}\n    return rec([x], n - 1)\n\}\nfn main() \{\n    println(\"\{rec(1, 5)\}\")\n\}\n"
+    let res = check.check_source(source.source_new(0, "mono_inf.avo", code))
+    assert has_diag_code(res.diagnostics, "E4001")
+    let mut found_short = false
+    for d in res.diagnostics {
+        if d.code == "E4001" and d.message.contains("rec<[[[[[[...]]]]]]>") {
+            assert d.message.len < 160
+            found_short = true
+        }
+    }
+    assert found_short
+}

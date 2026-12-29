@@ -7,6 +7,8 @@ use ast
 use hir
 use check_env
 use check_std
+use check_gen
+use check_safety
 use check_pat
 
 // --- Definite divergence / return analysis ---
@@ -342,7 +344,24 @@ fn check_hir_place_mutable(c: mut check_env.Checker, hir_expr_id: i64, report_sp
         )
         return false
     }
-    if e.kind == hir.HirExprKind.Field or e.kind == hir.HirExprKind.TupleIndex or e.kind == hir.HirExprKind.Index {
+    if e.kind == hir.HirExprKind.Field {
+        let base_ty = if e.node0 >= 0 and e.node0 < c.hir.exprs.len { c.hir.exprs[e.node0].ty } else { types.TY_ERROR }
+        if base_ty >= 0 and base_ty < c.hir.types.entries.len {
+            let be = c.hir.types.entries[base_ty]
+            if be.tag == types.TypeTag.Struct and be.name == "std.arena.Id" {
+                check_env.emit_error(
+                    c,
+                    "E2042",
+                    "Cannot mutate read-only handle field '{e.text}' on 'Id<T>'.",
+                    report_span,
+                    "read-only field",
+                )
+                return false
+            }
+        }
+        return check_hir_place_mutable(c, e.node0, report_span)
+    }
+    if e.kind == hir.HirExprKind.TupleIndex or e.kind == hir.HirExprKind.Index {
         return check_hir_place_mutable(c, e.node0, report_span)
     }
     check_env.emit_error(
@@ -435,6 +454,50 @@ fn resolve_user_module_expr(c: check_env.Checker, ast_expr_id: i64) -> i64 {
         }
     }
     return -1
+}
+
+// Resolves `base` in `base.member` if it refers to a struct type (local `S` or imported `mod.S`) -> struct_id or -1.
+fn resolve_struct_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
+    let e = c.cur_ast.exprs[ast_expr_id]
+    if e.kind == ast.ExprKind.Ident and check_env.lookup_local_only(c, e.text) < 0 {
+        let sym_id = check_env.lookup_module_global(c, c.cur_mod_id, e.text)
+        if sym_id >= 0 {
+            let sym = c.symbols[sym_id]
+            if sym.kind == check_env.SymbolKind.Struct {
+                return sym.def_idx
+            }
+        }
+        return -1
+    }
+    if e.kind == ast.ExprKind.Field {
+        let mod_id = resolve_user_module_expr(c, e.node0)
+        if mod_id >= 0 {
+            let sym_id = check_env.lookup_module_global(c, mod_id, e.text)
+            if sym_id >= 0 {
+                let sym = c.symbols[sym_id]
+                if sym.kind == check_env.SymbolKind.Struct {
+                    if not sym.is_pub {
+                        let mname = c.prog.modules[mod_id].name
+                        check_env.emit_error(c, "E4011", "Struct '{e.text}' from module '{mname}' is private.", e.ident_span, "private struct")
+                    }
+                    return sym.def_idx
+                }
+            }
+        }
+    }
+    return -1
+}
+
+// True if `ast_expr_id` refers to `Pool`, `arena.Pool`, or `std.arena.Pool`.
+fn is_pool_namespace_expr(c: check_env.Checker, ast_expr_id: i64) -> bool {
+    let e = c.cur_ast.exprs[ast_expr_id]
+    if e.kind == ast.ExprKind.Ident and e.text == "Pool" and check_env.lookup_local_only(c, "Pool") < 0 {
+        return true
+    }
+    if e.kind == ast.ExprKind.Field and e.text == "Pool" {
+        return resolve_std_module_expr(c, e.node0) == "std.arena"
+    }
+    return false
 }
 
 // Resolves `base` in `base.Variant` if it refers to an enum type (local `E` or imported `mod.E`) -> enum_id or -1.
@@ -618,15 +681,25 @@ fn check_binary_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64)
             )
         } else {
             let is_none_cmp = c.hir.exprs[l_hir].kind == hir.HirExprKind.NoneLit or c.hir.exprs[r_hir].kind == hir.HirExprKind.NoneLit
-            if not is_none_cmp and lt != types.TY_ERROR and not check_env.is_type_comparable_deep(c, lt, 0) {
-                let ls = types.type_display(c.hir.types, lt)
-                check_env.emit_error(
-                    c,
-                    "E4001",
-                    "Type '{ls}' does not support equality comparison.",
-                    e.span,
-                    "type is not comparable",
-                )
+            if not is_none_cmp and lt != types.TY_ERROR {
+                if types.type_contains_param(c.hir.types, lt) {
+                    if c.current_fn_id >= 0 {
+                        c.eq_obligations.push(check_env.GenericEqObligation {
+                            fn_id: c.current_fn_id,
+                            ty: lt,
+                            span: e.span,
+                        })
+                    }
+                } else if not check_env.is_type_comparable_deep(c, lt, 0) {
+                    let ls = types.type_display(c.hir.types, lt)
+                    check_env.emit_error(
+                        c,
+                        "E4001",
+                        "Type '{ls}' does not support equality comparison.",
+                        e.span,
+                        "type is not comparable",
+                    )
+                }
             }
         }
         let mut he = hir.hir_make_expr(hir.HirExprKind.Binary, types.TY_BOOL, e.span)
@@ -774,7 +847,11 @@ fn check_lambda_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64)
     while i < e.list0_len {
         let lp = c.cur_ast.lambda_params[e.list0_start + i]
         let pty = if lp.ty >= 0 {
-            check_env.resolve_type_expr(c, lp.ty)
+            let rty = check_env.resolve_type_expr(c, lp.ty)
+            if not types.type_contains_param(c.hir.types, rty) {
+                check_safety.check_scope_bound_param(c, rty, lp.name.name, lp.span)
+            }
+            rty
         } else if i < exp_params.len {
             exp_params[i]
         } else {
@@ -828,18 +905,68 @@ fn check_lambda_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64)
 
 // --- Call checking helpers ---
 
-fn check_user_fn_call(
+// Shared helper to check arguments + type parameter inference for both free functions and impl methods.
+// `param_offset` is 0 for free/assoc fns, 1 for `self` methods (skipping `self` param).
+// `fixed_prefix` is [] for free fns, or `impl_subst` for impl methods.
+fn check_callable_hir_fn(
     c: mut check_env.Checker,
+    fn_id: i64,
     sym_id: i64,
     fn_name: str,
+    param_offset: i64,
+    fixed_prefix: [i64],
+    explicit_targs_start: i64,
+    explicit_targs_len: i64,
     args_start: i64,
     args_len: i64,
+    expect_ty: i64,
     call_span: source.Span,
+    is_method: bool,
+    recv_hir: i64,
 ) -> i64 {
-    let fn_id = c.fn_by_sym[sym_id]
     let f = c.hir.fns[fn_id]
+    let fmeta = c.fn_gen_meta[fn_id]
+    let total_g = f.gparams_count
+    let own_g = total_g - fixed_prefix.len
+    let user_params_len = f.params_len - param_offset
 
-    // Check for named arguments (supported for functions with defaults or positional matching).
+    let mut bindings: [i64] = []
+    for fp in fixed_prefix {
+        bindings.push(fp)
+    }
+    let mut gi: i64 = 0
+    while gi < own_g {
+        bindings.push(-1)
+        gi += 1
+    }
+
+    if explicit_targs_len > 0 {
+        if explicit_targs_len != own_g {
+            check_env.emit_error(
+                c,
+                "E4003",
+                "Function '{fn_name}' expects {own_g} type argument(s), found {explicit_targs_len}.",
+                call_span,
+                "expected {own_g} type argument(s)",
+            )
+        }
+        let mut ti: i64 = 0
+        while ti < explicit_targs_len {
+            let t_id = check_env.resolve_type_expr(c, c.cur_ast.type_id_pool[explicit_targs_start + ti])
+            if ti < own_g {
+                bindings[fixed_prefix.len + ti] = t_id
+            }
+            ti += 1
+        }
+    }
+
+    let hints = if own_g > 0 and explicit_targs_len == 0 {
+        check_gen.build_tentative_hints(c, f.ret_ty, expect_ty, bindings)
+    } else {
+        bindings
+    }
+
+    // Check for named arguments
     let mut has_named = false
     let mut ai: i64 = 0
     while ai < args_len {
@@ -852,135 +979,287 @@ fn check_user_fn_call(
     // Count required parameters (those without defaults).
     let mut req_count: i64 = 0
     let mut pi: i64 = 0
-    while pi < f.params_len {
-        let p = c.hir.fn_params[f.params_start + pi]
-        if p.default_expr < 0 and c.fn_param_ast_default[f.params_start + pi] < 0 {
+    while pi < user_params_len {
+        let p_idx = f.params_start + param_offset + pi
+        let p = c.hir.fn_params[p_idx]
+        if p.default_expr < 0 and c.fn_param_ast_default[p_idx] < 0 {
             req_count += 1
         }
         pi += 1
     }
 
+    let mut raw_arg_hirs: [i64] = []
+    let mut raw_arg_spans: [source.Span] = []
+    let mut raw_arg_param_idx: [i64] = []
+    let mut provided: [i64] = []
+    let mut pj: i64 = 0
+    while pj < user_params_len {
+        provided.push(-1)
+        pj += 1
+    }
+
     if not has_named {
-        if args_len < req_count or args_len > f.params_len {
+        if args_len < req_count or args_len > user_params_len {
             check_env.emit_error(
                 c,
                 "E4003",
-                "Function '{fn_name}' expects {f.params_len} argument(s), found {args_len}.",
+                "Function '{fn_name}' expects {user_params_len} argument(s), found {args_len}.",
                 call_span,
-                "expected {f.params_len} argument(s)",
+                "expected {user_params_len} argument(s)",
             )
         }
-        let mut arg_hirs: [i64] = []
         let mut k: i64 = 0
         while k < args_len {
             let arg_ast = c.cur_ast.id_pool[args_start + k]
             let arg_sp = c.cur_ast.exprs[arg_ast].span
-            if k < f.params_len {
-                let pinfo = c.hir.fn_params[f.params_start + k]
-                let arg_hir = check_expr(c, arg_ast, pinfo.ty)
-                let (_, coerced) = check_env.expect_compatible(c, pinfo.ty, arg_hir, arg_sp, "call argument")
-                if pinfo.is_mut {
-                    let _ = check_hir_place_mutable(c, arg_hir, arg_sp)
+            if k < user_params_len {
+                let pinfo = c.hir.fn_params[f.params_start + param_offset + k]
+                let p_hint = if total_g > 0 {
+                    check_gen.param_hint_from_bindings(c, pinfo.ty, bindings, hints)
+                } else {
+                    pinfo.ty
                 }
-                arg_hirs.push(coerced)
+                let ah = check_expr(c, arg_ast, p_hint)
+                let a_ty = c.hir.exprs[ah].ty
+                if own_g > 0 and explicit_targs_len == 0 {
+                    let _ = types.type_match_pattern(c.hir.types, pinfo.ty, a_ty, bindings, true)
+                }
+                provided[k] = ah
+                raw_arg_hirs.push(ah)
+                raw_arg_spans.push(arg_sp)
+                raw_arg_param_idx.push(k)
             } else {
-                arg_hirs.push(check_expr(c, arg_ast, -1))
+                let _ = check_expr(c, arg_ast, -1)
             }
             k += 1
         }
-        // Materialize omitted default arguments
-        while k < f.params_len {
-            let p_idx = f.params_start + k
+    } else {
+        let mut k: i64 = 0
+        while k < args_len {
+            let arg_ast = c.cur_ast.id_pool[args_start + k]
+            let anode = c.cur_ast.exprs[arg_ast]
+            if anode.kind == ast.ExprKind.NamedArg {
+                let mut match_idx: i64 = -1
+                let mut m: i64 = 0
+                while m < user_params_len {
+                    if c.hir.fn_params[f.params_start + param_offset + m].name == anode.text {
+                        match_idx = m
+                    }
+                    m += 1
+                }
+                if match_idx < 0 {
+                    check_env.emit_error(c, "E4008", "Unknown named argument '{anode.text}' for function '{fn_name}'.", anode.ident_span, "unknown parameter")
+                    let _ = check_expr(c, anode.node0, -1)
+                } else {
+                    let pinfo = c.hir.fn_params[f.params_start + param_offset + match_idx]
+                    let p_hint = if total_g > 0 {
+                        check_gen.param_hint_from_bindings(c, pinfo.ty, bindings, hints)
+                    } else {
+                        pinfo.ty
+                    }
+                    let val_sp = c.cur_ast.exprs[anode.node0].span
+                    let ah = check_expr(c, anode.node0, p_hint)
+                    let a_ty = c.hir.exprs[ah].ty
+                    if own_g > 0 and explicit_targs_len == 0 {
+                        let _ = types.type_match_pattern(c.hir.types, pinfo.ty, a_ty, bindings, true)
+                    }
+                    provided[match_idx] = ah
+                    raw_arg_hirs.push(ah)
+                    raw_arg_spans.push(val_sp)
+                    raw_arg_param_idx.push(match_idx)
+                }
+            } else if k < user_params_len {
+                let pinfo = c.hir.fn_params[f.params_start + param_offset + k]
+                let p_hint = if total_g > 0 {
+                    check_gen.param_hint_from_bindings(c, pinfo.ty, bindings, hints)
+                } else {
+                    pinfo.ty
+                }
+                let ah = check_expr(c, arg_ast, p_hint)
+                let a_ty = c.hir.exprs[ah].ty
+                if own_g > 0 and explicit_targs_len == 0 {
+                    let _ = types.type_match_pattern(c.hir.types, pinfo.ty, a_ty, bindings, true)
+                }
+                provided[k] = ah
+                raw_arg_hirs.push(ah)
+                raw_arg_spans.push(anode.span)
+                raw_arg_param_idx.push(k)
+            } else {
+                let _ = check_expr(c, arg_ast, -1)
+            }
+            k += 1
+        }
+    }
+
+    // Step 2 of inference: fill any still-unbound type params from expected type.
+    if own_g > 0 and explicit_targs_len == 0 and expect_ty >= 0 and expect_ty != types.TY_ERROR {
+        let mut need_exp = false
+        for b in bindings {
+            if b < 0 or b == types.TY_ERROR { need_exp = true }
+        }
+        if need_exp {
+            let _ = types.type_match_pattern(c.hir.types, f.ret_ty, expect_ty, bindings, true)
+        }
+    }
+
+    // Check for unresolved type parameters.
+    let mut has_unresolved = false
+    let mut bi: i64 = 0
+    while bi < bindings.len {
+        if bindings[bi] < 0 or bindings[bi] == types.TY_ERROR {
+            has_unresolved = true
+            bindings[bi] = types.TY_ERROR
+        }
+        bi += 1
+    }
+
+    let mut any_arg_err = false
+    for rh in raw_arg_hirs {
+        if c.hir.exprs[rh].ty == types.TY_ERROR {
+            any_arg_err = true
+        }
+    }
+    let mut deferred_here = false
+    if has_unresolved and own_g > 0 {
+        if c.defer_generic_depth > 0 {
+            deferred_here = true
+        } else if not any_arg_err {
+            check_gen.emit_cannot_infer_gparam(
+                c,
+                fmeta.gparam_names_start,
+                fmeta.gparam_names_len,
+                bindings,
+                fn_name,
+                call_span,
+            )
+        }
+    }
+
+    // Now verify argument compatibility, mutability, and materialize omitted defaults with concrete param types.
+    let mut ri: i64 = 0
+    while ri < raw_arg_hirs.len {
+        let p_k = raw_arg_param_idx[ri]
+        let pinfo = c.hir.fn_params[f.params_start + param_offset + p_k]
+        let concrete_pty = if total_g > 0 {
+            types.type_substitute(c.hir.types, pinfo.ty, bindings)
+        } else {
+            pinfo.ty
+        }
+        let ah = raw_arg_hirs[ri]
+        let (_, coerced) = check_env.expect_compatible(c, concrete_pty, ah, raw_arg_spans[ri], "call argument")
+        if pinfo.is_mut {
+            let _ = check_hir_place_mutable(c, ah, raw_arg_spans[ri])
+        }
+        provided[p_k] = coerced
+        ri += 1
+    }
+
+    let mut final_args: [i64] = []
+    let mut fi: i64 = 0
+    while fi < user_params_len {
+        if provided[fi] >= 0 {
+            final_args.push(provided[fi])
+        } else {
+            let p_idx = f.params_start + param_offset + fi
             let pinfo = c.hir.fn_params[p_idx]
+            let concrete_pty = if total_g > 0 {
+                types.type_substitute(c.hir.types, pinfo.ty, bindings)
+            } else {
+                pinfo.ty
+            }
             let def_ast = c.fn_param_ast_default[p_idx]
             let def_mod = c.fn_param_decl_mod[p_idx]
             if def_ast >= 0 {
-                arg_hirs.push(check_default_in_decl_mod(c, def_mod, def_ast, pinfo.ty))
+                final_args.push(check_default_in_decl_mod(c, def_mod, def_ast, concrete_pty))
+            } else {
+                if has_named {
+                    check_env.emit_error(c, "E4003", "Missing required argument '{pinfo.name}' in call to '{fn_name}'.", call_span, "missing argument")
+                }
+                final_args.push(hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, concrete_pty, call_span)))
             }
-            k += 1
         }
-        let (ls, ll) = hir.hir_push_ids(c.hir, arg_hirs)
-        let mut he = hir.hir_make_expr(hir.HirExprKind.CallFn, f.ret_ty, call_span)
+        fi += 1
+    }
+
+    if not deferred_here and total_g > 0 {
+        check_gen.check_bounds_satisfied(c, fmeta.bounds_start, fmeta.bounds_len, bindings, call_span)
+    }
+
+    let ret_ty = if total_g > 0 {
+        types.type_substitute(c.hir.types, f.ret_ty, bindings)
+    } else {
+        f.ret_ty
+    }
+    let (ls, ll) = hir.hir_push_ids(c.hir, final_args)
+    let (ts, tl) = if total_g > 0 { hir.hir_push_ids(c.hir, bindings) } else { (0, 0) }
+
+    let expr_id = if is_method {
+        let mut he = hir.hir_make_expr(hir.HirExprKind.CallMethod, ret_ty, call_span)
+        he.node0 = recv_hir
+        he.extra_id = fn_id
+        he.text = fn_name
+        he.list0_start = ls
+        he.list0_len = ll
+        he.targs_start = ts
+        he.targs_len = tl
+        hir.hir_add_expr(c.hir, he)
+    } else {
+        let mut he = hir.hir_make_expr(hir.HirExprKind.CallFn, ret_ty, call_span)
         he.sym_id = sym_id
         he.extra_id = fn_id
         he.text = fn_name
         he.list0_start = ls
         he.list0_len = ll
-        return hir.hir_add_expr(c.hir, he)
+        he.targs_start = ts
+        he.targs_len = tl
+        hir.hir_add_expr(c.hir, he)
     }
 
-    // Named arguments path
-    let mut provided: [i64] = []
-    let mut pj: i64 = 0
-    while pj < f.params_len {
-        provided.push(-1)
-        pj += 1
+    if deferred_here {
+        c.deferred_generics.push(check_env.DeferredGenericExpr {
+            kind: if is_method { check_env.DeferredGenKind.MethodCall } else { check_env.DeferredGenKind.FnCall },
+            hir_expr_id: expr_id,
+            def_id: fn_id,
+            template_ret_ty: f.ret_ty,
+            targs_start: ts,
+            targs_len: tl,
+            name: fn_name,
+            span: call_span,
+        })
     }
-    let mut k: i64 = 0
-    while k < args_len {
-        let arg_ast = c.cur_ast.id_pool[args_start + k]
-        let anode = c.cur_ast.exprs[arg_ast]
-        if anode.kind == ast.ExprKind.NamedArg {
-            let mut match_idx: i64 = -1
-            let mut m: i64 = 0
-            while m < f.params_len {
-                if c.hir.fn_params[f.params_start + m].name == anode.text {
-                    match_idx = m
-                }
-                m += 1
-            }
-            if match_idx < 0 {
-                check_env.emit_error(c, "E4008", "Unknown named argument '{anode.text}' for function '{fn_name}'.", anode.ident_span, "unknown parameter")
-                let _ = check_expr(c, anode.node0, -1)
-            } else {
-                let pinfo = c.hir.fn_params[f.params_start + match_idx]
-                let val_hir = check_expr(c, anode.node0, pinfo.ty)
-                let (_, coerced) = check_env.expect_compatible(c, pinfo.ty, val_hir, c.cur_ast.exprs[anode.node0].span, "call argument")
-                if pinfo.is_mut {
-                    let _ = check_hir_place_mutable(c, val_hir, c.cur_ast.exprs[anode.node0].span)
-                }
-                provided[match_idx] = coerced
-            }
-        } else if k < f.params_len {
-            let pinfo = c.hir.fn_params[f.params_start + k]
-            let val_hir = check_expr(c, arg_ast, pinfo.ty)
-            let (_, coerced) = check_env.expect_compatible(c, pinfo.ty, val_hir, anode.span, "call argument")
-            if pinfo.is_mut {
-                let _ = check_hir_place_mutable(c, val_hir, anode.span)
-            }
-            provided[k] = coerced
-        } else {
-            let _ = check_expr(c, arg_ast, -1)
-        }
-        k += 1
-    }
-    let mut final_args: [i64] = []
-    let mut fi: i64 = 0
-    while fi < f.params_len {
-        if provided[fi] >= 0 {
-            final_args.push(provided[fi])
-        } else {
-            let p_idx = f.params_start + fi
-            let pinfo = c.hir.fn_params[p_idx]
-            let def_ast = c.fn_param_ast_default[p_idx]
-            let def_mod = c.fn_param_decl_mod[p_idx]
-            if def_ast >= 0 {
-                final_args.push(check_default_in_decl_mod(c, def_mod, def_ast, pinfo.ty))
-            } else {
-                check_env.emit_error(c, "E4003", "Missing required argument '{pinfo.name}' in call to '{fn_name}'.", call_span, "missing argument")
-                final_args.push(hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, pinfo.ty, call_span)))
-            }
-        }
-        fi += 1
-    }
-    let (ls, ll) = hir.hir_push_ids(c.hir, final_args)
-    let mut he = hir.hir_make_expr(hir.HirExprKind.CallFn, f.ret_ty, call_span)
-    he.sym_id = sym_id
-    he.extra_id = fn_id
-    he.text = fn_name
-    he.list0_start = ls
-    he.list0_len = ll
-    return hir.hir_add_expr(c.hir, he)
+    return expr_id
+}
+
+fn check_user_fn_call(
+    c: mut check_env.Checker,
+    sym_id: i64,
+    fn_name: str,
+    callee_span: source.Span,
+    explicit_targs_start: i64,
+    explicit_targs_len: i64,
+    args_start: i64,
+    args_len: i64,
+    expect_ty: i64,
+    call_span: source.Span,
+) -> i64 {
+    let fn_id = c.fn_by_sym[sym_id]
+    check_env.record_api_use_key(c, "fn:" + fn_id.to_str(), callee_span)
+    return check_callable_hir_fn(
+        c,
+        fn_id,
+        sym_id,
+        fn_name,
+        0,
+        [],
+        explicit_targs_start,
+        explicit_targs_len,
+        args_start,
+        args_len,
+        expect_ty,
+        call_span,
+        false,
+        hir.NO_ID,
+    )
 }
 
 fn check_indirect_call(
@@ -1113,8 +1392,11 @@ fn check_method_call(
     recv_hir: i64,
     method_name: str,
     method_span: source.Span,
+    explicit_targs_start: i64,
+    explicit_targs_len: i64,
     args_start: i64,
     args_len: i64,
+    expect_ty: i64,
     call_span: source.Span,
 ) -> i64 {
     let mut recv_ty = c.hir.exprs[recv_hir].ty
@@ -1142,6 +1424,7 @@ fn check_method_call(
             }
         }
         if re.tag == types.TypeTag.Struct {
+            let subst = types.type_args_of(c.hir.types, recv_ty)
             match c.struct_by_name.get(re.name) {
                 Some(st_id) => {
                     let st = c.hir.structs[st_id]
@@ -1152,7 +1435,8 @@ fn check_method_call(
                             if st.module_id >= 0 and st.module_id != c.cur_mod_id and not f.is_pub {
                                 check_env.emit_error(c, "E4011", "Field '{method_name}' on struct '{st.canonical_name}' is private.", method_span, "private field")
                             }
-                            let mut fexpr = hir.hir_make_expr(hir.HirExprKind.Field, f.ty, call_span)
+                            let fty = if subst.is_empty() { f.ty } else { types.type_substitute(c.hir.types, f.ty, subst) }
+                            let mut fexpr = hir.hir_make_expr(hir.HirExprKind.Field, fty, call_span)
                             fexpr.node0 = recv_hir
                             fexpr.extra_id = fi
                             fexpr.text = method_name
@@ -1165,6 +1449,96 @@ fn check_method_call(
                 none => {}
             }
         }
+    }
+
+    // Check user-defined inherent impl methods, trait impl methods, and generic trait-bound methods.
+    let uml = check_gen.lookup_user_method(c, recv_ty, method_name)
+    if uml.kind == check_gen.MethodLookupKind.ImplFn {
+        let f = c.hir.fns[uml.fn_id]
+        if not uml.is_trait_impl and f.module_id != c.cur_mod_id and not f.is_pub {
+            let mname = c.prog.modules[f.module_id].name
+            check_env.emit_error(
+                c,
+                "E4011",
+                "Method '{method_name}' from module '{mname}' is private; mark it 'pub fn' to call it here.",
+                method_span,
+                "private method",
+            )
+        }
+        if uml.is_trait_impl and uml.trait_id >= 0 and uml.trait_method_idx >= 0 {
+            check_env.record_api_use_key(c, "trait_method:" + uml.trait_id.to_str() + "." + uml.trait_method_idx.to_str(), method_span)
+        } else {
+            check_env.record_api_use_key(c, "fn:" + uml.fn_id.to_str(), method_span)
+        }
+        if f.is_mut_self {
+            let _ = check_hir_place_mutable(c, recv_hir, c.hir.exprs[recv_hir].span)
+        }
+        return check_callable_hir_fn(
+            c,
+            uml.fn_id,
+            hir.NO_ID,
+            method_name,
+            1,
+            uml.impl_subst,
+            explicit_targs_start,
+            explicit_targs_len,
+            args_start,
+            args_len,
+            expect_ty,
+            call_span,
+            true,
+            recv_hir,
+        )
+    }
+    if uml.kind == check_gen.MethodLookupKind.TraitBoundMethod {
+        let tr = c.hir.traits[uml.trait_id]
+        let tm = c.hir.trait_methods[tr.methods_start + uml.trait_method_idx]
+        check_env.record_api_use_key(c, "trait_method:" + uml.trait_id.to_str() + "." + uml.trait_method_idx.to_str(), method_span)
+        if tm.is_mut_self {
+            let _ = check_hir_place_mutable(c, recv_hir, c.hir.exprs[recv_hir].span)
+        }
+        if args_len != tm.params_len {
+            check_env.emit_error(
+                c,
+                "E4003",
+                "Method '{method_name}' expects {tm.params_len} argument(s), found {args_len}.",
+                method_span,
+                "expected {tm.params_len} argument(s)",
+            )
+        }
+        // Substitute Self (at index tr.gparams_count) -> recv_ty.
+        let mut tsubst: [i64] = []
+        let mut si: i64 = 0
+        while si < tr.gparams_count {
+            tsubst.push(types.TY_ERROR)
+            si += 1
+        }
+        tsubst.push(recv_ty)
+        let mut arg_hirs: [i64] = []
+        let mut k: i64 = 0
+        while k < args_len {
+            let arg_ast = c.cur_ast.id_pool[args_start + k]
+            if k < tm.params_len {
+                let raw_pty = c.hir.trait_method_param_tys[tm.params_start + k]
+                let pty = types.type_substitute(c.hir.types, raw_pty, tsubst)
+                let ah = check_expr(c, arg_ast, pty)
+                let (_, coerced) = check_env.expect_compatible(c, pty, ah, c.cur_ast.exprs[arg_ast].span, "method argument")
+                arg_hirs.push(coerced)
+            } else {
+                arg_hirs.push(check_expr(c, arg_ast, -1))
+            }
+            k += 1
+        }
+        let ret_ty = types.type_substitute(c.hir.types, tm.ret_ty, tsubst)
+        let (ls, ll) = hir.hir_push_ids(c.hir, arg_hirs)
+        let mut he = hir.hir_make_expr(hir.HirExprKind.CallTrait, ret_ty, call_span)
+        he.sym_id = uml.trait_id
+        he.extra_id = uml.trait_method_idx
+        he.text = tm.name
+        he.node0 = recv_hir
+        he.list0_start = ls
+        he.list0_len = ll
+        return hir.hir_add_expr(c.hir, he)
     }
 
     // Delayed inference refinement for open list/map receivers (`let mut xs = []; xs.push(1)`).
@@ -1197,15 +1571,8 @@ fn check_method_call(
             k += 1
         }
         if recv_ty != types.TY_ERROR {
-            let re = c.hir.types.entries[recv_ty]
-            if (re.tag == types.TypeTag.Struct or re.tag == types.TypeTag.Enum)
-                and c.types_with_unsupported_impl.contains(re.name)
-            {
-                check_env.emit_unsupported(c, "Method '{method_name}' from unsupported 'impl'", method_span)
-            } else {
-                let ts = types.type_display(c.hir.types, recv_ty)
-                check_env.emit_error(c, "E4008", "Unknown method '{method_name}' on type '{ts}'.", method_span, "unknown method")
-            }
+            let ts = types.type_display(c.hir.types, recv_ty)
+            check_env.emit_error(c, "E4008", "Unknown method '{method_name}' on type '{ts}'.", method_span, "unknown method")
         }
         return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, call_span))
     }
@@ -1415,12 +1782,43 @@ fn check_method_call(
     return hir.hir_add_expr(c.hir, he)
 }
 
+// Helper to desugar a Display-implementing value to `val.show()` returning `str` (returns -1 if not Display).
+fn try_desugar_display(c: mut check_env.Checker, val_hir: i64, val_span: source.Span) -> i64 {
+    let val_ty = c.hir.exprs[val_hir].ty
+    let disp = check_gen.lookup_display_show(c, val_ty)
+    if not disp.found {
+        return -1
+    }
+    if disp.trait_id >= 0 and disp.trait_method_idx >= 0 {
+        check_env.record_api_use_key(c, "trait_method:" + disp.trait_id.to_str() + "." + disp.trait_method_idx.to_str(), val_span)
+    }
+    if disp.is_mut_self {
+        let _ = check_hir_place_mutable(c, val_hir, val_span)
+    }
+    if disp.is_trait_param {
+        let mut he = hir.hir_make_expr(hir.HirExprKind.CallTrait, types.TY_STR, val_span)
+        he.sym_id = disp.trait_id
+        he.extra_id = disp.trait_method_idx
+        he.text = "show"
+        he.node0 = val_hir
+        return hir.hir_add_expr(c.hir, he)
+    }
+    let (ts, tl) = if disp.targs.is_empty() { (0, 0) } else { hir.hir_push_ids(c.hir, disp.targs) }
+    let mut he = hir.hir_make_expr(hir.HirExprKind.CallMethod, types.TY_STR, val_span)
+    he.node0 = val_hir
+    he.extra_id = disp.fn_id
+    he.text = "show"
+    he.targs_start = ts
+    he.targs_len = tl
+    return hir.hir_add_expr(c.hir, he)
+}
+
 fn check_call_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) -> i64 {
     let e = c.cur_ast.exprs[ast_expr_id]
     let callee_ast = e.node0
     let callee = c.cur_ast.exprs[callee_ast]
 
-    // Built-in `std.json.decode<T>(text: str) -> Result<T, std.json.JsonError>` and `std.json.encode(val) -> str`
+    // Built-in `std.json.decode<T>(text: str) -> Result<T, std.json.JsonError>` and `std.json.encode<T>(val) -> str`
     if callee.kind == ast.ExprKind.Field and resolve_std_module_expr(c, callee.node0) == "std.json" {
         if callee.text == "decode" {
             if e.list0_len != 1 {
@@ -1428,6 +1826,15 @@ fn check_call_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) -
                 return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
             }
             let target_ty = check_env.resolve_type_expr(c, c.cur_ast.type_id_pool[e.list0_start])
+            match c.trait_by_name.get("std.json.Deserialize") {
+                Some(tr_id) => {
+                    if target_ty != types.TY_ERROR and not check_gen.type_satisfies_trait(c, target_ty, tr_id, 0) {
+                        let ts = types.type_display(c.hir.types, target_ty)
+                        check_env.emit_error(c, "E4014", "Type '{ts}' does not satisfy 'std.json.Deserialize'.", e.span, "not deserializable")
+                    }
+                }
+                none => {}
+            }
             if e.list1_len != 1 {
                 check_env.emit_error(c, "E4003", "Function 'std.json.decode' expects 1 argument, found {e.list1_len}.", callee.ident_span, "expected 1 argument")
             }
@@ -1450,42 +1857,118 @@ fn check_call_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) -
             }
             let res_ty = types.type_result(c.hir.types, target_ty, json_err_ty)
             let (ls, ll) = hir.hir_push_ids(c.hir, arg_hirs)
+            let (ts, tl) = hir.hir_push_ids(c.hir, [target_ty])
             let mut he = hir.hir_make_expr(hir.HirExprKind.CallStd, res_ty, e.span)
             he.text = "std.json.decode"
             he.list0_start = ls
             he.list0_len = ll
+            he.targs_start = ts
+            he.targs_len = tl
             return hir.hir_add_expr(c.hir, he)
         }
         if callee.text == "encode" {
+            let mut target_ty: i64 = -1
+            if e.list0_len == 1 {
+                target_ty = check_env.resolve_type_expr(c, c.cur_ast.type_id_pool[e.list0_start])
+            } else if e.list0_len > 1 {
+                check_env.emit_error(c, "E4003", "'std.json.encode' expects at most 1 type argument.", e.span, "expected 1 type argument")
+            }
             if e.list1_len != 1 {
                 check_env.emit_error(c, "E4003", "Function 'std.json.encode' expects 1 argument, found {e.list1_len}.", callee.ident_span, "expected 1 argument")
             }
             let mut arg_hirs: [i64] = []
             let mut k: i64 = 0
             while k < e.list1_len {
-                arg_hirs.push(check_expr(c, c.cur_ast.id_pool[e.list1_start + k], -1))
+                let a_ast = c.cur_ast.id_pool[e.list1_start + k]
+                let ah = check_expr(c, a_ast, if k == 0 { target_ty } else { -1 })
+                if k == 0 and target_ty >= 0 {
+                    let (_, coerced) = check_env.expect_compatible(c, target_ty, ah, c.cur_ast.exprs[a_ast].span, "function argument")
+                    arg_hirs.push(coerced)
+                } else {
+                    arg_hirs.push(ah)
+                }
                 k += 1
             }
+            let enc_ty = if target_ty >= 0 { target_ty } else if arg_hirs.len > 0 { c.hir.exprs[arg_hirs[0]].ty } else { types.TY_ERROR }
+            match c.trait_by_name.get("std.json.Serialize") {
+                Some(tr_id) => {
+                    if enc_ty != types.TY_ERROR and not check_gen.type_satisfies_trait(c, enc_ty, tr_id, 0) {
+                        let ts = types.type_display(c.hir.types, enc_ty)
+                        check_env.emit_error(c, "E4014", "Type '{ts}' does not satisfy 'std.json.Serialize'.", e.span, "not serializable")
+                    }
+                }
+                none => {}
+            }
             let (ls, ll) = hir.hir_push_ids(c.hir, arg_hirs)
+            let (ts, tl) = if enc_ty >= 0 and enc_ty != types.TY_ERROR { hir.hir_push_ids(c.hir, [enc_ty]) } else { (0, 0) }
             let mut he = hir.hir_make_expr(hir.HirExprKind.CallStd, types.TY_STR, e.span)
             he.text = "std.json.encode"
             he.list0_start = ls
             he.list0_len = ll
+            he.targs_start = ts
+            he.targs_len = tl
             return hir.hir_add_expr(c.hir, he)
         }
     }
 
-    if e.list0_len > 0 {
-        check_env.emit_unsupported(c, "Generic call arguments", e.span)
+    // Built-in `Pool.new<T>()` / `Pool.with_capacity<T>(n)` (also `arena.Pool.*`, `std.arena.Pool.*`)
+    if callee.kind == ast.ExprKind.Field and is_pool_namespace_expr(c, callee.node0) {
+        if callee.text == "new" or callee.text == "with_capacity" {
+            let need_cap = callee.text == "with_capacity"
+            let mut elem_ty: i64 = -1
+            if e.list0_len == 1 {
+                elem_ty = check_env.resolve_type_expr(c, c.cur_ast.type_id_pool[e.list0_start])
+            } else if e.list0_len > 1 {
+                check_env.emit_error(c, "E4003", "'Pool.{callee.text}' expects 1 type argument, found {e.list0_len}.", e.span, "expected 1 type argument")
+                elem_ty = types.TY_ERROR
+            } else if expect_ty >= 0 and expect_ty != types.TY_ERROR {
+                let eff = types.type_unwrap_option(c.hir.types, expect_ty) ?? expect_ty
+                let ee = c.hir.types.entries[eff]
+                if ee.tag == types.TypeTag.Struct and ee.name == "std.arena.Pool" and ee.args_len == 1 {
+                    elem_ty = c.hir.types.type_args[ee.args_start]
+                }
+            }
+            if elem_ty < 0 {
+                elem_ty = types.TY_ERROR
+            }
+            let expected_arity = if need_cap { 1 } else { 0 }
+            if e.list1_len != expected_arity {
+                check_env.emit_error(c, "E4003", "'Pool.{callee.text}' expects {expected_arity} argument(s), found {e.list1_len}.", e.span, "arity mismatch")
+            }
+            let mut arg_hirs: [i64] = []
+            let mut k: i64 = 0
+            while k < e.list1_len {
+                let a_ast = c.cur_ast.id_pool[e.list1_start + k]
+                let ah = check_expr(c, a_ast, if need_cap and k == 0 { types.TY_I64 } else { -1 })
+                if need_cap and k == 0 {
+                    let (_, coerced) = check_env.expect_compatible(c, types.TY_I64, ah, c.cur_ast.exprs[a_ast].span, "capacity argument")
+                    arg_hirs.push(coerced)
+                } else {
+                    arg_hirs.push(ah)
+                }
+                k += 1
+            }
+            let pool_ty = types.type_struct(c.hir.types, "std.arena.Pool", [elem_ty])
+            let (ls, ll) = hir.hir_push_ids(c.hir, arg_hirs)
+            let (ts, tl) = hir.hir_push_ids(c.hir, [elem_ty])
+            let mut he = hir.hir_make_expr(hir.HirExprKind.CallStd, pool_ty, e.span)
+            he.text = "std.arena.Pool." + callee.text
+            he.list0_start = ls
+            he.list0_len = ll
+            he.targs_start = ts
+            he.targs_len = tl
+            return hir.hir_add_expr(c.hir, he)
+        }
+        check_env.emit_error(c, "E4008", "Unknown associated function '{callee.text}' on 'Pool'.", callee.ident_span, "unknown function")
         return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
     }
 
-    // Case A: Field callee `base.member(args...)` -> stdlib call, module fn call, enum tuple ctor, range.enumerate, or method call.
+    // Case A: Field callee `base.member(args...)` -> stdlib call, module fn call, enum tuple ctor, assoc fn, range.enumerate, or method call.
     if callee.kind == ast.ExprKind.Field {
-        // Unsupported built-in namespaces: Pool, task, ffi, py
+        // Unsupported built-in namespaces: task, ffi, py
         let base_node = c.cur_ast.exprs[callee.node0]
         if base_node.kind == ast.ExprKind.Ident and check_env.lookup_local_only(c, base_node.text) < 0 {
-            if base_node.text == "Pool" or base_node.text == "task" or base_node.text == "ffi" or base_node.text == "py" {
+            if base_node.text == "task" or base_node.text == "ffi" or base_node.text == "py" {
                 check_env.emit_unsupported(c, "'{base_node.text}.{callee.text}'", e.span)
                 return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
             }
@@ -1538,10 +2021,9 @@ fn check_call_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) -
             return hir.hir_add_expr(c.hir, he)
         }
 
-        // A2. Imported user module function call (`mod.fn(...)`)
+        // A2. Imported user module function call (`mod.fn(...)` or `mod.fn<T>(...)`)
         let target_mod = resolve_user_module_expr(c, callee.node0)
         if target_mod == -2 {
-            // Missing module already diagnosed on `use`
             let mut k: i64 = 0
             while k < e.list1_len {
                 let _ = check_expr(c, c.cur_ast.id_pool[e.list1_start + k], -1)
@@ -1570,15 +2052,66 @@ fn check_call_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) -
                 check_env.emit_error(c, "E4005", "Cannot call non-function '{callee.text}'.", callee.ident_span, "not callable")
                 return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
             }
-            return check_user_fn_call(c, sym_id, sym.name, e.list1_start, e.list1_len, e.span)
+            return check_user_fn_call(c, sym_id, sym.name, callee.span, e.list0_start, e.list0_len, e.list1_start, e.list1_len, expect_ty, e.span)
         }
 
-        // A3. Enum tuple variant constructor (`E.Var(a, b)` or `mod.E.Var(a, b)`)
+        // A2.5. Associated function on a struct type (`Type.assoc(...)` or `mod.Type.assoc(...)`)
+        let assoc_st = resolve_struct_expr(c, callee.node0)
+        if assoc_st >= 0 {
+            let st = c.hir.structs[assoc_st]
+            let (afid, _) = check_gen.lookup_assoc_fn(c, st.canonical_name, callee.text)
+            if afid >= 0 {
+                let af = c.hir.fns[afid]
+                if af.module_id != c.cur_mod_id and not af.is_pub {
+                    let mname = c.prog.modules[af.module_id].name
+                    check_env.emit_error(c, "E4011", "Associated function '{callee.text}' from module '{mname}' is private.", callee.ident_span, "private function")
+                }
+                check_env.record_api_use_key(c, "fn:" + afid.to_str(), callee.ident_span)
+                return check_callable_hir_fn(
+                    c,
+                    afid,
+                    hir.NO_ID,
+                    st.name + "." + callee.text,
+                    0,
+                    [],
+                    e.list0_start,
+                    e.list0_len,
+                    e.list1_start,
+                    e.list1_len,
+                    expect_ty,
+                    e.span,
+                    false,
+                    hir.NO_ID,
+                )
+            }
+            check_env.emit_error(c, "E4008", "Unknown associated function '{callee.text}' on struct '{st.name}'.", callee.ident_span, "unknown associated function")
+            let mut k: i64 = 0
+            while k < e.list1_len {
+                let _ = check_expr(c, c.cur_ast.id_pool[e.list1_start + k], -1)
+                k += 1
+            }
+            return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
+        }
+
+        // A3. Enum tuple variant constructor (`E.Var(a, b)` or `mod.E.Var(a, b)` or `E.Var<T>(a)`), or enum assoc fn
         let en_id = resolve_enum_expr(c, callee.node0)
         if en_id >= 0 {
             let en = c.hir.enums[en_id]
             let vi = find_enum_variant(c, en_id, callee.text)
             if vi < 0 {
+                let (afid, _) = check_gen.lookup_assoc_fn(c, en.canonical_name, callee.text)
+                if afid >= 0 {
+                    let af = c.hir.fns[afid]
+                    if af.module_id != c.cur_mod_id and not af.is_pub {
+                        let mname = c.prog.modules[af.module_id].name
+                        check_env.emit_error(c, "E4011", "Associated function '{callee.text}' from module '{mname}' is private.", callee.ident_span, "private function")
+                    }
+                    check_env.record_api_use_key(c, "fn:" + afid.to_str(), callee.ident_span)
+                    return check_callable_hir_fn(
+                        c, afid, hir.NO_ID, en.name + "." + callee.text, 0, [],
+                        e.list0_start, e.list0_len, e.list1_start, e.list1_len, expect_ty, e.span, false, hir.NO_ID,
+                    )
+                }
                 check_env.emit_error(c, "E4008", "Unknown variant '{callee.text}' on enum '{en.name}'.", callee.ident_span, "unknown variant")
                 let mut k: i64 = 0
                 while k < e.list1_len {
@@ -1587,6 +2120,7 @@ fn check_call_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) -
                 }
                 return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, en.ty, e.span))
             }
+            check_env.record_api_use_key(c, "enum:" + en_id.to_str(), callee.span)
             let v = c.hir.enum_variants[en.variants_start + vi]
             if v.kind != ast.EnumVariantKind.Tuple {
                 check_env.emit_error(c, "E4001", "Variant '{en.name}.{v.name}' is not a tuple variant.", e.span, "not a tuple variant")
@@ -1600,28 +2134,150 @@ fn check_call_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) -
             if e.list1_len != v.payload_len {
                 check_env.emit_error(c, "E4003", "Expected {v.payload_len} argument(s), found {e.list1_len}.", e.span, "expected {v.payload_len} argument(s)")
             }
-            let mut arg_hirs: [i64] = []
+
+            let emeta = c.enum_gen_meta[en_id]
+            let mut bindings: [i64] = []
+            let mut gi: i64 = 0
+            while gi < en.gparams_count {
+                bindings.push(-1)
+                gi += 1
+            }
+            if e.list0_len > 0 {
+                if e.list0_len != en.gparams_count {
+                    check_env.emit_error(c, "E4003", "Enum '{en.name}' expects {en.gparams_count} type argument(s), found {e.list0_len}.", e.span, "expected {en.gparams_count} type argument(s)")
+                }
+                let mut ti: i64 = 0
+                while ti < e.list0_len {
+                    let tid = check_env.resolve_type_expr(c, c.cur_ast.type_id_pool[e.list0_start + ti])
+                    if ti < en.gparams_count { bindings[ti] = tid }
+                    ti += 1
+                }
+            }
+            // When expected type matches the constructed enum (e.g. `let x: Maybe<str> = Maybe.Just(id(3))`),
+            // lock concrete expected type arguments before checking payloads so mismatches report on the payload.
+            if en.gparams_count > 0 and e.list0_len == 0 and expect_ty >= 0 and expect_ty != types.TY_ERROR {
+                let eff_exp = types.type_unwrap_option(c.hir.types, expect_ty) ?? expect_ty
+                let mut exp_b: [i64] = []
+                let mut ebi: i64 = 0
+                while ebi < en.gparams_count {
+                    exp_b.push(-1)
+                    ebi += 1
+                }
+                if types.type_match_pattern(c.hir.types, en.ty, eff_exp, exp_b, false) {
+                    let mut ei: i64 = 0
+                    while ei < en.gparams_count {
+                        if exp_b[ei] >= 0 and not types.type_contains_error(c.hir.types, exp_b[ei]) {
+                            bindings[ei] = exp_b[ei]
+                        }
+                        ei += 1
+                    }
+                }
+            }
+            let hints = if en.gparams_count > 0 and e.list0_len == 0 {
+                check_gen.build_tentative_hints(c, en.ty, expect_ty, bindings)
+            } else {
+                bindings
+            }
+
+            let mut raw_hirs: [i64] = []
+            let mut raw_sps: [source.Span] = []
             let mut k: i64 = 0
             while k < e.list1_len {
                 let arg_ast = c.cur_ast.id_pool[e.list1_start + k]
+                let asp = c.cur_ast.exprs[arg_ast].span
                 if k < v.payload_len {
-                    let pty = c.hir.variant_payload_tys[v.payload_start + k]
-                    let ah = check_expr(c, arg_ast, pty)
-                    let (_, coerced) = check_env.expect_compatible(c, pty, ah, c.cur_ast.exprs[arg_ast].span, "call argument")
-                    arg_hirs.push(coerced)
+                    let raw_pty = c.hir.variant_payload_tys[v.payload_start + k]
+                    let phint = if en.gparams_count > 0 { check_gen.param_hint_from_bindings(c, raw_pty, bindings, hints) } else { raw_pty }
+                    let ah = check_expr(c, arg_ast, phint)
+                    if en.gparams_count > 0 and e.list0_len == 0 {
+                        let _ = types.type_match_pattern(c.hir.types, raw_pty, c.hir.exprs[ah].ty, bindings, true)
+                    }
+                    raw_hirs.push(ah)
+                    raw_sps.push(asp)
                 } else {
-                    arg_hirs.push(check_expr(c, arg_ast, -1))
+                    raw_hirs.push(check_expr(c, arg_ast, -1))
+                    raw_sps.push(asp)
                 }
                 k += 1
             }
+
+            if en.gparams_count > 0 and e.list0_len == 0 and expect_ty >= 0 and expect_ty != types.TY_ERROR {
+                let mut need_exp = false
+                for b in bindings {
+                    if b < 0 or b == types.TY_ERROR { need_exp = true }
+                }
+                if need_exp {
+                    let _ = types.type_match_pattern(c.hir.types, en.ty, expect_ty, bindings, true)
+                }
+            }
+
+            let mut has_unres = false
+            let mut bi: i64 = 0
+            while bi < bindings.len {
+                if bindings[bi] < 0 or bindings[bi] == types.TY_ERROR {
+                    has_unres = true
+                    bindings[bi] = types.TY_ERROR
+                }
+                bi += 1
+            }
+            let mut any_arg_err = false
+            for rh in raw_hirs {
+                if c.hir.exprs[rh].ty == types.TY_ERROR {
+                    any_arg_err = true
+                }
+            }
+            let mut deferred_here = false
+            if has_unres and en.gparams_count > 0 {
+                if c.defer_generic_depth > 0 {
+                    deferred_here = true
+                } else if not any_arg_err {
+                    check_gen.emit_cannot_infer_gparam(c, emeta.gparam_names_start, emeta.gparam_names_len, bindings, en.name + "." + v.name, e.span)
+                }
+            }
+
+            let mut arg_hirs: [i64] = []
+            k = 0
+            while k < raw_hirs.len {
+                if k < v.payload_len {
+                    let raw_pty = c.hir.variant_payload_tys[v.payload_start + k]
+                    let pty = if en.gparams_count > 0 { types.type_substitute(c.hir.types, raw_pty, bindings) } else { raw_pty }
+                    let (_, coerced) = check_env.expect_compatible(c, pty, raw_hirs[k], raw_sps[k], "call argument")
+                    arg_hirs.push(coerced)
+                } else {
+                    arg_hirs.push(raw_hirs[k])
+                }
+                k += 1
+            }
+
+            if not deferred_here and en.gparams_count > 0 {
+                check_gen.check_bounds_satisfied(c, emeta.bounds_start, emeta.bounds_len, bindings, e.span)
+            }
+
+            let res_ty = if en.gparams_count > 0 { types.type_enum(c.hir.types, en.canonical_name, bindings) } else { en.ty }
             let (ls, ll) = hir.hir_push_ids(c.hir, arg_hirs)
-            let mut he = hir.hir_make_expr(hir.HirExprKind.EnumTuple, en.ty, e.span)
+            let (ts, tl) = if en.gparams_count > 0 { hir.hir_push_ids(c.hir, bindings) } else { (0, 0) }
+            let mut he = hir.hir_make_expr(hir.HirExprKind.EnumTuple, res_ty, e.span)
             he.extra_id = en_id
             he.node0 = vi
             he.text = en.name + "." + v.name
             he.list0_start = ls
             he.list0_len = ll
-            return hir.hir_add_expr(c.hir, he)
+            he.targs_start = ts
+            he.targs_len = tl
+            let hid = hir.hir_add_expr(c.hir, he)
+            if deferred_here {
+                c.deferred_generics.push(check_env.DeferredGenericExpr {
+                    kind: check_env.DeferredGenKind.EnumTuple,
+                    hir_expr_id: hid,
+                    def_id: en_id,
+                    template_ret_ty: en.ty,
+                    targs_start: ts,
+                    targs_len: tl,
+                    name: en.name + "." + v.name,
+                    span: e.span,
+                })
+            }
+            return hid
         }
 
         // A4. Range `.enumerate()` -> `[(i64, T)]`
@@ -1648,17 +2304,17 @@ fn check_call_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) -
 
         // A5. Method call on receiver expression
         let recv_hir = check_expr(c, callee.node0, -1)
-        return check_method_call(c, recv_hir, callee.text, callee.ident_span, e.list1_start, e.list1_len, e.span)
+        return check_method_call(c, recv_hir, callee.text, callee.ident_span, e.list0_start, e.list0_len, e.list1_start, e.list1_len, expect_ty, e.span)
     }
 
-    // Case B: Direct identifier callee `name(args...)`
+    // Case B: Direct identifier callee `name(args...)` or `name<T>(args...)`
     if callee.kind == ast.ExprKind.Ident {
         let name = callee.text
         let sym_id = check_env.lookup_symbol(c, name)
         if sym_id >= 0 {
             let sym = c.symbols[sym_id]
             if sym.kind == check_env.SymbolKind.Fn {
-                return check_user_fn_call(c, sym_id, name, e.list1_start, e.list1_len, e.span)
+                return check_user_fn_call(c, sym_id, name, callee.span, e.list0_start, e.list0_len, e.list1_start, e.list1_len, expect_ty, e.span)
             }
             if sym.kind == check_env.SymbolKind.Param or sym.kind == check_env.SymbolKind.Local {
                 let mut lref = hir.hir_make_expr(hir.HirExprKind.Local, sym.ty, callee.span)
@@ -1776,7 +2432,7 @@ fn check_call_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) -
             return hir.hir_add_expr(c.hir, he)
         }
 
-        // Built-in print / println
+        // Built-in print / println (supports Display trait via .show() desugaring)
         if name == "print" or name == "println" {
             if e.list1_len != 1 {
                 check_env.emit_error(c, "E4003", "'{name}' expects 1 argument, found {e.list1_len}.", e.span, "expected 1 argument")
@@ -1788,11 +2444,17 @@ fn check_call_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) -
                 return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_UNIT, e.span))
             }
             let arg0_ast = c.cur_ast.id_pool[e.list1_start]
-            let arg0_hir = check_expr(c, arg0_ast, -1)
+            let arg0_sp = c.cur_ast.exprs[arg0_ast].span
+            let mut arg0_hir = check_expr(c, arg0_ast, -1)
             let arg_ty = c.hir.exprs[arg0_hir].ty
             if arg_ty != types.TY_ERROR and not check_env.is_printable_type(c, arg_ty) {
-                let ts = types.type_display(c.hir.types, arg_ty)
-                check_env.emit_error(c, "E4001", "Cannot print value of type '{ts}'.", c.cur_ast.exprs[arg0_ast].span, "type '{ts}' cannot be printed")
+                let shown = try_desugar_display(c, arg0_hir, arg0_sp)
+                if shown >= 0 {
+                    arg0_hir = shown
+                } else {
+                    let ts = types.type_display(c.hir.types, arg_ty)
+                    check_env.emit_error(c, "E4001", "Cannot print value of type '{ts}'.", arg0_sp, "type '{ts}' cannot be printed")
+                }
             }
             let mut he = hir.hir_make_expr(hir.HirExprKind.CallPrint, types.TY_UNIT, e.span)
             he.flag = name == "println"
@@ -1816,7 +2478,7 @@ fn check_call_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) -
 
 // --- Field / Member / Enum-Unit / Tuple-Index / Len expression ---
 
-fn check_field_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
+fn check_field_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) -> i64 {
     let e = c.cur_ast.exprs[ast_expr_id]
 
     // 1. Imported user module member (const or fn value)
@@ -1837,6 +2499,7 @@ fn check_field_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
             check_env.emit_error(c, "E4011", "Symbol '{e.text}' from module '{mname}' is private.", e.ident_span, "private symbol")
         }
         if sym.kind == check_env.SymbolKind.Const {
+            check_env.record_api_use_key(c, "const:" + sym.def_idx.to_str(), e.ident_span)
             let mut he = hir.hir_make_expr(hir.HirExprKind.ConstRef, sym.ty, e.span)
             he.sym_id = sym_id
             he.extra_id = sym.def_idx
@@ -1844,6 +2507,45 @@ fn check_field_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
             return hir.hir_add_expr(c.hir, he)
         }
         if sym.kind == check_env.SymbolKind.Fn {
+            check_env.record_api_use_key(c, "fn:" + sym.def_idx.to_str(), e.ident_span)
+            let f = c.hir.fns[sym.def_idx]
+            if f.gparams_count > 0 {
+                // Infer generic function value from expected fn type if possible.
+                let fmeta = c.fn_gen_meta[sym.def_idx]
+                let mut bindings: [i64] = []
+                let mut gi: i64 = 0
+                while gi < f.gparams_count {
+                    bindings.push(-1)
+                    gi += 1
+                }
+                if expect_ty >= 0 and expect_ty != types.TY_ERROR {
+                    let eff = types.type_unwrap_option(c.hir.types, expect_ty) ?? expect_ty
+                    let _ = types.type_match_pattern(c.hir.types, sym.ty, eff, bindings, false)
+                }
+                let mut has_unres = false
+                let mut bi: i64 = 0
+                while bi < bindings.len {
+                    if bindings[bi] < 0 or bindings[bi] == types.TY_ERROR {
+                        has_unres = true
+                        bindings[bi] = types.TY_ERROR
+                    }
+                    bi += 1
+                }
+                if has_unres {
+                    check_gen.emit_cannot_infer_gparam(c, fmeta.gparam_names_start, fmeta.gparam_names_len, bindings, sym.name, e.span)
+                } else {
+                    check_gen.check_bounds_satisfied(c, fmeta.bounds_start, fmeta.bounds_len, bindings, e.span)
+                }
+                let inst_ty = types.type_substitute(c.hir.types, sym.ty, bindings)
+                let (ts, tl) = hir.hir_push_ids(c.hir, bindings)
+                let mut he = hir.hir_make_expr(hir.HirExprKind.FnRef, inst_ty, e.span)
+                he.sym_id = sym_id
+                he.extra_id = sym.def_idx
+                he.text = sym.name
+                he.targs_start = ts
+                he.targs_len = tl
+                return hir.hir_add_expr(c.hir, he)
+            }
             let mut he = hir.hir_make_expr(hir.HirExprKind.FnRef, sym.ty, e.span)
             he.sym_id = sym_id
             he.extra_id = sym.def_idx
@@ -1863,13 +2565,67 @@ fn check_field_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
             check_env.emit_error(c, "E4008", "Unknown variant '{e.text}' on enum '{en.name}'.", e.ident_span, "unknown variant")
             return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, en.ty, e.span))
         }
+        check_env.record_api_use_key(c, "enum:" + en_id.to_str(), e.span)
         let v = c.hir.enum_variants[en.variants_start + vi]
         if v.kind == ast.EnumVariantKind.Unit {
-            let mut he = hir.hir_make_expr(hir.HirExprKind.EnumUnit, en.ty, e.span)
+            let mut res_ty = en.ty
+            let mut ts: i64 = 0
+            let mut tl: i64 = 0
+            let mut deferred_here = false
+            if en.gparams_count > 0 {
+                let emeta = c.enum_gen_meta[en_id]
+                let mut bindings: [i64] = []
+                let mut gi: i64 = 0
+                while gi < en.gparams_count {
+                    bindings.push(-1)
+                    gi += 1
+                }
+                if expect_ty >= 0 and expect_ty != types.TY_ERROR {
+                    let _ = types.type_match_pattern(c.hir.types, en.ty, expect_ty, bindings, true)
+                }
+                let mut has_unres = false
+                let mut bi: i64 = 0
+                while bi < bindings.len {
+                    if bindings[bi] < 0 or bindings[bi] == types.TY_ERROR {
+                        has_unres = true
+                        bindings[bi] = types.TY_ERROR
+                    }
+                    bi += 1
+                }
+                if has_unres {
+                    if c.defer_generic_depth > 0 {
+                        deferred_here = true
+                    } else {
+                        check_gen.emit_cannot_infer_gparam(c, emeta.gparam_names_start, emeta.gparam_names_len, bindings, en.name + "." + v.name, e.span)
+                    }
+                } else {
+                    check_gen.check_bounds_satisfied(c, emeta.bounds_start, emeta.bounds_len, bindings, e.span)
+                }
+                res_ty = types.type_enum(c.hir.types, en.canonical_name, bindings)
+                let (t_s, t_l) = hir.hir_push_ids(c.hir, bindings)
+                ts = t_s
+                tl = t_l
+            }
+            let mut he = hir.hir_make_expr(hir.HirExprKind.EnumUnit, res_ty, e.span)
             he.extra_id = en_id
             he.node0 = vi
             he.text = en.name + "." + v.name
-            return hir.hir_add_expr(c.hir, he)
+            he.targs_start = ts
+            he.targs_len = tl
+            let hid = hir.hir_add_expr(c.hir, he)
+            if deferred_here {
+                c.deferred_generics.push(check_env.DeferredGenericExpr {
+                    kind: check_env.DeferredGenKind.EnumUnit,
+                    hir_expr_id: hid,
+                    def_id: en_id,
+                    template_ret_ty: en.ty,
+                    targs_start: ts,
+                    targs_len: tl,
+                    name: en.name + "." + v.name,
+                    span: e.span,
+                })
+            }
+            return hid
         }
         if v.kind == ast.EnumVariantKind.Tuple {
             // Tuple variant constructor used as a function value!
@@ -1879,10 +2635,46 @@ fn check_field_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
                 pts.push(c.hir.variant_payload_tys[v.payload_start + pi])
                 pi += 1
             }
-            let fn_ty = types.type_fn(c.hir.types, pts, en.ty)
-            let mut he = hir.hir_make_expr(hir.HirExprKind.FnRef, fn_ty, e.span)
+            let raw_fn_ty = types.type_fn(c.hir.types, pts, en.ty)
+            let mut final_fn_ty = raw_fn_ty
+            let mut ts: i64 = 0
+            let mut tl: i64 = 0
+            if en.gparams_count > 0 {
+                let emeta = c.enum_gen_meta[en_id]
+                let mut bindings: [i64] = []
+                let mut gi: i64 = 0
+                while gi < en.gparams_count {
+                    bindings.push(-1)
+                    gi += 1
+                }
+                if expect_ty >= 0 and expect_ty != types.TY_ERROR {
+                    let eff = types.type_unwrap_option(c.hir.types, expect_ty) ?? expect_ty
+                    let _ = types.type_match_pattern(c.hir.types, raw_fn_ty, eff, bindings, false)
+                }
+                let mut has_unres = false
+                let mut bi: i64 = 0
+                while bi < bindings.len {
+                    if bindings[bi] < 0 or bindings[bi] == types.TY_ERROR {
+                        has_unres = true
+                        bindings[bi] = types.TY_ERROR
+                    }
+                    bi += 1
+                }
+                if has_unres {
+                    check_gen.emit_cannot_infer_gparam(c, emeta.gparam_names_start, emeta.gparam_names_len, bindings, en.name + "." + v.name, e.span)
+                } else {
+                    check_gen.check_bounds_satisfied(c, emeta.bounds_start, emeta.bounds_len, bindings, e.span)
+                }
+                final_fn_ty = types.type_substitute(c.hir.types, raw_fn_ty, bindings)
+                let (t_s, t_l) = hir.hir_push_ids(c.hir, bindings)
+                ts = t_s
+                tl = t_l
+            }
+            let mut he = hir.hir_make_expr(hir.HirExprKind.FnRef, final_fn_ty, e.span)
             he.extra_id = hir.NO_ID
             he.text = en.name + "." + v.name
+            he.targs_start = ts
+            he.targs_len = tl
             return hir.hir_add_expr(c.hir, he)
         }
         check_env.emit_error(c, "E4001", "Struct variant '{en.name}.{v.name}' must be constructed with '{{ ... }}'.", e.span, "expected struct variant literal")
@@ -1896,8 +2688,14 @@ fn check_field_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
         return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
     }
 
-    // `.len` property on str, [T], {K: V}
-    if e.text == "len" and (bty == types.TY_STR or types.type_is_list(c.hir.types, bty) or types.type_is_map(c.hir.types, bty)) {
+    // `.len` property on str, [T], {K: V}, Pool<T>
+    let be0 = c.hir.types.entries[bty]
+    if e.text == "len"
+        and (bty == types.TY_STR
+            or types.type_is_list(c.hir.types, bty)
+            or types.type_is_map(c.hir.types, bty)
+            or (be0.tag == types.TypeTag.Struct and be0.name == "std.arena.Pool"))
+    {
         let mut he = hir.hir_make_expr(hir.HirExprKind.Len, types.TY_I64, e.span)
         he.node0 = base_hir
         return hir.hir_add_expr(c.hir, he)
@@ -1919,6 +2717,7 @@ fn check_field_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
     }
 
     if be.tag == types.TypeTag.Struct {
+        let subst = types.type_args_of(c.hir.types, bty)
         match c.struct_by_name.get(be.name) {
             Some(st_id) => {
                 let st = c.hir.structs[st_id]
@@ -1929,7 +2728,8 @@ fn check_field_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
                         if st.module_id >= 0 and st.module_id != c.cur_mod_id and not f.is_pub {
                             check_env.emit_error(c, "E4011", "Field '{e.text}' on struct '{st.canonical_name}' is private.", e.ident_span, "private field")
                         }
-                        let mut he = hir.hir_make_expr(hir.HirExprKind.Field, f.ty, e.span)
+                        let fty = if subst.is_empty() { f.ty } else { types.type_substitute(c.hir.types, f.ty, subst) }
+                        let mut he = hir.hir_make_expr(hir.HirExprKind.Field, fty, e.span)
                         he.node0 = base_hir
                         he.extra_id = fi
                         he.text = e.text
@@ -1949,14 +2749,10 @@ fn check_field_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
     return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
 }
 
-// --- Struct literal & Struct enum variant literal ---
+// --- Struct literal & Struct enum variant literal (with generic inference & explicit type args) ---
 
-fn check_struct_lit_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
+fn check_struct_lit_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) -> i64 {
     let e = c.cur_ast.exprs[ast_expr_id]
-    if e.list0_len > 0 {
-        check_env.emit_unsupported(c, "Generic struct literal", e.span)
-        return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
-    }
 
     let pnode = c.cur_ast.paths[e.node0]
     let mut is_enum_variant = false
@@ -1998,7 +2794,6 @@ fn check_struct_lit_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
                 }
             }
             none => {
-                // Local enum struct variant `Enum.Variant { ... }`
                 let sym_id = check_env.lookup_module_global(c, c.cur_mod_id, s0.name)
                 if sym_id >= 0 and c.symbols[sym_id].kind == check_env.SymbolKind.Enum {
                     en_id = c.symbols[sym_id].def_idx
@@ -2061,8 +2856,13 @@ fn check_struct_lit_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
 
     let mut fields_start: i64 = 0
     let mut fields_len: i64 = 0
-    let mut result_ty = types.TY_ERROR
+    let mut template_ty = types.TY_ERROR
+    let mut gparams_count: i64 = 0
+    let mut tmeta = check_env.empty_type_gen_meta()
+    let mut canon_name = ""
+
     if is_enum_variant {
+        check_env.record_api_use_key(c, "enum:" + en_id.to_str(), pnode.span)
         let en = c.hir.enums[en_id]
         let v = c.hir.enum_variants[en.variants_start + var_idx]
         if v.kind != ast.EnumVariantKind.Struct {
@@ -2071,12 +2871,62 @@ fn check_struct_lit_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
         }
         fields_start = v.fields_start
         fields_len = v.fields_len
-        result_ty = en.ty
+        template_ty = en.ty
+        gparams_count = en.gparams_count
+        tmeta = c.enum_gen_meta[en_id]
+        canon_name = en.canonical_name
     } else {
+        check_env.record_api_use_key(c, "struct:" + st_id.to_str(), pnode.span)
         let st = c.hir.structs[st_id]
         fields_start = st.fields_start
         fields_len = st.fields_len
-        result_ty = st.ty
+        template_ty = st.ty
+        gparams_count = st.gparams_count
+        tmeta = c.struct_gen_meta[st_id]
+        canon_name = st.canonical_name
+    }
+
+    let mut bindings: [i64] = []
+    let mut gi: i64 = 0
+    while gi < gparams_count {
+        bindings.push(-1)
+        gi += 1
+    }
+    if e.list0_len > 0 {
+        if e.list0_len != gparams_count {
+            check_env.emit_error(c, "E4003", "Type '{owner_name}' expects {gparams_count} type argument(s), found {e.list0_len}.", e.span, "expected {gparams_count} type argument(s)")
+        }
+        let mut ti: i64 = 0
+        while ti < e.list0_len {
+            let tid = check_env.resolve_type_expr(c, c.cur_ast.type_id_pool[e.list0_start + ti])
+            if ti < gparams_count { bindings[ti] = tid }
+            ti += 1
+        }
+    }
+    // When expected type matches the constructed struct/enum (e.g. `let b: Box<str> = Box { v: id(3) }`),
+    // lock concrete expected type arguments before checking field values so mismatches report on the field value.
+    if gparams_count > 0 and e.list0_len == 0 and expect_ty >= 0 and expect_ty != types.TY_ERROR {
+        let eff_exp = types.type_unwrap_option(c.hir.types, expect_ty) ?? expect_ty
+        let mut exp_b: [i64] = []
+        let mut ebi: i64 = 0
+        while ebi < gparams_count {
+            exp_b.push(-1)
+            ebi += 1
+        }
+        if types.type_match_pattern(c.hir.types, template_ty, eff_exp, exp_b, false) {
+            let mut ei: i64 = 0
+            while ei < gparams_count {
+                if exp_b[ei] >= 0 and not types.type_contains_error(c.hir.types, exp_b[ei]) {
+                    bindings[ei] = exp_b[ei]
+                }
+                ei += 1
+            }
+        }
+    }
+    let hints = if gparams_count > 0 and e.list0_len == 0 {
+        check_gen.build_tentative_hints(c, template_ty, expect_ty, bindings)
+    } else {
+        bindings
     }
 
     let mut seen: [bool] = []
@@ -2086,7 +2936,12 @@ fn check_struct_lit_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
         si += 1
     }
 
-    let mut inits: [hir.HirStructInitField] = []
+    let mut raw_inits_fidx: [i64] = []
+    let mut raw_inits_hir: [i64] = []
+    let mut raw_inits_vspan: [source.Span] = []
+    let mut raw_inits_fspan: [source.Span] = []
+    let mut raw_inits_name: [str] = []
+
     let mut i: i64 = 0
     while i < e.list1_len {
         let init_f = c.cur_ast.struct_lit_fields[e.list1_start + i]
@@ -2119,17 +2974,82 @@ fn check_struct_lit_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
                 check_env.emit_error(c, "E4004", "Duplicate field '{decl_f.name}' in '{owner_name}' literal.", init_f.name.span, "duplicate field")
             }
             seen[match_idx] = true
-            let vh = check_expr(c, init_f.value_expr, decl_f.ty)
-            let (_, coerced) = check_env.expect_compatible(c, decl_f.ty, vh, c.cur_ast.exprs[init_f.value_expr].span, "struct field")
-            inits.push(hir.HirStructInitField {
-                name: decl_f.name,
-                field_idx: match_idx,
-                val_expr: coerced,
-                is_default: false,
-                span: init_f.span,
-            })
+            let f_hint = if gparams_count > 0 {
+                check_gen.param_hint_from_bindings(c, decl_f.ty, bindings, hints)
+            } else {
+                decl_f.ty
+            }
+            let vh = check_expr(c, init_f.value_expr, f_hint)
+            if gparams_count > 0 and e.list0_len == 0 {
+                let _ = types.type_match_pattern(c.hir.types, decl_f.ty, c.hir.exprs[vh].ty, bindings, true)
+            }
+            raw_inits_fidx.push(match_idx)
+            raw_inits_hir.push(vh)
+            raw_inits_vspan.push(c.cur_ast.exprs[init_f.value_expr].span)
+            raw_inits_fspan.push(init_f.span)
+            raw_inits_name.push(decl_f.name)
         }
         i += 1
+    }
+
+    // Fill any still-unbound generic params from expected type.
+    if gparams_count > 0 and e.list0_len == 0 and expect_ty >= 0 and expect_ty != types.TY_ERROR {
+        let mut need_exp = false
+        for b in bindings {
+            if b < 0 or b == types.TY_ERROR { need_exp = true }
+        }
+        if need_exp {
+            let _ = types.type_match_pattern(c.hir.types, template_ty, expect_ty, bindings, true)
+        }
+    }
+
+    let mut has_unres = false
+    let mut bi: i64 = 0
+    while bi < bindings.len {
+        if bindings[bi] < 0 or bindings[bi] == types.TY_ERROR {
+            has_unres = true
+            bindings[bi] = types.TY_ERROR
+        }
+        bi += 1
+    }
+    let mut any_field_err = false
+    for rh in raw_inits_hir {
+        if c.hir.exprs[rh].ty == types.TY_ERROR {
+            any_field_err = true
+        }
+    }
+    let mut deferred_here = false
+    if has_unres and gparams_count > 0 {
+        if c.defer_generic_depth > 0 {
+            deferred_here = true
+        } else if not any_field_err {
+            check_gen.emit_cannot_infer_gparam(c, tmeta.gparam_names_start, tmeta.gparam_names_len, bindings, owner_name, e.span)
+        }
+    }
+
+    let mut inits: [hir.HirStructInitField] = []
+    let mut ri: i64 = 0
+    while ri < raw_inits_fidx.len {
+        let midx = raw_inits_fidx[ri]
+        let decl_f = if is_enum_variant {
+            c.hir.variant_fields[fields_start + midx]
+        } else {
+            c.hir.struct_fields[fields_start + midx]
+        }
+        let concrete_fty = if gparams_count > 0 {
+            types.type_substitute(c.hir.types, decl_f.ty, bindings)
+        } else {
+            decl_f.ty
+        }
+        let (_, coerced) = check_env.expect_compatible(c, concrete_fty, raw_inits_hir[ri], raw_inits_vspan[ri], "struct field")
+        inits.push(hir.HirStructInitField {
+            name: raw_inits_name[ri],
+            field_idx: midx,
+            val_expr: coerced,
+            is_default: false,
+            span: raw_inits_fspan[ri],
+        })
+        ri += 1
     }
 
     // Check missing fields: materialize default or emit E4009.
@@ -2141,6 +3061,11 @@ fn check_struct_lit_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
             } else {
                 c.hir.struct_fields[fields_start + fi]
             }
+            let concrete_fty = if gparams_count > 0 {
+                types.type_substitute(c.hir.types, decl_f.ty, bindings)
+            } else {
+                decl_f.ty
+            }
             let def_ast = if is_enum_variant {
                 c.variant_field_ast_default[fields_start + fi]
             } else {
@@ -2151,7 +3076,7 @@ fn check_struct_lit_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
             } else {
                 c.struct_field_decl_mod[fields_start + fi]
             }
-            if decl_f.default_expr >= 0 {
+            if gparams_count == 0 and decl_f.default_expr >= 0 {
                 inits.push(hir.HirStructInitField {
                     name: decl_f.name,
                     field_idx: fi,
@@ -2160,7 +3085,7 @@ fn check_struct_lit_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
                     span: e.span,
                 })
             } else if def_ast >= 0 {
-                let def_hir = check_default_in_decl_mod(c, def_mod, def_ast, decl_f.ty)
+                let def_hir = check_default_in_decl_mod(c, def_mod, def_ast, concrete_fty)
                 inits.push(hir.HirStructInitField {
                     name: decl_f.name,
                     field_idx: fi,
@@ -2169,7 +3094,7 @@ fn check_struct_lit_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
                     span: e.span,
                 })
             } else {
-                let fts = types.type_display(c.hir.types, decl_f.ty)
+                let fts = types.type_display(c.hir.types, concrete_fty)
                 check_env.emit_error(
                     c,
                     "E4009",
@@ -2182,7 +3107,22 @@ fn check_struct_lit_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
         fi += 1
     }
 
+    if not deferred_here and gparams_count > 0 {
+        check_gen.check_bounds_satisfied(c, tmeta.bounds_start, tmeta.bounds_len, bindings, e.span)
+    }
+
+    let result_ty = if gparams_count > 0 {
+        if is_enum_variant {
+            types.type_enum(c.hir.types, canon_name, bindings)
+        } else {
+            types.type_struct(c.hir.types, canon_name, bindings)
+        }
+    } else {
+        template_ty
+    }
     let (ls, ll) = hir.hir_push_struct_inits(c.hir, inits)
+    let (ts, tl) = if gparams_count > 0 { hir.hir_push_ids(c.hir, bindings) } else { (0, 0) }
+
     if is_enum_variant {
         let mut he = hir.hir_make_expr(hir.HirExprKind.EnumStruct, result_ty, e.span)
         he.extra_id = en_id
@@ -2190,23 +3130,123 @@ fn check_struct_lit_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
         he.text = owner_name
         he.list0_start = ls
         he.list0_len = ll
-        return hir.hir_add_expr(c.hir, he)
+        he.targs_start = ts
+        he.targs_len = tl
+        let hid = hir.hir_add_expr(c.hir, he)
+        if deferred_here {
+            c.deferred_generics.push(check_env.DeferredGenericExpr {
+                kind: check_env.DeferredGenKind.EnumStruct,
+                hir_expr_id: hid,
+                def_id: en_id,
+                template_ret_ty: template_ty,
+                targs_start: ts,
+                targs_len: tl,
+                name: owner_name,
+                span: e.span,
+            })
+        }
+        return hid
     }
     let mut he = hir.hir_make_expr(hir.HirExprKind.StructLit, result_ty, e.span)
     he.extra_id = st_id
     he.text = owner_name
     he.list0_start = ls
     he.list0_len = ll
-    return hir.hir_add_expr(c.hir, he)
+    he.targs_start = ts
+    he.targs_len = tl
+    let hid = hir.hir_add_expr(c.hir, he)
+    if deferred_here {
+        c.deferred_generics.push(check_env.DeferredGenericExpr {
+            kind: check_env.DeferredGenKind.StructLit,
+            hir_expr_id: hid,
+            def_id: st_id,
+            template_ret_ty: template_ty,
+            targs_start: ts,
+            targs_len: tl,
+            name: owner_name,
+            span: e.span,
+        })
+    }
+    return hid
 }
 
 // --- List, Map, Tuple, StringInterp, Index, Try, If, Match ---
+
+fn resolve_deferred_generics_in_list(c: mut check_env.Checker, start_idx: i64, final_elem: i64) {
+    let mut di = start_idx
+    while di < c.deferred_generics.len {
+        let dg = c.deferred_generics[di]
+        let mut bindings: [i64] = []
+        let mut i: i64 = 0
+        while i < dg.targs_len {
+            let cur_t = c.hir.id_pool[dg.targs_start + i]
+            bindings.push(if cur_t == types.TY_ERROR { -1 } else { cur_t })
+            i += 1
+        }
+        if final_elem >= 0 and final_elem != types.TY_ERROR {
+            let _ = types.type_match_pattern(c.hir.types, dg.template_ret_ty, final_elem, bindings, true)
+        }
+        let mut has_unres = false
+        let mut bi: i64 = 0
+        while bi < bindings.len {
+            if bindings[bi] < 0 or bindings[bi] == types.TY_ERROR {
+                has_unres = true
+                bindings[bi] = types.TY_ERROR
+            }
+            c.hir.id_pool[dg.targs_start + bi] = bindings[bi]
+            bi += 1
+        }
+        let new_ty = types.type_substitute(c.hir.types, dg.template_ret_ty, bindings)
+        let mut he = c.hir.exprs[dg.hir_expr_id]
+        he.ty = new_ty
+        c.hir.exprs[dg.hir_expr_id] = he
+
+        match dg.kind {
+            check_env.DeferredGenKind.FnCall => {
+                let fm = c.fn_gen_meta[dg.def_id]
+                if has_unres {
+                    check_gen.emit_cannot_infer_gparam(c, fm.gparam_names_start, fm.gparam_names_len, bindings, dg.name, dg.span)
+                } else {
+                    check_gen.check_bounds_satisfied(c, fm.bounds_start, fm.bounds_len, bindings, dg.span)
+                }
+            }
+            check_env.DeferredGenKind.MethodCall => {
+                let fm = c.fn_gen_meta[dg.def_id]
+                if has_unres {
+                    check_gen.emit_cannot_infer_gparam(c, fm.gparam_names_start, fm.gparam_names_len, bindings, dg.name, dg.span)
+                } else {
+                    check_gen.check_bounds_satisfied(c, fm.bounds_start, fm.bounds_len, bindings, dg.span)
+                }
+            }
+            check_env.DeferredGenKind.StructLit => {
+                let sm = c.struct_gen_meta[dg.def_id]
+                if has_unres {
+                    check_gen.emit_cannot_infer_gparam(c, sm.gparam_names_start, sm.gparam_names_len, bindings, dg.name, dg.span)
+                } else {
+                    check_gen.check_bounds_satisfied(c, sm.bounds_start, sm.bounds_len, bindings, dg.span)
+                }
+            }
+            _ => {
+                let em = c.enum_gen_meta[dg.def_id]
+                if has_unres {
+                    check_gen.emit_cannot_infer_gparam(c, em.gparam_names_start, em.gparam_names_len, bindings, dg.name, dg.span)
+                } else {
+                    check_gen.check_bounds_satisfied(c, em.bounds_start, em.bounds_len, bindings, dg.span)
+                }
+            }
+        }
+        di += 1
+    }
+    while c.deferred_generics.len > start_idx {
+        let _ = c.deferred_generics.pop()
+    }
+}
 
 fn check_list_lit_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) -> i64 {
     let e = c.cur_ast.exprs[ast_expr_id]
     let eff_exp = if expect_ty >= 0 { types.type_unwrap_option(c.hir.types, expect_ty) ?? expect_ty } else { -1 }
     let raw_hint = if eff_exp >= 0 { types.type_unwrap_list(c.hir.types, eff_exp) ?? -1 } else { -1 }
-    let elem_hint = if raw_hint >= 0 and raw_hint != types.TY_ERROR { raw_hint } else { -1 }
+    let elem_hint = if raw_hint >= 0 and not types.type_contains_error(c.hir.types, raw_hint) { raw_hint } else { -1 }
 
     if e.list0_len == 0 {
         let el_ty = if elem_hint >= 0 { elem_hint } else { types.TY_ERROR }
@@ -2215,12 +3255,18 @@ fn check_list_lit_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i6
         return hir.hir_add_expr(c.hir, he)
     }
 
+    let use_defer = elem_hint < 0 and e.list0_len > 1
+    let defer_start = c.deferred_generics.len
+    if use_defer {
+        c.defer_generic_depth += 1
+    }
+
     let mut cur_elem = if elem_hint >= 0 { elem_hint } else { -1 }
     let mut elem_hirs: [i64] = []
     let mut i: i64 = 0
     while i < e.list0_len {
         let item_ast = c.cur_ast.id_pool[e.list0_start + i]
-        let hint = if cur_elem >= 0 { cur_elem } else { -1 }
+        let hint = if cur_elem >= 0 and not types.type_contains_error(c.hir.types, cur_elem) { cur_elem } else { -1 }
         let ih = check_expr(c, item_ast, hint)
         let it = c.hir.exprs[ih].ty
         if cur_elem < 0 {
@@ -2244,8 +3290,13 @@ fn check_list_lit_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i6
         i += 1
     }
 
-    // Refine and coerce any earlier elements if unified elem type grew (e.g. `[none, 1]` -> `[i64?]`).
     let final_elem = if cur_elem >= 0 { cur_elem } else { types.TY_ERROR }
+    if use_defer {
+        c.defer_generic_depth -= 1
+        resolve_deferred_generics_in_list(c, defer_start, final_elem)
+    }
+
+    // Refine and coerce any earlier elements if unified elem type grew (e.g. `[none, 1]` -> `[i64?]`).
     let mut j: i64 = 0
     while j < elem_hirs.len {
         check_env.refine_expr_from_expected(c, elem_hirs[j], final_elem)
@@ -2353,7 +3404,8 @@ fn check_tuple_lit_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i
     let mut i: i64 = 0
     while i < e.list0_len {
         let item_ast = c.cur_ast.id_pool[e.list0_start + i]
-        let hint = if i < exp_elems.len { exp_elems[i] } else { -1 }
+        let raw_h = if i < exp_elems.len { exp_elems[i] } else { -1 }
+        let hint = if raw_h >= 0 and raw_h != types.TY_ERROR { raw_h } else { -1 }
         let ih = check_expr(c, item_ast, hint)
         let mut ih_final = ih
         if hint >= 0 {
@@ -2388,17 +3440,27 @@ fn check_string_interp_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
     while i < e.list0_len {
         let sp = c.cur_ast.string_parts[e.list0_start + i]
         if sp.is_expr {
-            let eh = check_expr(c, sp.expr, -1)
-            let ety = c.hir.exprs[eh].ty
+            let expr_span = c.cur_ast.exprs[sp.expr].span
+            let mut eh = check_expr(c, sp.expr, -1)
+            let mut ety = c.hir.exprs[eh].ty
             if ety != types.TY_ERROR and not check_env.is_printable_type(c, ety) {
-                let ts = types.type_display(c.hir.types, ety)
-                check_env.emit_error(
-                    c,
-                    "E4001",
-                    "Cannot format value of type '{ts}' in string interpolation.",
-                    c.cur_ast.exprs[sp.expr].span,
-                    "type '{ts}' cannot be formatted",
-                )
+                let shown = try_desugar_display(c, eh, expr_span)
+                if shown >= 0 {
+                    eh = shown
+                    ety = types.TY_STR
+                    if sp.has_format {
+                        check_std.validate_format_spec(c, sp.format_spec, types.TY_STR, sp.span)
+                    }
+                } else {
+                    let ts = types.type_display(c.hir.types, ety)
+                    check_env.emit_error(
+                        c,
+                        "E4001",
+                        "Cannot format value of type '{ts}' in string interpolation.",
+                        expr_span,
+                        "type '{ts}' cannot be formatted",
+                    )
+                }
             } else if sp.has_format {
                 check_std.validate_format_spec(c, sp.format_spec, ety, sp.span)
             }
@@ -2771,6 +3833,127 @@ fn check_range_parts(c: mut check_env.Checker, range_ast_id: i64) -> (i64, i64, 
     return (sh, eh, step_h, elem_ty)
 }
 
+// Generic instantiation expression as a value (`ident<i64>`, `ui.text<Msg>`, `Maybe.Just<i64>`).
+fn check_instantiate_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
+    let e = c.cur_ast.exprs[ast_expr_id]
+    let target = c.cur_ast.exprs[e.node0]
+    let mut targs: [i64] = []
+    let mut ti: i64 = 0
+    while ti < e.list0_len {
+        targs.push(check_env.resolve_type_expr(c, c.cur_ast.type_id_pool[e.list0_start + ti]))
+        ti += 1
+    }
+
+    if target.kind == ast.ExprKind.Ident {
+        let sym_id = check_env.lookup_symbol(c, target.text)
+        if sym_id >= 0 and c.symbols[sym_id].kind == check_env.SymbolKind.Fn {
+            let sym = c.symbols[sym_id]
+            let fn_id = sym.def_idx
+            let f = c.hir.fns[fn_id]
+            let fmeta = c.fn_gen_meta[fn_id]
+            check_env.record_api_use_key(c, "fn:" + fn_id.to_str(), target.span)
+            if targs.len != f.gparams_count {
+                check_env.emit_error(c, "E4003", "Function '{sym.name}' expects {f.gparams_count} type argument(s), found {targs.len}.", e.span, "type argument count mismatch")
+                return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
+            }
+            check_gen.check_bounds_satisfied(c, fmeta.bounds_start, fmeta.bounds_len, targs, e.span)
+            let inst_ty = types.type_substitute(c.hir.types, sym.ty, targs)
+            let (ts, tl) = hir.hir_push_ids(c.hir, targs)
+            let mut he = hir.hir_make_expr(hir.HirExprKind.FnRef, inst_ty, e.span)
+            he.sym_id = sym_id
+            he.extra_id = fn_id
+            he.text = sym.name
+            he.targs_start = ts
+            he.targs_len = tl
+            return hir.hir_add_expr(c.hir, he)
+        }
+        check_env.emit_error(c, "E4002", "Undefined generic function '{target.text}'.", target.span, "not a generic function")
+        return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
+    }
+
+    if target.kind == ast.ExprKind.Field {
+        let target_mod = resolve_user_module_expr(c, target.node0)
+        if target_mod >= 0 {
+            let sym_id = check_env.lookup_module_global(c, target_mod, target.text)
+            if sym_id < 0 {
+                let mname = c.prog.modules[target_mod].name
+                check_env.emit_error(c, "E4002", "Undefined symbol '{target.text}' in module '{mname}'.", target.ident_span, "not found in module")
+                return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
+            }
+            let sym = c.symbols[sym_id]
+            if not sym.is_pub {
+                let mname = c.prog.modules[target_mod].name
+                check_env.emit_error(c, "E4011", "Function '{target.text}' from module '{mname}' is private.", target.ident_span, "private function")
+            }
+            if sym.kind == check_env.SymbolKind.Fn {
+                let fn_id = sym.def_idx
+                let f = c.hir.fns[fn_id]
+                let fmeta = c.fn_gen_meta[fn_id]
+                check_env.record_api_use_key(c, "fn:" + fn_id.to_str(), target.ident_span)
+                if targs.len != f.gparams_count {
+                    check_env.emit_error(c, "E4003", "Function '{sym.name}' expects {f.gparams_count} type argument(s), found {targs.len}.", e.span, "type argument count mismatch")
+                    return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
+                }
+                check_gen.check_bounds_satisfied(c, fmeta.bounds_start, fmeta.bounds_len, targs, e.span)
+                let inst_ty = types.type_substitute(c.hir.types, sym.ty, targs)
+                let (ts, tl) = hir.hir_push_ids(c.hir, targs)
+                let mut he = hir.hir_make_expr(hir.HirExprKind.FnRef, inst_ty, e.span)
+                he.sym_id = sym_id
+                he.extra_id = fn_id
+                he.text = sym.name
+                he.targs_start = ts
+                he.targs_len = tl
+                return hir.hir_add_expr(c.hir, he)
+            }
+        }
+        let en_id = resolve_enum_expr(c, target.node0)
+        if en_id >= 0 {
+            let en = c.hir.enums[en_id]
+            let vi = find_enum_variant(c, en_id, target.text)
+            if vi >= 0 {
+                check_env.record_api_use_key(c, "enum:" + en_id.to_str(), target.span)
+                let emeta = c.enum_gen_meta[en_id]
+                if targs.len != en.gparams_count {
+                    check_env.emit_error(c, "E4003", "Enum '{en.name}' expects {en.gparams_count} type argument(s), found {targs.len}.", e.span, "type argument count mismatch")
+                    return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
+                }
+                check_gen.check_bounds_satisfied(c, emeta.bounds_start, emeta.bounds_len, targs, e.span)
+                let inst_en_ty = types.type_enum(c.hir.types, en.canonical_name, targs)
+                let v = c.hir.enum_variants[en.variants_start + vi]
+                let (ts, tl) = hir.hir_push_ids(c.hir, targs)
+                if v.kind == ast.EnumVariantKind.Unit {
+                    let mut he = hir.hir_make_expr(hir.HirExprKind.EnumUnit, inst_en_ty, e.span)
+                    he.extra_id = en_id
+                    he.node0 = vi
+                    he.text = en.name + "." + v.name
+                    he.targs_start = ts
+                    he.targs_len = tl
+                    return hir.hir_add_expr(c.hir, he)
+                }
+                if v.kind == ast.EnumVariantKind.Tuple {
+                    let mut pts: [i64] = []
+                    let mut pi: i64 = 0
+                    while pi < v.payload_len {
+                        let raw_pt = c.hir.variant_payload_tys[v.payload_start + pi]
+                        pts.push(types.type_substitute(c.hir.types, raw_pt, targs))
+                        pi += 1
+                    }
+                    let fn_ty = types.type_fn(c.hir.types, pts, inst_en_ty)
+                    let mut he = hir.hir_make_expr(hir.HirExprKind.FnRef, fn_ty, e.span)
+                    he.extra_id = hir.NO_ID
+                    he.text = en.name + "." + v.name
+                    he.targs_start = ts
+                    he.targs_len = tl
+                    return hir.hir_add_expr(c.hir, he)
+                }
+            }
+        }
+    }
+
+    check_env.emit_error(c, "E4001", "Cannot instantiate non-generic expression.", e.span, "cannot apply type arguments")
+    return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
+}
+
 // --- Main expression dispatcher ---
 
 pub fn check_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) -> i64 {
@@ -2822,6 +4005,7 @@ pub fn check_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) ->
                 return hid
             }
             if sym.kind == check_env.SymbolKind.Const {
+                check_env.record_api_use_key(c, "const:" + sym.def_idx.to_str(), e.span)
                 let mut he = hir.hir_make_expr(hir.HirExprKind.ConstRef, sym.ty, e.span)
                 he.sym_id = sym_id
                 he.extra_id = sym.def_idx
@@ -2829,6 +4013,44 @@ pub fn check_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) ->
                 return hir.hir_add_expr(c.hir, he)
             }
             if sym.kind == check_env.SymbolKind.Fn {
+                check_env.record_api_use_key(c, "fn:" + sym.def_idx.to_str(), e.span)
+                let f = c.hir.fns[sym.def_idx]
+                if f.gparams_count > 0 {
+                    let fmeta = c.fn_gen_meta[sym.def_idx]
+                    let mut bindings: [i64] = []
+                    let mut gi: i64 = 0
+                    while gi < f.gparams_count {
+                        bindings.push(-1)
+                        gi += 1
+                    }
+                    if expect_ty >= 0 and expect_ty != types.TY_ERROR {
+                        let eff = types.type_unwrap_option(c.hir.types, expect_ty) ?? expect_ty
+                        let _ = types.type_match_pattern(c.hir.types, sym.ty, eff, bindings, false)
+                    }
+                    let mut has_unres = false
+                    let mut bi: i64 = 0
+                    while bi < bindings.len {
+                        if bindings[bi] < 0 or bindings[bi] == types.TY_ERROR {
+                            has_unres = true
+                            bindings[bi] = types.TY_ERROR
+                        }
+                        bi += 1
+                    }
+                    if has_unres {
+                        check_gen.emit_cannot_infer_gparam(c, fmeta.gparam_names_start, fmeta.gparam_names_len, bindings, sym.name, e.span)
+                    } else {
+                        check_gen.check_bounds_satisfied(c, fmeta.bounds_start, fmeta.bounds_len, bindings, e.span)
+                    }
+                    let inst_ty = types.type_substitute(c.hir.types, sym.ty, bindings)
+                    let (ts, tl) = hir.hir_push_ids(c.hir, bindings)
+                    let mut he = hir.hir_make_expr(hir.HirExprKind.FnRef, inst_ty, e.span)
+                    he.sym_id = sym_id
+                    he.extra_id = sym.def_idx
+                    he.text = sym.name
+                    he.targs_start = ts
+                    he.targs_len = tl
+                    return hir.hir_add_expr(c.hir, he)
+                }
                 let mut he = hir.hir_make_expr(hir.HirExprKind.FnRef, sym.ty, e.span)
                 he.sym_id = sym_id
                 he.extra_id = sym.def_idx
@@ -2841,7 +4063,7 @@ pub fn check_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) ->
         ast.ExprKind.ListLit => check_list_lit_expr(c, ast_expr_id, expect_ty)
         ast.ExprKind.MapLit => check_map_lit_expr(c, ast_expr_id, expect_ty)
         ast.ExprKind.TupleLit => check_tuple_lit_expr(c, ast_expr_id, expect_ty)
-        ast.ExprKind.StructLit => check_struct_lit_expr(c, ast_expr_id)
+        ast.ExprKind.StructLit => check_struct_lit_expr(c, ast_expr_id, expect_ty)
         ast.ExprKind.Lambda => check_lambda_expr(c, ast_expr_id, expect_ty)
         ast.ExprKind.Match => check_match_expr(c, ast_expr_id, expect_ty)
         ast.ExprKind.Unary => {
@@ -2898,7 +4120,7 @@ pub fn check_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) ->
         }
         ast.ExprKind.Binary => check_binary_expr(c, ast_expr_id, expect_ty)
         ast.ExprKind.Call => check_call_expr(c, ast_expr_id, expect_ty)
-        ast.ExprKind.Field => check_field_expr(c, ast_expr_id)
+        ast.ExprKind.Field => check_field_expr(c, ast_expr_id, expect_ty)
         ast.ExprKind.Index => check_index_expr(c, ast_expr_id)
         ast.ExprKind.Try => check_try_expr(c, ast_expr_id)
         ast.ExprKind.If => check_if_expr(c, ast_expr_id, expect_ty)
@@ -2931,10 +4153,7 @@ pub fn check_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) ->
             check_env.emit_error(c, "E4001", "Named argument can only appear inside a function call.", e.span, "unexpected named argument")
             hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
         }
-        ast.ExprKind.Instantiate => {
-            check_env.emit_unsupported(c, "Generic instantiation expression", e.span)
-            hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
-        }
+        ast.ExprKind.Instantiate => check_instantiate_expr(c, ast_expr_id)
         ast.ExprKind.Old => {
             check_env.emit_unsupported(c, "'old(...)' contract expression", e.span)
             hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))

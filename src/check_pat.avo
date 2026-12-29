@@ -120,6 +120,20 @@ fn resolve_enum_variant_in_pat(
     return (-1, -1, "", pnode.span)
 }
 
+fn enum_subst_from_expect(c: check_env.Checker, en_id: i64, expect_ty: i64) -> (i64, [i64]) {
+    let en = c.hir.enums[en_id]
+    if en.gparams_count == 0 {
+        return (en.ty, [])
+    }
+    if expect_ty >= 0 and expect_ty < c.hir.types.entries.len {
+        let e = c.hir.types.entries[expect_ty]
+        if e.tag == types.TypeTag.Enum and e.name == en.canonical_name and e.args_len == en.gparams_count {
+            return (expect_ty, types.type_args_of(c.hir.types, expect_ty))
+        }
+    }
+    return (en.ty, [])
+}
+
 pub fn check_pat(c: mut check_env.Checker, pat_id: i64, expect_ty: i64, is_mut: bool) -> i64 {
     if pat_id < 0 {
         return hir.hir_add_pat(c.hir, hir.hir_make_pat(hir.HirPatKind.Error, types.TY_ERROR, source.span_point(c.cur_mod_id, 0)))
@@ -317,18 +331,20 @@ pub fn check_pat(c: mut check_env.Checker, pat_id: i64, expect_ty: i64, is_mut: 
             if en_id < 0 {
                 return hir.hir_add_pat(c.hir, hir.hir_make_pat(hir.HirPatKind.Error, types.TY_ERROR, p.span))
             }
+            check_env.record_api_use_key(c, "enum:" + en_id.to_str(), c.cur_ast.paths[p.path_id].span)
             let en = c.hir.enums[en_id]
             let v = c.hir.enum_variants[en.variants_start + vi]
-            if expect_ty >= 0 and expect_ty != types.TY_ERROR and expect_ty != en.ty {
+            let (inst_en_ty, subst) = enum_subst_from_expect(c, en_id, expect_ty)
+            if expect_ty >= 0 and expect_ty != types.TY_ERROR and expect_ty != inst_en_ty {
                 let es = types.type_display(c.hir.types, expect_ty)
-                let as_s = types.type_display(c.hir.types, en.ty)
+                let as_s = types.type_display(c.hir.types, inst_en_ty)
                 check_env.emit_error(c, "E4001", "Enum pattern '{disp}' has type '{as_s}', expected '{es}'.", p.span, "expected '{es}'")
             }
             if v.kind == ast.EnumVariantKind.Unit {
                 if p.list_len > 0 {
                     check_env.emit_error(c, "E4003", "Unit variant '{disp}' takes no payload patterns.", p.span, "unexpected payload")
                 }
-                let mut hp = hir.hir_make_pat(hir.HirPatKind.EnumUnit, en.ty, p.span)
+                let mut hp = hir.hir_make_pat(hir.HirPatKind.EnumUnit, inst_en_ty, p.span)
                 hp.enum_id = en_id
                 hp.variant_idx = vi
                 hp.text = disp
@@ -341,12 +357,13 @@ pub fn check_pat(c: mut check_env.Checker, pat_id: i64, expect_ty: i64, is_mut: 
                 let mut child_ids: [i64] = []
                 let mut i: i64 = 0
                 while i < p.list_len {
-                    let pt = if i < v.payload_len { c.hir.variant_payload_tys[v.payload_start + i] } else { types.TY_ERROR }
+                    let raw_pt = if i < v.payload_len { c.hir.variant_payload_tys[v.payload_start + i] } else { types.TY_ERROR }
+                    let pt = if subst.is_empty() { raw_pt } else { types.type_substitute(c.hir.types, raw_pt, subst) }
                     child_ids.push(check_pat(c, c.cur_ast.id_pool[p.list_start + i], pt, is_mut))
                     i += 1
                 }
                 let (ls, ll) = hir.hir_push_ids(c.hir, child_ids)
-                let mut hp = hir.hir_make_pat(hir.HirPatKind.EnumTuple, en.ty, p.span)
+                let mut hp = hir.hir_make_pat(hir.HirPatKind.EnumTuple, inst_en_ty, p.span)
                 hp.enum_id = en_id
                 hp.variant_idx = vi
                 hp.text = disp
@@ -363,11 +380,13 @@ pub fn check_pat(c: mut check_env.Checker, pat_id: i64, expect_ty: i64, is_mut: 
             if en_id < 0 {
                 return hir.hir_add_pat(c.hir, hir.hir_make_pat(hir.HirPatKind.Error, types.TY_ERROR, p.span))
             }
+            check_env.record_api_use_key(c, "enum:" + en_id.to_str(), c.cur_ast.paths[p.path_id].span)
             let en = c.hir.enums[en_id]
             let v = c.hir.enum_variants[en.variants_start + vi]
-            if expect_ty >= 0 and expect_ty != types.TY_ERROR and expect_ty != en.ty {
+            let (inst_en_ty, subst) = enum_subst_from_expect(c, en_id, expect_ty)
+            if expect_ty >= 0 and expect_ty != types.TY_ERROR and expect_ty != inst_en_ty {
                 let es = types.type_display(c.hir.types, expect_ty)
-                let as_s = types.type_display(c.hir.types, en.ty)
+                let as_s = types.type_display(c.hir.types, inst_en_ty)
                 check_env.emit_error(c, "E4001", "Enum pattern '{disp}' has type '{as_s}', expected '{es}'.", p.span, "expected '{es}'")
             }
             if v.kind != ast.EnumVariantKind.Struct {
@@ -385,7 +404,7 @@ pub fn check_pat(c: mut check_env.Checker, pat_id: i64, expect_ty: i64, is_mut: 
                     let vf = c.hir.variant_fields[v.fields_start + fi]
                     if vf.name == fp.name.name {
                         found_idx = fi
-                        found_ty = vf.ty
+                        found_ty = if subst.is_empty() { vf.ty } else { types.type_substitute(c.hir.types, vf.ty, subst) }
                     }
                     fi += 1
                 }
@@ -422,7 +441,7 @@ pub fn check_pat(c: mut check_env.Checker, pat_id: i64, expect_ty: i64, is_mut: 
                 i += 1
             }
             let (ls, ll) = hir.hir_push_field_pats(c.hir, hfps)
-            let mut hp = hir.hir_make_pat(hir.HirPatKind.EnumStruct, en.ty, p.span)
+            let mut hp = hir.hir_make_pat(hir.HirPatKind.EnumStruct, inst_en_ty, p.span)
             hp.enum_id = en_id
             hp.variant_idx = vi
             hp.text = disp
@@ -580,7 +599,7 @@ struct CtorSpec {
 }
 
 // Returns finite constructor set for `ty`, or empty list for infinite types (int/str/float).
-fn ctors_for_type(c: check_env.Checker, ty: i64) -> [CtorSpec] {
+fn ctors_for_type(c: mut check_env.Checker, ty: i64) -> [CtorSpec] {
     if ty == types.TY_BOOL {
         return [
             CtorSpec { kind: MPatKind.BoolTrue, tag: "true", display: "true", sub_tys: [], is_struct_variant: false, field_names: [] },
@@ -612,6 +631,7 @@ fn ctors_for_type(c: check_env.Checker, ty: i64) -> [CtorSpec] {
         ]
     }
     if e.tag == types.TypeTag.Enum {
+        let subst = types.type_args_of(c.hir.types, ty)
         match c.enum_by_name.get(e.name) {
             Some(en_id) => {
                 let en = c.hir.enums[en_id]
@@ -624,14 +644,15 @@ fn ctors_for_type(c: check_env.Checker, ty: i64) -> [CtorSpec] {
                     if v.kind == ast.EnumVariantKind.Tuple {
                         let mut pi: i64 = 0
                         while pi < v.payload_len {
-                            sub.push(c.hir.variant_payload_tys[v.payload_start + pi])
+                            let raw_pt = c.hir.variant_payload_tys[v.payload_start + pi]
+                            sub.push(if subst.is_empty() { raw_pt } else { types.type_substitute(c.hir.types, raw_pt, subst) })
                             pi += 1
                         }
                     } else if v.kind == ast.EnumVariantKind.Struct {
                         let mut fi: i64 = 0
                         while fi < v.fields_len {
                             let vf = c.hir.variant_fields[v.fields_start + fi]
-                            sub.push(vf.ty)
+                            sub.push(if subst.is_empty() { vf.ty } else { types.type_substitute(c.hir.types, vf.ty, subst) })
                             fnames.push(vf.name)
                             fi += 1
                         }
@@ -754,7 +775,7 @@ fn format_ctor_witness(ctor: CtorSpec, sub_wits: [str]) -> str {
 }
 
 // Returns missing witness tuples (each element is a list of strings matching `tys`).
-fn find_missing(c: check_env.Checker, ctx: MatCtx, rows: [[i64]], tys: [i64], limit: i64) -> [[str]] {
+fn find_missing(c: mut check_env.Checker, ctx: MatCtx, rows: [[i64]], tys: [i64], limit: i64) -> [[str]] {
     if limit <= 0 {
         return []
     }
@@ -852,7 +873,7 @@ fn find_missing(c: check_env.Checker, ctx: MatCtx, rows: [[i64]], tys: [i64], li
 }
 
 // Returns true if pattern row `pat_row` matches at least one value NOT matched by `prior_rows`.
-fn is_row_useful(c: check_env.Checker, ctx: MatCtx, prior_rows: [[i64]], pat_row: [i64], tys: [i64]) -> bool {
+fn is_row_useful(c: mut check_env.Checker, ctx: MatCtx, prior_rows: [[i64]], pat_row: [i64], tys: [i64]) -> bool {
     if tys.is_empty() {
         return prior_rows.is_empty()
     }

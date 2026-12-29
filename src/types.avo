@@ -432,6 +432,23 @@ fn is_non_comparable_builtin_name(name: str) -> bool {
     return name == "TaskScope" or name == "TaskHandle" or name == "ffi.View" or name == "ffi.PinGuard"
 }
 
+// Returns 1 for task scope-bound types (E2044), 2 for FFI scope-bound types (E6010), 0 otherwise.
+pub fn type_scope_bound_kind(t: TypeTable, id: i64) -> i64 {
+    if id < 0 or id >= t.entries.len {
+        return 0
+    }
+    let e = t.entries[id]
+    if e.tag == TypeTag.Struct {
+        if e.name == "TaskHandle" or e.name == "TaskScope" {
+            return 1
+        }
+        if e.name == "ffi.View" or e.name == "ffi.PinGuard" {
+            return 2
+        }
+    }
+    return 0
+}
+
 pub fn type_is_comparable(t: TypeTable, id: i64) -> bool {
     let e = t.entries[id]
     return match e.tag {
@@ -465,6 +482,10 @@ pub fn type_is_comparable(t: TypeTable, id: i64) -> bool {
         TypeTag.Struct => {
             if is_non_comparable_builtin_name(e.name) {
                 return false
+            }
+            // Opaque generational handles compare by (pool_id, index, generation), independent of T.
+            if e.name == "std.arena.Id" or e.name == "ffi.Ptr" {
+                return true
             }
             let mut i: i64 = 0
             while i < e.args_len {
@@ -992,7 +1013,291 @@ pub fn type_refine_open(t: mut TypeTable, open_ty: i64, target: i64) -> i64 {
         }
         return type_tuple(t, out)
     }
+    if eo.tag == TypeTag.Fn and et.tag == TypeTag.Fn and eo.args_len == et.args_len {
+        let o_args = type_args_of(t, open_ty)
+        let t_args = type_args_of(t, target)
+        let mut out: [i64] = []
+        let mut i: i64 = 0
+        while i < o_args.len {
+            out.push(type_refine_open(t, o_args[i], t_args[i]))
+            i += 1
+        }
+        let ret = type_refine_open(t, eo.arg0, et.arg0)
+        return type_fn(t, out, ret)
+    }
+    if ((eo.tag == TypeTag.Struct and et.tag == TypeTag.Struct)
+        or (eo.tag == TypeTag.Enum and et.tag == TypeTag.Enum))
+        and eo.name == et.name
+        and eo.args_len == et.args_len
+    {
+        let o_args = type_args_of(t, open_ty)
+        let t_args = type_args_of(t, target)
+        let mut out: [i64] = []
+        let mut i: i64 = 0
+        while i < o_args.len {
+            out.push(type_refine_open(t, o_args[i], t_args[i]))
+            i += 1
+        }
+        if eo.tag == TypeTag.Struct {
+            return type_struct(t, eo.name, out)
+        }
+        return type_enum(t, eo.name, out)
+    }
     return open_ty
+}
+
+// --- Generic type parameter queries, substitution, and pattern matching ---
+
+pub fn type_contains_param(t: TypeTable, id: i64) -> bool {
+    if id < 0 or id >= t.entries.len {
+        return false
+    }
+    let e = t.entries[id]
+    return match e.tag {
+        TypeTag.TypeParam => true
+        TypeTag.List => type_contains_param(t, e.arg0)
+        TypeTag.Option => type_contains_param(t, e.arg0)
+        TypeTag.Map => type_contains_param(t, e.arg0) or type_contains_param(t, e.arg1)
+        TypeTag.Result => type_contains_param(t, e.arg0) or type_contains_param(t, e.arg1)
+        TypeTag.Fn => {
+            if type_contains_param(t, e.arg0) {
+                return true
+            }
+            let mut i: i64 = 0
+            while i < e.args_len {
+                if type_contains_param(t, t.type_args[e.args_start + i]) {
+                    return true
+                }
+                i += 1
+            }
+            return false
+        }
+        TypeTag.Tuple => {
+            let mut i: i64 = 0
+            while i < e.args_len {
+                if type_contains_param(t, t.type_args[e.args_start + i]) {
+                    return true
+                }
+                i += 1
+            }
+            return false
+        }
+        TypeTag.Struct => {
+            let mut i: i64 = 0
+            while i < e.args_len {
+                if type_contains_param(t, t.type_args[e.args_start + i]) {
+                    return true
+                }
+                i += 1
+            }
+            return false
+        }
+        TypeTag.Enum => {
+            let mut i: i64 = 0
+            while i < e.args_len {
+                if type_contains_param(t, t.type_args[e.args_start + i]) {
+                    return true
+                }
+                i += 1
+            }
+            return false
+        }
+        _ => false
+    }
+}
+
+pub fn type_substitute(t: mut TypeTable, id: i64, subst: [i64]) -> i64 {
+    if id < 0 or id >= t.entries.len or subst.is_empty() {
+        return id
+    }
+    let e = t.entries[id]
+    return match e.tag {
+        TypeTag.TypeParam => {
+            if e.arg0 >= 0 and e.arg0 < subst.len and subst[e.arg0] >= 0 {
+                return subst[e.arg0]
+            }
+            return id
+        }
+        TypeTag.List => {
+            let el = type_substitute(t, e.arg0, subst)
+            if el == e.arg0 { return id }
+            return type_list(t, el)
+        }
+        TypeTag.Option => {
+            let inner = type_substitute(t, e.arg0, subst)
+            if inner == e.arg0 { return id }
+            return type_option(t, inner)
+        }
+        TypeTag.Map => {
+            let k = type_substitute(t, e.arg0, subst)
+            let v = type_substitute(t, e.arg1, subst)
+            if k == e.arg0 and v == e.arg1 { return id }
+            return type_map(t, k, v)
+        }
+        TypeTag.Result => {
+            let ok = type_substitute(t, e.arg0, subst)
+            let err = type_substitute(t, e.arg1, subst)
+            if ok == e.arg0 and err == e.arg1 { return id }
+            return type_result(t, ok, err)
+        }
+        TypeTag.Tuple => {
+            let orig = type_args_of(t, id)
+            let mut out: [i64] = []
+            let mut changed = false
+            for a in orig {
+                let sa = type_substitute(t, a, subst)
+                if sa != a { changed = true }
+                out.push(sa)
+            }
+            if not changed { return id }
+            return type_tuple(t, out)
+        }
+        TypeTag.Fn => {
+            let orig = type_args_of(t, id)
+            let mut out: [i64] = []
+            let mut changed = false
+            for a in orig {
+                let sa = type_substitute(t, a, subst)
+                if sa != a { changed = true }
+                out.push(sa)
+            }
+            let ret = type_substitute(t, e.arg0, subst)
+            if not changed and ret == e.arg0 { return id }
+            return type_fn(t, out, ret)
+        }
+        TypeTag.Struct => {
+            if e.args_len == 0 { return id }
+            let orig = type_args_of(t, id)
+            let mut out: [i64] = []
+            let mut changed = false
+            for a in orig {
+                let sa = type_substitute(t, a, subst)
+                if sa != a { changed = true }
+                out.push(sa)
+            }
+            if not changed { return id }
+            return type_struct(t, e.name, out)
+        }
+        TypeTag.Enum => {
+            if e.args_len == 0 { return id }
+            let orig = type_args_of(t, id)
+            let mut out: [i64] = []
+            let mut changed = false
+            for a in orig {
+                let sa = type_substitute(t, a, subst)
+                if sa != a { changed = true }
+                out.push(sa)
+            }
+            if not changed { return id }
+            return type_enum(t, e.name, out)
+        }
+        _ => id
+    }
+}
+
+// Structural pattern matching of a generic template `pat` against a `concrete` type,
+// filling `bindings` (indexed by TypeParam.arg0; -1 means unbound).
+pub fn type_match_pattern(
+    t: mut TypeTable,
+    pat: i64,
+    concrete: i64,
+    bindings: mut [i64],
+    allow_option_wrap: bool,
+) -> bool {
+    if pat < 0 or concrete < 0 or pat == TY_ERROR or concrete == TY_ERROR or concrete == TY_NEVER {
+        return true
+    }
+    let ep = t.entries[pat]
+    if ep.tag == TypeTag.TypeParam {
+        if ep.arg0 >= 0 and ep.arg0 < bindings.len {
+            let cur = bindings[ep.arg0]
+            if cur < 0 {
+                bindings[ep.arg0] = concrete
+                return true
+            }
+            match type_unify(t, cur, concrete) {
+                Some(u) => {
+                    bindings[ep.arg0] = u
+                    return true
+                }
+                none => return false
+            }
+        }
+        return pat == concrete
+    }
+    if pat == concrete and not type_contains_param(t, pat) {
+        return true
+    }
+    let ec = t.entries[concrete]
+    if ep.tag == TypeTag.Option {
+        if ec.tag == TypeTag.Option {
+            return type_match_pattern(t, ep.arg0, ec.arg0, bindings, false)
+        }
+        if allow_option_wrap {
+            return type_match_pattern(t, ep.arg0, concrete, bindings, true)
+        }
+        return false
+    }
+    if ep.tag == TypeTag.List and ec.tag == TypeTag.List {
+        return type_match_pattern(t, ep.arg0, ec.arg0, bindings, false)
+    }
+    if ep.tag == TypeTag.Map and ec.tag == TypeTag.Map {
+        let ok_k = type_match_pattern(t, ep.arg0, ec.arg0, bindings, false)
+        let ok_v = type_match_pattern(t, ep.arg1, ec.arg1, bindings, false)
+        return ok_k and ok_v
+    }
+    if ep.tag == TypeTag.Result and ec.tag == TypeTag.Result {
+        let ok_o = type_match_pattern(t, ep.arg0, ec.arg0, bindings, false)
+        let ok_e = type_match_pattern(t, ep.arg1, ec.arg1, bindings, false)
+        return ok_o and ok_e
+    }
+    if ep.tag == TypeTag.Tuple and ec.tag == TypeTag.Tuple and ep.args_len == ec.args_len {
+        let pa = type_args_of(t, pat)
+        let ca = type_args_of(t, concrete)
+        let mut ok = true
+        let mut i: i64 = 0
+        while i < pa.len {
+            if not type_match_pattern(t, pa[i], ca[i], bindings, false) {
+                ok = false
+            }
+            i += 1
+        }
+        return ok
+    }
+    if ep.tag == TypeTag.Fn and ec.tag == TypeTag.Fn and ep.args_len == ec.args_len {
+        let pa = type_args_of(t, pat)
+        let ca = type_args_of(t, concrete)
+        let mut ok = true
+        let mut i: i64 = 0
+        while i < pa.len {
+            if not type_match_pattern(t, pa[i], ca[i], bindings, false) {
+                ok = false
+            }
+            i += 1
+        }
+        if not type_match_pattern(t, ep.arg0, ec.arg0, bindings, false) {
+            ok = false
+        }
+        return ok
+    }
+    if ((ep.tag == TypeTag.Struct and ec.tag == TypeTag.Struct)
+        or (ep.tag == TypeTag.Enum and ec.tag == TypeTag.Enum))
+        and ep.name == ec.name
+        and ep.args_len == ec.args_len
+    {
+        let pa = type_args_of(t, pat)
+        let ca = type_args_of(t, concrete)
+        let mut ok = true
+        let mut i: i64 = 0
+        while i < pa.len {
+            if not type_match_pattern(t, pa[i], ca[i], bindings, false) {
+                ok = false
+            }
+            i += 1
+        }
+        return ok
+    }
+    return false
 }
 
 // --- Integer ranges (including u64) ---
@@ -1137,6 +1442,91 @@ pub fn type_int_literal_fits(id: i64, raw: str) -> bool {
 }
 
 // --- Display names matching reference avocet-hir/src/ty.rs ---
+
+// Bounded display for diagnostics (e.g., infinite monomorphization) so deeply nested types stay concise.
+pub fn type_display_bounded(t: TypeTable, id: i64, max_depth: i64) -> str {
+    if id < 0 or id >= t.entries.len {
+        return "<error>"
+    }
+    let e = t.entries[id]
+    if max_depth <= 0 {
+        return match e.tag {
+            TypeTag.List => "[...]"
+            TypeTag.Map => "\{...\}"
+            TypeTag.Tuple => "(...)"
+            TypeTag.Option => "...?"
+            TypeTag.Result => "Result<...>"
+            TypeTag.Fn => "fn(...)"
+            TypeTag.Struct => if e.args_len > 0 { e.name + "<...>" } else { e.name }
+            TypeTag.Enum => if e.args_len > 0 { e.name + "<...>" } else { e.name }
+            _ => type_display(t, id)
+        }
+    }
+    let next = max_depth - 1
+    return match e.tag {
+        TypeTag.List => "[" + type_display_bounded(t, e.arg0, next) + "]"
+        TypeTag.Map => "\{" + type_display_bounded(t, e.arg0, next) + ": " + type_display_bounded(t, e.arg1, next) + "\}"
+        TypeTag.Tuple => {
+            let mut parts: [str] = []
+            let mut i: i64 = 0
+            while i < e.args_len {
+                parts.push(type_display_bounded(t, t.type_args[e.args_start + i], next))
+                i += 1
+            }
+            if e.args_len == 1 {
+                return "(" + parts[0] + ",)"
+            }
+            return "(" + parts.join(", ") + ")"
+        }
+        TypeTag.Option => {
+            let inner_entry = t.entries[e.arg0]
+            let inner_str = type_display_bounded(t, e.arg0, next)
+            if inner_entry.tag == TypeTag.Fn {
+                return "(" + inner_str + ")?"
+            }
+            return inner_str + "?"
+        }
+        TypeTag.Result => "Result<" + type_display_bounded(t, e.arg0, next) + ", " + type_display_bounded(t, e.arg1, next) + ">"
+        TypeTag.Fn => {
+            let mut params: [str] = []
+            let mut i: i64 = 0
+            while i < e.args_len {
+                params.push(type_display_bounded(t, t.type_args[e.args_start + i], next))
+                i += 1
+            }
+            let head = "fn(" + params.join(", ") + ")"
+            if e.arg0 == TY_UNIT {
+                return head
+            }
+            return head + " -> " + type_display_bounded(t, e.arg0, next)
+        }
+        TypeTag.Struct => {
+            if e.args_len == 0 {
+                return e.name
+            }
+            let mut args: [str] = []
+            let mut i: i64 = 0
+            while i < e.args_len {
+                args.push(type_display_bounded(t, t.type_args[e.args_start + i], next))
+                i += 1
+            }
+            return e.name + "<" + args.join(", ") + ">"
+        }
+        TypeTag.Enum => {
+            if e.args_len == 0 {
+                return e.name
+            }
+            let mut args: [str] = []
+            let mut i: i64 = 0
+            while i < e.args_len {
+                args.push(type_display_bounded(t, t.type_args[e.args_start + i], next))
+                i += 1
+            }
+            return e.name + "<" + args.join(", ") + ">"
+        }
+        _ => type_display(t, id)
+    }
+}
 
 pub fn type_display(t: TypeTable, id: i64) -> str {
     let e = t.entries[id]

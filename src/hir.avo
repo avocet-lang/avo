@@ -11,6 +11,7 @@ pub enum HirSymbolKind {
     Const
     Struct
     Enum
+    Trait
     Param
     Local
 }
@@ -42,6 +43,7 @@ pub struct HirStruct {
     pub canonical_name: str
     pub ty: i64
     pub is_pub: bool
+    pub gparams_count: i64
     pub fields_start: i64
     pub fields_len: i64
     pub span: source.Span
@@ -64,9 +66,59 @@ pub struct HirEnum {
     pub canonical_name: str
     pub ty: i64
     pub is_pub: bool
+    pub gparams_count: i64
     pub variants_start: i64
     pub variants_len: i64
     pub span: source.Span
+}
+
+pub struct HirTraitMethod {
+    pub name: str
+    pub has_self: bool
+    pub is_mut_self: bool
+    pub gparams_count: i64
+    pub params_start: i64
+    pub params_len: i64
+    pub ret_ty: i64
+    pub span: source.Span
+}
+
+pub struct HirTrait {
+    pub id: i64
+    pub module_id: i64
+    pub name: str
+    pub canonical_name: str
+    pub is_pub: bool
+    pub gparams_count: i64
+    pub methods_start: i64
+    pub methods_len: i64
+    pub span: source.Span
+}
+
+pub struct HirImpl {
+    pub id: i64
+    pub module_id: i64
+    pub trait_id: i64
+    pub target_ty: i64
+    pub gparams_count: i64
+    pub methods_start: i64
+    pub methods_len: i64
+    pub span: source.Span
+}
+
+pub enum HirMonoKind {
+    Fn
+    Struct
+    Enum
+}
+
+pub struct HirMonoInstance {
+    pub id: i64
+    pub kind: HirMonoKind
+    pub def_id: i64
+    pub targs_start: i64
+    pub targs_len: i64
+    pub origin_span: source.Span
 }
 
 pub struct HirConst {
@@ -101,11 +153,17 @@ pub struct HirFn {
     pub id: i64
     pub module_id: i64
     pub sym_id: i64
+    pub impl_id: i64
     pub name: str
     pub ty: i64
     pub ret_ty: i64
     pub is_pub: bool
     pub is_async: bool
+    pub is_inline: bool
+    pub has_self: bool
+    pub is_mut_self: bool
+    pub impl_gparams_count: i64
+    pub gparams_count: i64
     pub params_start: i64
     pub params_len: i64
     pub locals_start: i64
@@ -132,6 +190,10 @@ pub struct HirModule {
     pub structs_len: i64
     pub enums_start: i64
     pub enums_len: i64
+    pub traits_start: i64
+    pub traits_len: i64
+    pub impls_start: i64
+    pub impls_len: i64
     pub consts_start: i64
     pub consts_len: i64
     pub fns_start: i64
@@ -273,6 +335,7 @@ pub enum HirExprKind {
     CallFn
     CallStd
     CallMethod
+    CallTrait
     CallIndirect
     CallPrint
     Field
@@ -301,6 +364,8 @@ pub struct HirExpr {
     pub node2: i64
     pub list0_start: i64
     pub list0_len: i64
+    pub targs_start: i64
+    pub targs_len: i64
     pub span: source.Span
 }
 
@@ -315,6 +380,11 @@ pub struct HirProgram {
     pub enum_variants: [HirEnumVariant]
     pub variant_payload_tys: [i64]
     pub variant_fields: [HirStructField]
+    pub traits: [HirTrait]
+    pub trait_methods: [HirTraitMethod]
+    pub trait_method_param_tys: [i64]
+    pub impls: [HirImpl]
+    pub mono_instances: [HirMonoInstance]
     pub consts: [HirConst]
     pub fns: [HirFn]
     pub fn_params: [HirParam]
@@ -344,6 +414,11 @@ pub fn hir_program_new(sources: [source.SourceFile], tt: types.TypeTable) -> Hir
         enum_variants: [],
         variant_payload_tys: [],
         variant_fields: [],
+        traits: [],
+        trait_methods: [],
+        trait_method_param_tys: [],
+        impls: [],
+        mono_instances: [],
         consts: [],
         fns: [],
         fn_params: [],
@@ -429,6 +504,8 @@ pub fn hir_make_expr(kind: HirExprKind, ty: i64, span: source.Span) -> HirExpr {
         node2: NO_ID,
         list0_start: 0,
         list0_len: 0,
+        targs_start: 0,
+        targs_len: 0,
         span: span,
     }
 }
@@ -525,6 +602,26 @@ fn check_concrete_ty(tt: types.TypeTable, ty: i64, where_s: str, errs: mut [str]
     }
 }
 
+fn check_no_param_ty(tt: types.TypeTable, ty: i64, where_s: str, errs: mut [str]) {
+    if ty >= 0 and ty < tt.entries.len and types.type_contains_param(tt, ty) {
+        let ts = types.type_display(tt, ty)
+        errs.push("H-10: unresolved type parameter in '{ts}' at {where_s}")
+    }
+}
+
+fn check_targs_slice(h: HirProgram, start: i64, len: i64, where_s: str, forbid_param: bool, errs: mut [str]) {
+    check_slice(start, len, h.id_pool.len, where_s, errs)
+    let mut i: i64 = 0
+    while i < len and start + i < h.id_pool.len {
+        let tid = h.id_pool[start + i]
+        check_concrete_ty(h.types, tid, "{where_s}[{i}]", errs)
+        if forbid_param {
+            check_no_param_ty(h.types, tid, "{where_s}[{i}]", errs)
+        }
+        i += 1
+    }
+}
+
 fn is_valid_place_kind(kind: HirExprKind) -> bool {
     return kind == HirExprKind.Local
         or kind == HirExprKind.Field
@@ -572,6 +669,74 @@ pub fn hir_verify(h: HirProgram) -> [str] {
             pi += 1
         }
         evi += 1
+    }
+
+    // Traits, impls, and monomorphization instances
+    let mut tri: i64 = 0
+    while tri < h.traits.len {
+        let tr = h.traits[tri]
+        check_slice(tr.methods_start, tr.methods_len, h.trait_methods.len, "trait#{tri}.methods", errs)
+        tri += 1
+    }
+    let mut tmi: i64 = 0
+    while tmi < h.trait_methods.len {
+        let tm = h.trait_methods[tmi]
+        check_concrete_ty(h.types, tm.ret_ty, "trait_method#{tmi}.ret '{tm.name}'", errs)
+        check_slice(tm.params_start, tm.params_len, h.trait_method_param_tys.len, "trait_method#{tmi}.params", errs)
+        let mut pi: i64 = 0
+        while pi < tm.params_len and tm.params_start + pi < h.trait_method_param_tys.len {
+            check_concrete_ty(h.types, h.trait_method_param_tys[tm.params_start + pi], "trait_method#{tmi}.param[{pi}]", errs)
+            pi += 1
+        }
+        tmi += 1
+    }
+    let mut imi: i64 = 0
+    while imi < h.impls.len {
+        let im = h.impls[imi]
+        check_concrete_ty(h.types, im.target_ty, "impl#{imi}.target", errs)
+        check_slice(im.methods_start, im.methods_len, h.id_pool.len, "impl#{imi}.methods", errs)
+        if im.trait_id >= 0 and im.trait_id >= h.traits.len {
+            errs.push("H-02: impl#{imi} invalid trait_id {im.trait_id}")
+        }
+        imi += 1
+    }
+    let mut moi: i64 = 0
+    while moi < h.mono_instances.len {
+        let mo = h.mono_instances[moi]
+        check_targs_slice(h, mo.targs_start, mo.targs_len, "mono#{moi}.targs", true, errs)
+        match mo.kind {
+            HirMonoKind.Fn => {
+                if mo.def_id < 0 or mo.def_id >= h.fns.len {
+                    errs.push("H-10: mono#{moi} invalid fn def_id {mo.def_id}")
+                } else {
+                    let mf = h.fns[mo.def_id]
+                    if mo.targs_len != mf.gparams_count {
+                        errs.push("H-10: mono#{moi} fn '{mf.name}' targs {mo.targs_len} != gparams {mf.gparams_count}")
+                    }
+                }
+            }
+            HirMonoKind.Struct => {
+                if mo.def_id < 0 or mo.def_id >= h.structs.len {
+                    errs.push("H-10: mono#{moi} invalid struct def_id {mo.def_id}")
+                } else {
+                    let ms = h.structs[mo.def_id]
+                    if mo.targs_len != ms.gparams_count {
+                        errs.push("H-10: mono#{moi} struct '{ms.name}' targs {mo.targs_len} != gparams {ms.gparams_count}")
+                    }
+                }
+            }
+            HirMonoKind.Enum => {
+                if mo.def_id < 0 or mo.def_id >= h.enums.len {
+                    errs.push("H-10: mono#{moi} invalid enum def_id {mo.def_id}")
+                } else {
+                    let me = h.enums[mo.def_id]
+                    if mo.targs_len != me.gparams_count {
+                        errs.push("H-10: mono#{moi} enum '{me.name}' targs {mo.targs_len} != gparams {me.gparams_count}")
+                    }
+                }
+            }
+        }
+        moi += 1
     }
 
     // Locals, params, consts, fns, tests
@@ -756,8 +921,46 @@ pub fn hir_verify(h: HirProgram) -> [str] {
                     if e.list0_len != f.params_len {
                         errs.push("H-06: CallFn expr#{xi} arity {e.list0_len} != {f.params_len}")
                     }
+                    if e.targs_len != f.gparams_count {
+                        errs.push("H-11: CallFn expr#{xi} targs {e.targs_len} != gparams {f.gparams_count}")
+                    }
                 }
                 check_slice(e.list0_start, e.list0_len, h.id_pool.len, "expr#{xi}.args", errs)
+                check_targs_slice(h, e.targs_start, e.targs_len, "expr#{xi}.targs", false, errs)
+            }
+            HirExprKind.CallMethod => {
+                if e.extra_id >= 0 {
+                    if e.extra_id >= h.fns.len {
+                        errs.push("H-06: CallMethod expr#{xi} invalid method fn_id {e.extra_id}")
+                    } else {
+                        let f = h.fns[e.extra_id]
+                        let expected_args = if f.has_self { f.params_len - 1 } else { f.params_len }
+                        if e.list0_len != expected_args {
+                            errs.push("H-06: CallMethod expr#{xi} arity {e.list0_len} != {expected_args}")
+                        }
+                        if e.targs_len != f.gparams_count {
+                            errs.push("H-11: CallMethod expr#{xi} targs {e.targs_len} != gparams {f.gparams_count}")
+                        }
+                    }
+                }
+                check_slice(e.list0_start, e.list0_len, h.id_pool.len, "expr#{xi}.args", errs)
+                check_targs_slice(h, e.targs_start, e.targs_len, "expr#{xi}.targs", false, errs)
+            }
+            HirExprKind.CallTrait => {
+                if e.sym_id < 0 or e.sym_id >= h.traits.len {
+                    errs.push("H-06: CallTrait expr#{xi} invalid trait_id {e.sym_id}")
+                }
+                check_slice(e.list0_start, e.list0_len, h.id_pool.len, "expr#{xi}.args", errs)
+                check_targs_slice(h, e.targs_start, e.targs_len, "expr#{xi}.targs", false, errs)
+            }
+            HirExprKind.FnRef => {
+                if e.extra_id >= 0 and e.extra_id < h.fns.len {
+                    let f = h.fns[e.extra_id]
+                    if e.targs_len != f.gparams_count {
+                        errs.push("H-11: FnRef expr#{xi} targs {e.targs_len} != gparams {f.gparams_count}")
+                    }
+                }
+                check_targs_slice(h, e.targs_start, e.targs_len, "expr#{xi}.targs", false, errs)
             }
             HirExprKind.StructLit => {
                 if e.extra_id < 0 or e.extra_id >= h.structs.len {
@@ -946,6 +1149,19 @@ fn dump_pat(h: HirProgram, pat_id: i64, depth: i64, out: mut [str]) {
     }
 }
 
+fn fmt_targs(h: HirProgram, start: i64, len: i64) -> str {
+    if len <= 0 {
+        return ""
+    }
+    let mut parts: [str] = []
+    let mut i: i64 = 0
+    while i < len and start + i < h.id_pool.len {
+        parts.push(fmt_ty(h, h.id_pool[start + i]))
+        i += 1
+    }
+    return "<" + parts.join(", ") + ">"
+}
+
 fn dump_expr(h: HirProgram, expr_id: i64, depth: i64, out: mut [str]) {
     if expr_id < 0 or expr_id >= h.exprs.len {
         return
@@ -984,7 +1200,10 @@ fn dump_expr(h: HirProgram, expr_id: i64, depth: i64, out: mut [str]) {
             out.push("{ind}Local {lname}#L{e.sym_id} : {ts} [{sp}]")
         }
         HirExprKind.ConstRef => out.push("{ind}ConstRef {e.text}#C{e.extra_id} : {ts} [{sp}]")
-        HirExprKind.FnRef => out.push("{ind}FnRef {e.text}#F{e.extra_id} : {ts} [{sp}]")
+        HirExprKind.FnRef => {
+            let ta = fmt_targs(h, e.targs_start, e.targs_len)
+            out.push("{ind}FnRef {e.text}#F{e.extra_id}{ta} : {ts} [{sp}]")
+        }
         HirExprKind.ListLit => {
             out.push("{ind}List : {ts} [{sp}]")
             let mut i: i64 = 0
@@ -1084,7 +1303,8 @@ fn dump_expr(h: HirProgram, expr_id: i64, depth: i64, out: mut [str]) {
             dump_expr(h, e.node0, depth + 1, out)
         }
         HirExprKind.CallFn => {
-            out.push("{ind}CallFn {e.text}#F{e.extra_id} : {ts} [{sp}]")
+            let ta = fmt_targs(h, e.targs_start, e.targs_len)
+            out.push("{ind}CallFn {e.text}#F{e.extra_id}{ta} : {ts} [{sp}]")
             let mut i: i64 = 0
             while i < e.list0_len {
                 dump_expr(h, h.id_pool[e.list0_start + i], depth + 1, out)
@@ -1092,7 +1312,8 @@ fn dump_expr(h: HirProgram, expr_id: i64, depth: i64, out: mut [str]) {
             }
         }
         HirExprKind.CallStd => {
-            out.push("{ind}CallStd {e.text} : {ts} [{sp}]")
+            let ta = fmt_targs(h, e.targs_start, e.targs_len)
+            out.push("{ind}CallStd {e.text}{ta} : {ts} [{sp}]")
             let mut i: i64 = 0
             while i < e.list0_len {
                 dump_expr(h, h.id_pool[e.list0_start + i], depth + 1, out)
@@ -1100,7 +1321,19 @@ fn dump_expr(h: HirProgram, expr_id: i64, depth: i64, out: mut [str]) {
             }
         }
         HirExprKind.CallMethod => {
-            out.push("{ind}CallMethod .{e.text} : {ts} [{sp}]")
+            let ta = fmt_targs(h, e.targs_start, e.targs_len)
+            let fid_s = if e.extra_id >= 0 { "#F{e.extra_id}" } else { "" }
+            out.push("{ind}CallMethod .{e.text}{fid_s}{ta} : {ts} [{sp}]")
+            dump_expr(h, e.node0, depth + 1, out)
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                dump_expr(h, h.id_pool[e.list0_start + i], depth + 1, out)
+                i += 1
+            }
+        }
+        HirExprKind.CallTrait => {
+            let ta = fmt_targs(h, e.targs_start, e.targs_len)
+            out.push("{ind}CallTrait .{e.text}#T{e.sym_id}.{e.extra_id}{ta} : {ts} [{sp}]")
             dump_expr(h, e.node0, depth + 1, out)
             let mut i: i64 = 0
             while i < e.list0_len {
@@ -1368,6 +1601,26 @@ pub fn hir_dump(h: HirProgram) -> str {
             out.push("    Test \"{t.name}\"#T{t.id}")
             dump_block(h, t.body_block, 3, out)
             ti += 1
+        }
+    }
+    if not h.mono_instances.is_empty() {
+        out.push("  MonoInstances ({h.mono_instances.len})")
+        for mo in h.mono_instances {
+            let ta = fmt_targs(h, mo.targs_start, mo.targs_len)
+            match mo.kind {
+                HirMonoKind.Fn => {
+                    let f = h.fns[mo.def_id]
+                    out.push("    MonoFn {f.name}#F{mo.def_id}{ta}")
+                }
+                HirMonoKind.Struct => {
+                    let s = h.structs[mo.def_id]
+                    out.push("    MonoStruct {s.canonical_name}#S{mo.def_id}{ta}")
+                }
+                HirMonoKind.Enum => {
+                    let en = h.enums[mo.def_id]
+                    out.push("    MonoEnum {en.canonical_name}#E{mo.def_id}{ta}")
+                }
+            }
         }
     }
     return out.join("\n")

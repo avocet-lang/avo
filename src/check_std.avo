@@ -542,9 +542,27 @@ pub fn lookup_builtin_method(c: mut check_env.Checker, recv_ty: i64, method: str
         return unknown_method_sig()
     }
 
-    // 8. std.time.Duration / std.time.Instant methods
+    // 8. std.time.Duration / std.time.Instant / std.arena.Pool<T> / std.arena.Id<T> methods
     let e = c.hir.types.entries[recv_ty]
     if e.tag == types.TypeTag.Struct {
+        if e.name == "std.arena.Pool" and e.args_len == 1 {
+            let elem = c.hir.types.type_args[e.args_start]
+            let id_ty = types.type_struct(c.hir.types, "std.arena.Id", [elem])
+            if method == "insert" { return reg_method([elem], id_ty, true) }
+            if method == "get" { return reg_method([id_ty], std_opt(c, elem), false) }
+            if method == "set" { return reg_method([id_ty, elem], types.TY_BOOL, true) }
+            if method == "remove" { return reg_method([id_ty], std_opt(c, elem), true) }
+            if method == "contains" { return reg_method([id_ty], types.TY_BOOL, false) }
+            if method == "len" { return reg_method([], types.TY_I64, false) }
+            if method == "is_empty" { return reg_method([], types.TY_BOOL, false) }
+            if method == "clear" { return reg_method([], types.TY_UNIT, true) }
+            if method == "clone" { return reg_method([], recv_ty, false) }
+            return unknown_method_sig()
+        }
+        if e.name == "std.arena.Id" {
+            if method == "clone" { return reg_method([], recv_ty, false) }
+            return unknown_method_sig()
+        }
         if e.name == "std.time.Duration" {
             let dur = recv_ty
             if method == "as_nanos" or method == "as_micros" or method == "as_millis" or method == "as_secs" {

@@ -1,0 +1,27 @@
+// Syntax error in a function signature must stop before semantic analysis,
+// without cascading bogus arity or mutability diagnostics on calls.
+fn a(x: i64) {
+    x = 2
+}
+
+fn b(mut x: [i64]) {
+    x.push(1)
+}
+
+fn main() {
+    let xs = [1]
+    b(mut xs)
+    b(xs)
+    let mut ys = [1]
+    b(ys)
+    b(mut ys)
+    b(mut [1])
+    for y in ys {
+        y = 3
+    }
+    let (p, q) = (1, 2)
+    p = 4
+    let mut m = {"a": [1]}
+    m["a"].push(2)
+    xs[0] = 1
+}

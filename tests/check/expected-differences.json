@@ -30,14 +30,88 @@
         }
       ],
       "missing_avo": []
+    },
+    "check/generics_spec_stricter.avo": {
+      "extra_avo": [
+        {
+          "diag": "generics_spec_stricter.avo:E4002@48:24",
+          "reason": "docs/spec.md §1 rule 4 & diagnostics.md E4002: Avo checks parameter types of all declared functions even when uncalled; pinned silently accepts undefined types in uncalled signatures."
+        },
+        {
+          "diag": "generics_spec_stricter.avo:E4002@48:40",
+          "reason": "docs/spec.md §1 rule 4 & diagnostics.md E4002: Avo checks return types of all declared functions even when uncalled; pinned silently accepts undefined types in uncalled signatures."
+        },
+        {
+          "diag": "generics_spec_stricter.avo:E2042@54:5",
+          "reason": "docs/spec.md §1 rule 2: Avo supports associated functions on user types (Cnt.new()), so c has type Cnt and c.inc() is diagnosed as E2042 on immutable c."
+        },
+        {
+          "diag": "generics_spec_stricter.avo:E4003@57:5",
+          "reason": "docs/spec.md §1 rule 2: Avo supports associated functions on user types (Cnt.new()), so d has type Cnt and d.inc(3) is diagnosed as E4003."
+        },
+        {
+          "diag": "generics_spec_stricter.avo:E2042@58:5",
+          "reason": "docs/spec.md §1 rule 2: Cnt.new() succeeds as an associated function call returning temporary Cnt, so .inc() on the non-place rvalue is diagnosed as E2042."
+        },
+        {
+          "diag": "generics_spec_stricter.avo:E4008@59:9",
+          "reason": "docs/spec.md §1 rule 2: Cnt resolves as a type in associated-function position; inc takes mut self, so Cnt.inc(d) is diagnosed as E4008 (unknown associated function)."
+        },
+        {
+          "diag": "generics_spec_stricter.avo:E4014@62:13",
+          "reason": "docs/spec.md §2 & diagnostics.md E4014: Avo enforces trait bounds on generic struct instantiation W<T: Named>, rejecting W { x: 5 } with E4014."
+        },
+        {
+          "diag": "generics_spec_stricter.avo:E4008@62:24",
+          "reason": "docs/spec.md §2: impl<T: Named> W<T> only provides show() when T satisfies Named, so W<i64>.show() is diagnosed as E4008."
+        },
+        {
+          "diag": "generics_spec_stricter.avo:E4003@65:12",
+          "reason": "diagnostics.md E4003: wrong type-argument count on generic type annotation P (expected 1, found 0) is diagnosed directly as E4003 on the annotation."
+        },
+        {
+          "diag": "generics_spec_stricter.avo:E4003@66:12",
+          "reason": "diagnostics.md E4003: wrong type-argument count on generic type annotation P<i64, i64> (expected 1, found 2) is diagnosed directly as E4003 on the annotation."
+        }
+      ],
+      "missing_avo": [
+        {
+          "diag": "generics_spec_stricter.avo:E4008@40:23",
+          "reason": "Pinned compiler mis-diagnoses self.x.name() inside impl<T: Named> W<T> as E4008 on T; Avo resolves Named trait methods through the impl type-parameter bound."
+        },
+        {
+          "diag": "generics_spec_stricter.avo:E4002@53:13",
+          "reason": "Pinned compiler rejects associated function syntax Cnt.new() with E4002 on Cnt; docs/spec.md §1 rule 2 specifies dot-separated associated functions."
+        },
+        {
+          "diag": "generics_spec_stricter.avo:E4002@55:17",
+          "reason": "Pinned compiler rejects associated function syntax Cnt.new() with E4002 on Cnt; docs/spec.md §1 rule 2 specifies dot-separated associated functions."
+        },
+        {
+          "diag": "generics_spec_stricter.avo:E4002@58:5",
+          "reason": "Pinned compiler rejects associated function syntax Cnt.new() with E4002 on Cnt; docs/spec.md §1 rule 2 specifies dot-separated associated functions."
+        },
+        {
+          "diag": "generics_spec_stricter.avo:E4002@59:5",
+          "reason": "Pinned compiler rejects Cnt.inc(d) with E4002 on Cnt; Avo resolves Cnt as a type and diagnoses E4008 on inc."
+        },
+        {
+          "diag": "generics_spec_stricter.avo:E4001@65:16",
+          "reason": "Pinned compiler leaves unparameterized P unresolved and reports E4001 on the initializer instead of E4003 on the type annotation."
+        },
+        {
+          "diag": "generics_spec_stricter.avo:E4001@66:26",
+          "reason": "Pinned compiler leaves P<i64, i64> unresolved and reports E4001 on the initializer instead of E4003 on the type annotation."
+        }
+      ]
     }
   },
   "ui_known_mismatches": {
-    "pass/alpha3_generics_11_generic_tuple_make.avo": {
-      "cause": "Week 07 generics: E4017 on generic fn make_pair<A, B> causes cascading E4001 on destructuring call result"
-    },
     "pass/calls_fields_indices.avo": {
       "cause": "Parser-only test failing in pinned compiler (E4001@4:15); Avo additionally diagnoses undefined type AppConfig (E4002@1:22)"
+    },
+    "pass/ffi_sqlite_pinning.avo": {
+      "cause": "Phase 6 FFI: E4017 on use c / ffi {} / defer ffi, plus cascading E4002/E4008 on opaque C type sqlite3 inside ffi.Ptr<sqlite3>"
     },
     "pass/jit_ffi_libc.avo": {
       "cause": "Phase 6 FFI: E4017 on use c / ffi {} plus cascading E4002 on FFI bindings"
@@ -45,23 +119,17 @@
     "pass/jit_ffi_python.avo": {
       "cause": "Phase 6 FFI: E4017 on use py plus cascading E4002 on Python FFI bindings"
     },
-    "pass/optional_time_values.avo": {
-      "cause": "Week 07/Phase 4 std.arena.Pool<T>: E4017 on Pool generic type plus cascading E4002 on arena.Pool.new()"
-    },
     "fail_mir/err_alias_swap.avo": {
       "cause": "Week 13 ownership/aliasing pass: E2041 overlapping mut argument analysis not yet implemented in L3/L4"
+    },
+    "fail_mir/err_complex_struct_aliasing.avo": {
+      "cause": "Week 13 ownership/aliasing pass: E2041 overlapping mut argument analysis on struct/index places not yet implemented in L3/L4"
     },
     "fail_mir/err_immut_mut_arg.avo": {
       "cause": "Week 15 contracts: matches E2042@11:21, plus E4017 on requires contract clause at line 1"
     },
-    "modules/generics/mid.avo": {
-      "cause": "Week 07 generics: matches E4002@1:5, plus E4017 on generic fn and generic call"
-    },
-    "modules/generics_main.avo": {
-      "cause": "Week 07 generics/impl: E4017 on generic declarations plus cascading E4001 on generic return type"
-    },
-    "modules/main_privacy_err.avo": {
-      "cause": "Week 07 impl/traits: matches E4002@2:5, E4011@5:21, E4011@6:23; E4017 on impl/trait in geometry/temp.avo and impl method call"
+    "fail_mir/err_orphan_task_escape.avo": {
+      "cause": "Phase 8 concurrency: matches E2044@2:5, E2044@5:8, E2044@17:5; remaining lines use unsupported async fn / task.scope (E4017)"
     }
   }
 }

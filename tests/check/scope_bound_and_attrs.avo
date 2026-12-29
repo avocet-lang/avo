@@ -1,0 +1,95 @@
+// Week 07 scope-bound storage (E2044 / E6010), mutability (E2042), and attributes (E4020-E4024, W4025-W4026).
+
+use std.arena
+
+struct BadTaskStruct {
+    h: TaskHandle<i64>
+}
+
+enum BadFfiEnum {
+    Hold(ffi.PinGuard<u8>)
+}
+
+struct Holder<T> {
+    v: T
+}
+
+fn bad_params(
+    a: TaskScope?,
+    b: Result<i64, TaskHandle<i64>>,
+    c: [{str: (i64, TaskHandle<i64>)?}],
+    d: arena.Pool<TaskHandle<i64>>,
+    e: ffi.View<u8>?,
+    f: Holder<TaskHandle<i64>>,
+) -> i64 {
+    return 0
+}
+
+fn bad_ret_view(v: ffi.View<u8>) -> ffi.View<u8> {
+    return v
+}
+
+fn ok_ret_pin(g: ffi.PinGuard<u8>) -> ffi.PinGuard<u8> {
+    return g
+}
+
+fn ok_plain(h: TaskHandle<i64?>, p: ffi.Ptr<u8>?, i: arena.Id<i64>?) -> i64 {
+    let same = h
+    let _ = (p, i)
+    return 0
+}
+
+fn wrap<T>(x: T) -> T? {
+    return Some(x)
+}
+
+fn store_in_fn(v: ffi.View<u8>, h: TaskHandle<i64>) -> i64 {
+    let _o = Some(v)
+    let _xs = [h]
+    let _w = wrap(v)
+    let mut empty: [ffi.View<u8>] = []
+    return empty.len
+}
+
+trait ApiTrait {
+    @deprecated(since: "0.1.0", note: "old")
+    fn legacy(self) -> i64
+}
+
+struct Item {
+    n: i64
+}
+
+impl ApiTrait for Item {
+    @deprecated
+    fn legacy(self) -> i64 {
+        return self.n
+    }
+}
+
+impl Item {
+    fn bad_mut(self) {
+        self.n = 1
+    }
+
+    fn ok_mut(mut self) {
+        self.n = 2
+    }
+}
+
+@Unknown
+fn bad_attr_fn() -> i64 {
+    return 0
+}
+
+@experimental(since: "1.0.0", note: "preview")
+fn preview_fn() -> i64 {
+    return 1
+}
+
+fn use_items() {
+    let it = Item { n: 0 }
+    it.ok_mut()
+    let _ = it.legacy()
+    let _ = preview_fn()
+}

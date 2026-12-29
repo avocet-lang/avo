@@ -1,0 +1,67 @@
+// Accepted spec-conformant differences from the pinned compiler:
+// 1. Associated functions on user types (docs/spec.md §1 rule 2): `Cnt.new()`.
+// 2. Trait-bounded generic impl method body & instantiation (`impl<T: Named> W<T>`).
+// 3. Wrong type-argument arity in type annotations diagnosed as E4003.
+// 4. Undefined type in an uncalled function signature diagnosed as E4002.
+
+struct Cnt {
+    n: i64
+}
+
+impl Cnt {
+    fn new() -> Cnt {
+        return Cnt { n: 0 }
+    }
+    fn inc(mut self) {
+        self.n += 1
+    }
+}
+
+trait Named {
+    fn name(self) -> str
+}
+
+struct A {
+    n: i64
+}
+
+impl Named for A {
+    fn name(self) -> str {
+        return "a"
+    }
+}
+
+struct W<T: Named> {
+    x: T
+}
+
+impl<T: Named> W<T> {
+    fn show(self) -> str {
+        return self.x.name()
+    }
+}
+
+struct P<T> {
+    a: T
+}
+
+fn uncalled_bad_sig(x: MissingType) -> MissingType {
+    return x
+}
+
+fn main() {
+    let c = Cnt.new()
+    c.inc()
+    let mut d = Cnt.new()
+    d.inc()
+    d.inc(3)
+    Cnt.new().inc()
+    Cnt.inc(d)
+
+    println(W { x: A { n: 1 } }.show())
+    println(W { x: 5 }.show())
+
+    let p = P { a: 1 }
+    let w: P = p
+    let z: P<i64, i64> = p
+}

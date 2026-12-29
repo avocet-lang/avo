@@ -1,0 +1,28 @@
+// Helper module for cross-module generic trait bounds, method privacy, and deprecation warnings.
+
+pub trait Named {
+    fn name(self) -> str
+}
+
+pub fn first_name<T: Named>(items: [T]) -> str {
+    return items[0].name()
+}
+
+pub struct Widget {
+    pub id: i64
+}
+
+impl Widget {
+    pub fn show_id(self) -> i64 {
+        return self.id
+    }
+
+    fn secret_id(self) -> i64 {
+        return self.id
+    }
+}
+
+@deprecated(since: "0.2.0", replacement: "first_name")
+pub fn old_helper() -> i64 {
+    return 1
+}

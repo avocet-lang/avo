@@ -1,0 +1,101 @@
+// Week 07 valid generics, traits, impl methods, Display, expected-type inference, and attributes.
+
+use std.arena
+
+pub trait Display {
+    fn show(self) -> str
+}
+
+pub trait Named {
+    fn label(self) -> str
+}
+
+struct Tag {
+    text: str
+}
+
+impl Display for Tag {
+    @inline
+    fn show(self) -> str {
+        return "Tag({self.text})"
+    }
+}
+
+impl Named for Tag {
+    fn label(self) -> str {
+        return self.text
+    }
+}
+
+struct Box<T> {
+    value: T
+}
+
+impl<T> Box<T> {
+    fn get(self) -> T {
+        return self.value
+    }
+
+    fn map_pair<U>(self, other: U) -> (T, U) {
+        return (self.value, other)
+    }
+}
+
+enum Tree<T> {
+    Leaf(T)
+    Empty
+}
+
+fn empty_tree<T>() -> Tree<T> {
+    return Tree.Empty
+}
+
+fn describe_named<T: Named>(x: T) -> str {
+    return x.label()
+}
+
+fn eq_pair<T>(a: T, b: T) -> bool {
+    return a == b
+}
+
+fn is_missing<T>(v: T?) -> bool {
+    return v == none
+}
+
+struct FnWrap {
+    cb: fn(i64) -> i64
+}
+
+fn inc(x: i64) -> i64 {
+    return x + 1
+}
+
+@inline
+fn id<T>(x: T) -> T {
+    return x
+}
+
+pub fn main() {
+    let t = Tag { text: "ok" }
+    println(t)
+    let fmt_t = "{t:>12}:{describe_named(t)}"
+    assert fmt_t.len > 0
+    let b: Box<i64> = Box { value: 10 }
+    let p = b.map_pair("hi")
+    assert p.0 == 10 and p.1 == "hi"
+    let tr: Tree<str> = empty_tree()
+    let _ = match tr {
+        Tree.Leaf(v) => v
+        Tree.Empty => ""
+    }
+    let trees = [empty_tree(), Tree.Leaf(42)]
+    assert trees.len == 2
+    assert eq_pair(1, 1)
+    let opt_fn: FnWrap? = Some(FnWrap { cb: inc })
+    assert not is_missing(opt_fn)
+    let f: fn(i64) -> i64 = id<i64>
+    assert f(5) == 5
+    let mut pool: arena.Pool<i64> = arena.Pool.new()
+    let handle: arena.Id<i64>? = Some(pool.insert(7))
+    assert handle != none
+}
