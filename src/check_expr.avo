@@ -692,7 +692,7 @@ fn check_callable_hir_fn(
         let ah = raw_arg_hirs[ri]
         let (_, coerced) = check_env.expect_compatible(c, concrete_pty, ah, raw_arg_spans[ri], "call argument")
         if pinfo.is_mut {
-            let _ = check_safety.check_hir_place_mutable(c, ah, raw_arg_spans[ri])
+            let _ = check_safety.check_hir_place_mutable(c, coerced, raw_arg_spans[ri])
         }
         provided[p_k] = coerced
         ri += 1

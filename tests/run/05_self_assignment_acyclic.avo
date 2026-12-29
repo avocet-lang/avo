@@ -1,0 +1,22 @@
+// Self-assignment produces an acyclic two-node chain, never a cycle (spec section 3 rule 5).
+struct Node {
+    val: i64
+    next: Node?
+}
+
+fn main() {
+    let mut a = Node { val: 1, next: none }
+    let before = a
+    a.next = Some(a)
+    a.val = 2
+
+    let expected = Node { val: 2, next: Some(Node { val: 1, next: none }) }
+    println(a == expected)
+    println(before == Node { val: 1, next: none })
+    println(a != before)
+
+    let mut xs = [4, 5]
+    xs = xs
+    xs[0] = 40
+    println("{xs[0]},{xs[1]}")
+}

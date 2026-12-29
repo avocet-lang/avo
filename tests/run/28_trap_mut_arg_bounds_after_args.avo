@@ -1,0 +1,16 @@
+// Runtime trap E3023 on mut argument: all arguments evaluate in order, then bounds trap skips callee.
+fn log_idx(tag: str, v: i64) -> i64 {
+    println("arg:{tag}")
+    return v
+}
+
+fn callee(a: mut i64, b: i64) {
+    println("must_not_enter_callee")
+    a += b
+}
+
+fn main() {
+    let mut xs = [10]
+    callee(xs[log_idx("0", 5)], log_idx("1", 7))
+    println("after call")
+}

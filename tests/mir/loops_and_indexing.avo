@@ -1,0 +1,25 @@
+fn sum_all(xs: [i64], pairs: [(i64, i64)], m: {str: i64}, s: str) -> i64 {
+    let mut total = xs.len + m.len + s.len
+    if xs.len > 0 {
+        total += xs[0]
+    }
+    total += m["k"]
+    for i in 0..4 {
+        total += i
+    }
+    let step: i8 = -2
+    for d in i8(6)..i8(0) by step {
+        total += i64(d)
+    }
+    for u in u8(0)..u8(4) by u8(2) {
+        total += i64(u)
+    }
+    for (a, b) in pairs {
+        total += a + b
+    }
+    return total
+}
+
+fn main() {
+    let _ = sum_all([1, 2], [(3, 4)], {"k": 5}, "hi")
+}

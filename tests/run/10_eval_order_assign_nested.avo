@@ -1,0 +1,29 @@
+// Visible left-to-right evaluation order for nested assignment targets and RHS side effects.
+struct Boxed {
+    n: i64
+    other: i64
+    xs: [i64]
+}
+
+fn pick_key(tag: str) -> str {
+    println("key:{tag}")
+    return "a"
+}
+
+fn pick_idx(tag: str) -> i64 {
+    println("idx:{tag}")
+    return 1
+}
+
+fn mutate_sibling(m: mut {str: Boxed}) -> i64 {
+    println("rhs")
+    m["a"].other = 777
+    m["a"].n = 888
+    return 42
+}
+
+fn main() {
+    let mut m: {str: Boxed} = {"a": Boxed { n: 1, other: 2, xs: [10, 20] }}
+    m[pick_key("1")].xs[pick_idx("2")] = mutate_sibling(m)
+    println("{m["a"].n},{m["a"].other},{m["a"].xs[0]},{m["a"].xs[1]}")
+}

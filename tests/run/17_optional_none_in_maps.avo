@@ -1,0 +1,23 @@
+// Representation independence for none stored inside maps ({K: V?} and {K: Option<V?>}).
+fn main() {
+    let empty: {str: i64?} = {:}
+    let mut m: {str: i64?} = {"a": none}
+    println(m.len)
+    println(empty == m)
+    println(empty != m)
+    println(m["a"] == none)
+
+    m["a"] = Some(42)
+    println(m["a"] == Some(42))
+    println(m["a"] != none)
+
+    m["a"] = none
+    println(m["a"] == none)
+    println(m.len)
+
+    let mut nested: {str: Option<i64?>} = {"x": none, "y": Some(none), "z": Some(Some(9))}
+    println(nested["x"] == none)
+    println(nested["y"] != none)
+    println(nested["y"] == Some(none))
+    println(nested["z"] == Some(Some(9)))
+}

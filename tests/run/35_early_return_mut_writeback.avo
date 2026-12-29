@@ -1,0 +1,21 @@
+// Early return from nested loops still writes back mut parameters to the caller.
+fn search_and_set(x: mut i64, limit: i64) -> i64 {
+    x = 10
+    let mut k = 0
+    while k < 5 {
+        for i in 0..limit {
+            if k == 1 and i == 2 {
+                x = 42
+                return k * 10 + i
+            }
+        }
+        k += 1
+    }
+    return -1
+}
+
+fn main() {
+    let mut v = 0
+    let r = search_and_set(v, 4)
+    println("{v}|{r}")
+}

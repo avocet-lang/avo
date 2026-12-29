@@ -1,0 +1,10 @@
+// Runtime trap E3020: integer division by zero after prior stdout.
+fn div(a: i64, b: i64) -> i64 {
+    return a / b
+}
+
+fn main() {
+    println("before div0")
+    let _ = div(10, 0)
+    println("after div0")
+}

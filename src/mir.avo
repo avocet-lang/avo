@@ -393,7 +393,11 @@ fn format_place(p: MirProgram, id: i64) -> str {
     let mut result = "_{place.local}"
     for pi in place.projections {
         let proj = p.projections[pi]
-        result = "{result}.{projection_name(proj.kind)}({proj.index},variant={proj.variant},def={proj.definition})"
+        if proj.kind == ProjectionKind.ListIndex or proj.kind == ProjectionKind.MapKey {
+            result = "{result}.{projection_name(proj.kind)}({format_operand(p, proj.index)})"
+        } else {
+            result = "{result}.{projection_name(proj.kind)}({proj.index},variant={proj.variant},def={proj.definition})"
+        }
     }
     return result
 }

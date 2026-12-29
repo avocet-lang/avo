@@ -1,0 +1,75 @@
+// Week 09 (W09-03): E2042 mutability diagnostics for assignments, compound assignments,
+// nested places, constants, temporaries, CoerceSome, and read-only Id<T> fields.
+
+struct Inner {
+    n: i64
+    xs: [i64]
+}
+
+struct Outer {
+    inner: Inner
+    pair: (i64, i64)
+}
+
+const LIMIT: i64 = 10
+
+fn take_mut(x: mut i64) {
+    x += 1
+}
+
+fn take_mut_opt(x: mut i64?) {
+    x = none
+}
+
+fn make_int() -> i64 {
+    return 42
+}
+
+fn bad_assignments(p: i64, s: Outer, id: Id<i64>) {
+    let x = 1
+    x = 2
+    x += 1
+
+    p = 3
+    p -= 1
+
+    LIMIT = 20
+
+    s.inner.n = 5
+    s.inner.xs[0] = 6
+    s.pair.0 = 7
+
+    let xs = [1, 2]
+    xs[0] = 9
+    xs[0] += 1
+
+    let m = {"a": 1}
+    m["a"] = 2
+
+    id.index = u32(0)
+    id.generation = u32(0)
+}
+
+fn bad_mut_args(p: i64) {
+    let imm = 1
+    take_mut(imm)
+    take_mut(p)
+    take_mut(LIMIT)
+    take_mut(10)
+    take_mut(imm + 1)
+    take_mut(make_int())
+
+    let mut plain: i64 = 5
+    take_mut_opt(plain)
+
+    let xs = [1, 2]
+    take_mut(xs[0])
+
+    let s = Outer { inner: Inner { n: 1, xs: [2] }, pair: (3, 4) }
+    take_mut(s.inner.n)
+    take_mut(s.pair.0)
+}
+
+fn main() {
+    let _ = bad_mut_args(1)
+}

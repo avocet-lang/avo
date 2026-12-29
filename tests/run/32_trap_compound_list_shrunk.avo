@@ -1,0 +1,12 @@
+// Compound assignment step 5 re-checks list bounds after RHS shrinks the list -> E3023.
+fn shrink(xs: mut [i64]) -> i64 {
+    println("shrinking")
+    xs = []
+    return 5
+}
+
+fn main() {
+    let mut xs = [10, 20]
+    xs[1] += shrink(xs)
+    println("after")
+}

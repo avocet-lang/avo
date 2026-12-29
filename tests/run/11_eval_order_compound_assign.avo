@@ -1,0 +1,30 @@
+// Visible spec section 5 5-step compound assignment order.
+fn bump(x: mut i64) -> i64 {
+    println("bump_in:{x}")
+    x += 100
+    return 5
+}
+
+fn choose_idx(c: mut i64) -> i64 {
+    c += 1
+    println("idx:{c}")
+    return 0
+}
+
+fn compute_rhs(xs: mut [i64]) -> i64 {
+    println("rhs:{xs[0]}")
+    xs[0] = 500
+    xs[1] = 600
+    return 7
+}
+
+fn main() {
+    let mut n = 1
+    n += bump(n)
+    println("n={n}")
+
+    let mut c = 0
+    let mut xs = [20, 30]
+    xs[choose_idx(c)] += compute_rhs(xs)
+    println("c={c} xs={xs[0]},{xs[1]}")
+}

@@ -1,0 +1,12 @@
+// Runtime trap E3099 on dynamic zero step in integer range loop.
+fn get_step() -> i64 {
+    println("eval_step")
+    return 0
+}
+
+fn main() {
+    for i in 0..5 by get_step() {
+        println(i)
+    }
+    println("after_range")
+}

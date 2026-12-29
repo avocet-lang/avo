@@ -1,0 +1,16 @@
+// Runtime trap E3023 on compound assignment step 2 (1st read check) skips RHS completely.
+fn get_bad_idx() -> i64 {
+    println("eval_idx")
+    return 5
+}
+
+fn get_rhs() -> i64 {
+    println("must_not_run_rhs")
+    return 99
+}
+
+fn main() {
+    let mut xs = [1, 2]
+    xs[get_bad_idx()] += get_rhs()
+    println("after compound")
+}

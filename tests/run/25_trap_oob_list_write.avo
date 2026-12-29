@@ -1,0 +1,16 @@
+// Runtime trap E3023 on list write: index and RHS both evaluate before bounds check traps.
+fn get_bad_idx() -> i64 {
+    println("eval_idx")
+    return 5
+}
+
+fn get_rhs() -> i64 {
+    println("eval_rhs")
+    return 99
+}
+
+fn main() {
+    let mut xs = [1, 2]
+    xs[get_bad_idx()] = get_rhs()
+    println("after store")
+}

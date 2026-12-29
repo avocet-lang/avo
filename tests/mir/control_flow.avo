@@ -1,0 +1,21 @@
+fn classify(a: bool, b: bool, n: i64) -> i64 {
+    let ok = a and n > 0 or b
+    let base: i64 = if ok {
+        10
+    } else if n == 0 {
+        return -1
+    } else {
+        20
+    }
+    let mut cur = base
+    while cur > 0 and cur != 5 {
+        cur -= 1
+    }
+    assert cur >= 0
+    assert cur <= 20, "out of range"
+    return cur
+}
+
+fn main() {
+    let _ = classify(true, false, 3)
+}

@@ -1,0 +1,299 @@
+body #0 sum_all -> i64 entry=bb0
+  local _0 xs: [i64] (param)
+  local _1 pairs: [(i64, i64)] (param)
+  local _2 m: {str: i64} (param)
+  local _3 s: str (param)
+  local _4 total: i64 (binding)
+  local _5 i: i64 (binding)
+  local _6 step: i8 (binding)
+  local _7 d: i8 (binding)
+  local _8 u: u8 (binding)
+  local _9 a: i64 (binding)
+  local _10 b: i64 (binding)
+  local _11 : [i64] (temp)
+  local _12 : i64 (temp)
+  local _13 : {str: i64} (temp)
+  local _14 : i64 (temp)
+  local _15 : i64 (temp)
+  local _16 : str (temp)
+  local _17 : i64 (temp)
+  local _18 : i64 (temp)
+  local _19 : [i64] (temp)
+  local _20 : i64 (temp)
+  local _21 : i64 (temp)
+  local _22 : bool (temp)
+  local _23 : i64 (temp)
+  local _24 : [i64] (temp)
+  local _25 : i64 (temp)
+  local _26 : i64 (temp)
+  local _27 : i64 (temp)
+  local _28 : () (temp)
+  local _29 : () (temp)
+  local _30 : i64 (temp)
+  local _31 : {str: i64} (temp)
+  local _32 : str (temp)
+  local _33 : i64 (temp)
+  local _34 : i64 (temp)
+  local _35 : i64 (temp)
+  local _36 : i64 (temp)
+  local _37 : i64 (temp)
+  local _38 : i64 (temp)
+  local _39 : i64 (temp)
+  local _40 : bool (temp)
+  local _41 : i64 (temp)
+  local _42 : i64 (temp)
+  local _43 : i64 (temp)
+  local _44 : i64 (temp)
+  local _45 : () (temp)
+  local _46 : bool (temp)
+  local _47 : i64 (temp)
+  local _48 : i8 (temp)
+  local _49 : i64 (temp)
+  local _50 : i8 (temp)
+  local _51 : i64 (temp)
+  local _52 : i8 (temp)
+  local _53 : i8 (temp)
+  local _54 : bool (temp)
+  local _55 : i8 (temp)
+  local _56 : bool (temp)
+  local _57 : i8 (temp)
+  local _58 : bool (temp)
+  local _59 : bool (temp)
+  local _60 : i8 (temp)
+  local _61 : i64 (temp)
+  local _62 : i8 (temp)
+  local _63 : i64 (temp)
+  local _64 : i64 (temp)
+  local _65 : () (temp)
+  local _66 : bool (temp)
+  local _67 : bool (temp)
+  local _68 : i8 (temp)
+  local _69 : i64 (temp)
+  local _70 : u8 (temp)
+  local _71 : i64 (temp)
+  local _72 : u8 (temp)
+  local _73 : i64 (temp)
+  local _74 : u8 (temp)
+  local _75 : bool (temp)
+  local _76 : u8 (temp)
+  local _77 : u8 (temp)
+  local _78 : bool (temp)
+  local _79 : u8 (temp)
+  local _80 : i64 (temp)
+  local _81 : u8 (temp)
+  local _82 : i64 (temp)
+  local _83 : i64 (temp)
+  local _84 : () (temp)
+  local _85 : bool (temp)
+  local _86 : u8 (temp)
+  local _87 : [(i64, i64)] (temp)
+  local _88 : i64 (temp)
+  local _89 : i64 (temp)
+  local _90 : bool (temp)
+  local _91 : i64 (temp)
+  local _92 : (i64, i64) (temp)
+  local _93 : i64 (temp)
+  local _94 : i64 (temp)
+  local _95 : i64 (temp)
+  local _96 : i64 (temp)
+  local _97 : i64 (temp)
+  local _98 : i64 (temp)
+  local _99 : i64 (temp)
+  local _100 : () (temp)
+  local _101 : i64 (temp)
+  local _102 : i64 (temp)
+  bb0:
+    assign _11 = use[;](copy(_0))
+    assign _12 = len[;](copy(_11))
+    assign _13 = use[;](copy(_2))
+    assign _14 = len[;](copy(_13))
+    assign _15 = binary[+;](copy(_12), copy(_14))
+    assign _16 = use[;](copy(_3))
+    assign _17 = len[;](copy(_16))
+    assign _18 = binary[+;](copy(_15), copy(_17))
+    assign _4 = use[;](copy(_18))
+    assign _19 = use[;](copy(_0))
+    assign _20 = len[;](copy(_19))
+    assign _21 = use[;](const(0))
+    assign _22 = binary[>;](copy(_20), copy(_21))
+    branch operand=copy(_22) targets=1,2 cases=[] code="" message=""
+  bb1:
+    assign _23 = use[;](copy(_4))
+    assign _24 = use[;](copy(_0))
+    assign _25 = use[;](const(0))
+    assign _26 = use[;](copy(_24.index(copy(_25))))
+    assign _27 = binary[+;](copy(_23), copy(_26))
+    assign _4 = use[;](copy(_27))
+    assign _28 = use[;](unit)
+    goto operand=- targets=2,-1 cases=[] code="" message=""
+  bb2:
+    assign _29 = use[;](unit)
+    assign _30 = use[;](copy(_4))
+    assign _31 = use[;](copy(_2))
+    assign _32 = use[;](str("k"))
+    assign _33 = use[;](copy(_31.key(copy(_32))))
+    assign _34 = binary[+;](copy(_30), copy(_33))
+    assign _4 = use[;](copy(_34))
+    assign _35 = use[;](const(0))
+    assign _36 = use[;](const(4))
+    assign _37 = use[;](const(1))
+    assign _38 = use[;](copy(_35))
+    assign _39 = binary[-;](const(9223372036854775807), copy(_37))
+    goto operand=- targets=3,-1 cases=[] code="" message=""
+  bb3:
+    assign _40 = binary[<;](copy(_38), copy(_36))
+    branch operand=copy(_40) targets=4,5 cases=[] code="" message=""
+  bb4:
+    assign _41 = use[;](copy(_38))
+    assign _5 = use[;](copy(_41))
+    assign _42 = use[;](copy(_4))
+    assign _43 = use[;](copy(_5))
+    assign _44 = binary[+;](copy(_42), copy(_43))
+    assign _4 = use[;](copy(_44))
+    assign _45 = use[;](unit)
+    assign _46 = binary[<=;](copy(_38), copy(_39))
+    branch operand=copy(_46) targets=6,5 cases=[] code="" message=""
+  bb5:
+    assign _48 = use[;](const(-2))
+    assign _6 = use[;](copy(_48))
+    assign _49 = use[;](const(6))
+    assign _50 = cast[checked=true;](copy(_49))
+    assign _51 = use[;](const(0))
+    assign _52 = cast[checked=true;](copy(_51))
+    assign _53 = use[;](copy(_6))
+    assign _54 = binary[==;](copy(_53), const(0))
+    branch operand=copy(_54) targets=7,8 cases=[] code="" message=""
+  bb6:
+    assign _47 = binary[+;](copy(_38), copy(_37))
+    assign _38 = use[;](copy(_47))
+    goto operand=- targets=3,-1 cases=[] code="" message=""
+  bb7:
+    trap operand=- targets=-1,-1 cases=[] code="E3099" message="range step cannot be zero"
+  bb8:
+    assign _55 = use[;](copy(_50))
+    assign _56 = binary[>;](copy(_53), const(0))
+    branch operand=copy(_56) targets=12,13 cases=[] code="" message=""
+  bb9:
+    branch operand=copy(_56) targets=14,15 cases=[] code="" message=""
+  bb10:
+    assign _60 = use[;](copy(_55))
+    assign _7 = use[;](copy(_60))
+    assign _61 = use[;](copy(_4))
+    assign _62 = use[;](copy(_7))
+    assign _63 = cast[checked=true;](copy(_62))
+    assign _64 = binary[+;](copy(_61), copy(_63))
+    assign _4 = use[;](copy(_64))
+    assign _65 = use[;](unit)
+    branch operand=copy(_56) targets=16,17 cases=[] code="" message=""
+  bb11:
+    assign _69 = use[;](const(0))
+    assign _70 = cast[checked=true;](copy(_69))
+    assign _71 = use[;](const(4))
+    assign _72 = cast[checked=true;](copy(_71))
+    assign _73 = use[;](const(2))
+    assign _74 = cast[checked=true;](copy(_73))
+    assign _75 = binary[==;](copy(_74), const(0))
+    branch operand=copy(_75) targets=19,20 cases=[] code="" message=""
+  bb12:
+    assign _57 = binary[-;](const(127), copy(_53))
+    goto operand=- targets=9,-1 cases=[] code="" message=""
+  bb13:
+    assign _57 = binary[-;](const(-128), copy(_53))
+    goto operand=- targets=9,-1 cases=[] code="" message=""
+  bb14:
+    assign _58 = binary[<;](copy(_55), copy(_52))
+    branch operand=copy(_58) targets=10,11 cases=[] code="" message=""
+  bb15:
+    assign _59 = binary[>;](copy(_55), copy(_52))
+    branch operand=copy(_59) targets=10,11 cases=[] code="" message=""
+  bb16:
+    assign _66 = binary[<=;](copy(_55), copy(_57))
+    branch operand=copy(_66) targets=18,11 cases=[] code="" message=""
+  bb17:
+    assign _67 = binary[>=;](copy(_55), copy(_57))
+    branch operand=copy(_67) targets=18,11 cases=[] code="" message=""
+  bb18:
+    assign _68 = binary[+;](copy(_55), copy(_53))
+    assign _55 = use[;](copy(_68))
+    goto operand=- targets=9,-1 cases=[] code="" message=""
+  bb19:
+    trap operand=- targets=-1,-1 cases=[] code="E3099" message="range step cannot be zero"
+  bb20:
+    assign _76 = use[;](copy(_70))
+    assign _77 = binary[-;](const(255), copy(_74))
+    goto operand=- targets=21,-1 cases=[] code="" message=""
+  bb21:
+    assign _78 = binary[<;](copy(_76), copy(_72))
+    branch operand=copy(_78) targets=22,23 cases=[] code="" message=""
+  bb22:
+    assign _79 = use[;](copy(_76))
+    assign _8 = use[;](copy(_79))
+    assign _80 = use[;](copy(_4))
+    assign _81 = use[;](copy(_8))
+    assign _82 = cast[checked=true;](copy(_81))
+    assign _83 = binary[+;](copy(_80), copy(_82))
+    assign _4 = use[;](copy(_83))
+    assign _84 = use[;](unit)
+    assign _85 = binary[<=;](copy(_76), copy(_77))
+    branch operand=copy(_85) targets=24,23 cases=[] code="" message=""
+  bb23:
+    assign _87 = use[;](copy(_1))
+    assign _88 = len[;](copy(_87))
+    assign _89 = use[;](const(0))
+    goto operand=- targets=25,-1 cases=[] code="" message=""
+  bb24:
+    assign _86 = binary[+;](copy(_76), copy(_74))
+    assign _76 = use[;](copy(_86))
+    goto operand=- targets=21,-1 cases=[] code="" message=""
+  bb25:
+    assign _90 = binary[<;](copy(_89), copy(_88))
+    branch operand=copy(_90) targets=26,27 cases=[] code="" message=""
+  bb26:
+    assign _91 = use[;](copy(_89))
+    assign _92 = use[;](copy(_87.index(copy(_91))))
+    assign _93 = use[;](copy(_92.tuple(0,variant=-1,def=-1)))
+    assign _9 = use[;](copy(_93))
+    assign _94 = use[;](copy(_92.tuple(1,variant=-1,def=-1)))
+    assign _10 = use[;](copy(_94))
+    assign _95 = use[;](copy(_4))
+    assign _96 = use[;](copy(_9))
+    assign _97 = use[;](copy(_10))
+    assign _98 = binary[+;](copy(_96), copy(_97))
+    assign _99 = binary[+;](copy(_95), copy(_98))
+    assign _4 = use[;](copy(_99))
+    assign _100 = use[;](unit)
+    assign _101 = binary[+;](copy(_89), const(1))
+    assign _89 = use[;](copy(_101))
+    goto operand=- targets=25,-1 cases=[] code="" message=""
+  bb27:
+    assign _102 = use[;](copy(_4))
+    return operand=copy(_102) targets=-1,-1 cases=[] code="" message=""
+body #1 main -> () entry=bb28
+  local _103 : i64 (temp)
+  local _104 : i64 (temp)
+  local _105 : [i64] (temp)
+  local _106 : i64 (temp)
+  local _107 : i64 (temp)
+  local _108 : (i64, i64) (temp)
+  local _109 : [(i64, i64)] (temp)
+  local _110 : str (temp)
+  local _111 : i64 (temp)
+  local _112 : {str: i64} (temp)
+  local _113 : str (temp)
+  local _114 : i64 (temp)
+  local _115 : () (temp)
+  bb28:
+    assign _103 = use[;](const(1))
+    assign _104 = use[;](const(2))
+    assign _105 = list[;0,1](copy(_103), copy(_104))
+    assign _106 = use[;](const(3))
+    assign _107 = use[;](const(4))
+    assign _108 = tuple[;0,1](copy(_106), copy(_107))
+    assign _109 = list[;0](copy(_108))
+    assign _110 = use[;](str("k"))
+    assign _111 = use[;](const(5))
+    assign _112 = map[;](copy(_110), copy(_111))
+    assign _113 = use[;](str("hi"))
+    call _114 = body#0(copy(_105), copy(_109), copy(_112), copy(_113))
+    assign _115 = use[;](unit)
+    return operand=- targets=-1,-1 cases=[] code="" message=""

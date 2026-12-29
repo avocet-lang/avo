@@ -1,0 +1,10 @@
+// Runtime trap E3024: invalid shift count for declared integer width.
+fn shift_i32(x: i32, n: i64) -> i32 {
+    return x << n
+}
+
+fn main() {
+    println("before shift")
+    let _ = shift_i32(i32(1), 32)
+    println("after shift")
+}

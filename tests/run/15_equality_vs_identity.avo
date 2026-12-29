@@ -1,0 +1,33 @@
+// Structural equality vs identity across copies, maps with different insertion order, and Results.
+struct Pt {
+    x: i64
+    y: i64
+}
+
+fn main() {
+    let mut a = [1, 2, 3]
+    let b = [1, 2, 3]
+    let c = a
+    println(a == b)
+    println(a == c)
+    a[1] = 20
+    println(a == b)
+    println(a != c)
+    println(b == c)
+
+    let m1 = {"a": 1, "b": 2}
+    let m2 = {"b": 2, "a": 1}
+    let m3 = {"a": 1, "b": 3}
+    println(m1 == m2)
+    println(m1 != m3)
+
+    let p1 = Pt { x: 3, y: 4 }
+    let p2 = Pt { y: 4, x: 3 }
+    println(p1 == p2)
+
+    let r1: Result<i64, str> = Ok(5)
+    let r2: Result<i64, str> = Ok(5)
+    let r3: Result<i64, str> = Err("e")
+    println(r1 == r2)
+    println(r1 != r3)
+}

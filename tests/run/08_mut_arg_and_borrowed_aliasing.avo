@@ -1,0 +1,21 @@
+// Passing the same variable to a mut param and a borrowed param snapshots the borrowed param.
+fn mutate_and_compare(dst: mut [i64], snap: [i64]) {
+    dst[0] = 99
+    dst[1] = 88
+    println("dst={dst[0]},{dst[1]} snap={snap[0]},{snap[1]}")
+}
+
+fn add_self(x: mut i64, snap: i64) {
+    x += 10
+    println("x={x} snap={snap}")
+}
+
+fn main() {
+    let mut xs = [1, 2]
+    mutate_and_compare(xs, xs)
+    println("after={xs[0]},{xs[1]}")
+
+    let mut n = 7
+    add_self(n, n)
+    println("after_n={n}")
+}

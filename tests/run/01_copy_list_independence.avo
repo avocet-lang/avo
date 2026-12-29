@@ -1,0 +1,14 @@
+// Assignment independence of flat and nested lists.
+fn main() {
+    let mut a = [1, 2, 3]
+    let mut b = a
+    a[0] = 10
+    b[2] = 30
+    println("{a[0]},{a[1]},{a[2]}|{b[0]},{b[1]},{b[2]}")
+
+    let mut grid = [[1, 2], [3, 4]]
+    let snap = grid
+    grid[0][1] = 20
+    grid[1] = [30, 40]
+    println("{snap[0][1]},{snap[1][0]}|{grid[0][1]},{grid[1][0]}")
+}

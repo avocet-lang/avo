@@ -21,7 +21,7 @@
 
 ## 진행 현황
 
-2026-12-29 기준 Week 04–08을 완료했고 Phase 1을 마쳤습니다. 근거는 [개발 로그](logs/)와 [Phase 1 점검 보고서](design/type-phase-report.md)에 있습니다. Week 07부터는 Linux 호스트에서 작업하므로 Windows 결과는 검증하지 못했으며, Windows에서 다시 실행해야 합니다. 이후 기간은 계속 재산정 상태로 둡니다.
+2026-12-29 기준 Week 04–09를 완료했고 Phase 1을 마친 뒤 Phase 2를 진행 중입니다. 근거는 [개발 로그](logs/)와 [Phase 1 점검 보고서](design/type-phase-report.md)에 있습니다. Week 07부터는 Linux 호스트에서 작업하므로 Windows 결과는 검증하지 못했으며, Windows에서 다시 실행해야 합니다. 이후 기간은 계속 재산정 상태로 둡니다.
 
 ## 부트스트랩 마일스톤
 

@@ -2,11 +2,14 @@
   "unsupported_const_cycle.avo": [
     { "code": "E4017", "line": 1, "column": 1, "message": "cyclic constant initializer" }
   ],
-  "unsupported_control.avo": [
-    { "code": "E4017", "line": 3, "column": 5, "message": "while statement" },
-    { "code": "E4017", "line": 4, "column": 9, "message": "assignment statement" }
+  "unsupported_match.avo": [
+    { "code": "E4017", "line": 3, "column": 13, "message": "match expression" },
+    { "code": "E4017", "line": 4, "column": 9, "message": "destructuring pattern" },
+    { "code": "E4017", "line": 5, "column": 14, "message": "method call" },
+    { "code": "E4017", "line": 5, "column": 14, "message": "method call" }
   ],
-  "unsupported_index.avo": [
-    { "code": "E4017", "line": 3, "column": 17, "message": "index expression" }
+  "unsupported_for_map.avo": [
+    { "code": "E4017", "line": 3, "column": 5, "message": "map for statement" },
+    { "code": "E4017", "line": 4, "column": 17, "message": "coalescing" }
   ]
 }

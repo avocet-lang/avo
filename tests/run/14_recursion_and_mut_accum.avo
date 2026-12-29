@@ -1,0 +1,35 @@
+// Recursion with value returns and mut accumulators across call frames.
+fn fact(n: i64) -> i64 {
+    if n <= 1 { return 1 }
+    return n * fact(n - 1)
+}
+
+fn fib(n: i64) -> i64 {
+    if n <= 1 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn bsearch(xs: [i64], target: i64, lo: i64, hi: i64) -> i64 {
+    if lo >= hi { return -1 }
+    let mid = lo + (hi - lo) / 2
+    if xs[mid] == target { return mid }
+    if xs[mid] < target { return bsearch(xs, target, mid + 1, hi) }
+    return bsearch(xs, target, lo, mid)
+}
+
+fn walk_sum(xs: [i64], idx: i64, acc: mut i64, count: mut i64) {
+    if idx >= xs.len { return }
+    acc += xs[idx]
+    count += 1
+    walk_sum(xs, idx + 1, acc, count)
+}
+
+fn main() {
+    println("{fact(6)}|{fib(10)}")
+    let xs = [2, 5, 8, 12, 16, 23, 38]
+    println("{bsearch(xs, 16, 0, xs.len)}|{bsearch(xs, 9, 0, xs.len)}")
+    let mut acc = 0
+    let mut cnt = 0
+    walk_sum(xs, 0, acc, cnt)
+    println("{acc}|{cnt}")
+}

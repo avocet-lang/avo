@@ -1,0 +1,35 @@
+// All 10 compound assignment operators across signed and unsigned integer widths.
+fn main() {
+    let mut a: i64 = 10
+    a += 5
+    a -= 3
+    a *= 4
+    a /= 6
+    a %= 5
+    a |= 12
+    a &= 14
+    a ^= 6
+    a <<= 2
+    a >>= 1
+    println("i64={a}")
+
+    let mut s8: i8 = 1
+    s8 <<= 7
+    println("i8_shl={s8}")
+    s8 >>= 2
+    println("i8_shr={s8}")
+
+    let mut u8v: u8 = 128
+    u8v <<= 1
+    println("u8_shl={u8v}")
+    u8v = 200
+    u8v >>= 1
+    u8v += 55
+    println("u8_end={u8v}")
+
+    let mut u64v: u64 = 100
+    u64v *= 3
+    u64v /= 7
+    u64v %= 10
+    println("u64={u64v}")
+}

@@ -1,0 +1,28 @@
+// Control flow: if/else/else-if expressions, early returns, while, and short-circuit and/or.
+fn side(tag: str, v: bool) -> bool {
+    println("side:{tag}")
+    return v
+}
+
+fn classify(n: i64) -> i64 {
+    if n < 0 {
+        return -99
+    }
+    let base: i64 = if n == 0 {
+        10
+    } else if n == 1 {
+        20
+    } else {
+        n * 2
+    }
+    return base + 1
+}
+
+fn main() {
+    let a = side("a1", false) and side("a2_skip", true)
+    let b = side("b1", true) or side("b2_skip", false)
+    let c = side("c1", true) and side("c2", false)
+    let d = side("d1", false) or side("d2", true)
+    println("{a},{b},{c},{d}")
+    println("{classify(-3)}|{classify(0)}|{classify(1)}|{classify(4)}")
+}

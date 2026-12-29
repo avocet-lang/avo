@@ -1,0 +1,29 @@
+// Representation independence for nested Optional (Option<i64?>): none, Some(none), Some(Some(v)).
+fn set_opt(slot: mut Option<i64?>, val: Option<i64?>) {
+    slot = val
+}
+
+fn main() {
+    let a: Option<i64?> = none
+    let b: Option<i64?> = Some(none)
+    let c: Option<i64?> = Some(Some(7))
+    let d: Option<i64?> = Some(none)
+    let e: Option<i64?> = Some(Some(7))
+
+    println(a == none)
+    println(b == none)
+    println(b != none)
+    println(b == d)
+    println(b == c)
+    println(c == e)
+
+    let mut xs: [Option<i64?>] = [a, b, c]
+    println(xs[0] == none)
+    println(xs[1] != none)
+    println(xs[1] == Some(none))
+    println(xs[2] == Some(Some(7)))
+
+    set_opt(xs[0], Some(none))
+    println(xs[0] == Some(none))
+    println(xs[0] != none)
+}

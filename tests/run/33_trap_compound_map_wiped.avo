@@ -1,0 +1,16 @@
+// Compound assignment step 5 re-checks nested map key after RHS clears the map -> E3099.
+struct S {
+    n: i64
+}
+
+fn wipe(m: mut {str: S}) -> i64 {
+    println("wiping")
+    m = {:}
+    return 5
+}
+
+fn main() {
+    let mut m: {str: S} = {"a": S { n: 10 }}
+    m["a"].n += wipe(m)
+    println("after")
+}

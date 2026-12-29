@@ -1,0 +1,29 @@
+// Representation independence for Some of heap values (lists, maps, structs).
+struct Record {
+    name: str
+    xs: [i64]
+}
+
+fn main() {
+    let mut xs = [1, 2, 3]
+    let opt_list: [i64]? = Some(xs)
+    let opt_list_copy = opt_list
+    xs[0] = 99
+    println(opt_list == Some([1, 2, 3]))
+    println(opt_list != Some(xs))
+    println(opt_list == opt_list_copy)
+
+    let mut m = {"a": 10}
+    let opt_map: {str: i64}? = Some(m)
+    m["a"] = 20
+    m["b"] = 30
+    println(opt_map == Some({"a": 10}))
+    println(opt_map != Some(m))
+
+    let mut r = Record { name: "orig", xs: [4, 5] }
+    let opt_rec: Record? = Some(r)
+    r.name = "mut"
+    r.xs[1] = 55
+    println(opt_rec == Some(Record { name: "orig", xs: [4, 5] }))
+    println(opt_rec != Some(r))
+}

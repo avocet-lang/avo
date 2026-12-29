@@ -1,0 +1,5 @@
+// Nonzero i32 exit code from main with stdout.
+pub fn main() -> i32 {
+    println("exiting with 42")
+    return 42
+}

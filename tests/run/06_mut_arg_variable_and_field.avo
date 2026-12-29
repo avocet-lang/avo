@@ -1,0 +1,30 @@
+// Direct calls with mut variables, struct fields, tuple elements, and generic swap.
+struct Pair {
+    x: i64
+    y: i64
+}
+
+fn swap<T>(a: mut T, b: mut T) {
+    let tmp = a
+    a = b
+    b = tmp
+}
+
+fn bump(v: mut i64, d: i64) -> i64 {
+    v += d
+    return v
+}
+
+fn main() {
+    let mut p = Pair { x: 1, y: 9 }
+    swap(p.x, p.y)
+    println("{p.x},{p.y}")
+
+    let mut t = ("left", "right")
+    swap(t.0, t.1)
+    println("{t.0},{t.1}")
+
+    let mut n = 10
+    let r = bump(n, 5)
+    println("{n},{r}")
+}

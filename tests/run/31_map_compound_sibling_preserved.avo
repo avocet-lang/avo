@@ -1,0 +1,12 @@
+// Compound assignment on a map entry preserves sibling key mutations from RHS.
+fn add_sibling(m: mut {str: i64}) -> i64 {
+    m["b"] = 99
+    m["a"] = 500
+    return 7
+}
+
+fn main() {
+    let mut m: {str: i64} = {"a": 10}
+    m["a"] += add_sibling(m)
+    println("{m["a"]}|{m["b"]}")
+}

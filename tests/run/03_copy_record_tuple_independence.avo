@@ -1,0 +1,24 @@
+// Assignment independence of deeply nested records and tuples.
+struct Leaf {
+    n: i64
+    xs: [i64]
+}
+
+struct Outer {
+    pair: (Leaf, [i64])
+    tag: str
+}
+
+fn main() {
+    let mut o = Outer {
+        pair: (Leaf { n: 5, xs: [1, 2] }, [10, 20]),
+        tag: "orig",
+    }
+    let snap = o
+    o.pair.0.n = 50
+    o.pair.0.xs[1] = 200
+    o.pair.1[0] = 100
+    o.tag = "mut"
+    println("{snap.pair.0.n},{snap.pair.0.xs[1]},{snap.pair.1[0]},{snap.tag}")
+    println("{o.pair.0.n},{o.pair.0.xs[1]},{o.pair.1[0]},{o.tag}")
+}

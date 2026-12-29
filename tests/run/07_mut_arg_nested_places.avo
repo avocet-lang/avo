@@ -1,0 +1,26 @@
+// mut arguments targeting deeply nested list/map/struct/tuple places preserve sibling mutations.
+struct Entry {
+    pair: (i64, i64)
+    items: [i64]
+}
+
+fn add_into(target: mut i64, delta: i64) {
+    target += delta
+}
+
+fn swap_pair(a: mut i64, b: mut i64) {
+    let t = a
+    a = b
+    b = t
+}
+
+fn main() {
+    let mut m: {str: Entry} = {
+        "a": Entry { pair: (1, 2), items: [10, 20, 30] },
+    }
+    let snap = m
+    add_into(m["a"].items[1], 5)
+    swap_pair(m["a"].pair.0, m["a"].pair.1)
+    println("{snap["a"].pair.0},{snap["a"].pair.1},{snap["a"].items[1]}")
+    println("{m["a"].pair.0},{m["a"].pair.1},{m["a"].items[1]}")
+}

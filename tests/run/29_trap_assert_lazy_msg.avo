@@ -1,0 +1,12 @@
+// Runtime trap E3099 on assertion failure after passing assert lazily skips its message expression.
+fn side_msg(tag: str) -> str {
+    println("msg:{tag}")
+    return tag
+}
+
+fn main() {
+    assert true, side_msg("skipped")
+    println("passed_first")
+    assert false, "boom"
+    println("after_assert")
+}

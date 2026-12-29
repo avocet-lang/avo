@@ -1,0 +1,784 @@
+// Runtime value arena with copy semantics, COW sharing, structural equality, and formatting.
+// Strictly uses the RFC-0001 self-build subset (no float arithmetic, no user generics).
+
+use types
+use mir
+
+pub enum ValKind {
+    Uninit
+    Unit
+    Bool
+    Int
+    UInt
+    Float
+    Str
+    List
+    Map
+    Tuple
+    Struct
+    Enum
+    Option
+    Result
+}
+
+// Compact scalar-friendly value handle (no heap fields on Val itself).
+// - Bool:   i = 0 or 1
+// - Int:    i = signed value within ty's width (i8..i64)
+// - UInt:   u = unsigned value within ty's width (u8..u64)
+// - Float:  ref_id = string slot holding literal/normalized float text (no float arithmetic in Avo src)
+// - Str:    ref_id = string slot in ValueArena.strings
+// - List:   ref_id = list slot in ValueArena.lists
+// - Map:    ref_id = map slot in ValueArena.map_keys / map_vals / map_index
+// - Tuple:  ref_id = tuple slot in ValueArena.tuples
+// - Struct: ref_id = struct slot in ValueArena.structs
+// - Enum:   i = active variant index, ref_id = enum payload slot (-1 if unit variant)
+// - Option: i = 0 (none, ref_id = -1) or 1 (Some, ref_id = box slot)
+// - Result: i = 0 (Ok) or 1 (Err), ref_id = box slot
+pub struct Val {
+    pub kind: ValKind
+    pub ty: i64
+    pub i: i64
+    pub u: u64
+    pub ref_id: i64
+}
+
+pub struct ValueArena {
+    pub strings: [str]
+    pub str_rc: [i64]
+    pub str_free: [i64]
+
+    pub lists: [[Val]]
+    pub list_rc: [i64]
+    pub list_free: [i64]
+
+    pub map_keys: [[Val]]
+    pub map_vals: [[Val]]
+    pub map_index: [{str: i64}]
+    pub map_rc: [i64]
+    pub map_free: [i64]
+
+    pub tuples: [[Val]]
+    pub tuple_rc: [i64]
+    pub tuple_free: [i64]
+
+    pub structs: [[Val]]
+    pub struct_rc: [i64]
+    pub struct_free: [i64]
+
+    pub enums: [[Val]]
+    pub enum_rc: [i64]
+    pub enum_free: [i64]
+
+    pub boxes: [Val]
+    pub box_rc: [i64]
+    pub box_free: [i64]
+
+    // Telemetry for tests verifying COW avoids unnecessary whole-list copies.
+    pub list_cow_copies: i64
+}
+
+pub fn arena_new() -> ValueArena {
+    return ValueArena {
+        strings: [],
+        str_rc: [],
+        str_free: [],
+        lists: [],
+        list_rc: [],
+        list_free: [],
+        map_keys: [],
+        map_vals: [],
+        map_index: [],
+        map_rc: [],
+        map_free: [],
+        tuples: [],
+        tuple_rc: [],
+        tuple_free: [],
+        structs: [],
+        struct_rc: [],
+        struct_free: [],
+        enums: [],
+        enum_rc: [],
+        enum_free: [],
+        boxes: [],
+        box_rc: [],
+        box_free: [],
+        list_cow_copies: 0,
+    }
+}
+
+// --- Scalar constructors ---
+
+pub fn val_uninit() -> Val {
+    return Val { kind: ValKind.Uninit, ty: -1, i: 0, u: u64(0), ref_id: -1 }
+}
+
+pub fn val_unit() -> Val {
+    return Val { kind: ValKind.Unit, ty: types.TY_UNIT, i: 0, u: u64(0), ref_id: -1 }
+}
+
+pub fn val_bool(b: bool) -> Val {
+    return Val { kind: ValKind.Bool, ty: types.TY_BOOL, i: if b { 1 } else { 0 }, u: u64(0), ref_id: -1 }
+}
+
+pub fn val_int(ty: i64, v: i64) -> Val {
+    return Val { kind: ValKind.Int, ty: ty, i: v, u: u64(0), ref_id: -1 }
+}
+
+pub fn val_uint(ty: i64, v: u64) -> Val {
+    return Val { kind: ValKind.UInt, ty: ty, i: 0, u: v, ref_id: -1 }
+}
+
+pub fn val_none(ty: i64) -> Val {
+    return Val { kind: ValKind.Option, ty: ty, i: 0, u: u64(0), ref_id: -1 }
+}
+
+// --- Heap constructors ---
+
+pub fn arena_new_str(a: mut ValueArena, s: str) -> Val {
+    let id = if not a.str_free.is_empty() {
+        let slot = a.str_free[a.str_free.len - 1]
+        let _ = a.str_free.pop()
+        a.strings[slot] = s
+        a.str_rc[slot] = 1
+        slot
+    } else {
+        let slot = a.strings.len
+        a.strings.push(s)
+        a.str_rc.push(1)
+        slot
+    }
+    return Val { kind: ValKind.Str, ty: types.TY_STR, i: 0, u: u64(0), ref_id: id }
+}
+
+pub fn arena_new_float(a: mut ValueArena, ty: i64, text: str) -> Val {
+    let s = arena_new_str(a, text)
+    return Val { kind: ValKind.Float, ty: ty, i: 0, u: u64(0), ref_id: s.ref_id }
+}
+
+pub fn arena_new_list(a: mut ValueArena, ty: i64, elems: [Val]) -> Val {
+    let id = if not a.list_free.is_empty() {
+        let slot = a.list_free[a.list_free.len - 1]
+        let _ = a.list_free.pop()
+        a.lists[slot] = elems
+        a.list_rc[slot] = 1
+        slot
+    } else {
+        let slot = a.lists.len
+        a.lists.push(elems)
+        a.list_rc.push(1)
+        slot
+    }
+    return Val { kind: ValKind.List, ty: ty, i: 0, u: u64(0), ref_id: id }
+}
+
+pub fn arena_new_tuple(a: mut ValueArena, ty: i64, elems: [Val]) -> Val {
+    let id = if not a.tuple_free.is_empty() {
+        let slot = a.tuple_free[a.tuple_free.len - 1]
+        let _ = a.tuple_free.pop()
+        a.tuples[slot] = elems
+        a.tuple_rc[slot] = 1
+        slot
+    } else {
+        let slot = a.tuples.len
+        a.tuples.push(elems)
+        a.tuple_rc.push(1)
+        slot
+    }
+    return Val { kind: ValKind.Tuple, ty: ty, i: 0, u: u64(0), ref_id: id }
+}
+
+pub fn arena_new_struct(a: mut ValueArena, ty: i64, fields: [Val]) -> Val {
+    let id = if not a.struct_free.is_empty() {
+        let slot = a.struct_free[a.struct_free.len - 1]
+        let _ = a.struct_free.pop()
+        a.structs[slot] = fields
+        a.struct_rc[slot] = 1
+        slot
+    } else {
+        let slot = a.structs.len
+        a.structs.push(fields)
+        a.struct_rc.push(1)
+        slot
+    }
+    return Val { kind: ValKind.Struct, ty: ty, i: 0, u: u64(0), ref_id: id }
+}
+
+pub fn arena_new_enum(a: mut ValueArena, ty: i64, variant: i64, payload: [Val]) -> Val {
+    if payload.is_empty() {
+        return Val { kind: ValKind.Enum, ty: ty, i: variant, u: u64(0), ref_id: -1 }
+    }
+    let id = if not a.enum_free.is_empty() {
+        let slot = a.enum_free[a.enum_free.len - 1]
+        let _ = a.enum_free.pop()
+        a.enums[slot] = payload
+        a.enum_rc[slot] = 1
+        slot
+    } else {
+        let slot = a.enums.len
+        a.enums.push(payload)
+        a.enum_rc.push(1)
+        slot
+    }
+    return Val { kind: ValKind.Enum, ty: ty, i: variant, u: u64(0), ref_id: id }
+}
+
+fn arena_alloc_box(a: mut ValueArena, inner: Val) -> i64 {
+    if not a.box_free.is_empty() {
+        let slot = a.box_free[a.box_free.len - 1]
+        let _ = a.box_free.pop()
+        a.boxes[slot] = inner
+        a.box_rc[slot] = 1
+        return slot
+    }
+    let slot = a.boxes.len
+    a.boxes.push(inner)
+    a.box_rc.push(1)
+    return slot
+}
+
+pub fn arena_new_some(a: mut ValueArena, ty: i64, inner: Val) -> Val {
+    let slot = arena_alloc_box(a, inner)
+    return Val { kind: ValKind.Option, ty: ty, i: 1, u: u64(0), ref_id: slot }
+}
+
+pub fn arena_new_ok(a: mut ValueArena, ty: i64, inner: Val) -> Val {
+    let slot = arena_alloc_box(a, inner)
+    return Val { kind: ValKind.Result, ty: ty, i: 0, u: u64(0), ref_id: slot }
+}
+
+pub fn arena_new_err(a: mut ValueArena, ty: i64, inner: Val) -> Val {
+    let slot = arena_alloc_box(a, inner)
+    return Val { kind: ValKind.Result, ty: ty, i: 1, u: u64(0), ref_id: slot }
+}
+
+pub fn map_key_encode(a: ValueArena, k: Val) -> str {
+    if k.kind == ValKind.Str { return "s:" + a.strings[k.ref_id] }
+    if k.kind == ValKind.Int { return "i:" + k.i.to_str() }
+    if k.kind == ValKind.UInt { return "u:" + uint_to_radix(k.u, u64(10), false) }
+    if k.kind == ValKind.Bool { return if k.i != 0 { "b:1" } else { "b:0" } }
+    return "x:"
+}
+
+pub fn arena_new_map(a: mut ValueArena, ty: i64) -> Val {
+    let id = if not a.map_free.is_empty() {
+        let slot = a.map_free[a.map_free.len - 1]
+        let _ = a.map_free.pop()
+        a.map_keys[slot] = []
+        a.map_vals[slot] = []
+        a.map_index[slot] = {:}
+        a.map_rc[slot] = 1
+        slot
+    } else {
+        let slot = a.map_keys.len
+        a.map_keys.push([])
+        a.map_vals.push([])
+        a.map_index.push({:})
+        a.map_rc.push(1)
+        slot
+    }
+    return Val { kind: ValKind.Map, ty: ty, i: 0, u: u64(0), ref_id: id }
+}
+
+// Inserts or replaces a key-value pair in a UNIQUE map (transfers ownership of k and v into the map).
+pub fn map_set_unique(a: mut ValueArena, map_id: i64, k: Val, v: Val) {
+    let enc = map_key_encode(a, k)
+    match a.map_index[map_id].get(enc) {
+        Some(pos) => {
+            let old_k = a.map_keys[map_id][pos]
+            let old_v = a.map_vals[map_id][pos]
+            a.map_keys[map_id][pos] = k
+            a.map_vals[map_id][pos] = v
+            val_release(a, old_k)
+            val_release(a, old_v)
+        }
+        none => {
+            let pos = a.map_keys[map_id].len
+            a.map_keys[map_id].push(k)
+            a.map_vals[map_id].push(v)
+            a.map_index[map_id][enc] = pos
+        }
+    }
+}
+
+pub fn map_get_slot(a: ValueArena, map_id: i64, k: Val) -> i64 {
+    let enc = map_key_encode(a, k)
+    match a.map_index[map_id].get(enc) {
+        Some(pos) => return pos
+        none => return -1
+    }
+}
+
+// --- Reference counting (iterative release avoids stack overflow on deep graphs) ---
+
+pub fn val_retain(a: mut ValueArena, v: Val) {
+    if v.ref_id < 0 { return }
+    match v.kind {
+        ValKind.Str => { a.str_rc[v.ref_id] += 1 }
+        ValKind.Float => { a.str_rc[v.ref_id] += 1 }
+        ValKind.List => { a.list_rc[v.ref_id] += 1 }
+        ValKind.Map => { a.map_rc[v.ref_id] += 1 }
+        ValKind.Tuple => { a.tuple_rc[v.ref_id] += 1 }
+        ValKind.Struct => { a.struct_rc[v.ref_id] += 1 }
+        ValKind.Enum => { a.enum_rc[v.ref_id] += 1 }
+        ValKind.Option => { a.box_rc[v.ref_id] += 1 }
+        ValKind.Result => { a.box_rc[v.ref_id] += 1 }
+        _ => {}
+    }
+}
+
+pub fn val_release(a: mut ValueArena, root: Val) {
+    if root.ref_id < 0 { return }
+    let mut work: [Val] = [root]
+    while not work.is_empty() {
+        let v = work[work.len - 1]
+        let _ = work.pop()
+        if v.ref_id < 0 {
+            // Scalar or unit variant/none.
+        } else if v.kind == ValKind.Str or v.kind == ValKind.Float {
+            let id = v.ref_id
+            a.str_rc[id] -= 1
+            if a.str_rc[id] == 0 {
+                a.strings[id] = ""
+                a.str_free.push(id)
+            }
+        } else if v.kind == ValKind.List {
+            let id = v.ref_id
+            a.list_rc[id] -= 1
+            if a.list_rc[id] == 0 {
+                let mut i: i64 = 0
+                let n = a.lists[id].len
+                while i < n {
+                    let elem = a.lists[id][i]
+                    if elem.ref_id >= 0 { work.push(elem) }
+                    i += 1
+                }
+                a.lists[id] = []
+                a.list_free.push(id)
+            }
+        } else if v.kind == ValKind.Map {
+            let id = v.ref_id
+            a.map_rc[id] -= 1
+            if a.map_rc[id] == 0 {
+                let mut i: i64 = 0
+                let n = a.map_keys[id].len
+                while i < n {
+                    let mk = a.map_keys[id][i]
+                    let mv = a.map_vals[id][i]
+                    if mk.ref_id >= 0 { work.push(mk) }
+                    if mv.ref_id >= 0 { work.push(mv) }
+                    i += 1
+                }
+                a.map_keys[id] = []
+                a.map_vals[id] = []
+                a.map_index[id] = {:}
+                a.map_free.push(id)
+            }
+        } else if v.kind == ValKind.Tuple {
+            let id = v.ref_id
+            a.tuple_rc[id] -= 1
+            if a.tuple_rc[id] == 0 {
+                let mut i: i64 = 0
+                let n = a.tuples[id].len
+                while i < n {
+                    let elem = a.tuples[id][i]
+                    if elem.ref_id >= 0 { work.push(elem) }
+                    i += 1
+                }
+                a.tuples[id] = []
+                a.tuple_free.push(id)
+            }
+        } else if v.kind == ValKind.Struct {
+            let id = v.ref_id
+            a.struct_rc[id] -= 1
+            if a.struct_rc[id] == 0 {
+                let mut i: i64 = 0
+                let n = a.structs[id].len
+                while i < n {
+                    let elem = a.structs[id][i]
+                    if elem.ref_id >= 0 { work.push(elem) }
+                    i += 1
+                }
+                a.structs[id] = []
+                a.struct_free.push(id)
+            }
+        } else if v.kind == ValKind.Enum {
+            let id = v.ref_id
+            a.enum_rc[id] -= 1
+            if a.enum_rc[id] == 0 {
+                let mut i: i64 = 0
+                let n = a.enums[id].len
+                while i < n {
+                    let elem = a.enums[id][i]
+                    if elem.ref_id >= 0 { work.push(elem) }
+                    i += 1
+                }
+                a.enums[id] = []
+                a.enum_free.push(id)
+            }
+        } else if v.kind == ValKind.Option or v.kind == ValKind.Result {
+            let id = v.ref_id
+            a.box_rc[id] -= 1
+            if a.box_rc[id] == 0 {
+                let inner = a.boxes[id]
+                a.boxes[id] = val_uninit()
+                a.box_free.push(id)
+                if inner.ref_id >= 0 { work.push(inner) }
+            }
+        }
+    }
+}
+
+// --- COW make-unique helpers (O(1) in-place when rc == 1) ---
+
+pub fn list_make_unique(a: mut ValueArena, v: Val) -> Val {
+    let id = v.ref_id
+    if a.list_rc[id] == 1 { return v }
+    a.list_cow_copies += 1
+    let mut copy_elems: [Val] = []
+    let mut i: i64 = 0
+    let n = a.lists[id].len
+    while i < n {
+        let elem = a.lists[id][i]
+        val_retain(a, elem)
+        copy_elems.push(elem)
+        i += 1
+    }
+    a.list_rc[id] -= 1
+    return arena_new_list(a, v.ty, copy_elems)
+}
+
+pub fn list_push(a: mut ValueArena, list_val: Val, elem: Val) -> Val {
+    let uniq = list_make_unique(a, list_val)
+    a.lists[uniq.ref_id].push(elem)
+    return uniq
+}
+
+pub fn tuple_make_unique(a: mut ValueArena, v: Val) -> Val {
+    let id = v.ref_id
+    if a.tuple_rc[id] == 1 { return v }
+    let mut copy_elems: [Val] = []
+    let mut i: i64 = 0
+    let n = a.tuples[id].len
+    while i < n {
+        let elem = a.tuples[id][i]
+        val_retain(a, elem)
+        copy_elems.push(elem)
+        i += 1
+    }
+    a.tuple_rc[id] -= 1
+    return arena_new_tuple(a, v.ty, copy_elems)
+}
+
+pub fn struct_make_unique(a: mut ValueArena, v: Val) -> Val {
+    let id = v.ref_id
+    if a.struct_rc[id] == 1 { return v }
+    let mut copy_fields: [Val] = []
+    let mut i: i64 = 0
+    let n = a.structs[id].len
+    while i < n {
+        let elem = a.structs[id][i]
+        val_retain(a, elem)
+        copy_fields.push(elem)
+        i += 1
+    }
+    a.struct_rc[id] -= 1
+    return arena_new_struct(a, v.ty, copy_fields)
+}
+
+pub fn map_make_unique(a: mut ValueArena, v: Val) -> Val {
+    let id = v.ref_id
+    if a.map_rc[id] == 1 { return v }
+    let fresh = arena_new_map(a, v.ty)
+    let mut i: i64 = 0
+    let n = a.map_keys[id].len
+    while i < n {
+        let k = a.map_keys[id][i]
+        let val = a.map_vals[id][i]
+        val_retain(a, k)
+        val_retain(a, val)
+        map_set_unique(a, fresh.ref_id, k, val)
+        i += 1
+    }
+    a.map_rc[id] -= 1
+    return fresh
+}
+
+// --- Structural value equality (iterative, handles self-recursive types & IEEE float zero/NaN) ---
+
+fn float_is_nan(s: str) -> bool {
+    return s == "NaN" or s == "-NaN" or s == "nan" or s == "-nan"
+}
+
+fn float_is_zero(s: str) -> bool {
+    return s == "0.0" or s == "-0.0" or s == "0" or s == "-0"
+}
+
+pub fn val_eq(a: ValueArena, lhs: Val, rhs: Val) -> bool {
+    let mut ls: [Val] = [lhs]
+    let mut rs: [Val] = [rhs]
+    while not ls.is_empty() {
+        let x = ls[ls.len - 1]
+        let y = rs[rs.len - 1]
+        let _ = ls.pop()
+        let _ = rs.pop()
+        if x.kind != y.kind { return false }
+        if x.kind == ValKind.Unit {
+            // always equal
+        } else if x.kind == ValKind.Bool or x.kind == ValKind.Int {
+            if x.i != y.i { return false }
+        } else if x.kind == ValKind.UInt {
+            if x.u != y.u { return false }
+        } else if x.kind == ValKind.Str {
+            if a.strings[x.ref_id] != a.strings[y.ref_id] { return false }
+        } else if x.kind == ValKind.Float {
+            let sx = a.strings[x.ref_id]
+            let sy = a.strings[y.ref_id]
+            if float_is_nan(sx) or float_is_nan(sy) { return false }
+            if float_is_zero(sx) and float_is_zero(sy) {
+                // +0.0 == -0.0
+            } else if sx != sy {
+                return false
+            }
+        } else if x.kind == ValKind.Option {
+            if x.i != y.i { return false }
+            if x.i == 1 {
+                ls.push(a.boxes[x.ref_id])
+                rs.push(a.boxes[y.ref_id])
+            }
+        } else if x.kind == ValKind.Result {
+            if x.i != y.i { return false }
+            ls.push(a.boxes[x.ref_id])
+            rs.push(a.boxes[y.ref_id])
+        } else if x.kind == ValKind.Enum {
+            if x.i != y.i { return false }
+            if x.ref_id >= 0 and y.ref_id >= 0 {
+                let n = a.enums[x.ref_id].len
+                if n != a.enums[y.ref_id].len { return false }
+                let mut i = n
+                while i > 0 {
+                    i -= 1
+                    ls.push(a.enums[x.ref_id][i])
+                    rs.push(a.enums[y.ref_id][i])
+                }
+            } else if x.ref_id != y.ref_id {
+                return false
+            }
+        } else if x.kind == ValKind.Tuple {
+            let n = a.tuples[x.ref_id].len
+            if n != a.tuples[y.ref_id].len { return false }
+            let mut i = n
+            while i > 0 {
+                i -= 1
+                ls.push(a.tuples[x.ref_id][i])
+                rs.push(a.tuples[y.ref_id][i])
+            }
+        } else if x.kind == ValKind.Struct {
+            let n = a.structs[x.ref_id].len
+            if n != a.structs[y.ref_id].len { return false }
+            let mut i = n
+            while i > 0 {
+                i -= 1
+                ls.push(a.structs[x.ref_id][i])
+                rs.push(a.structs[y.ref_id][i])
+            }
+        } else if x.kind == ValKind.List {
+            let n = a.lists[x.ref_id].len
+            if n != a.lists[y.ref_id].len { return false }
+            let mut i = n
+            while i > 0 {
+                i -= 1
+                ls.push(a.lists[x.ref_id][i])
+                rs.push(a.lists[y.ref_id][i])
+            }
+        } else if x.kind == ValKind.Map {
+            let nx = a.map_keys[x.ref_id].len
+            let ny = a.map_keys[y.ref_id].len
+            if nx != ny { return false }
+            let mut i: i64 = 0
+            while i < nx {
+                let mk = a.map_keys[x.ref_id][i]
+                let slot_y = map_get_slot(a, y.ref_id, mk)
+                if slot_y < 0 { return false }
+                ls.push(a.map_vals[x.ref_id][i])
+                rs.push(a.map_vals[y.ref_id][slot_y])
+                i += 1
+            }
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+// --- Formatting for print/println and string interpolation ---
+
+fn uint_to_radix(v: u64, base: u64, upper: bool) -> str {
+    if v == u64(0) { return "0" }
+    let digits_lo = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    let digits_hi = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+    let mut rev: [str] = []
+    let mut cur = v
+    while cur > u64(0) {
+        let d = i64(cur % base)
+        rev.push(if upper { digits_hi[d] } else { digits_lo[d] })
+        cur = cur / base
+    }
+    let mut out: [str] = []
+    let mut i = rev.len
+    while i > 0 {
+        i -= 1
+        out.push(rev[i])
+    }
+    return out.join("")
+}
+
+pub fn int_abs_u64(v: i64) -> u64 {
+    if v >= 0 { return u64(v) }
+    if v == -9223372036854775808 { return u64(9223372036854775807) + u64(1) }
+    return u64(0 - v)
+}
+
+pub fn val_format_default(a: ValueArena, v: Val) -> str {
+    if v.kind == ValKind.Str { return a.strings[v.ref_id] }
+    if v.kind == ValKind.Bool { return if v.i != 0 { "true" } else { "false" } }
+    if v.kind == ValKind.Int { return v.i.to_str() }
+    if v.kind == ValKind.UInt { return uint_to_radix(v.u, u64(10), false) }
+    if v.kind == ValKind.Float { return a.strings[v.ref_id] }
+    if v.kind == ValKind.Unit { return "()" }
+    return ""
+}
+
+fn digits_to_i64(digits: [i64], start: i64, len: i64) -> i64 {
+    if len <= 0 { return -1 }
+    let mut acc: i64 = 0
+    let mut i: i64 = 0
+    while i < len {
+        acc = acc * 10 + digits[start + i]
+        i += 1
+    }
+    return acc
+}
+
+pub fn val_format_spec(a: ValueArena, v: Val, p: mir.MirProgram, fmt_id: i64) -> str {
+    if fmt_id < 0 { return val_format_default(a, v) }
+    let f = p.formats[fmt_id]
+    let width = digits_to_i64(p.format_digits, f.width_start, f.width_len)
+    let prec = digits_to_i64(p.format_digits, f.precision_start, f.precision_len)
+    let mut sign_prefix = ""
+    let mut body = ""
+    let is_num = v.kind == ValKind.Int or v.kind == ValKind.UInt or v.kind == ValKind.Float
+    if v.kind == ValKind.Int or v.kind == ValKind.UInt {
+        let mut mag: u64 = v.u
+        if v.kind == ValKind.Int {
+            if v.i < 0 { sign_prefix = "-" } else if f.sign { sign_prefix = "+" }
+            mag = int_abs_u64(v.i)
+        } else {
+            if f.sign { sign_prefix = "+" }
+        }
+        body = match f.kind {
+            mir.FormatKind.LowerHex => uint_to_radix(mag, u64(16), false)
+            mir.FormatKind.UpperHex => uint_to_radix(mag, u64(16), true)
+            mir.FormatKind.Binary => uint_to_radix(mag, u64(2), false)
+            mir.FormatKind.Octal => uint_to_radix(mag, u64(8), false)
+            _ => uint_to_radix(mag, u64(10), false)
+        }
+    } else if v.kind == ValKind.Str {
+        let raw = a.strings[v.ref_id]
+        if prec >= 0 {
+            let cs = raw.chars()
+            let limit = if prec < cs.len { prec } else { cs.len }
+            let mut parts: [str] = []
+            let mut i: i64 = 0
+            while i < limit { parts.push(cs[i]) i += 1 }
+            body = parts.join("")
+        } else {
+            body = raw
+        }
+    } else if v.kind == ValKind.Bool {
+        body = if v.i != 0 { "true" } else { "false" }
+    } else {
+        body = val_format_default(a, v)
+    }
+
+    if f.zero and is_num and f.align == mir.FormatAlign.Default and width > 0 {
+        let cur_len = sign_prefix.chars().len + body.chars().len
+        if cur_len < width {
+            return sign_prefix + "0".repeat(width - cur_len) + body
+        }
+        return sign_prefix + body
+    }
+
+    let text = sign_prefix + body
+    if width <= 0 { return text }
+    let tlen = text.chars().len
+    if tlen >= width { return text }
+    let pad_count = width - tlen
+    let fill_ch = if f.fill.is_empty() { " " } else { f.fill }
+    let effective_align = if f.align != mir.FormatAlign.Default {
+        f.align
+    } else if is_num {
+        mir.FormatAlign.Right
+    } else {
+        mir.FormatAlign.Left
+    }
+    return match effective_align {
+        mir.FormatAlign.Left => text + fill_ch.repeat(pad_count)
+        mir.FormatAlign.Right => fill_ch.repeat(pad_count) + text
+        mir.FormatAlign.Center => {
+            let left_pad = pad_count / 2
+            let right_pad = pad_count - left_pad
+            fill_ch.repeat(left_pad) + text + fill_ch.repeat(right_pad)
+        }
+        mir.FormatAlign.Default => text
+    }
+}
+
+test "arena COW preserves snapshots and avoids copies when unique" {
+    let mut a = arena_new()
+    let mut xs = arena_new_list(a, types.TY_I64, [])
+    let mut i: i64 = 0
+    while i < 10000 {
+        xs = list_push(a, xs, val_int(types.TY_I64, i))
+        i += 1
+    }
+    assert a.list_cow_copies == 0
+    assert a.lists[xs.ref_id].len == 10000
+
+    // Share xs with snap; first mutation copies once, subsequent updates are in-place.
+    let snap = xs
+    val_retain(a, snap)
+    xs = list_make_unique(a, xs)
+    a.lists[xs.ref_id][0] = val_int(types.TY_I64, 999)
+    assert a.list_cow_copies == 1
+    i = 1
+    while i < 100 {
+        xs = list_make_unique(a, xs)
+        a.lists[xs.ref_id][i] = val_int(types.TY_I64, i * 2)
+        i += 1
+    }
+    assert a.list_cow_copies == 1
+    assert a.lists[snap.ref_id][0].i == 0
+    assert a.lists[xs.ref_id][0].i == 999
+    val_release(a, snap)
+    val_release(a, xs)
+    assert a.list_free.len == 2
+}
+
+test "structural equality distinguishes nested Optional and map stored none" {
+    let mut a = arena_new()
+    let n = val_none(types.TY_I64)
+    let sn = arena_new_some(a, types.TY_I64, val_none(types.TY_I64))
+    let sn2 = arena_new_some(a, types.TY_I64, val_none(types.TY_I64))
+    let s1 = arena_new_some(a, types.TY_I64, arena_new_some(a, types.TY_I64, val_int(types.TY_I64, 7)))
+    assert not val_eq(a, n, sn)
+    assert val_eq(a, sn, sn2)
+    assert not val_eq(a, sn, s1)
+
+    let m_empty = arena_new_map(a, types.TY_I64)
+    let m_with_none = arena_new_map(a, types.TY_I64)
+    let k1 = arena_new_str(a, "a")
+    map_set_unique(a, m_with_none.ref_id, k1, val_none(types.TY_I64))
+    assert not val_eq(a, m_empty, m_with_none)
+    let k2 = arena_new_str(a, "a")
+    assert map_get_slot(a, m_with_none.ref_id, k2) == 0
+}

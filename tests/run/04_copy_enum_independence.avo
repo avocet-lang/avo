@@ -1,0 +1,22 @@
+// Assignment independence of enums holding heap payloads.
+enum Bag {
+    Empty
+    Nums([i64])
+    Named { label: str, items: [i64] }
+}
+
+fn main() {
+    let mut xs = [1, 2, 3]
+    let e1 = Bag.Nums(xs)
+    let e2 = Bag.Named { label: "v", items: xs }
+    xs[0] = 99
+
+    let expected_e1 = Bag.Nums([1, 2, 3])
+    let expected_e2 = Bag.Named { label: "v", items: [1, 2, 3] }
+    let mutated_e1 = Bag.Nums(xs)
+    println(e1 == expected_e1)
+    println(e2 == expected_e2)
+    println(e1 == mutated_e1)
+    println(Bag.Empty == Bag.Empty)
+    println(Bag.Empty == e1)
+}

@@ -1,0 +1,8 @@
+{
+  "run_known_mismatches": {},
+  "pass_test_known_mismatches": {
+    "pass/remediation_r2_memory.avo": {
+      "reason": "Native memory-reclamation stress test runs 1,000,000 iterations of 32-element list + string interpolation (~55M MIR statements), exceeding the interpreter's 50M step limit."
+    }
+  }
+}

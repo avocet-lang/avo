@@ -1,0 +1,17 @@
+// Multi-way aliasing through copies and list-for snapshot isolation during mutation.
+fn main() {
+    let mut a = [1, 2, 3, 4]
+    let mut b = a
+    let c = b
+    a[0] = 10
+    b[1] = 20
+    println("a={a[0]},{a[1]} b={b[0]},{b[1]} c={c[0]},{c[1]}")
+
+    let mut sum = 0
+    for x in a {
+        sum += x
+        a[0] = 999
+        a[3] = 888
+    }
+    println("sum={sum} a={a[0]},{a[3]}")
+}

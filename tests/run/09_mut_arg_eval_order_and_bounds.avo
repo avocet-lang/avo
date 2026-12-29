@@ -1,0 +1,28 @@
+// Visible left-to-right evaluation order for mut argument indexes/keys and borrowed arguments.
+fn log_idx(tag: str, v: i64) -> i64 {
+    println("idx:{tag}")
+    return v
+}
+
+fn log_key(tag: str, k: str) -> str {
+    println("key:{tag}")
+    return k
+}
+
+fn log_val(tag: str, v: i64) -> i64 {
+    println("val:{tag}")
+    return v
+}
+
+fn apply(a: mut i64, b: i64, c: mut i64) {
+    println("body:{a},{b},{c}")
+    a += b
+    c -= b
+}
+
+fn main() {
+    let mut xs = [10, 20]
+    let mut m = {"k": 100}
+    apply(xs[log_idx("first", 1)], log_val("second", 5), m[log_key("third", "k")])
+    println("end:{xs[0]},{xs[1]},{m["k"]}")
+}

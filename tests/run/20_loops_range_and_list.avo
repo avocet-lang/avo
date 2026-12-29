@@ -1,0 +1,31 @@
+// Half-open integer ranges (including narrow signed/unsigned boundaries) and list for destructuring.
+fn main() {
+    let mut s = 0
+    for i in 0..5 {
+        s += i
+    }
+    let step_neg: i8 = -10
+    let mut neg_sum = 0
+    for k in i8(-120)..i8(-128) by step_neg {
+        neg_sum += i64(k)
+    }
+    let step_pos: i8 = 10
+    let mut pos_sum = 0
+    for p in i8(120)..i8(127) by step_pos {
+        pos_sum += i64(p)
+    }
+    let step_u: u8 = 10
+    let mut u_sum = 0
+    for u in u8(250)..u8(255) by step_u {
+        u_sum += i64(u)
+    }
+    let mut empty_cnt = 0
+    for _ in 5..5 { empty_cnt += 1 }
+    for _ in 5..2 { empty_cnt += 1 }
+    let pairs = [(1, 10), (2, 20), (3, 30)]
+    let mut pair_sum = 0
+    for (x, y) in pairs {
+        pair_sum += x * y
+    }
+    println("{s}|{neg_sum}|{pos_sum}|{u_sum}|{empty_cnt}|{pair_sum}")
+}
