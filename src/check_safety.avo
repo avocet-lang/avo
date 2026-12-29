@@ -1,6 +1,6 @@
 // Scope-bound type storage checks (E2044 / E6010) at any nesting depth including generic
 // instantiations, monomorphization instance collection with infinite recursion depth limit,
-// and per-instance generic equality & scope-bound obligation verification.
+// per-instance generic equality & scope-bound obligation verification, and mutability of places (E2042).
 
 use source
 use types
@@ -1008,4 +1008,68 @@ pub fn collect_monomorphization_instances(c: mut check_env.Checker) {
             walk_hir_block_mono(c, mc, f.body_block, item.subst, item.depth, true)
         }
     }
+}
+
+// --- Place mutability validation (E2042) ---
+
+pub fn check_hir_place_mutable(c: mut check_env.Checker, hir_expr_id: i64, report_span: source.Span) -> bool {
+    if hir_expr_id < 0 or hir_expr_id >= c.hir.exprs.len {
+        return false
+    }
+    let e = c.hir.exprs[hir_expr_id]
+    if e.kind == hir.HirExprKind.Error {
+        return true
+    }
+    if e.kind == hir.HirExprKind.Local {
+        let loc = c.hir.locals[e.sym_id]
+        if not loc.is_mut {
+            check_env.emit_error(
+                c,
+                "E2042",
+                "Cannot mutate immutable variable '{loc.name}'; declare it with 'mut' to allow modification.",
+                report_span,
+                "cannot mutate immutable binding",
+            )
+            return false
+        }
+        return true
+    }
+    if e.kind == hir.HirExprKind.ConstRef {
+        check_env.emit_error(
+            c,
+            "E2042",
+            "Cannot mutate constant '{e.text}'.",
+            report_span,
+            "cannot mutate constant",
+        )
+        return false
+    }
+    if e.kind == hir.HirExprKind.Field {
+        let base_ty = if e.node0 >= 0 and e.node0 < c.hir.exprs.len { c.hir.exprs[e.node0].ty } else { types.TY_ERROR }
+        if base_ty >= 0 and base_ty < c.hir.types.entries.len {
+            let be = c.hir.types.entries[base_ty]
+            if be.tag == types.TypeTag.Struct and be.name == "std.arena.Id" {
+                check_env.emit_error(
+                    c,
+                    "E2042",
+                    "Cannot mutate read-only handle field '{e.text}' on 'Id<T>'.",
+                    report_span,
+                    "read-only field",
+                )
+                return false
+            }
+        }
+        return check_hir_place_mutable(c, e.node0, report_span)
+    }
+    if e.kind == hir.HirExprKind.TupleIndex or e.kind == hir.HirExprKind.Index {
+        return check_hir_place_mutable(c, e.node0, report_span)
+    }
+    check_env.emit_error(
+        c,
+        "E2042",
+        "Cannot mutate immutable value or non-place expression.",
+        report_span,
+        "requires a mutable place",
+    )
+    return false
 }

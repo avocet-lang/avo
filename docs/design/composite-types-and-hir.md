@@ -3,7 +3,7 @@
 - **상태**: 채택 (Week 06 구현 계약; 제네릭 단형화·트레이트·FFI·비동기 전체는 후속 주차에서 확장)
 - **작성일**: 2026-12-29
 - **관련 문서**: [RFC-0001](../rfcs/0001-compiler-architecture.md), [타입 모델](type-model.md), [타입 호환성과 변환](type-compatibility.md), [언어 명세](../spec.md), [Week 06 계획](../weekplan/weekplan-06.md)
-- **구현 모듈**: `src/types.avo`, `src/hir.avo`, `src/loader.avo`, `src/check_env.avo`, `src/check_std.avo`, `src/check_pat.avo`, `src/check_const.avo`, `src/check_place.avo`, `src/check_flow.avo`, `src/check_expr.avo`, `src/check.avo`
+- **구현 모듈**: `src/types.avo`, `src/hir.avo`, `src/loader.avo`, `src/check_env.avo`, `src/check_std.avo`, `src/check_pat.avo`, `src/check_const.avo`, `src/check_resolve.avo`, `src/check_expr.avo`, `src/check.avo`
 
 ## 1. 목적과 범위
 
@@ -145,3 +145,22 @@ AST와 달리 HIR은 다음 의미를 모두 명시적 노드로 고정한다.
 - `avo check <file>`: 진입 파일과 로컬 의존 모듈을 적재·검사하고 오류·경고를 소스 위치 순으로 출력한다. 오류가 없으면 HIR을 생성하고 검증기(`hir_verify`)까지 통과한 뒤 종료 코드 `0`을 반환한다.
 - `avo hir <file>`: `check` + `hir_verify`를 실행하고 결정적 텍스트 형식의 타입 확정 HIR을 표준 출력에 덤프한다.
 - 핵심 수용 테스트: `avo check src/main.avo`가 Avo 자기 자신의 전체 소스 그래프를 진단 0건으로 통과한다.
+
+## 검사기 모듈의 책임
+
+모듈은 줄 수가 아니라 책임으로 나눈다. 3,000줄을 넘으면 구조를 검토하되, 독립된 책임이 없거나 한 규칙이 여러 파일로 흩어지면 나누지 않는다.
+
+| 모듈 | 책임 |
+| --- | --- |
+| `check` | 모듈·선언 수집과 함수 본문 검사의 진입 |
+| `check_env` | 검사기 상태, 심볼과 타입 표기 해석, 호환성 보고 |
+| `check_resolve` | 식별자와 경로가 가리키는 대상, 값으로 쓰인 함수·상수·variant의 HIR |
+| `check_gen` | 제네릭 추론, 바운드, 트레잇·메서드 조회 |
+| `check_expr` | 식·문장·블록의 검사와 HIR 생성 |
+| `check_const` | 상수식의 허용 범위와 정수 상수 평가 |
+| `check_safety` | scope-bound 저장, place의 가변성, 단형화 인스턴스 수집 |
+| `check_pat`, `check_std`, `check_attr` | 패턴과 완전성, 내장 메서드·표준 라이브러리, 선언 속성 |
+
+`check_expr`은 약 3,650줄이지만 더 나누지 않는다. 함수 48개 중 41개가 `check_expr` 함수를 통해 서로 재귀 호출하고, 호출·리터럴·연산자 검사는 하위 식 검사와 타입 규칙이 번갈아 나온다. 이를 떼면 순환 import가 생기거나 규칙 하나를 두 파일에서 읽어야 한다. 대신 호출 검사는 같은 모듈 안에서 대상 종류별 함수로 나누었다.
+
+값의 발산 여부는 HIR만 보는 질의이므로 `hir`에 둔다.

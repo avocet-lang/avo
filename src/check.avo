@@ -13,7 +13,6 @@ use check_attr
 use check_gen
 use check_safety
 use check_expr
-use check_flow
 
 // --- Public signature privacy check (E4028) ---
 
@@ -1302,7 +1301,7 @@ fn check_hir_fn_body(c: mut check_env.Checker, fn_id: i64, fn_ast_idx: i64, self
     if needs_ret {
         let hblk = c.hir.blocks[body_blk]
         if hblk.tail_expr >= 0 {
-            if not check_flow.hir_expr_diverges(c.hir, hblk.tail_expr) {
+            if not hir.hir_expr_diverges(c.hir, hblk.tail_expr) {
                 let tail_sp = c.hir.exprs[hblk.tail_expr].span
                 let (_, coerced) = check_env.expect_compatible(c, f.ret_ty, hblk.tail_expr, tail_sp, "return value")
                 let mut ub = c.hir.blocks[body_blk]
@@ -1310,7 +1309,7 @@ fn check_hir_fn_body(c: mut check_env.Checker, fn_id: i64, fn_ast_idx: i64, self
                 ub.ty = c.hir.exprs[coerced].ty
                 c.hir.blocks[body_blk] = ub
             }
-        } else if not check_flow.hir_block_diverges(c.hir, body_blk) {
+        } else if not hir.hir_block_diverges(c.hir, body_blk) {
             let rs = types.type_display(c.hir.types, f.ret_ty)
             check_env.emit_error(
                 c,
@@ -1367,11 +1366,11 @@ fn check_duplicate_fn_body(c: mut check_env.Checker, fn_ast_idx: i64) {
     if needs_ret {
         let hblk = c.hir.blocks[body_blk]
         if hblk.tail_expr >= 0 {
-            if not check_flow.hir_expr_diverges(c.hir, hblk.tail_expr) {
+            if not hir.hir_expr_diverges(c.hir, hblk.tail_expr) {
                 let tail_sp = c.hir.exprs[hblk.tail_expr].span
                 let _ = check_env.expect_compatible(c, ret_ty, hblk.tail_expr, tail_sp, "return value")
             }
-        } else if not check_flow.hir_block_diverges(c.hir, body_blk) {
+        } else if not hir.hir_block_diverges(c.hir, body_blk) {
             let rs = types.type_display(c.hir.types, ret_ty)
             check_env.emit_error(
                 c,

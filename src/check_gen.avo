@@ -652,3 +652,27 @@ pub fn param_hint_from_bindings(
     }
     return sub
 }
+
+// Fills parameters that the arguments left open from the expected type.
+pub fn fill_open_bindings(c: mut check_env.Checker, template_ty: i64, expect_ty: i64, bindings: mut [i64]) {
+    for b in bindings {
+        if b < 0 or b == types.TY_ERROR {
+            let _ = types.type_match_pattern(c.hir.types, template_ty, expect_ty, bindings, true)
+            return
+        }
+    }
+}
+
+// Marks parameters that are still open as errors and returns whether there were any.
+pub fn mark_unresolved_bindings(bindings: mut [i64]) -> bool {
+    let mut found = false
+    let mut i: i64 = 0
+    while i < bindings.len {
+        if bindings[i] < 0 or bindings[i] == types.TY_ERROR {
+            found = true
+            bindings[i] = types.TY_ERROR
+        }
+        i += 1
+    }
+    return found
+}
