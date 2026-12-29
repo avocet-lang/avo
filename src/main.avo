@@ -1,11 +1,100 @@
-pub fn answer() -> i64 {
-    return 42
+// Avo compiler CLI entry point.
+
+use std.env
+use std.fs
+use std.io
+use source
+use diag
+use token
+use lexer
+use types
+
+fn escape_single_line(s: str) -> str {
+    let mut parts: [str] = []
+    for ch in s.chars() {
+        if ch == "\\" {
+            parts.push("\\\\")
+        } else if ch == "\n" {
+            parts.push("\\n")
+        } else if ch == "\r" {
+            parts.push("\\r")
+        } else if ch == "\t" {
+            parts.push("\\t")
+        } else if ch == "\0" {
+            parts.push("\\0")
+        } else {
+            parts.push(ch)
+        }
+    }
+    return parts.join("")
 }
 
-pub fn main() {
-    println(answer())
+pub fn format_token_line(src: source.SourceFile, tok: token.Token) -> str {
+    let lc = source.source_line_col(src, tok.span.start)
+    let name = token.token_kind_name(tok.kind)
+    if tok.kind == token.TokenKind.Eof {
+        return "{lc.line}:{lc.col} {name}"
+    }
+    if tok.kind == token.TokenKind.StringLit {
+        let escaped = escape_single_line(tok.text)
+        return "{lc.line}:{lc.col} {name} \"{escaped}\""
+    }
+    return "{lc.line}:{lc.col} {name} {tok.text}"
 }
 
-test "avo answer" {
-    assert answer() == 42
+pub fn run_lex_file(path: str) -> i32 {
+    let content = match fs.read_text(path) {
+        Ok(text) => text
+        Err(err) => {
+            io.eprintln("error: failed to read '{path}': {err}")
+            return 2
+        }
+    }
+    let src = source.source_new(0, path, content)
+    let res = lexer.lex(src)
+    for tok in res.tokens {
+        println(format_token_line(src, tok))
+    }
+    if not res.diagnostics.is_empty() {
+        io.eprintln(diag.diag_render_all(src, res.diagnostics))
+    }
+    if diag.diag_has_errors(res.diagnostics) {
+        return 1
+    }
+    return 0
+}
+
+pub fn main() -> i32 {
+    let args = env.args()
+    if args.len < 2 {
+        io.eprintln("usage: avo lex <file>")
+        return 2
+    }
+    let cmd = args[1]
+    if cmd == "lex" {
+        if args.len != 3 {
+            io.eprintln("usage: avo lex <file>")
+            return 2
+        }
+        return run_lex_file(args[2])
+    }
+    io.eprintln("error: unknown command '{cmd}'")
+    io.eprintln("usage: avo lex <file>")
+    return 2
+}
+
+test "format_token_line formats positions and single-line strings" {
+    let src = source.source_new(0, "fmt.avo", "let s = \"a\\nb\"\n")
+    let res = lexer.lex(src)
+    let t0 = res.tokens[0]
+    let t3 = res.tokens[3]
+    let eof = res.tokens[4]
+    assert format_token_line(src, t0) == "1:1 Let let"
+    assert format_token_line(src, t3) == "1:9 StringLit \"a\\nb\""
+    assert format_token_line(src, eof) == "2:1 Eof"
+}
+
+test "type table is linked from main" {
+    let t = types.type_table_new()
+    assert types.type_display(t, types.TY_I64) == "i64"
 }

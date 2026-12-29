@@ -1,0 +1,196 @@
+// Source file representation, byte spans, and 1-based Unicode line/column mapping.
+
+pub struct Span {
+    pub file_id: i64
+    pub start: i64
+    pub end: i64
+}
+
+pub struct LineCol {
+    pub line: i64
+    pub col: i64
+}
+
+pub struct SourceFile {
+    pub id: i64
+    pub name: str
+    pub content: str
+    pub line_starts: [i64]
+}
+
+pub fn span_new(file_id: i64, start: i64, end: i64) -> Span {
+    return Span { file_id: file_id, start: start, end: end }
+}
+
+pub fn span_point(file_id: i64, offset: i64) -> Span {
+    return Span { file_id: file_id, start: offset, end: offset }
+}
+
+pub fn span_merge(a: Span, b: Span) -> Span {
+    let start = if a.start < b.start { a.start } else { b.start }
+    let end = if a.end > b.end { a.end } else { b.end }
+    return Span { file_id: a.file_id, start: start, end: end }
+}
+
+pub fn span_len(s: Span) -> i64 {
+    if s.end > s.start {
+        return s.end - s.start
+    }
+    return 0
+}
+
+pub fn span_is_empty(s: Span) -> bool {
+    return s.start >= s.end
+}
+
+pub fn source_new(id: i64, name: str, content: str) -> SourceFile {
+    let mut line_starts: [i64] = [0]
+    let mut byte_off: i64 = 0
+    for ch in content.chars() {
+        byte_off += ch.len
+        if ch == "\n" {
+            line_starts.push(byte_off)
+        }
+    }
+    return SourceFile {
+        id: id,
+        name: name,
+        content: content,
+        line_starts: line_starts,
+    }
+}
+
+pub fn source_line_count(src: SourceFile) -> i64 {
+    return src.line_starts.len
+}
+
+fn clamp_offset(len: i64, offset: i64) -> i64 {
+    if offset < 0 {
+        return 0
+    }
+    if offset > len {
+        return len
+    }
+    return offset
+}
+
+pub fn str_char_count(s: str) -> i64 {
+    let mut count: i64 = 0
+    for _ in s.chars() {
+        count += 1
+    }
+    return count
+}
+
+// Converts a byte offset to 1-based (line, col), where col counts Unicode scalar values.
+pub fn source_line_col(src: SourceFile, byte_offset: i64) -> LineCol {
+    let offset = clamp_offset(src.content.len, byte_offset)
+    let mut lo: i64 = 0
+    let mut hi: i64 = src.line_starts.len
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2)
+        if src.line_starts[mid] <= offset {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let line_idx = if lo > 0 { lo - 1 } else { 0 }
+    let line_start = src.line_starts[line_idx]
+    let prefix = src.content.slice(line_start, offset)
+    let col = str_char_count(prefix) + 1
+    return LineCol { line: line_idx + 1, col: col }
+}
+
+// Returns the 1-based line text without its trailing LF or CRLF terminator.
+pub fn source_line_text(src: SourceFile, line_1based: i64) -> str {
+    if line_1based <= 0 or line_1based > src.line_starts.len {
+        return ""
+    }
+    let start = src.line_starts[line_1based - 1]
+    let mut end = if line_1based < src.line_starts.len {
+        src.line_starts[line_1based]
+    } else {
+        src.content.len
+    }
+    let mut line = src.content.slice(start, end)
+    if line.ends_with("\n") {
+        end -= 1
+        line = src.content.slice(start, end)
+    }
+    if line.ends_with("\r") {
+        end -= 1
+        line = src.content.slice(start, end)
+    }
+    return line
+}
+
+// Computes the 1-based end column on the starting line of a span (matches reference avocet-diag).
+pub fn source_span_col_end(src: SourceFile, span: Span) -> i64 {
+    let start_lc = source_line_col(src, span.start)
+    let end_lc = source_line_col(src, span.end)
+    if end_lc.line == start_lc.line {
+        if end_lc.col > start_lc.col {
+            return end_lc.col
+        }
+        return start_lc.col
+    }
+    let line_end_col = str_char_count(source_line_text(src, start_lc.line)) + 1
+    if line_end_col > start_lc.col {
+        return line_end_col
+    }
+    return start_lc.col
+}
+
+pub fn source_slice(src: SourceFile, start: i64, end: i64) -> str {
+    return src.content.slice(start, end)
+}
+
+pub fn source_span_text(src: SourceFile, span: Span) -> str {
+    return src.content.slice(span.start, span.end)
+}
+
+test "source maps utf8 and crlf positions" {
+    let src = source_new(0, "demo.avo", "let 한글 = 1\r\nlet x = 2\n")
+    assert source_line_count(src) == 3
+    let eq_off = src.content.find("=") ?? -1
+    assert eq_off == 11
+    let lc1 = source_line_col(src, eq_off)
+    assert lc1.line == 1
+    assert lc1.col == 8
+    assert source_line_text(src, 1) == "let 한글 = 1"
+
+    let x_off = src.content.find("x") ?? -1
+    let lc2 = source_line_col(src, x_off)
+    assert lc2.line == 2
+    assert lc2.col == 5
+    assert source_line_text(src, 2) == "let x = 2"
+    assert source_line_text(src, 3) == ""
+}
+
+test "source clamps out of bounds and mid-utf8 offsets" {
+    let src = source_new(1, "utf8.avo", "가나\n다")
+    let neg = source_line_col(src, -5)
+    assert neg.line == 1 and neg.col == 1
+    // Byte offset 1 is inside 3-byte '가' -> snaps to byte 0 (col 1).
+    let mid = source_line_col(src, 1)
+    assert mid.line == 1 and mid.col == 1
+    // Byte offset 3 is start of '나' -> col 2.
+    let second = source_line_col(src, 3)
+    assert second.line == 1 and second.col == 2
+    // Past EOF clamps to end of line 2 (after '다').
+    let past = source_line_col(src, 999)
+    assert past.line == 2 and past.col == 2
+}
+
+test "span helpers" {
+    let a = span_new(0, 4, 8)
+    let b = span_new(0, 2, 12)
+    let m = span_merge(a, b)
+    assert m.start == 2 and m.end == 12
+    assert span_len(m) == 10
+    assert not span_is_empty(m)
+    let p = span_point(0, 5)
+    assert span_len(p) == 0
+    assert span_is_empty(p)
+}

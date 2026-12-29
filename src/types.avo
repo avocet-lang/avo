@@ -1,0 +1,900 @@
+// SC-01 Type Table: flat-array structural interning, identity, classification, ranges, and display.
+
+pub const TY_ERROR: i64 = 0
+pub const TY_UNIT: i64 = 1
+pub const TY_NEVER: i64 = 2
+pub const TY_BOOL: i64 = 3
+pub const TY_I8: i64 = 4
+pub const TY_I16: i64 = 5
+pub const TY_I32: i64 = 6
+pub const TY_I64: i64 = 7
+pub const TY_U8: i64 = 8
+pub const TY_U16: i64 = 9
+pub const TY_U32: i64 = 10
+pub const TY_U64: i64 = 11
+pub const TY_F32: i64 = 12
+pub const TY_F64: i64 = 13
+pub const TY_STR: i64 = 14
+
+pub enum TypeTag {
+    Error
+    Unit
+    Never
+    Bool
+    I8
+    I16
+    I32
+    I64
+    U8
+    U16
+    U32
+    U64
+    F32
+    F64
+    Str
+    List
+    Map
+    Tuple
+    Option
+    Result
+    Fn
+    Struct
+    Enum
+    TypeParam
+}
+
+pub enum StorageClass {
+    Scalar
+    Heap
+    Unresolved
+}
+
+pub struct TypeEntry {
+    pub tag: TypeTag
+    pub arg0: i64
+    pub arg1: i64
+    pub args_start: i64
+    pub args_len: i64
+    pub name: str
+}
+
+pub struct TypeTable {
+    pub entries: [TypeEntry]
+    pub type_args: [i64]
+    pub intern: {str: i64}
+}
+
+pub struct IntRange {
+    pub signed: bool
+    pub min_signed: i64
+    pub max_signed: i64
+    pub max_unsigned: u64
+}
+
+fn prim_entry(tag: TypeTag) -> TypeEntry {
+    return TypeEntry {
+        tag: tag,
+        arg0: -1,
+        arg1: -1,
+        args_start: 0,
+        args_len: 0,
+        name: "",
+    }
+}
+
+pub fn type_table_new() -> TypeTable {
+    let entries: [TypeEntry] = [
+        prim_entry(TypeTag.Error),
+        prim_entry(TypeTag.Unit),
+        prim_entry(TypeTag.Never),
+        prim_entry(TypeTag.Bool),
+        prim_entry(TypeTag.I8),
+        prim_entry(TypeTag.I16),
+        prim_entry(TypeTag.I32),
+        prim_entry(TypeTag.I64),
+        prim_entry(TypeTag.U8),
+        prim_entry(TypeTag.U16),
+        prim_entry(TypeTag.U32),
+        prim_entry(TypeTag.U64),
+        prim_entry(TypeTag.F32),
+        prim_entry(TypeTag.F64),
+        prim_entry(TypeTag.Str),
+    ]
+    let mut intern: {str: i64} = {:}
+    intern["error"] = TY_ERROR
+    intern["unit"] = TY_UNIT
+    intern["never"] = TY_NEVER
+    intern["bool"] = TY_BOOL
+    intern["i8"] = TY_I8
+    intern["i16"] = TY_I16
+    intern["i32"] = TY_I32
+    intern["i64"] = TY_I64
+    intern["u8"] = TY_U8
+    intern["u16"] = TY_U16
+    intern["u32"] = TY_U32
+    intern["u64"] = TY_U64
+    intern["f32"] = TY_F32
+    intern["f64"] = TY_F64
+    intern["str"] = TY_STR
+    return TypeTable {
+        entries: entries,
+        type_args: [],
+        intern: intern,
+    }
+}
+
+pub fn type_count(t: TypeTable) -> i64 {
+    return t.entries.len
+}
+
+pub fn type_eq(a: i64, b: i64) -> bool {
+    return a == b
+}
+
+pub fn type_from_primitive_name(name: str) -> i64? {
+    return match name {
+        "bool" => Some(TY_BOOL)
+        "i8" => Some(TY_I8)
+        "i16" => Some(TY_I16)
+        "i32" => Some(TY_I32)
+        "i64" => Some(TY_I64)
+        "u8" => Some(TY_U8)
+        "u16" => Some(TY_U16)
+        "u32" => Some(TY_U32)
+        "u64" => Some(TY_U64)
+        "f32" => Some(TY_F32)
+        "f64" => Some(TY_F64)
+        "str" => Some(TY_STR)
+        _ => none
+    }
+}
+
+fn ids_key(ids: [i64]) -> str {
+    let mut parts: [str] = []
+    for id in ids {
+        parts.push(id.to_str())
+    }
+    return parts.join(",")
+}
+
+fn push_type_args(t: mut TypeTable, ids: [i64]) -> (i64, i64) {
+    let start = t.type_args.len
+    for id in ids {
+        t.type_args.push(id)
+    }
+    return (start, ids.len)
+}
+
+fn intern_entry(t: mut TypeTable, key: str, entry: TypeEntry) -> i64 {
+    match t.intern.get(key) {
+        Some(existing) => return existing
+        none => {}
+    }
+    let id = t.entries.len
+    t.entries.push(entry)
+    t.intern[key] = id
+    return id
+}
+
+pub fn type_list(t: mut TypeTable, elem: i64) -> i64 {
+    let key = "list:" + elem.to_str()
+    return intern_entry(t, key, TypeEntry {
+        tag: TypeTag.List,
+        arg0: elem,
+        arg1: -1,
+        args_start: 0,
+        args_len: 0,
+        name: "",
+    })
+}
+
+pub fn type_map(t: mut TypeTable, key_ty: i64, val_ty: i64) -> i64 {
+    let key = "map:" + key_ty.to_str() + ":" + val_ty.to_str()
+    return intern_entry(t, key, TypeEntry {
+        tag: TypeTag.Map,
+        arg0: key_ty,
+        arg1: val_ty,
+        args_start: 0,
+        args_len: 0,
+        name: "",
+    })
+}
+
+pub fn type_tuple(t: mut TypeTable, elems: [i64]) -> i64 {
+    // Normalize 0-element tuple () to TY_UNIT so () has a single canonical TypeId.
+    if elems.is_empty() {
+        return TY_UNIT
+    }
+    let key = "tuple:" + ids_key(elems)
+    match t.intern.get(key) {
+        Some(existing) => return existing
+        none => {}
+    }
+    let (start, count) = push_type_args(t, elems)
+    let id = t.entries.len
+    t.entries.push(TypeEntry {
+        tag: TypeTag.Tuple,
+        arg0: -1,
+        arg1: -1,
+        args_start: start,
+        args_len: count,
+        name: "",
+    })
+    t.intern[key] = id
+    return id
+}
+
+pub fn type_option(t: mut TypeTable, inner: i64) -> i64 {
+    let key = "opt:" + inner.to_str()
+    return intern_entry(t, key, TypeEntry {
+        tag: TypeTag.Option,
+        arg0: inner,
+        arg1: -1,
+        args_start: 0,
+        args_len: 0,
+        name: "",
+    })
+}
+
+pub fn type_result(t: mut TypeTable, ok_ty: i64, err_ty: i64) -> i64 {
+    let key = "res:" + ok_ty.to_str() + ":" + err_ty.to_str()
+    return intern_entry(t, key, TypeEntry {
+        tag: TypeTag.Result,
+        arg0: ok_ty,
+        arg1: err_ty,
+        args_start: 0,
+        args_len: 0,
+        name: "",
+    })
+}
+
+pub fn type_fn(t: mut TypeTable, params: [i64], ret_ty: i64) -> i64 {
+    let key = "fn:" + ids_key(params) + "->" + ret_ty.to_str()
+    match t.intern.get(key) {
+        Some(existing) => return existing
+        none => {}
+    }
+    let (start, count) = push_type_args(t, params)
+    let id = t.entries.len
+    t.entries.push(TypeEntry {
+        tag: TypeTag.Fn,
+        arg0: ret_ty,
+        arg1: -1,
+        args_start: start,
+        args_len: count,
+        name: "",
+    })
+    t.intern[key] = id
+    return id
+}
+
+pub fn type_struct(t: mut TypeTable, name: str, args: [i64]) -> i64 {
+    let key = "struct:" + name.len.to_str() + ":" + name + ":" + ids_key(args)
+    match t.intern.get(key) {
+        Some(existing) => return existing
+        none => {}
+    }
+    let (start, count) = push_type_args(t, args)
+    let id = t.entries.len
+    t.entries.push(TypeEntry {
+        tag: TypeTag.Struct,
+        arg0: -1,
+        arg1: -1,
+        args_start: start,
+        args_len: count,
+        name: name,
+    })
+    t.intern[key] = id
+    return id
+}
+
+pub fn type_enum(t: mut TypeTable, name: str, args: [i64]) -> i64 {
+    let key = "enum:" + name.len.to_str() + ":" + name + ":" + ids_key(args)
+    match t.intern.get(key) {
+        Some(existing) => return existing
+        none => {}
+    }
+    let (start, count) = push_type_args(t, args)
+    let id = t.entries.len
+    t.entries.push(TypeEntry {
+        tag: TypeTag.Enum,
+        arg0: -1,
+        arg1: -1,
+        args_start: start,
+        args_len: count,
+        name: name,
+    })
+    t.intern[key] = id
+    return id
+}
+
+pub fn type_param(t: mut TypeTable, index: i64, name: str) -> i64 {
+    let key = "tparam:" + index.to_str() + ":" + name
+    return intern_entry(t, key, TypeEntry {
+        tag: TypeTag.TypeParam,
+        arg0: index,
+        arg1: -1,
+        args_start: 0,
+        args_len: 0,
+        name: name,
+    })
+}
+
+pub fn type_entry(t: TypeTable, id: i64) -> TypeEntry {
+    return t.entries[id]
+}
+
+pub fn type_tag(t: TypeTable, id: i64) -> TypeTag {
+    let e = t.entries[id]
+    return e.tag
+}
+
+pub fn type_args_of(t: TypeTable, id: i64) -> [i64] {
+    let e = t.entries[id]
+    let mut out: [i64] = []
+    let mut i: i64 = 0
+    while i < e.args_len {
+        out.push(t.type_args[e.args_start + i])
+        i += 1
+    }
+    return out
+}
+
+// --- Classification predicates ---
+
+pub fn type_is_error(id: i64) -> bool {
+    return id == TY_ERROR
+}
+
+pub fn type_is_unit(id: i64) -> bool {
+    return id == TY_UNIT
+}
+
+pub fn type_is_never(id: i64) -> bool {
+    return id == TY_NEVER
+}
+
+pub fn type_is_bool(id: i64) -> bool {
+    return id == TY_BOOL
+}
+
+pub fn type_is_str(id: i64) -> bool {
+    return id == TY_STR
+}
+
+pub fn type_is_signed_int(id: i64) -> bool {
+    return id == TY_I8 or id == TY_I16 or id == TY_I32 or id == TY_I64
+}
+
+pub fn type_is_unsigned_int(id: i64) -> bool {
+    return id == TY_U8 or id == TY_U16 or id == TY_U32 or id == TY_U64
+}
+
+pub fn type_is_int(id: i64) -> bool {
+    return type_is_signed_int(id) or type_is_unsigned_int(id)
+}
+
+pub fn type_is_float(id: i64) -> bool {
+    return id == TY_F32 or id == TY_F64
+}
+
+pub fn type_is_numeric(id: i64) -> bool {
+    return type_is_int(id) or type_is_float(id)
+}
+
+pub fn type_bit_width(id: i64) -> i64? {
+    if id == TY_I8 or id == TY_U8 {
+        return Some(8)
+    }
+    if id == TY_I16 or id == TY_U16 {
+        return Some(16)
+    }
+    if id == TY_I32 or id == TY_U32 or id == TY_F32 {
+        return Some(32)
+    }
+    if id == TY_I64 or id == TY_U64 or id == TY_F64 {
+        return Some(64)
+    }
+    return none
+}
+
+pub fn type_storage_class(t: TypeTable, id: i64) -> StorageClass {
+    let e = t.entries[id]
+    return match e.tag {
+        TypeTag.Error => StorageClass.Scalar
+        TypeTag.Unit => StorageClass.Scalar
+        TypeTag.Never => StorageClass.Scalar
+        TypeTag.Bool => StorageClass.Scalar
+        TypeTag.I8 => StorageClass.Scalar
+        TypeTag.I16 => StorageClass.Scalar
+        TypeTag.I32 => StorageClass.Scalar
+        TypeTag.I64 => StorageClass.Scalar
+        TypeTag.U8 => StorageClass.Scalar
+        TypeTag.U16 => StorageClass.Scalar
+        TypeTag.U32 => StorageClass.Scalar
+        TypeTag.U64 => StorageClass.Scalar
+        TypeTag.F32 => StorageClass.Scalar
+        TypeTag.F64 => StorageClass.Scalar
+        TypeTag.TypeParam => StorageClass.Unresolved
+        _ => StorageClass.Heap
+    }
+}
+
+pub fn type_is_copy_scalar(t: TypeTable, id: i64) -> bool {
+    return type_storage_class(t, id) == StorageClass.Scalar
+}
+
+pub fn type_is_heap(t: TypeTable, id: i64) -> bool {
+    return type_storage_class(t, id) == StorageClass.Heap
+}
+
+fn is_non_comparable_builtin_name(name: str) -> bool {
+    return name == "TaskScope" or name == "TaskHandle" or name == "ffi.View" or name == "ffi.PinGuard"
+}
+
+pub fn type_is_comparable(t: TypeTable, id: i64) -> bool {
+    let e = t.entries[id]
+    return match e.tag {
+        TypeTag.Unit => true
+        TypeTag.Bool => true
+        TypeTag.I8 => true
+        TypeTag.I16 => true
+        TypeTag.I32 => true
+        TypeTag.I64 => true
+        TypeTag.U8 => true
+        TypeTag.U16 => true
+        TypeTag.U32 => true
+        TypeTag.U64 => true
+        TypeTag.F32 => true
+        TypeTag.F64 => true
+        TypeTag.Str => true
+        TypeTag.List => type_is_comparable(t, e.arg0)
+        TypeTag.Option => type_is_comparable(t, e.arg0)
+        TypeTag.Map => type_is_comparable(t, e.arg0) and type_is_comparable(t, e.arg1)
+        TypeTag.Result => type_is_comparable(t, e.arg0) and type_is_comparable(t, e.arg1)
+        TypeTag.Tuple => {
+            let mut i: i64 = 0
+            while i < e.args_len {
+                if not type_is_comparable(t, t.type_args[e.args_start + i]) {
+                    return false
+                }
+                i += 1
+            }
+            return true
+        }
+        TypeTag.Struct => {
+            if is_non_comparable_builtin_name(e.name) {
+                return false
+            }
+            let mut i: i64 = 0
+            while i < e.args_len {
+                if not type_is_comparable(t, t.type_args[e.args_start + i]) {
+                    return false
+                }
+                i += 1
+            }
+            return true
+        }
+        TypeTag.Enum => {
+            if is_non_comparable_builtin_name(e.name) {
+                return false
+            }
+            let mut i: i64 = 0
+            while i < e.args_len {
+                if not type_is_comparable(t, t.type_args[e.args_start + i]) {
+                    return false
+                }
+                i += 1
+            }
+            return true
+        }
+        TypeTag.Fn => false
+        TypeTag.TypeParam => false
+        TypeTag.Error => false
+        TypeTag.Never => false
+    }
+}
+
+pub fn type_is_orderable(t: TypeTable, id: i64) -> bool {
+    if type_is_numeric(id) or id == TY_STR {
+        return true
+    }
+    let e = t.entries[id]
+    if e.tag == TypeTag.Struct and (e.name == "std.time.Duration" or e.name == "std.time.Instant") {
+        return true
+    }
+    return false
+}
+
+pub fn type_is_valid_map_key(id: i64) -> bool {
+    return id == TY_I64 or id == TY_BOOL or id == TY_STR
+}
+
+// --- Integer ranges (including u64) ---
+
+pub fn type_int_range(id: i64) -> IntRange? {
+    if id == TY_I8 {
+        return Some(IntRange { signed: true, min_signed: -128, max_signed: 127, max_unsigned: 0 })
+    }
+    if id == TY_I16 {
+        return Some(IntRange { signed: true, min_signed: -32768, max_signed: 32767, max_unsigned: 0 })
+    }
+    if id == TY_I32 {
+        return Some(IntRange { signed: true, min_signed: -2147483648, max_signed: 2147483647, max_unsigned: 0 })
+    }
+    if id == TY_I64 {
+        return Some(IntRange { signed: true, min_signed: -9223372036854775808, max_signed: 9223372036854775807, max_unsigned: 0 })
+    }
+    if id == TY_U8 {
+        return Some(IntRange { signed: false, min_signed: 0, max_signed: 0, max_unsigned: 255 })
+    }
+    if id == TY_U16 {
+        return Some(IntRange { signed: false, min_signed: 0, max_signed: 0, max_unsigned: 65535 })
+    }
+    if id == TY_U32 {
+        return Some(IntRange { signed: false, min_signed: 0, max_signed: 0, max_unsigned: 4294967295 })
+    }
+    if id == TY_U64 {
+        return Some(IntRange { signed: false, min_signed: 0, max_signed: 0, max_unsigned: 18446744073709551615 })
+    }
+    return none
+}
+
+pub fn int_range_contains_signed(r: IntRange, val: i64) -> bool {
+    if r.signed {
+        return val >= r.min_signed and val <= r.max_signed
+    }
+    if val < 0 {
+        return false
+    }
+    return u64(val) <= r.max_unsigned
+}
+
+pub fn int_range_contains_unsigned(r: IntRange, val: u64) -> bool {
+    if r.signed {
+        return val <= u64(r.max_signed)
+    }
+    return val <= r.max_unsigned
+}
+
+fn digit_value_in_base(ch: str, base: i64) -> i64 {
+    let v = match ch {
+        "0" => 0
+        "1" => 1
+        "2" => 2
+        "3" => 3
+        "4" => 4
+        "5" => 5
+        "6" => 6
+        "7" => 7
+        "8" => 8
+        "9" => 9
+        "a" => 10
+        "b" => 11
+        "c" => 12
+        "d" => 13
+        "e" => 14
+        "f" => 15
+        "A" => 10
+        "B" => 11
+        "C" => 12
+        "D" => 13
+        "E" => 14
+        "F" => 15
+        _ => -1
+    }
+    if v >= 0 and v < base {
+        return v
+    }
+    return -1
+}
+
+// Checks whether a raw integer literal (optional '-', optional 0x/0b/0o, optional '_') fits in `id`.
+pub fn type_int_literal_fits(id: i64, raw: str) -> bool {
+    let range = match type_int_range(id) {
+        Some(r) => r
+        none => return false
+    }
+    let mut s = raw.replace("_", "")
+    let mut negative = false
+    if s.starts_with("-") {
+        negative = true
+        s = s.slice(1, s.len)
+    }
+    let mut base: i64 = 10
+    if s.starts_with("0x") or s.starts_with("0X") {
+        base = 16
+        s = s.slice(2, s.len)
+    } else if s.starts_with("0b") or s.starts_with("0B") {
+        base = 2
+        s = s.slice(2, s.len)
+    } else if s.starts_with("0o") or s.starts_with("0O") {
+        base = 8
+        s = s.slice(2, s.len)
+    }
+    if s.is_empty() {
+        return false
+    }
+
+    let max_mag: u64 = if range.signed {
+        if negative {
+            // Magnitude of min_signed is max_signed + 1 for two's complement signed integers.
+            u64(range.max_signed) + u64(1)
+        } else {
+            u64(range.max_signed)
+        }
+    } else {
+        if negative {
+            // Only -0 fits in unsigned types.
+            u64(0)
+        } else {
+            range.max_unsigned
+        }
+    }
+
+    let ubase = u64(base)
+    let mut acc: u64 = u64(0)
+    for ch in s.chars() {
+        let d = digit_value_in_base(ch, base)
+        if d < 0 {
+            return false
+        }
+        let ud = u64(d)
+        if ud > max_mag {
+            return false
+        }
+        if acc > (max_mag - ud) / ubase {
+            return false
+        }
+        acc = (acc * ubase) + ud
+    }
+    return true
+}
+
+// --- Display names matching reference avocet-hir/src/ty.rs ---
+
+pub fn type_display(t: TypeTable, id: i64) -> str {
+    let e = t.entries[id]
+    return match e.tag {
+        TypeTag.Error => "<error>"
+        TypeTag.Unit => "()"
+        TypeTag.Never => "!"
+        TypeTag.Bool => "bool"
+        TypeTag.I8 => "i8"
+        TypeTag.I16 => "i16"
+        TypeTag.I32 => "i32"
+        TypeTag.I64 => "i64"
+        TypeTag.U8 => "u8"
+        TypeTag.U16 => "u16"
+        TypeTag.U32 => "u32"
+        TypeTag.U64 => "u64"
+        TypeTag.F32 => "f32"
+        TypeTag.F64 => "f64"
+        TypeTag.Str => "str"
+        TypeTag.List => "[" + type_display(t, e.arg0) + "]"
+        TypeTag.Map => "\{" + type_display(t, e.arg0) + ": " + type_display(t, e.arg1) + "\}"
+        TypeTag.Tuple => {
+            let mut parts: [str] = []
+            let mut i: i64 = 0
+            while i < e.args_len {
+                parts.push(type_display(t, t.type_args[e.args_start + i]))
+                i += 1
+            }
+            if e.args_len == 1 {
+                return "(" + parts[0] + ",)"
+            }
+            return "(" + parts.join(", ") + ")"
+        }
+        TypeTag.Option => {
+            let inner_entry = t.entries[e.arg0]
+            let inner_str = type_display(t, e.arg0)
+            if inner_entry.tag == TypeTag.Fn {
+                return "(" + inner_str + ")?"
+            }
+            return inner_str + "?"
+        }
+        TypeTag.Result => "Result<" + type_display(t, e.arg0) + ", " + type_display(t, e.arg1) + ">"
+        TypeTag.Fn => {
+            let mut params: [str] = []
+            let mut i: i64 = 0
+            while i < e.args_len {
+                params.push(type_display(t, t.type_args[e.args_start + i]))
+                i += 1
+            }
+            let head = "fn(" + params.join(", ") + ")"
+            if e.arg0 == TY_UNIT {
+                return head
+            }
+            return head + " -> " + type_display(t, e.arg0)
+        }
+        TypeTag.Struct => {
+            if e.args_len == 0 {
+                return e.name
+            }
+            let mut args: [str] = []
+            let mut i: i64 = 0
+            while i < e.args_len {
+                args.push(type_display(t, t.type_args[e.args_start + i]))
+                i += 1
+            }
+            return e.name + "<" + args.join(", ") + ">"
+        }
+        TypeTag.Enum => {
+            if e.args_len == 0 {
+                return e.name
+            }
+            let mut args: [str] = []
+            let mut i: i64 = 0
+            while i < e.args_len {
+                args.push(type_display(t, t.type_args[e.args_start + i]))
+                i += 1
+            }
+            return e.name + "<" + args.join(", ") + ">"
+        }
+        TypeTag.TypeParam => e.name
+    }
+}
+
+test "type interning and identity" {
+    let mut t = type_table_new()
+    assert type_from_primitive_name("i64") == Some(TY_I64)
+    assert type_from_primitive_name("u64") == Some(TY_U64)
+    assert type_from_primitive_name("unknown") == none
+
+    let l1 = type_list(t, TY_I64)
+    let l2 = type_list(t, TY_I64)
+    let l3 = type_list(t, TY_STR)
+    assert type_eq(l1, l2)
+    assert not type_eq(l1, l3)
+
+    // Empty tuple normalizes to TY_UNIT.
+    assert type_tuple(t, []) == TY_UNIT
+    let tup1 = type_tuple(t, [TY_I64, TY_STR])
+    let tup2 = type_tuple(t, [TY_I64, TY_STR])
+    let tup3 = type_tuple(t, [TY_STR, TY_I64])
+    assert tup1 == tup2 and tup1 != tup3
+
+    // Nominal struct vs enum with same name have distinct IDs.
+    let s1 = type_struct(t, "Box", [TY_I64])
+    let s2 = type_struct(t, "Box", [TY_I64])
+    let e1 = type_enum(t, "Box", [TY_I64])
+    assert s1 == s2 and s1 != e1
+
+    // Type parameters are interned by (index, name).
+    let tp0 = type_param(t, 0, "T")
+    let tp0_again = type_param(t, 0, "T")
+    let tp1 = type_param(t, 1, "T")
+    assert tp0 == tp0_again and tp0 != tp1
+}
+
+test "classification predicates" {
+    let mut t = type_table_new()
+    assert type_is_int(TY_I8) and type_is_signed_int(TY_I8) and not type_is_unsigned_int(TY_I8)
+    assert type_is_int(TY_U64) and type_is_unsigned_int(TY_U64) and not type_is_signed_int(TY_U64)
+    assert type_is_float(TY_F32) and type_is_float(TY_F64) and type_is_numeric(TY_F64)
+    assert not type_is_numeric(TY_BOOL) and not type_is_numeric(TY_STR)
+    assert type_bit_width(TY_I8) == Some(8)
+    assert type_bit_width(TY_U16) == Some(16)
+    assert type_bit_width(TY_F32) == Some(32)
+    assert type_bit_width(TY_U64) == Some(64)
+    assert type_bit_width(TY_BOOL) == none
+
+    // Copy/scalar vs heap vs unresolved
+    assert type_is_copy_scalar(t, TY_I64) and not type_is_heap(t, TY_I64)
+    assert type_is_copy_scalar(t, TY_BOOL) and type_is_copy_scalar(t, TY_UNIT) and type_is_copy_scalar(t, TY_NEVER)
+    assert type_is_heap(t, TY_STR) and not type_is_copy_scalar(t, TY_STR)
+    let list_i64 = type_list(t, TY_I64)
+    assert type_is_heap(t, list_i64)
+    let tp = type_param(t, 0, "T")
+    assert not type_is_copy_scalar(t, tp) and not type_is_heap(t, tp)
+
+    // Comparable, orderable, valid map key
+    let fn_ty = type_fn(t, [TY_I64], TY_I64)
+    let list_fn = type_list(t, fn_ty)
+    assert type_is_comparable(t, TY_I64) and type_is_comparable(t, list_i64)
+    assert not type_is_comparable(t, fn_ty) and not type_is_comparable(t, list_fn)
+    assert type_is_orderable(t, TY_I64) and type_is_orderable(t, TY_F64) and type_is_orderable(t, TY_STR)
+    assert not type_is_orderable(t, TY_BOOL) and not type_is_orderable(t, list_i64)
+    assert type_is_valid_map_key(TY_I64) and type_is_valid_map_key(TY_BOOL) and type_is_valid_map_key(TY_STR)
+    assert not type_is_valid_map_key(TY_U64) and not type_is_valid_map_key(TY_F64) and not type_is_valid_map_key(list_i64)
+}
+
+test "integer ranges including i64 min and u64 max" {
+    assert type_int_literal_fits(TY_I8, "-128")
+    assert not type_int_literal_fits(TY_I8, "-129")
+    assert type_int_literal_fits(TY_I8, "127")
+    assert not type_int_literal_fits(TY_I8, "128")
+    assert type_int_literal_fits(TY_U8, "0")
+    assert type_int_literal_fits(TY_U8, "255")
+    assert not type_int_literal_fits(TY_U8, "256")
+    assert not type_int_literal_fits(TY_U8, "-1")
+    assert type_int_literal_fits(TY_I64, "-9223372036854775808")
+    assert not type_int_literal_fits(TY_I64, "-9223372036854775809")
+    assert type_int_literal_fits(TY_I64, "9223372036854775807")
+    assert not type_int_literal_fits(TY_I64, "9223372036854775808")
+    assert type_int_literal_fits(TY_U64, "18446744073709551615")
+    assert not type_int_literal_fits(TY_U64, "18446744073709551616")
+    assert type_int_literal_fits(TY_U64, "0xFFFF_FFFF_FFFF_FFFF")
+    assert not type_int_literal_fits(TY_U64, "0x1_0000_0000_0000_0000")
+    assert type_int_literal_fits(TY_U8, "0b1111_1111")
+    assert type_int_literal_fits(TY_U16, "0o177777")
+}
+
+test "display names match reference compiler" {
+    let mut t = type_table_new()
+    assert type_display(t, TY_ERROR) == "<error>"
+    assert type_display(t, TY_UNIT) == "()"
+    assert type_display(t, TY_NEVER) == "!"
+    assert type_display(t, TY_U64) == "u64"
+
+    let l = type_list(t, TY_I64)
+    assert type_display(t, l) == "[i64]"
+    let m = type_map(t, TY_STR, TY_I64)
+    assert type_display(t, m) == "\{str: i64\}"
+    let t1 = type_tuple(t, [TY_I64])
+    assert type_display(t, t1) == "(i64,)"
+    let t2 = type_tuple(t, [TY_I64, TY_STR])
+    assert type_display(t, t2) == "(i64, str)"
+    let opt_str = type_option(t, TY_STR)
+    assert type_display(t, opt_str) == "str?"
+    let fn_ret = type_fn(t, [TY_I64], TY_I64)
+    assert type_display(t, fn_ret) == "fn(i64) -> i64"
+    let fn_unit = type_fn(t, [TY_STR], TY_UNIT)
+    assert type_display(t, fn_unit) == "fn(str)"
+    let opt_fn = type_option(t, fn_ret)
+    assert type_display(t, opt_fn) == "(fn(i64) -> i64)?"
+    let res = type_result(t, TY_I64, TY_STR)
+    assert type_display(t, res) == "Result<i64, str>"
+    let st = type_struct(t, "Box", [TY_STR])
+    assert type_display(t, st) == "Box<str>"
+    let en = type_enum(t, "Status", [])
+    assert type_display(t, en) == "Status"
+    let tp = type_param(t, 0, "T")
+    assert type_display(t, tp) == "T"
+
+    let complex = type_map(t, TY_STR, type_list(t, type_option(t, type_fn(t, [TY_I64], type_result(t, type_struct(t, "Box", [TY_U64]), TY_STR)))))
+    assert type_display(t, complex) == "\{str: [(fn(i64) -> Result<Box<u64>, str>)?]\}"
+}
+
+test "int range helpers and edge cases" {
+    let r_i8 = type_int_range(TY_I8) ?? IntRange { signed: false, min_signed: 0, max_signed: 0, max_unsigned: 0 }
+    assert r_i8.signed and r_i8.min_signed == -128 and r_i8.max_signed == 127
+    assert int_range_contains_signed(r_i8, -128) and int_range_contains_signed(r_i8, 127)
+    assert not int_range_contains_signed(r_i8, 128) and not int_range_contains_signed(r_i8, -129)
+
+    let r_u64 = type_int_range(TY_U64) ?? IntRange { signed: true, min_signed: 0, max_signed: 0, max_unsigned: 0 }
+    assert not r_u64.signed and r_u64.max_unsigned == 18446744073709551615
+    assert int_range_contains_unsigned(r_u64, 18446744073709551615)
+    assert not int_range_contains_signed(r_u64, -1)
+    assert int_range_contains_signed(r_u64, 0)
+
+    assert type_int_range(TY_F64) == none
+    assert type_int_literal_fits(TY_U8, "-0")
+    assert not type_int_literal_fits(TY_U8, "0b2")
+    assert not type_int_literal_fits(TY_U8, "0o8")
+    assert not type_int_literal_fits(TY_I64, "")
+    assert not type_int_literal_fits(TY_I64, "-")
+    assert not type_int_literal_fits(TY_I64, "0x")
+    assert type_int_literal_fits(TY_I32, "0X7FFF_FFFF")
+    assert not type_int_literal_fits(TY_I32, "0X8000_0000")
+    assert type_int_literal_fits(TY_I32, "-0X8000_0000")
+}
+
+test "comparable and orderable on named and compound types" {
+    let mut t = type_table_new()
+    let dur = type_struct(t, "std.time.Duration", [])
+    let inst = type_struct(t, "std.time.Instant", [])
+    let scope = type_struct(t, "TaskScope", [])
+    let fn_ty = type_fn(t, [], TY_UNIT)
+    let box_ok = type_struct(t, "Box", [TY_I64])
+    let box_fn = type_struct(t, "Box", [fn_ty])
+    let tup_ok = type_tuple(t, [TY_I64, TY_STR])
+    let tup_fn = type_tuple(t, [TY_I64, fn_ty])
+
+    assert type_is_orderable(t, dur) and type_is_orderable(t, inst)
+    assert not type_is_orderable(t, box_ok)
+    assert type_is_comparable(t, box_ok) and type_is_comparable(t, tup_ok)
+    assert not type_is_comparable(t, box_fn) and not type_is_comparable(t, tup_fn)
+    assert not type_is_comparable(t, scope)
+    assert not type_is_comparable(t, TY_ERROR) and not type_is_comparable(t, TY_NEVER)
+}

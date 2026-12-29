@@ -9,7 +9,14 @@ Avo는 Avocet 언어로 작성하는 Avocet 컴파일러 프로젝트입니다. 
 
 ## 현재 상태
 
-프로젝트 초기 단계입니다. 현재 `src/main.avo`는 `42`를 출력하고 이를 확인하는 인라인 테스트를 포함한 시작 코드입니다. 아직 Avocet 소스를 컴파일하는 기능이나 셀프 호스팅은 구현되지 않았습니다. `Avocet.toml`의 패키지 버전은 컴파일러 기능의 완성을 뜻하지 않습니다.
+Phase 1 초기(Week 04) 진행 중입니다. 현재 구현된 범위는 다음과 같습니다.
+
+- `src/source.avo`, `src/diag.avo`: 바이트 오프셋 기반 소스 위치, 줄·열(1-based Unicode scalar) 매핑, 진단 구조와 결정적 텍스트 출력
+- `src/token.avo`, `src/lexer.avo`: Avocet 전체 어휘 문법(식별자·키워드·수치 리터럴·이스케이프·삼중 문자열·보간 중첩·중첩 블록/문서 주석·shebang·연산자·어휘 진단)을 처리하는 선형 시간 렉서
+- `src/types.avo`, `docs/design/type-model.md`: 평탄한 배열 기반 인터닝 타입 표(SC-01), 동일성·분류 술어·`u64` 포함 정수 범위·표준 표시 이름
+- `src/main.avo`: `avo lex <file>` CLI (토큰별 `line:col` 출력 및 어휘 진단 stderr 출력)
+
+파서, 타입 검사기, MIR, 소유권 분석, C11 코드 생성과 셀프 호스팅은 아직 구현되지 않았습니다. `Avocet.toml`의 패키지 버전은 컴파일러 기능의 완성을 뜻하지 않습니다.
 
 ## 시작하기
 
@@ -18,12 +25,12 @@ Avo는 Avocet 언어로 작성하는 Avocet 컴파일러 프로젝트입니다. 
 이 저장소의 루트에서 실행합니다.
 
 ```sh
-avocet run    # 현재 시작 프로그램 실행: 42 출력
-avocet test   # 인라인 테스트 실행
-avocet build  # 현재 패키지 빌드
+avocet test                  # 전체 모듈 인라인 테스트 실행
+avocet build                 # avo 실행 파일 빌드
+avocet run -- lex <file.avo> # 지정 파일의 토큰과 어휘 진단 출력
 ```
 
-이 명령은 기존 `avocet`을 사용합니다. 생성되는 프로그램은 현재 시작 코드이며, 아직 사용할 수 있는 `avo` 컴파일러가 아닙니다.
+이 명령은 부트스트랩용 기존 `avocet`을 사용합니다. 현재 `avo`는 `lex` 하위 명령만 제공하며, 전체 컴파일 파이프라인은 후속 주차에서 구현합니다.
 
 ## 개발 방향
 
@@ -39,9 +46,17 @@ Windows와 Linux를 우선 지원하고, 다른 환경은 안정성과 효율성
 
 ```text
 avo/
-├── Avocet.toml     # 패키지 매니페스트
-├── src/main.avo    # 현재 진입점과 인라인 테스트
-└── docs/           # 언어 명세, 개발 계획과 일정
+├── Avocet.toml              # 패키지 매니페스트
+├── src/
+│   ├── source.avo           # 소스 파일, 스팬, 줄·열 매핑
+│   ├── diag.avo             # 진단 구조와 결정적 출력
+│   ├── token.avo            # 토큰·주석 종류 정의
+│   ├── lexer.avo            # 선형 시간 어휘 분석기
+│   ├── types.avo            # 인터닝 타입 표 (SC-01)
+│   └── main.avo             # `avo lex <file>` CLI 진입점
+├── scripts/
+│   └── compare-lex.mjs      # 기존 컴파일러와 어휘 진단 비교 스크립트
+└── docs/                    # 언어 명세, 설계 문서, 개발 계획과 일정
 ```
 
 ## 참고 문서

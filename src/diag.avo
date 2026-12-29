@@ -1,0 +1,113 @@
+// Compiler diagnostics with deterministic text rendering.
+
+use source
+
+pub enum Severity {
+    Error
+    Warning
+}
+
+pub struct Diagnostic {
+    pub severity: Severity
+    pub code: str
+    pub message: str
+    pub span: source.Span
+    pub label: str
+}
+
+pub fn diag_error(code: str, message: str, span: source.Span, label: str) -> Diagnostic {
+    return Diagnostic {
+        severity: Severity.Error,
+        code: code,
+        message: message,
+        span: span,
+        label: label,
+    }
+}
+
+pub fn diag_warning(code: str, message: str, span: source.Span, label: str) -> Diagnostic {
+    return Diagnostic {
+        severity: Severity.Warning,
+        code: code,
+        message: message,
+        span: span,
+        label: label,
+    }
+}
+
+pub fn diag_severity_str(s: Severity) -> str {
+    return match s {
+        Severity.Error => "error"
+        Severity.Warning => "warning"
+    }
+}
+
+pub fn diag_is_error(d: Diagnostic) -> bool {
+    return match d.severity {
+        Severity.Error => true
+        Severity.Warning => false
+    }
+}
+
+pub fn diag_has_errors(diags: [Diagnostic]) -> bool {
+    for d in diags {
+        if diag_is_error(d) {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn diag_render(src: source.SourceFile, d: Diagnostic) -> str {
+    let start_lc = source.source_line_col(src, d.span.start)
+    let col_end = source.source_span_col_end(src, d.span)
+    let sev = diag_severity_str(d.severity)
+    let line_str = start_lc.line.to_str()
+    let gutter = " ".repeat(line_str.len)
+    let src_line = source.source_line_text(src, start_lc.line)
+    let pad = if start_lc.col > 1 { " ".repeat(start_lc.col - 1) } else { "" }
+    let width = if col_end > start_lc.col { col_end - start_lc.col } else { 1 }
+    let carets = "^".repeat(width)
+    let label_suffix = if d.label.is_empty() { "" } else { " " + d.label }
+    let mut lines: [str] = []
+    lines.push("{sev}[{d.code}]: {d.message}")
+    lines.push("{gutter}--> {src.name}:{start_lc.line}:{start_lc.col}-{col_end}")
+    lines.push("{gutter} |")
+    lines.push("{line_str} | {src_line}")
+    lines.push("{gutter} | {pad}{carets}{label_suffix}")
+    return lines.join("\n")
+}
+
+pub fn diag_render_all(src: source.SourceFile, diags: [Diagnostic]) -> str {
+    let mut parts: [str] = []
+    for d in diags {
+        parts.push(diag_render(src, d))
+    }
+    return parts.join("\n")
+}
+
+test "diag renders deterministically with utf8 column" {
+    let src = source.source_new(0, "test.avo", "let 한글 = 10;\n")
+    let semi = src.content.find(";") ?? 0
+    let d = diag_error(
+        "E1010",
+        "Semicolons are forbidden in Avocet.",
+        source.span_new(0, semi, semi + 1),
+        "remove forbidden ';'",
+    )
+    assert diag_is_error(d)
+    assert diag_has_errors([d])
+    let rendered = diag_render(src, d)
+    assert rendered.contains("error[E1010]: Semicolons are forbidden in Avocet.")
+    assert rendered.contains("--> test.avo:1:12-13")
+    assert rendered.contains("1 | let 한글 = 10;")
+    assert rendered.contains("^ remove forbidden ';'")
+}
+
+test "diag warning does not trigger has_errors" {
+    let src = source.source_new(0, "w.avo", "let x = 1\n")
+    let w = diag_warning("W4025", "Deprecated item.", source.span_new(0, 4, 5), "")
+    assert not diag_is_error(w)
+    assert not diag_has_errors([w])
+    assert diag_render(src, w).starts_with("warning[W4025]:")
+}

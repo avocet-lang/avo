@@ -1,0 +1,376 @@
+// Token definitions for the complete Avocet lexical grammar.
+
+use source
+
+pub enum TokenKind {
+    // Keywords (35)
+    Pub
+    Extern
+    Async
+    Fn
+    Let
+    Mut
+    Const
+    Struct
+    Enum
+    Trait
+    Impl
+    Use
+    As
+    Return
+    If
+    Else
+    Match
+    For
+    In
+    While
+    Defer
+    Requires
+    Ensures
+    Invariant
+    Old
+    Test
+    Assert
+    And
+    Or
+    Not
+    True
+    False
+    None
+    Ffi
+    Await
+
+    // Identifiers and Literals
+    Ident
+    IntLit
+    FloatLit
+    StringLit
+
+    // Delimiters
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+
+    // Punctuation and Operators
+    Comma
+    Colon
+    Dot
+    DotDot
+    Arrow
+    FatArrow
+    Question
+    QuestionQuestion
+    Pipe
+    PipePipe
+
+    Eq
+    PlusEq
+    MinusEq
+    StarEq
+    SlashEq
+    PercentEq
+    AmpEq
+    CaretEq
+    PipeEq
+    ShlEq
+    ShrEq
+
+    EqEq
+    BangEq
+    Lt
+    LtEq
+    Gt
+    GtEq
+
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Amp
+    Caret
+    Tilde
+    Shl
+    Shr
+    At
+
+    Eof
+}
+
+pub enum CommentKind {
+    Shebang
+    Line
+    DocLine
+    Block
+    DocBlock
+}
+
+pub struct Comment {
+    pub kind: CommentKind
+    pub span: source.Span
+}
+
+pub struct Token {
+    pub kind: TokenKind
+    pub text: str
+    pub span: source.Span
+    pub leading_newline: bool
+}
+
+pub fn token_new(kind: TokenKind, text: str, span: source.Span, leading_newline: bool) -> Token {
+    return Token {
+        kind: kind,
+        text: text,
+        span: span,
+        leading_newline: leading_newline,
+    }
+}
+
+pub fn token_kind_name(kind: TokenKind) -> str {
+    return match kind {
+        TokenKind.Pub => "Pub"
+        TokenKind.Extern => "Extern"
+        TokenKind.Async => "Async"
+        TokenKind.Fn => "Fn"
+        TokenKind.Let => "Let"
+        TokenKind.Mut => "Mut"
+        TokenKind.Const => "Const"
+        TokenKind.Struct => "Struct"
+        TokenKind.Enum => "Enum"
+        TokenKind.Trait => "Trait"
+        TokenKind.Impl => "Impl"
+        TokenKind.Use => "Use"
+        TokenKind.As => "As"
+        TokenKind.Return => "Return"
+        TokenKind.If => "If"
+        TokenKind.Else => "Else"
+        TokenKind.Match => "Match"
+        TokenKind.For => "For"
+        TokenKind.In => "In"
+        TokenKind.While => "While"
+        TokenKind.Defer => "Defer"
+        TokenKind.Requires => "Requires"
+        TokenKind.Ensures => "Ensures"
+        TokenKind.Invariant => "Invariant"
+        TokenKind.Old => "Old"
+        TokenKind.Test => "Test"
+        TokenKind.Assert => "Assert"
+        TokenKind.And => "And"
+        TokenKind.Or => "Or"
+        TokenKind.Not => "Not"
+        TokenKind.True => "True"
+        TokenKind.False => "False"
+        TokenKind.None => "None"
+        TokenKind.Ffi => "Ffi"
+        TokenKind.Await => "Await"
+        TokenKind.Ident => "Ident"
+        TokenKind.IntLit => "IntLit"
+        TokenKind.FloatLit => "FloatLit"
+        TokenKind.StringLit => "StringLit"
+        TokenKind.LParen => "LParen"
+        TokenKind.RParen => "RParen"
+        TokenKind.LBrace => "LBrace"
+        TokenKind.RBrace => "RBrace"
+        TokenKind.LBracket => "LBracket"
+        TokenKind.RBracket => "RBracket"
+        TokenKind.Comma => "Comma"
+        TokenKind.Colon => "Colon"
+        TokenKind.Dot => "Dot"
+        TokenKind.DotDot => "DotDot"
+        TokenKind.Arrow => "Arrow"
+        TokenKind.FatArrow => "FatArrow"
+        TokenKind.Question => "Question"
+        TokenKind.QuestionQuestion => "QuestionQuestion"
+        TokenKind.Pipe => "Pipe"
+        TokenKind.PipePipe => "PipePipe"
+        TokenKind.Eq => "Eq"
+        TokenKind.PlusEq => "PlusEq"
+        TokenKind.MinusEq => "MinusEq"
+        TokenKind.StarEq => "StarEq"
+        TokenKind.SlashEq => "SlashEq"
+        TokenKind.PercentEq => "PercentEq"
+        TokenKind.AmpEq => "AmpEq"
+        TokenKind.CaretEq => "CaretEq"
+        TokenKind.PipeEq => "PipeEq"
+        TokenKind.ShlEq => "ShlEq"
+        TokenKind.ShrEq => "ShrEq"
+        TokenKind.EqEq => "EqEq"
+        TokenKind.BangEq => "BangEq"
+        TokenKind.Lt => "Lt"
+        TokenKind.LtEq => "LtEq"
+        TokenKind.Gt => "Gt"
+        TokenKind.GtEq => "GtEq"
+        TokenKind.Plus => "Plus"
+        TokenKind.Minus => "Minus"
+        TokenKind.Star => "Star"
+        TokenKind.Slash => "Slash"
+        TokenKind.Percent => "Percent"
+        TokenKind.Amp => "Amp"
+        TokenKind.Caret => "Caret"
+        TokenKind.Tilde => "Tilde"
+        TokenKind.Shl => "Shl"
+        TokenKind.Shr => "Shr"
+        TokenKind.At => "At"
+        TokenKind.Eof => "Eof"
+    }
+}
+
+pub fn token_kind_describe(kind: TokenKind) -> str {
+    return match kind {
+        TokenKind.Pub => "'pub'"
+        TokenKind.Extern => "'extern'"
+        TokenKind.Async => "'async'"
+        TokenKind.Fn => "'fn'"
+        TokenKind.Let => "'let'"
+        TokenKind.Mut => "'mut'"
+        TokenKind.Const => "'const'"
+        TokenKind.Struct => "'struct'"
+        TokenKind.Enum => "'enum'"
+        TokenKind.Trait => "'trait'"
+        TokenKind.Impl => "'impl'"
+        TokenKind.Use => "'use'"
+        TokenKind.As => "'as'"
+        TokenKind.Return => "'return'"
+        TokenKind.If => "'if'"
+        TokenKind.Else => "'else'"
+        TokenKind.Match => "'match'"
+        TokenKind.For => "'for'"
+        TokenKind.In => "'in'"
+        TokenKind.While => "'while'"
+        TokenKind.Defer => "'defer'"
+        TokenKind.Requires => "'requires'"
+        TokenKind.Ensures => "'ensures'"
+        TokenKind.Invariant => "'invariant'"
+        TokenKind.Old => "'old'"
+        TokenKind.Test => "'test'"
+        TokenKind.Assert => "'assert'"
+        TokenKind.And => "'and'"
+        TokenKind.Or => "'or'"
+        TokenKind.Not => "'not'"
+        TokenKind.True => "'true'"
+        TokenKind.False => "'false'"
+        TokenKind.None => "'none'"
+        TokenKind.Ffi => "'ffi'"
+        TokenKind.Await => "'await'"
+        TokenKind.Ident => "identifier"
+        TokenKind.IntLit => "integer literal"
+        TokenKind.FloatLit => "float literal"
+        TokenKind.StringLit => "string literal"
+        TokenKind.LParen => "'('"
+        TokenKind.RParen => "')'"
+        TokenKind.LBrace => "'{{'"
+        TokenKind.RBrace => "'}}'"
+        TokenKind.LBracket => "'['"
+        TokenKind.RBracket => "']'"
+        TokenKind.Comma => "','"
+        TokenKind.Colon => "':'"
+        TokenKind.Dot => "'.'"
+        TokenKind.DotDot => "'..'"
+        TokenKind.Arrow => "'->'"
+        TokenKind.FatArrow => "'=>'"
+        TokenKind.Question => "'?'"
+        TokenKind.QuestionQuestion => "'??'"
+        TokenKind.Pipe => "'|'"
+        TokenKind.PipePipe => "'||'"
+        TokenKind.Eq => "'='"
+        TokenKind.PlusEq => "'+='"
+        TokenKind.MinusEq => "'-='"
+        TokenKind.StarEq => "'*='"
+        TokenKind.SlashEq => "'/='"
+        TokenKind.PercentEq => "'%='"
+        TokenKind.AmpEq => "'&='"
+        TokenKind.CaretEq => "'^='"
+        TokenKind.PipeEq => "'|='"
+        TokenKind.ShlEq => "'<<='"
+        TokenKind.ShrEq => "'>>='"
+        TokenKind.EqEq => "'=='"
+        TokenKind.BangEq => "'!='"
+        TokenKind.Lt => "'<'"
+        TokenKind.LtEq => "'<='"
+        TokenKind.Gt => "'>'"
+        TokenKind.GtEq => "'>='"
+        TokenKind.Plus => "'+'"
+        TokenKind.Minus => "'-'"
+        TokenKind.Star => "'*'"
+        TokenKind.Slash => "'/'"
+        TokenKind.Percent => "'%'"
+        TokenKind.Amp => "'&'"
+        TokenKind.Caret => "'^'"
+        TokenKind.Tilde => "'~'"
+        TokenKind.Shl => "'<<'"
+        TokenKind.Shr => "'>>'"
+        TokenKind.At => "'@'"
+        TokenKind.Eof => "end of file"
+    }
+}
+
+pub fn token_can_precede_bitwise_and(kind: TokenKind) -> bool {
+    return match kind {
+        TokenKind.Ident => true
+        TokenKind.IntLit => true
+        TokenKind.FloatLit => true
+        TokenKind.StringLit => true
+        TokenKind.RParen => true
+        TokenKind.RBracket => true
+        TokenKind.True => true
+        TokenKind.False => true
+        TokenKind.None => true
+        _ => false
+    }
+}
+
+pub fn keyword_kind(lexeme: str) -> TokenKind {
+    return match lexeme {
+        "pub" => TokenKind.Pub
+        "extern" => TokenKind.Extern
+        "async" => TokenKind.Async
+        "fn" => TokenKind.Fn
+        "let" => TokenKind.Let
+        "mut" => TokenKind.Mut
+        "const" => TokenKind.Const
+        "struct" => TokenKind.Struct
+        "enum" => TokenKind.Enum
+        "trait" => TokenKind.Trait
+        "impl" => TokenKind.Impl
+        "use" => TokenKind.Use
+        "as" => TokenKind.As
+        "return" => TokenKind.Return
+        "if" => TokenKind.If
+        "else" => TokenKind.Else
+        "match" => TokenKind.Match
+        "for" => TokenKind.For
+        "in" => TokenKind.In
+        "while" => TokenKind.While
+        "defer" => TokenKind.Defer
+        "requires" => TokenKind.Requires
+        "ensures" => TokenKind.Ensures
+        "invariant" => TokenKind.Invariant
+        "old" => TokenKind.Old
+        "test" => TokenKind.Test
+        "assert" => TokenKind.Assert
+        "and" => TokenKind.And
+        "or" => TokenKind.Or
+        "not" => TokenKind.Not
+        "true" => TokenKind.True
+        "false" => TokenKind.False
+        "none" => TokenKind.None
+        "ffi" => TokenKind.Ffi
+        "await" => TokenKind.Await
+        _ => TokenKind.Ident
+    }
+}
+
+test "keyword lookup and names" {
+    assert keyword_kind("fn") == TokenKind.Fn
+    assert keyword_kind("await") == TokenKind.Await
+    assert keyword_kind("none") == TokenKind.None
+    assert keyword_kind("None") == TokenKind.Ident
+    assert keyword_kind("by") == TokenKind.Ident
+    assert token_kind_name(TokenKind.DotDot) == "DotDot"
+    assert token_kind_describe(TokenKind.At) == "'@'"
+    assert token_can_precede_bitwise_and(TokenKind.Ident)
+    assert not token_can_precede_bitwise_and(TokenKind.Colon)
+}
