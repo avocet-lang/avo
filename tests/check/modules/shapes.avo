@@ -1,0 +1,6 @@
+struct Priv { x: i64 }
+pub struct Pt { pub x: i64  y: i64 }
+pub enum Sh { Dot(Pt) Pair(i64, str) Named { a: i64, b: i64? } Nil }
+fn hidden() -> i64 { return 1 }
+pub fn mk(x: i64) -> Pt { return Pt { x: x, y: 2 } }
+pub fn leak() -> Priv { return Priv { x: 1 } }

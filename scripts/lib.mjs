@@ -370,15 +370,16 @@ export async function createContext(opts) {
 export function parseAvoDiagnostics(stderr) {
   const diags = [];
   const re =
-    /^(error|warning)\[(E\d+|W\d+)\]:[^\r\n]*\r?\n\s*-->\s*.*?:(\d+):(\d+)-(\d+)/gm;
+    /^(error|warning)\[(E\d+|W\d+)\]:[^\r\n]*\r?\n\s*-->\s*(.*?):(\d+):(\d+)-(\d+)/gm;
   let m;
   while ((m = re.exec(stderr)) !== null) {
     diags.push({
       severity: m[1],
       code: m[2],
-      line: Number.parseInt(m[3], 10),
-      col_start: Number.parseInt(m[4], 10),
-      col_end: Number.parseInt(m[5], 10),
+      file: m[3].replace(/\\/g, "/"),
+      line: Number.parseInt(m[4], 10),
+      col_start: Number.parseInt(m[5], 10),
+      col_end: Number.parseInt(m[6], 10),
     });
   }
   return diags;
@@ -414,12 +415,13 @@ export function parsePinnedDiagnostics(raw) {
   }
   const json = JSON.parse(trimmed);
   return (json.diagnostics || []).map((d) => {
-    const sp = (d.spans && d.spans[0]) || { line: 0, col_start: 0, col_end: 0 };
+    const sp = (d.spans && d.spans[0]) || { file: "", line: 0, col_start: 0, col_end: 0 };
     return {
       severity: d.severity,
       code: d.code,
       category: d.category,
       message: d.message,
+      file: String(sp.file || "").replace(/\\/g, "/"),
       line: sp.line,
       col_start: sp.col_start,
       col_end: sp.col_end,
@@ -428,7 +430,8 @@ export function parsePinnedDiagnostics(raw) {
 }
 
 export function fmtDiag(d) {
-  return `${d.code}@${d.line}:${d.col_start}-${d.col_end}`;
+  const base = d.file ? `${path.posix.basename(d.file)}:` : "";
+  return `${base}${d.code}@${d.line}:${d.col_start}-${d.col_end}`;
 }
 
 export function diagKey(d) {
@@ -437,4 +440,9 @@ export function diagKey(d) {
 
 export function diagLineColKey(d) {
   return `${d.code}@${d.line}:${d.col_start}`;
+}
+
+export function diagFileLineColKey(d) {
+  const base = d.file ? path.posix.basename(d.file) : "";
+  return `${base}:${d.code}@${d.line}:${d.col_start}`;
 }

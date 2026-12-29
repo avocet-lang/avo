@@ -1,0 +1,40 @@
+use shapes as s
+use nothere
+use std.fs
+
+fn area(v: s.Sh) -> i64 {
+    return match v {
+        s.Sh.Dot(p) => p.x
+        s.Sh.Pair(n, _) => n
+    }
+}
+fn nest(o: (i64?, [str])?) -> i64 {
+    return match o {
+        Some((Some(n), _)) => n
+        none => 0
+    }
+}
+pub fn main() {
+    let h = s.hidden()
+    let p = s.mk(1)
+    let q = p.y
+    let r = p.zz
+    let e = []
+    let xs = [1, "a"]
+    let m = {"a": 1, 2: 3}
+    let t = (1, "x")
+    let u = t.5
+    let f = 3.5
+    println("{f:x} {xs}")
+    let c = xs.length()
+    let fnv = area(3)
+    let z: [i64?] = [1, none]
+    let bad: [i64] = z
+    for (k, v) in m { k += 1 }
+    let w = fs.read_text("a")
+    let y: str = w
+    let g = fs.nofn("a")
+    let k = none
+    let (a1, b1, c1) = t
+    let Some(d1) = z[0]
+}

@@ -559,6 +559,15 @@ pub fn type_is_compatible(t: TypeTable, expected: i64, actual: i64) -> bool {
         return type_is_compatible(t, exp.arg0, act.arg0)
     }
     if exp.tag == TypeTag.Map and act.tag == TypeTag.Map {
+        let exp_val = t.entries[exp.arg1]
+        let act_val = t.entries[act.arg1]
+        if exp_val.tag == TypeTag.Option
+            and act_val.tag != TypeTag.Option
+            and act.arg1 != TY_ERROR
+            and act.arg1 != TY_NEVER
+        {
+            return false
+        }
         return type_is_compatible(t, exp.arg0, act.arg0)
             and type_is_compatible(t, exp.arg1, act.arg1)
     }
@@ -679,6 +688,311 @@ pub fn type_unify_branches(t: TypeTable, a: i64, b: i64) -> i64? {
         return Some(b)
     }
     return none
+}
+
+pub fn type_contains_error(t: TypeTable, id: i64) -> bool {
+    if id < 0 or id >= t.entries.len {
+        return true
+    }
+    if id == TY_ERROR {
+        return true
+    }
+    let e = t.entries[id]
+    return match e.tag {
+        TypeTag.List => type_contains_error(t, e.arg0)
+        TypeTag.Option => type_contains_error(t, e.arg0)
+        TypeTag.Map => type_contains_error(t, e.arg0) or type_contains_error(t, e.arg1)
+        TypeTag.Result => type_contains_error(t, e.arg0) or type_contains_error(t, e.arg1)
+        TypeTag.Fn => {
+            if type_contains_error(t, e.arg0) {
+                return true
+            }
+            let mut i: i64 = 0
+            while i < e.args_len {
+                if type_contains_error(t, t.type_args[e.args_start + i]) {
+                    return true
+                }
+                i += 1
+            }
+            return false
+        }
+        TypeTag.Tuple => {
+            let mut i: i64 = 0
+            while i < e.args_len {
+                if type_contains_error(t, t.type_args[e.args_start + i]) {
+                    return true
+                }
+                i += 1
+            }
+            return false
+        }
+        TypeTag.Struct => {
+            let mut i: i64 = 0
+            while i < e.args_len {
+                if type_contains_error(t, t.type_args[e.args_start + i]) {
+                    return true
+                }
+                i += 1
+            }
+            return false
+        }
+        TypeTag.Enum => {
+            let mut i: i64 = 0
+            while i < e.args_len {
+                if type_contains_error(t, t.type_args[e.args_start + i]) {
+                    return true
+                }
+                i += 1
+            }
+            return false
+        }
+        _ => false
+    }
+}
+
+pub fn type_unwrap_list(t: TypeTable, id: i64) -> i64? {
+    let e = t.entries[id]
+    if e.tag == TypeTag.List {
+        return Some(e.arg0)
+    }
+    return none
+}
+
+pub fn type_unwrap_map(t: TypeTable, id: i64) -> (i64, i64)? {
+    let e = t.entries[id]
+    if e.tag == TypeTag.Map {
+        return Some((e.arg0, e.arg1))
+    }
+    return none
+}
+
+pub fn type_unwrap_result(t: TypeTable, id: i64) -> (i64, i64)? {
+    let e = t.entries[id]
+    if e.tag == TypeTag.Result {
+        return Some((e.arg0, e.arg1))
+    }
+    return none
+}
+
+pub fn type_is_result(t: TypeTable, id: i64) -> bool {
+    let e = t.entries[id]
+    return e.tag == TypeTag.Result
+}
+
+pub fn type_is_fn(t: TypeTable, id: i64) -> bool {
+    let e = t.entries[id]
+    return e.tag == TypeTag.Fn
+}
+
+pub fn type_is_list(t: TypeTable, id: i64) -> bool {
+    let e = t.entries[id]
+    return e.tag == TypeTag.List
+}
+
+pub fn type_is_map(t: TypeTable, id: i64) -> bool {
+    let e = t.entries[id]
+    return e.tag == TypeTag.Map
+}
+
+pub fn type_is_tuple(t: TypeTable, id: i64) -> bool {
+    let e = t.entries[id]
+    return e.tag == TypeTag.Tuple
+}
+
+// Structural unification of two types, refining open <error> slots across composites
+// (e.g., Ok(1) + Err("e") -> Result<i64, str>, none + 5 -> i64?, [] + [1] -> [i64]).
+pub fn type_unify(t: mut TypeTable, a: i64, b: i64) -> i64? {
+    if a == TY_NEVER {
+        return Some(b)
+    }
+    if b == TY_NEVER {
+        return Some(a)
+    }
+    if a == TY_ERROR {
+        return Some(b)
+    }
+    if b == TY_ERROR {
+        return Some(a)
+    }
+    if a == b {
+        return Some(a)
+    }
+    let ea = t.entries[a]
+    let eb = t.entries[b]
+    if ea.tag == TypeTag.Option and eb.tag == TypeTag.Option {
+        match type_unify(t, ea.arg0, eb.arg0) {
+            Some(inner) => return Some(type_option(t, inner))
+            none => return none
+        }
+    }
+    if ea.tag == TypeTag.Option {
+        match type_unify(t, ea.arg0, b) {
+            Some(inner) => return Some(type_option(t, inner))
+            none => return none
+        }
+    }
+    if eb.tag == TypeTag.Option {
+        match type_unify(t, a, eb.arg0) {
+            Some(inner) => return Some(type_option(t, inner))
+            none => return none
+        }
+    }
+    if ea.tag == TypeTag.Result and eb.tag == TypeTag.Result {
+        let ok = match type_unify(t, ea.arg0, eb.arg0) {
+            Some(v) => v
+            none => return none
+        }
+        let err = match type_unify(t, ea.arg1, eb.arg1) {
+            Some(v) => v
+            none => return none
+        }
+        return Some(type_result(t, ok, err))
+    }
+    if ea.tag == TypeTag.List and eb.tag == TypeTag.List {
+        // Reject unifying [T] with [T?] when neither element is open/error/never.
+        let a_el = t.entries[ea.arg0]
+        let b_el = t.entries[eb.arg0]
+        if a_el.tag == TypeTag.Option and b_el.tag != TypeTag.Option and eb.arg0 != TY_ERROR and eb.arg0 != TY_NEVER {
+            return none
+        }
+        if b_el.tag == TypeTag.Option and a_el.tag != TypeTag.Option and ea.arg0 != TY_ERROR and ea.arg0 != TY_NEVER {
+            return none
+        }
+        match type_unify(t, ea.arg0, eb.arg0) {
+            Some(el) => return Some(type_list(t, el))
+            none => return none
+        }
+    }
+    if ea.tag == TypeTag.Map and eb.tag == TypeTag.Map {
+        let a_v = t.entries[ea.arg1]
+        let b_v = t.entries[eb.arg1]
+        if a_v.tag == TypeTag.Option and b_v.tag != TypeTag.Option and eb.arg1 != TY_ERROR and eb.arg1 != TY_NEVER {
+            return none
+        }
+        if b_v.tag == TypeTag.Option and a_v.tag != TypeTag.Option and ea.arg1 != TY_ERROR and ea.arg1 != TY_NEVER {
+            return none
+        }
+        let k = match type_unify(t, ea.arg0, eb.arg0) {
+            Some(v) => v
+            none => return none
+        }
+        let v = match type_unify(t, ea.arg1, eb.arg1) {
+            Some(val) => val
+            none => return none
+        }
+        return Some(type_map(t, k, v))
+    }
+    if ea.tag == TypeTag.Tuple and eb.tag == TypeTag.Tuple {
+        if ea.args_len != eb.args_len {
+            return none
+        }
+        let a_args = type_args_of(t, a)
+        let b_args = type_args_of(t, b)
+        let mut out: [i64] = []
+        let mut i: i64 = 0
+        while i < a_args.len {
+            match type_unify(t, a_args[i], b_args[i]) {
+                Some(u) => out.push(u)
+                none => return none
+            }
+            i += 1
+        }
+        return Some(type_tuple(t, out))
+    }
+    if ea.tag == TypeTag.Fn and eb.tag == TypeTag.Fn {
+        if ea.args_len != eb.args_len {
+            return none
+        }
+        let a_args = type_args_of(t, a)
+        let b_args = type_args_of(t, b)
+        let mut out: [i64] = []
+        let mut i: i64 = 0
+        while i < a_args.len {
+            match type_unify(t, a_args[i], b_args[i]) {
+                Some(u) => out.push(u)
+                none => return none
+            }
+            i += 1
+        }
+        let ret = match type_unify(t, ea.arg0, eb.arg0) {
+            Some(r) => r
+            none => return none
+        }
+        return Some(type_fn(t, out, ret))
+    }
+    if (ea.tag == TypeTag.Struct and eb.tag == TypeTag.Struct)
+        or (ea.tag == TypeTag.Enum and eb.tag == TypeTag.Enum)
+    {
+        if ea.name != eb.name or ea.args_len != eb.args_len {
+            return none
+        }
+        let a_args = type_args_of(t, a)
+        let b_args = type_args_of(t, b)
+        let mut out: [i64] = []
+        let mut i: i64 = 0
+        while i < a_args.len {
+            match type_unify(t, a_args[i], b_args[i]) {
+                Some(u) => out.push(u)
+                none => return none
+            }
+            i += 1
+        }
+        if ea.tag == TypeTag.Struct {
+            return Some(type_struct(t, ea.name, out))
+        }
+        return Some(type_enum(t, ea.name, out))
+    }
+    return none
+}
+
+// Refines open <error> holes inside `open_ty` from a more concrete expected type `target`.
+// Does NOT wrap a non-Option `open_ty` into Option when `target` is Option(inner); instead
+// unwraps `target` so `let xs = []` used as `[i64]?` refines `xs` to `[i64]` (spec §2).
+pub fn type_refine_open(t: mut TypeTable, open_ty: i64, target: i64) -> i64 {
+    if target == TY_ERROR or target == TY_NEVER {
+        return open_ty
+    }
+    if open_ty == TY_ERROR {
+        return target
+    }
+    if not type_contains_error(t, open_ty) {
+        return open_ty
+    }
+    let eo = t.entries[open_ty]
+    let et = t.entries[target]
+    if eo.tag != TypeTag.Option and et.tag == TypeTag.Option {
+        return type_refine_open(t, open_ty, et.arg0)
+    }
+    if eo.tag == TypeTag.Option and et.tag == TypeTag.Option {
+        let inner = type_refine_open(t, eo.arg0, et.arg0)
+        return type_option(t, inner)
+    }
+    if eo.tag == TypeTag.List and et.tag == TypeTag.List {
+        let elem = type_refine_open(t, eo.arg0, et.arg0)
+        return type_list(t, elem)
+    }
+    if eo.tag == TypeTag.Map and et.tag == TypeTag.Map {
+        let k = type_refine_open(t, eo.arg0, et.arg0)
+        let v = type_refine_open(t, eo.arg1, et.arg1)
+        return type_map(t, k, v)
+    }
+    if eo.tag == TypeTag.Result and et.tag == TypeTag.Result {
+        let ok = type_refine_open(t, eo.arg0, et.arg0)
+        let err = type_refine_open(t, eo.arg1, et.arg1)
+        return type_result(t, ok, err)
+    }
+    if eo.tag == TypeTag.Tuple and et.tag == TypeTag.Tuple and eo.args_len == et.args_len {
+        let o_args = type_args_of(t, open_ty)
+        let t_args = type_args_of(t, target)
+        let mut out: [i64] = []
+        let mut i: i64 = 0
+        while i < o_args.len {
+            out.push(type_refine_open(t, o_args[i], t_args[i]))
+            i += 1
+        }
+        return type_tuple(t, out)
+    }
+    return open_ty
 }
 
 // --- Integer ranges (including u64) ---
@@ -1132,4 +1446,65 @@ test "type compatibility, option injection, never, error, and conversions" {
     assert not type_check_numeric_cast(TY_I64, TY_STR)
     assert not type_check_numeric_cast(TY_BOOL, TY_I64)
     assert type_check_numeric_cast(TY_I64, TY_ERROR)
+}
+
+test "composite unification, open refinement, and nested error detection" {
+    let mut t = type_table_new()
+    let open_ok = type_result(t, TY_I64, TY_ERROR)
+    let open_err = type_result(t, TY_ERROR, TY_STR)
+    let full_res = type_result(t, TY_I64, TY_STR)
+    assert type_contains_error(t, open_ok)
+    assert type_contains_error(t, open_err)
+    assert not type_contains_error(t, full_res)
+    assert type_unify(t, open_ok, open_err) == Some(full_res)
+
+    let open_list = type_list(t, TY_ERROR)
+    let list_i64 = type_list(t, TY_I64)
+    let opt_list_i64 = type_option(t, list_i64)
+    // Open list used in [i64]? slot refines to [i64] (not [i64]?), per spec §2.
+    assert type_refine_open(t, open_list, opt_list_i64) == list_i64
+
+    let open_map = type_map(t, TY_ERROR, TY_ERROR)
+    let map_str_i64 = type_map(t, TY_STR, TY_I64)
+    assert type_unify(t, open_map, map_str_i64) == Some(map_str_i64)
+    assert type_refine_open(t, open_map, map_str_i64) == map_str_i64
+
+    // {str: i64} is not assignable to {str: i64?}
+    let map_str_opt = type_map(t, TY_STR, type_option(t, TY_I64))
+    assert not type_is_compatible(t, map_str_opt, map_str_i64)
+    assert type_unify(t, map_str_opt, map_str_i64) == none
+}
+
+test "nested composite type identity and structural interning" {
+    let mut t = type_table_new()
+    // Build the same deeply nested type twice from scratch and verify exact TypeId equality.
+    let s_a1 = type_struct(t, "m.Row", [])
+    let e_a1 = type_enum(t, "m.Err", [])
+    let fn_a1 = type_fn(t, [TY_I64, TY_STR], type_result(t, s_a1, e_a1))
+    let tup_a1 = type_tuple(t, [fn_a1, TY_BOOL])
+    let deep1 = type_map(t, TY_STR, type_list(t, type_option(t, tup_a1)))
+
+    let s_a2 = type_struct(t, "m.Row", [])
+    let e_a2 = type_enum(t, "m.Err", [])
+    let fn_a2 = type_fn(t, [TY_I64, TY_STR], type_result(t, s_a2, e_a2))
+    let tup_a2 = type_tuple(t, [fn_a2, TY_BOOL])
+    let deep2 = type_map(t, TY_STR, type_list(t, type_option(t, tup_a2)))
+    assert type_eq(deep1, deep2)
+
+    // Changing any nested detail produces a distinct TypeId:
+    // 1. Swapping tuple element order
+    let tup_swapped = type_tuple(t, [TY_BOOL, fn_a2])
+    let deep_swapped = type_map(t, TY_STR, type_list(t, type_option(t, tup_swapped)))
+    assert not type_eq(deep1, deep_swapped)
+    // 2. Nominal Struct vs Enum with same canonical name
+    let fake_enum = type_enum(t, "m.Row", [])
+    let fn_diff_nom = type_fn(t, [TY_I64, TY_STR], type_result(t, fake_enum, e_a2))
+    let deep_diff_nom = type_map(t, TY_STR, type_list(t, type_option(t, type_tuple(t, [fn_diff_nom, TY_BOOL]))))
+    assert not type_eq(deep1, deep_diff_nom)
+    // 3. Single-element tuple (i64,) vs bare i64, and (fn(i64) -> i64)? vs fn(i64) -> i64?
+    let tup1 = type_tuple(t, [TY_I64])
+    assert not type_eq(tup1, TY_I64)
+    let opt_fn = type_option(t, type_fn(t, [TY_I64], TY_I64))
+    let fn_opt = type_fn(t, [TY_I64], type_option(t, TY_I64))
+    assert not type_eq(opt_fn, fn_opt)
 }

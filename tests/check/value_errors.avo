@@ -1,0 +1,34 @@
+struct S { a: i64, b: str = "x", c: [i64]? = none }
+enum E { A, B(i64) }
+fn opt(x: i64?) -> i64? { let y = x? 
+ return y + 1 }
+fn res(x: i64?) -> Result<i64, str> { let y = x?
+ return Ok(y) }
+fn mm(v: mut [i64]) { v.push(1) }
+pub fn main() {
+    let s = S { b: "q" }
+    let s2 = S { a: 1, d: 2 }
+    let s3 = S { a: 1, c: [1] }
+    s3.a = 2
+    let xs = [1]
+    mm(xs)
+    let mut ys = [1]
+    mm(ys)
+    ys.push("a")
+    let n = E.C
+    let j = E.B("x")
+    let k = E.B
+    let i = if s3.a { 1 } else { 2 }
+    let q = (s3 == s3) and (E.A == E.A)
+    let l = s3 < s3
+    let mp = {1.5: 2}
+    let co = 3 ?? 4
+    let r = match 3 { 1 => 2 }
+    let v = match true { true => 1  false => 2  _ => 3 }
+    while 1 { }
+    for i in 0..3 by 0 { }
+    for i in 0..2.0 { }
+    let cc = ys["a"]
+    let dd = "abc"[0]
+    opt("a")
+}

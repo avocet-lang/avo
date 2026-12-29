@@ -1,0 +1,67 @@
+{
+  "check_intentional_diffs": {
+    "check/value_errors.avo": {
+      "extra_avo": [
+        {
+          "diag": "value_errors.avo:E4001@24:15",
+          "reason": "docs/spec.md §3 restricts map keys to i64, bool, and str; Avo rejects f64 map keys at check time while the pinned compiler allows them."
+        }
+      ],
+      "missing_avo": []
+    },
+    "check/modules/module_errors.avo": {
+      "extra_avo": [
+        {
+          "diag": "module_errors.avo:E4011@20:15",
+          "reason": "docs/spec.md §2 requires pub for cross-module access; Avo rejects reading private field 'y' on imported struct 'shapes.Pt' while the pinned compiler allows it."
+        }
+      ],
+      "missing_avo": []
+    },
+    "check/spec_stricter.avo": {
+      "extra_avo": [
+        {
+          "diag": "spec_stricter.avo:E2042@1:19",
+          "reason": "docs/spec.md §3 rule 2: a parameter without mut is a read-only borrow; the pinned compiler check accepts the mutation."
+        },
+        {
+          "diag": "spec_stricter.avo:E4001@4:24",
+          "reason": "Elements [i64] and [str] have no common list element type (docs/spec.md §2); the pinned compiler check accepts them after an empty list."
+        }
+      ],
+      "missing_avo": []
+    }
+  },
+  "ui_known_mismatches": {
+    "pass/alpha3_generics_11_generic_tuple_make.avo": {
+      "cause": "Week 07 generics: E4017 on generic fn make_pair<A, B> causes cascading E4001 on destructuring call result"
+    },
+    "pass/calls_fields_indices.avo": {
+      "cause": "Parser-only test failing in pinned compiler (E4001@4:15); Avo additionally diagnoses undefined type AppConfig (E4002@1:22)"
+    },
+    "pass/jit_ffi_libc.avo": {
+      "cause": "Phase 6 FFI: E4017 on use c / ffi {} plus cascading E4002 on FFI bindings"
+    },
+    "pass/jit_ffi_python.avo": {
+      "cause": "Phase 6 FFI: E4017 on use py plus cascading E4002 on Python FFI bindings"
+    },
+    "pass/optional_time_values.avo": {
+      "cause": "Week 07/Phase 4 std.arena.Pool<T>: E4017 on Pool generic type plus cascading E4002 on arena.Pool.new()"
+    },
+    "fail_mir/err_alias_swap.avo": {
+      "cause": "Week 13 ownership/aliasing pass: E2041 overlapping mut argument analysis not yet implemented in L3/L4"
+    },
+    "fail_mir/err_immut_mut_arg.avo": {
+      "cause": "Week 15 contracts: matches E2042@11:21, plus E4017 on requires contract clause at line 1"
+    },
+    "modules/generics/mid.avo": {
+      "cause": "Week 07 generics: matches E4002@1:5, plus E4017 on generic fn and generic call"
+    },
+    "modules/generics_main.avo": {
+      "cause": "Week 07 generics/impl: E4017 on generic declarations plus cascading E4001 on generic return type"
+    },
+    "modules/main_privacy_err.avo": {
+      "cause": "Week 07 impl/traits: matches E4002@2:5, E4011@5:21, E4011@6:23; E4017 on impl/trait in geometry/temp.avo and impl method call"
+    }
+  }
+}

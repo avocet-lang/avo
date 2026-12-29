@@ -1,4 +1,4 @@
-// Avo compiler CLI entry point: `avo lex|parse|check <file>`.
+// Avo compiler CLI entry point: `avo lex|parse|check|hir <file>`.
 
 use std.env
 use std.fs
@@ -10,6 +10,7 @@ use lexer
 use types
 use ast_dump
 use parser
+use hir
 use check
 
 fn escape_single_line(s: str) -> str {
@@ -90,23 +91,61 @@ pub fn run_parse_file(path: str) -> i32 {
 }
 
 pub fn run_check_file(path: str) -> i32 {
-    let src = match read_source_or_err(path) {
-        Some(s) => s
-        none => return 2
+    let res = match check.check_file(path) {
+        Ok(r) => r
+        Err(err) => {
+            io.eprintln("error: failed to read '{path}': {err}")
+            return 2
+        }
     }
-    let res = check.check_source(src)
     if not res.diagnostics.is_empty() {
-        io.eprintln(diag.diag_render_all(src, res.diagnostics))
+        io.eprintln(diag.diag_render_all_files(res.hir.sources, res.diagnostics))
     }
     if diag.diag_has_errors(res.diagnostics) {
         return 1
     }
-    println("ok: 0 errors, 0 warnings")
+    if not res.verify_errors.is_empty() {
+        for ve in res.verify_errors {
+            io.eprintln("hir-verify error: {ve}")
+        }
+        return 1
+    }
+    let mut warn_count: i64 = 0
+    for d in res.diagnostics {
+        if not diag.diag_is_error(d) {
+            warn_count += 1
+        }
+    }
+    println("ok: 0 errors, {warn_count} warnings")
+    return 0
+}
+
+pub fn run_hir_file(path: str) -> i32 {
+    let res = match check.check_file(path) {
+        Ok(r) => r
+        Err(err) => {
+            io.eprintln("error: failed to read '{path}': {err}")
+            return 2
+        }
+    }
+    if not res.diagnostics.is_empty() {
+        io.eprintln(diag.diag_render_all_files(res.hir.sources, res.diagnostics))
+    }
+    if diag.diag_has_errors(res.diagnostics) {
+        return 1
+    }
+    if not res.verify_errors.is_empty() {
+        for ve in res.verify_errors {
+            io.eprintln("hir-verify error: {ve}")
+        }
+        return 1
+    }
+    println(hir.hir_dump(res.hir))
     return 0
 }
 
 fn print_usage() {
-    io.eprintln("usage: avo <lex|parse|check> <file>")
+    io.eprintln("usage: avo <lex|parse|check|hir> <file>")
 }
 
 pub fn main() -> i32 {
@@ -136,6 +175,13 @@ pub fn main() -> i32 {
             return 2
         }
         return run_check_file(args[2])
+    }
+    if cmd == "hir" {
+        if args.len != 3 {
+            io.eprintln("usage: avo hir <file>")
+            return 2
+        }
+        return run_hir_file(args[2])
     }
     io.eprintln("error: unknown command '{cmd}'")
     print_usage()

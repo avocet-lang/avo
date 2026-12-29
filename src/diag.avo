@@ -106,11 +106,59 @@ pub fn diag_sort(diags: [Diagnostic]) -> [Diagnostic] {
     return out
 }
 
+fn diag_file_name(sources: [source.SourceFile], fid: i64) -> str {
+    if fid >= 0 and fid < sources.len {
+        return sources[fid].name
+    }
+    return ""
+}
+
+// Stable insertion sort matching reference avocet-diag (ai_json.rs):
+// orders by (file_name, byte_offset), preserving emission order at identical positions.
+pub fn diag_sort_by_files(sources: [source.SourceFile], diags: [Diagnostic]) -> [Diagnostic] {
+    let mut out: [Diagnostic] = []
+    for d in diags {
+        out.push(d)
+    }
+    let mut i: i64 = 1
+    while i < out.len {
+        let key = out[i]
+        let key_file = diag_file_name(sources, key.span.file_id)
+        let mut j = i - 1
+        let mut shifting = true
+        while shifting and j >= 0 {
+            let cur = out[j]
+            let cur_file = diag_file_name(sources, cur.span.file_id)
+            let after = cur_file > key_file
+                or (cur_file == key_file and cur.span.start > key.span.start)
+            if after {
+                out[j + 1] = cur
+                j -= 1
+            } else {
+                shifting = false
+            }
+        }
+        out[j + 1] = key
+        i += 1
+    }
+    return out
+}
+
 pub fn diag_render_all(src: source.SourceFile, diags: [Diagnostic]) -> str {
     let sorted = diag_sort(diags)
     let mut parts: [str] = []
     for d in sorted {
         parts.push(diag_render(src, d))
+    }
+    return parts.join("\n")
+}
+
+pub fn diag_render_all_files(sources: [source.SourceFile], diags: [Diagnostic]) -> str {
+    let sorted = diag_sort_by_files(sources, diags)
+    let mut parts: [str] = []
+    for d in sorted {
+        let fid = if d.span.file_id >= 0 and d.span.file_id < sources.len { d.span.file_id } else { 0 }
+        parts.push(diag_render(sources[fid], d))
     }
     return parts.join("\n")
 }
@@ -139,4 +187,28 @@ test "diag warning does not trigger has_errors" {
     assert not diag_is_error(w)
     assert not diag_has_errors([w])
     assert diag_render(src, w).starts_with("warning[W4025]:")
+}
+
+test "diag_sort_by_files orders multi-level files and preserves same-offset stability" {
+    let s0 = source.source_new(0, "entry.avo", "let a = 1\n")
+    let s1 = source.source_new(1, "./b.avo", "let b = 2\n")
+    let s2 = source.source_new(2, "./a.avo", "let c = 3\n")
+    let sources = [s0, s1, s2]
+
+    let d_entry_e4001 = diag_error("E4001", "first at same pos", source.span_new(0, 4, 5), "")
+    let d_entry_e2042 = diag_error("E2042", "second at same pos", source.span_new(0, 4, 9), "")
+    let d_b = diag_error("E4028", "in b", source.span_new(1, 4, 5), "")
+    let d_a = diag_error("E4028", "in a", source.span_new(2, 4, 5), "")
+
+    let sorted = diag_sort_by_files(sources, [d_entry_e4001, d_entry_e2042, d_b, d_a])
+    assert sorted.len == 4
+    let r0 = sorted[0]
+    let r1 = sorted[1]
+    let r2 = sorted[2]
+    let r3 = sorted[3]
+    // "./a.avo" < "./b.avo" < "entry.avo", and E4001 stays before E2042 at offset 4.
+    assert r0.span.file_id == 2
+    assert r1.span.file_id == 1
+    assert r2.span.file_id == 0 and r2.code == "E4001"
+    assert r3.span.file_id == 0 and r3.code == "E2042"
 }

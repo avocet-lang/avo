@@ -1,44 +1,42 @@
-// Semantic analysis environment: symbols, lexical scopes, check state, and type resolution.
-// Designed for Week 06 HIR output (per-expression TypeId/SymbolId tables) and Week 07 generics.
+// Semantic analysis environment: multi-module symbol tables, type resolution,
+// delayed inference tracking, const integer evaluation, and HIR builder state.
 
 use source
 use diag
 use types
 use ast
+use hir
+use loader
 
 pub const NO_SYM: i64 = -1
 
 pub enum SymbolKind {
     Fn
     Const
+    Struct
+    Enum
     Param
     Local
 }
 
 pub struct Symbol {
     pub id: i64
+    pub module_id: i64
     pub name: str
     pub kind: SymbolKind
     pub ty: i64
     pub is_mut: bool
     pub is_pub: bool
+    pub def_idx: i64
     pub decl_span: source.Span
     pub decl_node: i64
+    pub is_open: bool
 }
 
-pub struct FnSigInfo {
-    pub sym_id: i64
-    pub name: str
-    pub params_start: i64
-    pub params_len: i64
-    pub ret_ty: i64
-    pub span: source.Span
-}
-
-pub struct FnParamInfo {
-    pub name: str
-    pub ty: i64
-    pub is_mut: bool
+pub struct ImportBinding {
+    pub mod_path: str
+    pub is_std: bool
+    pub target_mod_id: i64
 }
 
 pub struct ConstIntVal {
@@ -53,108 +51,186 @@ pub struct Scope {
 }
 
 pub struct CheckResult {
-    pub types: types.TypeTable
-    pub symbols: [Symbol]
-    pub fn_sigs: [FnSigInfo]
-    pub fn_params: [FnParamInfo]
-    pub expr_types: [i64]
-    pub expr_symbols: [i64]
-    pub expr_casts: [i64]
-    pub expr_option_wrap: [bool]
-    pub stmt_symbols: [i64]
-    pub item_symbols: [i64]
+    pub hir: hir.HirProgram
     pub diagnostics: [diag.Diagnostic]
+    pub verify_errors: [str]
 }
 
 pub struct Checker {
-    pub src: source.SourceFile
-    pub ast: ast.Ast
-    pub types: types.TypeTable
+    pub prog: loader.LoadedProgram
+    pub hir: hir.HirProgram
+    pub cur_mod_id: i64
+    pub cur_ast: ast.Ast
     pub symbols: [Symbol]
-    pub fn_sigs: [FnSigInfo]
-    pub fn_params: [FnParamInfo]
+    pub mod_globals: [{str: i64}]
+    pub mod_imports: [{str: ImportBinding}]
+    pub struct_by_name: {str: i64}
+    pub enum_by_name: {str: i64}
     pub fn_by_sym: {i64: i64}
+    pub const_by_sym: {i64: i64}
     pub const_vals: {i64: ConstIntVal}
+    pub struct_field_ast_default: [i64]
+    pub struct_field_decl_mod: [i64]
+    pub variant_field_ast_default: [i64]
+    pub variant_field_decl_mod: [i64]
+    pub fn_param_ast_default: [i64]
+    pub fn_param_decl_mod: [i64]
     pub scopes: [Scope]
-    pub expr_types: [i64]
-    pub expr_symbols: [i64]
-    pub expr_casts: [i64]
-    pub expr_option_wrap: [bool]
-    pub stmt_symbols: [i64]
-    pub item_symbols: [i64]
+    pub open_syms: [i64]
+    pub open_init_expr: {i64: i64}
+    pub open_init_pat: {i64: i64}
+    pub open_use_exprs: {i64: [i64]}
+    pub open_links: {i64: [i64]}
     pub diagnostics: [diag.Diagnostic]
     pub current_ret_ty: i64
     pub in_fn: bool
+    pub in_async: bool
+    pub in_inline_closure: i64
+    pub inline_closure_escaped: bool
+    pub had_error_in_fn: bool
+    pub active_gparams: {str: bool}
+    pub types_with_unsupported_impl: {str: bool}
 }
 
-pub fn checker_new(src: source.SourceFile, a: ast.Ast) -> Checker {
-    let mut expr_types: [i64] = []
-    let mut expr_symbols: [i64] = []
-    let mut expr_casts: [i64] = []
-    let mut expr_option_wrap: [bool] = []
-    let mut i: i64 = 0
-    while i < a.exprs.len {
-        expr_types.push(types.TY_ERROR)
-        expr_symbols.push(NO_SYM)
-        expr_casts.push(-1)
-        expr_option_wrap.push(false)
-        i += 1
+fn register_builtin_struct(
+    c: mut Checker,
+    canonical_name: str,
+    fields: [(str, i64)],
+) -> i64 {
+    let sp = source.span_point(0, 0)
+    let ty = types.type_struct(c.hir.types, canonical_name, [])
+    let st_id = c.hir.structs.len
+    let f_start = c.hir.struct_fields.len
+    for (fname, fty) in fields {
+        c.hir.struct_fields.push(hir.HirStructField {
+            name: fname,
+            ty: fty,
+            is_pub: true,
+            default_expr: hir.NO_ID,
+            span: sp,
+        })
+        c.struct_field_ast_default.push(ast.NO_NODE)
+        c.struct_field_decl_mod.push(-1)
     }
+    c.hir.structs.push(hir.HirStruct {
+        id: st_id,
+        module_id: -1,
+        name: canonical_name,
+        canonical_name: canonical_name,
+        ty: ty,
+        is_pub: true,
+        fields_start: f_start,
+        fields_len: fields.len,
+        span: sp,
+    })
+    c.struct_by_name[canonical_name] = st_id
+    return ty
+}
 
-    let mut stmt_symbols: [i64] = []
-    let mut si: i64 = 0
-    while si < a.stmts.len {
-        stmt_symbols.push(NO_SYM)
-        si += 1
+pub fn checker_new(loaded: loader.LoadedProgram) -> Checker {
+    let mut sources: [source.SourceFile] = []
+    let mut mod_globals: [{str: i64}] = []
+    let mut mod_imports: [{str: ImportBinding}] = []
+    for m in loaded.modules {
+        sources.push(m.src)
+        mod_globals.push({:})
+        mod_imports.push({:})
     }
+    let tt = types.type_table_new()
+    let h = hir.hir_program_new(sources, tt)
+    let first_ast = if loaded.modules.len > 0 { loaded.modules[0].ast } else { ast.ast_new(0) }
 
-    let mut item_symbols: [i64] = []
-    let mut ii: i64 = 0
-    while ii < a.items.len {
-        item_symbols.push(NO_SYM)
-        ii += 1
-    }
-
-    return Checker {
-        src: src,
-        ast: a,
-        types: types.type_table_new(),
+    let mut c = Checker {
+        prog: loaded,
+        hir: h,
+        cur_mod_id: 0,
+        cur_ast: first_ast,
         symbols: [],
-        fn_sigs: [],
-        fn_params: [],
+        mod_globals: mod_globals,
+        mod_imports: mod_imports,
+        struct_by_name: {:},
+        enum_by_name: {:},
         fn_by_sym: {:},
+        const_by_sym: {:},
         const_vals: {:},
+        struct_field_ast_default: [],
+        struct_field_decl_mod: [],
+        variant_field_ast_default: [],
+        variant_field_decl_mod: [],
+        fn_param_ast_default: [],
+        fn_param_decl_mod: [],
         scopes: [Scope { bindings: {:} }],
-        expr_types: expr_types,
-        expr_symbols: expr_symbols,
-        expr_casts: expr_casts,
-        expr_option_wrap: expr_option_wrap,
-        stmt_symbols: stmt_symbols,
-        item_symbols: item_symbols,
+        open_syms: [],
+        open_init_expr: {:},
+        open_init_pat: {:},
+        open_use_exprs: {:},
+        open_links: {:},
         diagnostics: [],
         current_ret_ty: types.TY_UNIT,
         in_fn: false,
+        in_async: false,
+        in_inline_closure: 0,
+        inline_closure_escaped: false,
+        had_error_in_fn: false,
+        active_gparams: {:},
+        types_with_unsupported_impl: {:},
     }
+
+    // Register built-in standard library nominal struct types.
+    let opt_str = types.type_option(c.hir.types, types.TY_STR)
+    let opt_i64 = types.type_option(c.hir.types, types.TY_I64)
+    let list_u8 = types.type_list(c.hir.types, types.TY_U8)
+    let _ = register_builtin_struct(c, "std.time.Duration", [])
+    let _ = register_builtin_struct(c, "std.time.Instant", [])
+    let _ = register_builtin_struct(c, "std.io.IoError", [("message", types.TY_STR)])
+    let _ = register_builtin_struct(c, "std.process.ProcessOutput", [
+        ("exit_code", types.TY_I64),
+        ("signal", types.TY_I64),
+        ("stdout", list_u8),
+        ("stderr", list_u8),
+    ])
+    let _ = register_builtin_struct(c, "std.url.Url", [
+        ("scheme", types.TY_STR),
+        ("host", opt_str),
+        ("port", opt_i64),
+        ("path", types.TY_STR),
+        ("query", opt_str),
+        ("fragment", opt_str),
+    ])
+    let _ = register_builtin_struct(c, "std.json.JsonError", [
+        ("msg", types.TY_STR),
+        ("line", types.TY_I64),
+        ("column", types.TY_I64),
+    ])
+
+    return c
 }
 
-pub fn checker_finish(c: Checker) -> CheckResult {
-    return CheckResult {
-        types: c.types,
-        symbols: c.symbols,
-        fn_sigs: c.fn_sigs,
-        fn_params: c.fn_params,
-        expr_types: c.expr_types,
-        expr_symbols: c.expr_symbols,
-        expr_casts: c.expr_casts,
-        expr_option_wrap: c.expr_option_wrap,
-        stmt_symbols: c.stmt_symbols,
-        item_symbols: c.item_symbols,
-        diagnostics: c.diagnostics,
+pub fn set_current_module(c: mut Checker, mod_id: i64) {
+    c.cur_mod_id = mod_id
+    c.cur_ast = c.prog.modules[mod_id].ast
+    c.scopes = [Scope { bindings: c.mod_globals[mod_id] }]
+}
+
+pub fn sync_module_globals(c: mut Checker) {
+    c.mod_globals[c.cur_mod_id] = c.scopes[0].bindings
+}
+
+pub fn canonical_type_name(c: Checker, mod_id: i64, name: str) -> str {
+    if mod_id == 0 {
+        return name
     }
+    let m = c.prog.modules[mod_id]
+    return m.name + "." + name
 }
 
 pub fn emit_error(c: mut Checker, code: str, message: str, span: source.Span, label: str) {
+    c.had_error_in_fn = true
     c.diagnostics.push(diag.diag_error(code, message, span, label))
+}
+
+pub fn emit_warning(c: mut Checker, code: str, message: str, span: source.Span, label: str) {
+    c.diagnostics.push(diag.diag_warning(code, message, span, label))
 }
 
 pub fn emit_unsupported(c: mut Checker, feature: str, span: source.Span) {
@@ -177,6 +253,15 @@ pub fn pop_scope(c: mut Checker) {
     }
 }
 
+pub fn reset_fn_open_state(c: mut Checker) {
+    c.open_syms = []
+    c.open_init_expr = {:}
+    c.open_init_pat = {:}
+    c.open_use_exprs = {:}
+    c.open_links = {:}
+    c.had_error_in_fn = false
+}
+
 pub fn define_symbol(
     c: mut Checker,
     name: str,
@@ -184,24 +269,31 @@ pub fn define_symbol(
     ty: i64,
     is_mut: bool,
     is_pub: bool,
+    def_idx: i64,
     decl_span: source.Span,
     decl_node: i64,
 ) -> i64 {
     let id = c.symbols.len
     c.symbols.push(Symbol {
         id: id,
+        module_id: c.cur_mod_id,
         name: name,
         kind: kind,
         ty: ty,
         is_mut: is_mut,
         is_pub: is_pub,
+        def_idx: def_idx,
         decl_span: decl_span,
         decl_node: decl_node,
+        is_open: false,
     })
     let top_idx = c.scopes.len - 1
     let mut top = c.scopes[top_idx]
     top.bindings[name] = id
     c.scopes[top_idx] = top
+    if top_idx == 0 {
+        c.mod_globals[c.cur_mod_id] = top.bindings
+    }
     return id
 }
 
@@ -211,6 +303,19 @@ pub fn lookup_current_scope(c: Checker, name: str) -> i64 {
         Some(id) => return id
         none => return NO_SYM
     }
+}
+
+pub fn lookup_local_only(c: Checker, name: str) -> i64 {
+    let mut idx = c.scopes.len - 1
+    while idx >= 1 {
+        let sc = c.scopes[idx]
+        match sc.bindings.get(name) {
+            Some(id) => return id
+            none => {}
+        }
+        idx -= 1
+    }
+    return NO_SYM
 }
 
 pub fn lookup_symbol(c: Checker, name: str) -> i64 {
@@ -226,67 +331,395 @@ pub fn lookup_symbol(c: Checker, name: str) -> i64 {
     return NO_SYM
 }
 
-// Resolves a syntactic AST TypeNode to a canonical TypeId in the TypeTable.
+pub fn lookup_module_global(c: Checker, mod_id: i64, name: str) -> i64 {
+    if mod_id < 0 or mod_id >= c.mod_globals.len {
+        return NO_SYM
+    }
+    let g = c.mod_globals[mod_id]
+    match g.get(name) {
+        Some(id) => return id
+        none => return NO_SYM
+    }
+}
+
+pub fn lookup_import(c: Checker, alias: str) -> ImportBinding? {
+    let imps = c.mod_imports[c.cur_mod_id]
+    return imps.get(alias)
+}
+
+// --- Delayed inference helpers for open `none`/`[]`/`{:}`/`Ok`/`Err` bindings ---
+
+pub fn register_open_binding(c: mut Checker, sym_id: i64, init_expr: i64, pat_id: i64) {
+    let mut sym = c.symbols[sym_id]
+    sym.is_open = true
+    c.symbols[sym_id] = sym
+    c.open_syms.push(sym_id)
+    c.open_init_expr[sym_id] = init_expr
+    c.open_init_pat[sym_id] = pat_id
+    c.open_use_exprs[sym_id] = []
+    c.open_links[sym_id] = []
+}
+
+pub fn record_open_use(c: mut Checker, sym_id: i64, hir_expr_id: i64) {
+    let sym = c.symbols[sym_id]
+    if not sym.is_open {
+        return
+    }
+    let mut uses = c.open_use_exprs.get(sym_id) ?? []
+    uses.push(hir_expr_id)
+    c.open_use_exprs[sym_id] = uses
+}
+
+pub fn link_open_symbols(c: mut Checker, src_sym: i64, dst_sym: i64) {
+    let mut s_links = c.open_links.get(src_sym) ?? []
+    s_links.push(dst_sym)
+    c.open_links[src_sym] = s_links
+    let mut d_links = c.open_links.get(dst_sym) ?? []
+    d_links.push(src_sym)
+    c.open_links[dst_sym] = d_links
+}
+
+fn patch_open_expr_ty(c: mut Checker, expr_id: i64, new_ty: i64) {
+    if expr_id < 0 or expr_id >= c.hir.exprs.len {
+        return
+    }
+    let mut e = c.hir.exprs[expr_id]
+    if not types.type_contains_error(c.hir.types, e.ty) {
+        return
+    }
+    let refined = types.type_refine_open(c.hir.types, e.ty, new_ty)
+    if refined == e.ty {
+        return
+    }
+    e.ty = refined
+    c.hir.exprs[expr_id] = e
+    if e.kind == hir.HirExprKind.Ok {
+        match types.type_unwrap_result(c.hir.types, refined) {
+            Some((ok_ty, _)) => patch_open_expr_ty(c, e.node0, ok_ty)
+            none => {}
+        }
+    } else if e.kind == hir.HirExprKind.Err {
+        match types.type_unwrap_result(c.hir.types, refined) {
+            Some((_, err_ty)) => patch_open_expr_ty(c, e.node0, err_ty)
+            none => {}
+        }
+    } else if e.kind == hir.HirExprKind.Some {
+        match types.type_unwrap_option(c.hir.types, refined) {
+            Some(inner) => patch_open_expr_ty(c, e.node0, inner)
+            none => {}
+        }
+    } else if e.kind == hir.HirExprKind.TupleLit {
+        let args = types.type_args_of(c.hir.types, refined)
+        let mut i: i64 = 0
+        while i < e.list0_len and i < args.len {
+            patch_open_expr_ty(c, c.hir.id_pool[e.list0_start + i], args[i])
+            i += 1
+        }
+    }
+}
+
+pub fn refine_open_symbol(c: mut Checker, sym_id: i64, target_ty: i64) {
+    if sym_id < 0 or sym_id >= c.symbols.len {
+        return
+    }
+    let sym = c.symbols[sym_id]
+    if not sym.is_open {
+        return
+    }
+    let new_ty = types.type_refine_open(c.hir.types, sym.ty, target_ty)
+    if new_ty == sym.ty {
+        return
+    }
+    let mut updated = sym
+    updated.ty = new_ty
+    if not types.type_contains_error(c.hir.types, new_ty) {
+        updated.is_open = false
+    }
+    c.symbols[sym_id] = updated
+
+    // Update HirLocal, init expr, binding pattern, and all use exprs.
+    if updated.def_idx >= 0 and updated.def_idx < c.hir.locals.len {
+        let mut loc = c.hir.locals[updated.def_idx]
+        loc.ty = new_ty
+        c.hir.locals[updated.def_idx] = loc
+    }
+    match c.open_init_expr.get(sym_id) {
+        Some(ie) => patch_open_expr_ty(c, ie, new_ty)
+        none => {}
+    }
+    match c.open_init_pat.get(sym_id) {
+        Some(pid) => {
+            if pid >= 0 and pid < c.hir.pats.len {
+                let mut p = c.hir.pats[pid]
+                p.ty = new_ty
+                c.hir.pats[pid] = p
+            }
+        }
+        none => {}
+    }
+    let uses = c.open_use_exprs.get(sym_id) ?? []
+    for ue in uses {
+        if ue >= 0 and ue < c.hir.exprs.len {
+            let mut ex = c.hir.exprs[ue]
+            ex.ty = new_ty
+            c.hir.exprs[ue] = ex
+        }
+    }
+    let links = c.open_links.get(sym_id) ?? []
+    for linked in links {
+        refine_open_symbol(c, linked, new_ty)
+    }
+}
+
+pub fn refine_expr_from_expected(c: mut Checker, hir_expr_id: i64, expected_ty: i64) {
+    if hir_expr_id < 0 or hir_expr_id >= c.hir.exprs.len or expected_ty < 0 {
+        return
+    }
+    let e = c.hir.exprs[hir_expr_id]
+    if not types.type_contains_error(c.hir.types, e.ty) {
+        return
+    }
+    if e.kind == hir.HirExprKind.Local {
+        // Find symbol for this local and refine it.
+        let mut i: i64 = 0
+        while i < c.open_syms.len {
+            let sid = c.open_syms[i]
+            let s = c.symbols[sid]
+            if s.def_idx == e.sym_id {
+                refine_open_symbol(c, sid, expected_ty)
+                return
+            }
+            i += 1
+        }
+    }
+    patch_open_expr_ty(c, hir_expr_id, expected_ty)
+}
+
+pub fn check_unresolved_open_locals(c: mut Checker) {
+    if c.had_error_in_fn {
+        return
+    }
+    for sid in c.open_syms {
+        let sym = c.symbols[sid]
+        if types.type_contains_error(c.hir.types, sym.ty) {
+            let ts = types.type_display(c.hir.types, sym.ty)
+            emit_error(
+                c,
+                "E4001",
+                "Cannot infer concrete type for '{sym.name}' (currently '{ts}'); add an explicit type annotation.",
+                sym.decl_span,
+                "type annotation needed",
+            )
+        }
+    }
+}
+
+// --- Type expression resolution ---
+
+fn resolve_builtin_named_type(c: Checker, name: str) -> i64? {
+    let canonical = match name {
+        "Duration" => "std.time.Duration"
+        "Instant" => "std.time.Instant"
+        "IoError" => "std.io.IoError"
+        "ProcessOutput" => "std.process.ProcessOutput"
+        "Url" => "std.url.Url"
+        "JsonError" => "std.json.JsonError"
+        _ => ""
+    }
+    if canonical.is_empty() {
+        return none
+    }
+    match c.struct_by_name.get(canonical) {
+        Some(st_id) => return Some(c.hir.structs[st_id].ty)
+        none => return none
+    }
+}
+
+fn is_unsupported_std_type(full: str) -> bool {
+    return full == "std.net.Stream"
+        or full == "std.net.Listener"
+        or full == "std.http.Server"
+        or full == "std.http.Request"
+        or full == "std.db.Pool"
+        or full == "std.db.Connection"
+        or full == "std.db.Transaction"
+        or full == "TaskScope"
+        or full == "TaskHandle"
+        or full == "Pool"
+        or full == "Id"
+}
+
 pub fn resolve_type_expr(c: mut Checker, ty_node_id: i64) -> i64 {
     if ty_node_id < 0 {
         return types.TY_UNIT
     }
-    let tn = c.ast.types[ty_node_id]
+    let tn = c.cur_ast.types[ty_node_id]
     return match tn.kind {
         ast.TypeKind.Error => types.TY_ERROR
         ast.TypeKind.Named => {
-            let pnode = c.ast.paths[tn.path_id]
+            let pnode = c.cur_ast.paths[tn.path_id]
             if pnode.segs_len == 1 {
-                let seg = c.ast.ident_pool[pnode.segs_start]
+                let seg = c.cur_ast.ident_pool[pnode.segs_start]
                 if tn.list_len == 0 {
+                    if c.active_gparams.contains(seg.name) {
+                        return types.TY_ERROR
+                    }
                     match types.type_from_primitive_name(seg.name) {
                         Some(prim_id) => return prim_id
-                        none => {
-                            emit_error(
-                                c,
-                                "E4002",
-                                "Undefined type '{seg.name}'.",
-                                tn.span,
-                                "unknown type name",
-                            )
-                            return types.TY_ERROR
+                        none => {}
+                    }
+                    let sym_id = lookup_module_global(c, c.cur_mod_id, seg.name)
+                    if sym_id >= 0 {
+                        let sym = c.symbols[sym_id]
+                        if sym.kind == SymbolKind.Struct or sym.kind == SymbolKind.Enum {
+                            return sym.ty
                         }
                     }
+                    match resolve_builtin_named_type(c, seg.name) {
+                        Some(bt) => return bt
+                        none => {}
+                    }
+                    if is_unsupported_std_type(seg.name) {
+                        emit_unsupported(c, "Type '{seg.name}'", tn.span)
+                        return types.TY_ERROR
+                    }
+                    emit_error(
+                        c,
+                        "E4002",
+                        "Undefined type '{seg.name}'.",
+                        tn.span,
+                        "unknown type name",
+                    )
+                    return types.TY_ERROR
                 }
                 if seg.name == "Option" and tn.list_len == 1 {
-                    let arg0 = c.ast.type_id_pool[tn.list_start]
+                    let arg0 = c.cur_ast.type_id_pool[tn.list_start]
                     let inner = resolve_type_expr(c, arg0)
-                    return types.type_option(c.types, inner)
+                    return types.type_option(c.hir.types, inner)
                 }
-                emit_unsupported(c, "Generic or composite type '{seg.name}'", tn.span)
+                if seg.name == "Result" and tn.list_len == 2 {
+                    let arg0 = c.cur_ast.type_id_pool[tn.list_start]
+                    let arg1 = c.cur_ast.type_id_pool[tn.list_start + 1]
+                    let ok_ty = resolve_type_expr(c, arg0)
+                    let err_ty = resolve_type_expr(c, arg1)
+                    return types.type_result(c.hir.types, ok_ty, err_ty)
+                }
+                emit_unsupported(c, "Generic type '{seg.name}'", tn.span)
                 return types.TY_ERROR
             }
-            let full = ast.ast_path_string(c.ast, tn.path_id)
-            emit_unsupported(c, "Qualified type '{full}'", tn.span)
+
+            // Multi-segment qualified type path
+            let full = ast.ast_path_string(c.cur_ast, tn.path_id)
+            if tn.list_len > 0 {
+                emit_unsupported(c, "Generic qualified type '{full}'", tn.span)
+                return types.TY_ERROR
+            }
+            // Direct built-in std qualified type (e.g., std.io.IoError, std.process.ProcessOutput)
+            match c.struct_by_name.get(full) {
+                Some(st_id) => return c.hir.structs[st_id].ty
+                none => {}
+            }
+            if is_unsupported_std_type(full) {
+                emit_unsupported(c, "Type '{full}'", tn.span)
+                return types.TY_ERROR
+            }
+            if pnode.segs_len == 2 {
+                let s0 = c.cur_ast.ident_pool[pnode.segs_start]
+                let s1 = c.cur_ast.ident_pool[pnode.segs_start + 1]
+                match lookup_import(c, s0.name) {
+                    Some(imp) => {
+                        if imp.is_std {
+                            let std_full = imp.mod_path + "." + s1.name
+                            match c.struct_by_name.get(std_full) {
+                                Some(st_id) => return c.hir.structs[st_id].ty
+                                none => {}
+                            }
+                            if is_unsupported_std_type(std_full) {
+                                emit_unsupported(c, "Type '{std_full}'", tn.span)
+                                return types.TY_ERROR
+                            }
+                            emit_error(c, "E4002", "Undefined type '{s1.name}' in module '{imp.mod_path}'.", s1.span, "unknown type")
+                            return types.TY_ERROR
+                        }
+                        if imp.target_mod_id == -2 {
+                            return types.TY_ERROR
+                        }
+                        let sym_id = lookup_module_global(c, imp.target_mod_id, s1.name)
+                        if sym_id < 0 {
+                            emit_error(c, "E4002", "Undefined type '{s1.name}' in module '{imp.mod_path}'.", s1.span, "unknown type")
+                            return types.TY_ERROR
+                        }
+                        let sym = c.symbols[sym_id]
+                        if sym.kind != SymbolKind.Struct and sym.kind != SymbolKind.Enum {
+                            emit_error(c, "E4002", "'{s1.name}' in module '{imp.mod_path}' is not a type.", s1.span, "not a type")
+                            return types.TY_ERROR
+                        }
+                        if not sym.is_pub {
+                            let kind_s = if sym.kind == SymbolKind.Struct { "Struct" } else { "Enum" }
+                            emit_error(
+                                c,
+                                "E4011",
+                                "{kind_s} '{s1.name}' from module '{imp.mod_path}' is private.",
+                                s1.span,
+                                "private type",
+                            )
+                        }
+                        return sym.ty
+                    }
+                    none => {}
+                }
+            }
+            if full.starts_with("ffi.") or full.starts_with("py.") {
+                emit_unsupported(c, "FFI type '{full}'", tn.span)
+                return types.TY_ERROR
+            }
+            emit_error(c, "E4002", "Undefined type '{full}'.", tn.span, "unknown type")
             return types.TY_ERROR
         }
         ast.TypeKind.Tuple => {
             if tn.list_len == 0 {
                 return types.TY_UNIT
             }
-            emit_unsupported(c, "Tuple type", tn.span)
-            return types.TY_ERROR
+            let mut elems: [i64] = []
+            let mut i: i64 = 0
+            while i < tn.list_len {
+                elems.push(resolve_type_expr(c, c.cur_ast.type_id_pool[tn.list_start + i]))
+                i += 1
+            }
+            return types.type_tuple(c.hir.types, elems)
         }
         ast.TypeKind.Optional => {
             let inner = resolve_type_expr(c, tn.child0)
-            return types.type_option(c.types, inner)
+            return types.type_option(c.hir.types, inner)
         }
         ast.TypeKind.List => {
-            emit_unsupported(c, "List type", tn.span)
-            return types.TY_ERROR
+            let elem = resolve_type_expr(c, tn.child0)
+            return types.type_list(c.hir.types, elem)
         }
         ast.TypeKind.Map => {
-            emit_unsupported(c, "Map type", tn.span)
-            return types.TY_ERROR
+            let k = resolve_type_expr(c, tn.child0)
+            let v = resolve_type_expr(c, tn.child1)
+            if k != types.TY_ERROR and not types.type_is_valid_map_key(k) {
+                let ks = types.type_display(c.hir.types, k)
+                emit_error(
+                    c,
+                    "E4001",
+                    "Invalid map key type '{ks}'; map keys must be 'i64', 'bool', or 'str'.",
+                    c.cur_ast.types[tn.child0].span,
+                    "unsupported map key type",
+                )
+            }
+            return types.type_map(c.hir.types, k, v)
         }
         ast.TypeKind.Fn => {
-            emit_unsupported(c, "Function type", tn.span)
-            return types.TY_ERROR
+            let mut ps: [i64] = []
+            let mut i: i64 = 0
+            while i < tn.list_len {
+                ps.push(resolve_type_expr(c, c.cur_ast.type_id_pool[tn.list_start + i]))
+                i += 1
+            }
+            let ret = if tn.child0 >= 0 { resolve_type_expr(c, tn.child0) } else { types.TY_UNIT }
+            return types.type_fn(c.hir.types, ps, ret)
         }
         ast.TypeKind.SelfType => {
             emit_unsupported(c, "'Self' type", tn.span)
@@ -295,22 +728,47 @@ pub fn resolve_type_expr(c: mut Checker, ty_node_id: i64) -> i64 {
     }
 }
 
+// --- Compatibility and explicit CoerceSome insertion ---
+
+pub fn coerce_if_needed(c: mut Checker, expected: i64, hir_expr_id: i64) -> i64 {
+    if hir_expr_id < 0 or expected < 0 {
+        return hir_expr_id
+    }
+    let act = c.hir.exprs[hir_expr_id].ty
+    if types.type_needs_option_wrap(c.hir.types, expected, act) {
+        let sp = c.hir.exprs[hir_expr_id].span
+        // Wrap inner in CoerceSome (handles nested T -> T?? recursively if needed).
+        let exp_inner = types.type_unwrap_option(c.hir.types, expected) ?? act
+        let inner_id = if types.type_needs_option_wrap(c.hir.types, exp_inner, act) {
+            coerce_if_needed(c, exp_inner, hir_expr_id)
+        } else {
+            hir_expr_id
+        }
+        let mut wrap = hir.hir_make_expr(hir.HirExprKind.CoerceSome, expected, sp)
+        wrap.node0 = inner_id
+        return hir.hir_add_expr(c.hir, wrap)
+    }
+    return hir_expr_id
+}
+
 pub fn expect_compatible(
     c: mut Checker,
     expected: i64,
-    actual: i64,
-    expr_id: i64,
+    hir_expr_id: i64,
     span: source.Span,
     context: str,
-) -> bool {
-    if types.type_is_compatible(c.types, expected, actual) {
-        if expr_id >= 0 and types.type_needs_option_wrap(c.types, expected, actual) {
-            c.expr_option_wrap[expr_id] = true
-        }
-        return true
+) -> (bool, i64) {
+    if hir_expr_id < 0 {
+        return (false, hir_expr_id)
     }
-    let exp_s = types.type_display(c.types, expected)
-    let act_s = types.type_display(c.types, actual)
+    refine_expr_from_expected(c, hir_expr_id, expected)
+    let actual = c.hir.exprs[hir_expr_id].ty
+    if types.type_is_compatible(c.hir.types, expected, actual) {
+        let coerced = coerce_if_needed(c, expected, hir_expr_id)
+        return (true, coerced)
+    }
+    let exp_s = types.type_display(c.hir.types, expected)
+    let act_s = types.type_display(c.hir.types, actual)
     emit_error(
         c,
         "E4001",
@@ -318,7 +776,7 @@ pub fn expect_compatible(
         span,
         "expected '{exp_s}', found '{act_s}'",
     )
-    return false
+    return (false, hir_expr_id)
 }
 
 pub fn effective_numeric_hint(c: Checker, expect_ty: i64) -> i64 {
@@ -328,7 +786,7 @@ pub fn effective_numeric_hint(c: Checker, expect_ty: i64) -> i64 {
     if types.type_is_numeric(expect_ty) {
         return expect_ty
     }
-    match types.type_unwrap_option(c.types, expect_ty) {
+    match types.type_unwrap_option(c.hir.types, expect_ty) {
         Some(inner) => {
             if types.type_is_numeric(inner) {
                 return inner
@@ -339,8 +797,94 @@ pub fn effective_numeric_hint(c: Checker, expect_ty: i64) -> i64 {
     }
 }
 
-pub fn is_printable_scalar(id: i64) -> bool {
-    return id == types.TY_STR or id == types.TY_BOOL or types.type_is_numeric(id)
+// Structural comparability including nominal struct/enum field/payload checks.
+pub fn is_type_comparable_deep(c: Checker, ty: i64, depth: i64) -> bool {
+    if depth > 32 or ty == types.TY_ERROR or ty == types.TY_NEVER {
+        return true
+    }
+    let e = c.hir.types.entries[ty]
+    return match e.tag {
+        types.TypeTag.Fn => false
+        types.TypeTag.TypeParam => false
+        types.TypeTag.List => is_type_comparable_deep(c, e.arg0, depth + 1)
+        types.TypeTag.Option => is_type_comparable_deep(c, e.arg0, depth + 1)
+        types.TypeTag.Map => is_type_comparable_deep(c, e.arg0, depth + 1) and is_type_comparable_deep(c, e.arg1, depth + 1)
+        types.TypeTag.Result => is_type_comparable_deep(c, e.arg0, depth + 1) and is_type_comparable_deep(c, e.arg1, depth + 1)
+        types.TypeTag.Tuple => {
+            let mut i: i64 = 0
+            while i < e.args_len {
+                if not is_type_comparable_deep(c, c.hir.types.type_args[e.args_start + i], depth + 1) {
+                    return false
+                }
+                i += 1
+            }
+            return true
+        }
+        types.TypeTag.Struct => {
+            if not types.type_is_comparable(c.hir.types, ty) {
+                return false
+            }
+            match c.struct_by_name.get(e.name) {
+                Some(st_id) => {
+                    let st = c.hir.structs[st_id]
+                    let mut i: i64 = 0
+                    while i < st.fields_len {
+                        let f = c.hir.struct_fields[st.fields_start + i]
+                        if not is_type_comparable_deep(c, f.ty, depth + 1) {
+                            return false
+                        }
+                        i += 1
+                    }
+                    return true
+                }
+                none => return true
+            }
+        }
+        types.TypeTag.Enum => {
+            if not types.type_is_comparable(c.hir.types, ty) {
+                return false
+            }
+            match c.enum_by_name.get(e.name) {
+                Some(en_id) => {
+                    let en = c.hir.enums[en_id]
+                    let mut vi: i64 = 0
+                    while vi < en.variants_len {
+                        let v = c.hir.enum_variants[en.variants_start + vi]
+                        let mut pi: i64 = 0
+                        while pi < v.payload_len {
+                            if not is_type_comparable_deep(c, c.hir.variant_payload_tys[v.payload_start + pi], depth + 1) {
+                                return false
+                            }
+                            pi += 1
+                        }
+                        let mut fi: i64 = 0
+                        while fi < v.fields_len {
+                            let vf = c.hir.variant_fields[v.fields_start + fi]
+                            if not is_type_comparable_deep(c, vf.ty, depth + 1) {
+                                return false
+                            }
+                            fi += 1
+                        }
+                        vi += 1
+                    }
+                    return true
+                }
+                none => return true
+            }
+        }
+        _ => true
+    }
+}
+
+pub fn is_printable_type(c: Checker, id: i64) -> bool {
+    if id == types.TY_STR or id == types.TY_BOOL or types.type_is_numeric(id) {
+        return true
+    }
+    let e = c.hir.types.entries[id]
+    if e.tag == types.TypeTag.Struct and e.name == "std.time.Duration" {
+        return true
+    }
+    return false
 }
 
 // --- Static constant integer parsing and checked evaluation for `const` ---

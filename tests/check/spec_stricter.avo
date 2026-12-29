@@ -1,0 +1,5 @@
+fn h(xs: [i64]) { xs.push(1) }
+
+pub fn main() {
+    let v = [[], [1], ["a"]]
+}

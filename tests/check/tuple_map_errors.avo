@@ -1,0 +1,17 @@
+fn f(t: (i64, str)) {}
+fn g() -> (i64, str) { return (1, 2) }
+fn k() -> (i64, str) { return ("a", "b") }
+fn n() -> ((i64, str), i64) { return ((1, 2), 3) }
+fn o() -> (i64?, str) { return (1, 2) }
+fn p() -> [i64] { return ["a"] }
+fn w() -> (i64, i64) { return (1, 2, 3) }
+fn u() -> (u8, i64) { return (1, 2) }
+pub fn main() {
+    f((1, 2))
+    let a: (i64, str) = (1, 2)
+    let b = [(1, "a"), (1, 2)]
+    let c: (u8, str) = (300, "a")
+    let m = {"a": 1}
+    println(m.len())
+    println(m.len)
+}

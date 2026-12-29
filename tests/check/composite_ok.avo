@@ -1,0 +1,26 @@
+enum T { Leaf(i64) Node([T], str?) }
+struct Cfg { name: str, tags: {str: [i64]} = {:}, cb: fn(i64) -> i64 }
+fn inc(x: i64) -> i64 { return x + 1 }
+fn sum(t: T) -> i64 {
+    match t {
+        T.Leaf(n) => return n
+        T.Node(ks, Some(l)) if l.len() > 3 => return ks.len()
+        T.Node(_, _) => return 0
+    }
+}
+fn load(p: str) -> Result<{str: (i64, bool)}, str> {
+    let mut out = {:}
+    let n = p.parse_int() ?? 3
+    for i in 0..n { out["k{i}"] = (i, i % 2 == 0) }
+    if n > 5 { return Err("big") }
+    return Ok(out)
+}
+pub fn main() {
+    let c = Cfg { name: "a", cb: inc }
+    let z = (c.cb)(2)
+    let mut best = none
+    for x in [3, 1, 2] { if x > (best ?? 0) { best = x } }
+    let ys = [1, 2].map(|v| v * z).filter(|v| v > 2)
+    match load("4") { Ok(m) => println(m["k1"].0) Err(e) => println(e) }
+    println("{sum(T.Leaf(4))} {best ?? 0} {ys.len():>4} {c.tags.len}")
+}

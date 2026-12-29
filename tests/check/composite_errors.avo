@@ -1,0 +1,32 @@
+struct PrivateRow {
+    id: i64
+}
+
+pub struct User {
+    pub id: i64
+    pub name: str
+    pub age: u8 = 0
+}
+
+pub enum Ev {
+    Click
+    Key(i64)
+}
+
+pub fn expose_private(rows: [PrivateRow]) -> i64 {
+    return rows[0].id
+}
+
+fn bad_composites(u: User, e: Ev?, opt: i64?, s: str) -> i64 {
+    let _missing = User { id: 1, extra: true }
+    let _unk = u.missing
+    let Some(_v) = opt
+    let _m = match e {
+        Some(Ev.Click) => 1
+        none => 0
+    }
+    let _fmt = "{s:+5}"
+    let _bad_try = u.id?
+    let _bad_coal = u.id ?? 0
+    return 0
+}

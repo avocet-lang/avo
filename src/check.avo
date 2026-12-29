@@ -1,1134 +1,416 @@
-// Week 05 semantic checker: name scopes, scalar + str + optional typing, compatibility,
-// explicit numeric conversions, const checking, definite return, and E4017 rejection.
+// Multi-module semantic checker driver: item collection, public API visibility (E4028),
+// const evaluation, function/test body lowering to typed HIR, and HIR invariant verification.
 
 use source
 use diag
 use types
 use ast
-use parser
+use hir
+use loader
 use check_env
+use check_expr
 
-// --- Const expression validation (E4007) and static integer checks (E3020/E3021/E3024) ---
+// --- Public signature privacy check (E4028) ---
 
-fn validate_const_expr(c: mut check_env.Checker, expr_id: i64) {
-    if expr_id < 0 {
+fn is_builtin_type_name(name: str, args_len: i64) -> bool {
+    if args_len == 1 and name == "Option" { return true }
+    if args_len == 2 and name == "Result" { return true }
+    if args_len == 0 {
+        match types.type_from_primitive_name(name) {
+            Some(_) => return true
+            none => return false
+        }
+    }
+    return false
+}
+
+fn collect_private_types_in_ast(
+    a: ast.Ast,
+    ty_id: i64,
+    private_map: {str: str},
+    out: mut [ast.Ident],
+) {
+    if ty_id < 0 {
         return
     }
-    let e = c.ast.exprs[expr_id]
-    match e.kind {
-        ast.ExprKind.IntLit => {}
-        ast.ExprKind.FloatLit => {}
-        ast.ExprKind.StringLit => {}
-        ast.ExprKind.BoolLit => {}
-        ast.ExprKind.NoneLit => {}
-        ast.ExprKind.Error => {}
-        ast.ExprKind.Ident => {
-            let sym_id = c.expr_symbols[expr_id]
-            if sym_id >= 0 {
-                let sym = c.symbols[sym_id]
-                if sym.kind != check_env.SymbolKind.Const {
-                    check_env.emit_error(
-                        c,
-                        "E4007",
-                        "Initializer of 'const' must be a compile-time constant expression.",
-                        e.span,
-                        "not a compile-time constant expression",
-                    )
+    let tn = a.types[ty_id]
+    match tn.kind {
+        ast.TypeKind.Named => {
+            let pnode = a.paths[tn.path_id]
+            if pnode.segs_len == 1 {
+                let seg = a.ident_pool[pnode.segs_start]
+                if not is_builtin_type_name(seg.name, tn.list_len) and private_map.contains(seg.name) {
+                    out.push(seg)
                 }
             }
-        }
-        ast.ExprKind.Unary => {
-            if e.uop == ast.UnaryOp.Await {
-                check_env.emit_error(
-                    c,
-                    "E4007",
-                    "'await' cannot be used inside a compile-time 'const' initializer.",
-                    e.span,
-                    "non-constant expression",
-                )
-            } else {
-                validate_const_expr(c, e.node0)
+            let mut i: i64 = 0
+            while i < tn.list_len {
+                collect_private_types_in_ast(a, a.type_id_pool[tn.list_start + i], private_map, out)
+                i += 1
             }
         }
-        ast.ExprKind.Binary => {
-            validate_const_expr(c, e.node0)
-            validate_const_expr(c, e.node1)
+        ast.TypeKind.List => collect_private_types_in_ast(a, tn.child0, private_map, out)
+        ast.TypeKind.Optional => collect_private_types_in_ast(a, tn.child0, private_map, out)
+        ast.TypeKind.Map => {
+            collect_private_types_in_ast(a, tn.child0, private_map, out)
+            collect_private_types_in_ast(a, tn.child1, private_map, out)
         }
-        ast.ExprKind.Call => {
-            if c.expr_casts[expr_id] >= 0 {
-                let mut i: i64 = 0
-                while i < e.list1_len {
-                    validate_const_expr(c, c.ast.id_pool[e.list1_start + i])
-                    i += 1
-                }
-            } else {
-                check_env.emit_error(
-                    c,
-                    "E4007",
-                    "Initializer of 'const' must be a compile-time constant expression.",
-                    e.span,
-                    "not a compile-time constant expression",
-                )
+        ast.TypeKind.Tuple => {
+            let mut i: i64 = 0
+            while i < tn.list_len {
+                collect_private_types_in_ast(a, a.type_id_pool[tn.list_start + i], private_map, out)
+                i += 1
             }
         }
-        _ => {
-            check_env.emit_error(
-                c,
-                "E4007",
-                "Initializer of 'const' must be a compile-time constant expression.",
-                e.span,
-                "not a compile-time constant expression",
-            )
+        ast.TypeKind.Fn => {
+            let mut i: i64 = 0
+            while i < tn.list_len {
+                collect_private_types_in_ast(a, a.type_id_pool[tn.list_start + i], private_map, out)
+                i += 1
+            }
+            if tn.child0 >= 0 {
+                collect_private_types_in_ast(a, tn.child0, private_map, out)
+            }
         }
+        _ => {}
     }
 }
 
-fn eval_const_int_add(a: check_env.ConstIntVal, b: check_env.ConstIntVal, ty: i64) -> check_env.ConstIntVal {
-    let umax: u64 = 18446744073709551615
-    if a.is_neg == b.is_neg {
-        if a.mag > umax - b.mag {
-            return check_env.const_int_invalid()
-        }
-        return check_env.ConstIntVal { valid: true, is_neg: a.is_neg, mag: a.mag + b.mag, ty: ty }
-    }
-    if a.mag >= b.mag {
-        let diff = a.mag - b.mag
-        return check_env.ConstIntVal { valid: true, is_neg: if diff == u64(0) { false } else { a.is_neg }, mag: diff, ty: ty }
-    }
-    let diff = b.mag - a.mag
-    return check_env.ConstIntVal { valid: true, is_neg: b.is_neg, mag: diff, ty: ty }
-}
-
-fn eval_const_int_sub(a: check_env.ConstIntVal, b: check_env.ConstIntVal, ty: i64) -> check_env.ConstIntVal {
-    let neg_b = check_env.ConstIntVal {
-        valid: b.valid,
-        is_neg: if b.mag == u64(0) { false } else { not b.is_neg },
-        mag: b.mag,
-        ty: b.ty,
-    }
-    return eval_const_int_add(a, neg_b, ty)
-}
-
-fn eval_const_int(c: mut check_env.Checker, expr_id: i64) -> check_env.ConstIntVal {
-    if expr_id < 0 {
-        return check_env.const_int_invalid()
-    }
-    let e = c.ast.exprs[expr_id]
-    let ty = c.expr_types[expr_id]
-    if not types.type_is_int(ty) {
-        return check_env.const_int_invalid()
-    }
-    if e.kind == ast.ExprKind.IntLit {
-        let v = check_env.parse_const_int(e.text, ty)
-        if check_env.const_int_fits_ty(v, ty) {
-            return v
-        }
-        return check_env.const_int_invalid()
-    }
-    if e.kind == ast.ExprKind.Ident {
-        let sym_id = c.expr_symbols[expr_id]
-        if sym_id >= 0 {
-            match c.const_vals.get(sym_id) {
-                Some(v) => return v
-                none => return check_env.const_int_invalid()
+fn check_module_public_signatures(c: mut check_env.Checker, mod_id: i64) {
+    let a = c.prog.modules[mod_id].ast
+    let mut private_map: {str: str} = {:}
+    for item in a.items {
+        if item.kind == ast.ItemKind.Struct {
+            let d = a.struct_decls[item.decl_idx]
+            if not d.is_pub {
+                private_map[d.name.name] = "struct"
+            }
+        } else if item.kind == ast.ItemKind.Enum {
+            let d = a.enum_decls[item.decl_idx]
+            if not d.is_pub {
+                private_map[d.name.name] = "enum"
             }
         }
-        return check_env.const_int_invalid()
     }
-    if e.kind == ast.ExprKind.Unary and e.uop == ast.UnaryOp.Neg {
-        let inner = c.ast.exprs[e.node0]
-        if inner.kind == ast.ExprKind.IntLit and not inner.text.starts_with("-") {
-            let v = check_env.parse_const_int("-" + inner.text, ty)
-            if check_env.const_int_fits_ty(v, ty) {
-                return v
-            }
-            return check_env.const_int_invalid()
-        }
-        let ov = eval_const_int(c, e.node0)
-        if not ov.valid {
-            return check_env.const_int_invalid()
-        }
-        let neg = check_env.ConstIntVal {
-            valid: true,
-            is_neg: if ov.mag == u64(0) { false } else { not ov.is_neg },
-            mag: ov.mag,
-            ty: ty,
-        }
-        if not check_env.const_int_fits_ty(neg, ty) {
-            let ts = types.type_display(c.types, ty)
-            check_env.emit_error(c, "E3021", "Integer overflow in constant negation for '{ts}'.", e.span, "integer overflow")
-            return check_env.const_int_invalid()
-        }
-        return neg
+    if private_map.len == 0 {
+        return
     }
-    if e.kind == ast.ExprKind.Call and c.expr_casts[expr_id] >= 0 and e.list1_len == 1 {
-        let arg_id = c.ast.id_pool[e.list1_start]
-        let arg_ty = c.expr_types[arg_id]
-        if not types.type_is_int(arg_ty) {
-            return check_env.const_int_invalid()
-        }
-        let av = eval_const_int(c, arg_id)
-        if not av.valid {
-            return check_env.const_int_invalid()
-        }
-        let target_ty = c.expr_casts[expr_id]
-        if not check_env.const_int_fits_ty(av, target_ty) {
-            let ts = types.type_display(c.types, target_ty)
-            check_env.emit_error(c, "E3021", "Constant integer conversion out of range for '{ts}'.", e.span, "conversion out of range")
-            return check_env.const_int_invalid()
-        }
-        return check_env.ConstIntVal { valid: true, is_neg: av.is_neg, mag: av.mag, ty: target_ty }
-    }
-    if e.kind == ast.ExprKind.Binary {
-        let lv = eval_const_int(c, e.node0)
-        let rv = eval_const_int(c, e.node1)
-        if not lv.valid or not rv.valid {
-            return check_env.const_int_invalid()
-        }
-        let umax: u64 = 18446744073709551615
-        if e.bop == ast.BinaryOp.Add {
-            let res = eval_const_int_add(lv, rv, ty)
-            if not check_env.const_int_fits_ty(res, ty) {
-                let ts = types.type_display(c.types, ty)
-                check_env.emit_error(c, "E3021", "Integer overflow in constant addition for '{ts}'.", e.span, "integer overflow")
-                return check_env.const_int_invalid()
-            }
-            return res
-        }
-        if e.bop == ast.BinaryOp.Sub {
-            let res = eval_const_int_sub(lv, rv, ty)
-            if not check_env.const_int_fits_ty(res, ty) {
-                let ts = types.type_display(c.types, ty)
-                check_env.emit_error(c, "E3021", "Integer overflow in constant subtraction for '{ts}'.", e.span, "integer overflow")
-                return check_env.const_int_invalid()
-            }
-            return res
-        }
-        if e.bop == ast.BinaryOp.Mul {
-            let neg = lv.is_neg != rv.is_neg
-            let mut mag: u64 = u64(0)
-            if lv.mag == u64(0) or rv.mag == u64(0) {
-                return check_env.ConstIntVal { valid: true, is_neg: false, mag: u64(0), ty: ty }
-            }
-            if lv.mag > umax / rv.mag {
-                let ts = types.type_display(c.types, ty)
-                check_env.emit_error(c, "E3021", "Integer overflow in constant multiplication for '{ts}'.", e.span, "integer overflow")
-                return check_env.const_int_invalid()
-            }
-            mag = lv.mag * rv.mag
-            let res = check_env.ConstIntVal { valid: true, is_neg: neg, mag: mag, ty: ty }
-            if not check_env.const_int_fits_ty(res, ty) {
-                let ts = types.type_display(c.types, ty)
-                check_env.emit_error(c, "E3021", "Integer overflow in constant multiplication for '{ts}'.", e.span, "integer overflow")
-                return check_env.const_int_invalid()
-            }
-            return res
-        }
-        if e.bop == ast.BinaryOp.Div or e.bop == ast.BinaryOp.Mod {
-            if rv.mag == u64(0) {
-                check_env.emit_error(c, "E3020", "Division or remainder by zero in constant expression.", e.span, "division by zero")
-                return check_env.const_int_invalid()
-            }
-            if e.bop == ast.BinaryOp.Div {
-                let qmag = lv.mag / rv.mag
-                let qneg = if qmag == u64(0) { false } else { lv.is_neg != rv.is_neg }
-                let res = check_env.ConstIntVal { valid: true, is_neg: qneg, mag: qmag, ty: ty }
-                if not check_env.const_int_fits_ty(res, ty) {
-                    let ts = types.type_display(c.types, ty)
-                    check_env.emit_error(c, "E3021", "Integer overflow in constant division for '{ts}'.", e.span, "integer overflow")
-                    return check_env.const_int_invalid()
+    for item in a.items {
+        if item.kind == ast.ItemKind.Fn {
+            let d = a.fn_decls[item.decl_idx]
+            if d.is_pub {
+                let mut found: [ast.Ident] = []
+                let mut pi: i64 = 0
+                while pi < d.params_len {
+                    let p = a.params[d.params_start + pi]
+                    if not p.is_self {
+                        collect_private_types_in_ast(a, p.ty, private_map, found)
+                    }
+                    pi += 1
                 }
-                return res
-            }
-            let rmag = lv.mag % rv.mag
-            let rneg = if rmag == u64(0) { false } else { lv.is_neg }
-            return check_env.ConstIntVal { valid: true, is_neg: rneg, mag: rmag, ty: ty }
-        }
-        if e.bop == ast.BinaryOp.Shl or e.bop == ast.BinaryOp.Shr {
-            let width = types.type_bit_width(ty) ?? 64
-            if rv.is_neg or rv.mag >= u64(width) {
-                check_env.emit_error(c, "E3024", "Invalid shift count in constant expression.", e.span, "shift count out of range")
-                return check_env.const_int_invalid()
-            }
-            return check_env.const_int_invalid()
-        }
-    }
-    return check_env.const_int_invalid()
-}
-
-// --- Expression checking ---
-
-fn check_int_literal(c: mut check_env.Checker, raw: str, expect_ty: i64, span: source.Span) -> i64 {
-    let hint = check_env.effective_numeric_hint(c, expect_ty)
-    let ty = if hint >= 0 and types.type_is_int(hint) { hint } else { types.TY_I64 }
-    if not types.type_int_literal_fits(ty, raw) {
-        let ts = types.type_display(c.types, ty)
-        check_env.emit_error(
-            c,
-            "E4001",
-            "Integer literal '{raw}' does not fit in '{ts}'.",
-            span,
-            "out of range for '{ts}'",
-        )
-    }
-    return ty
-}
-
-fn check_binary_expr(c: mut check_env.Checker, expr_id: i64, expect_ty: i64) -> i64 {
-    let e = c.ast.exprs[expr_id]
-    let left_id = e.node0
-    let right_id = e.node1
-    let lsp = c.ast.exprs[left_id].span
-    let rsp = c.ast.exprs[right_id].span
-
-    if e.bop == ast.BinaryOp.And or e.bop == ast.BinaryOp.Or {
-        let lt = check_expr(c, left_id, types.TY_BOOL)
-        let rt = check_expr(c, right_id, types.TY_BOOL)
-        let _ = check_env.expect_compatible(c, types.TY_BOOL, lt, left_id, lsp, "logical operator LHS")
-        let _ = check_env.expect_compatible(c, types.TY_BOOL, rt, right_id, rsp, "logical operator RHS")
-        return types.TY_BOOL
-    }
-
-    if e.bop == ast.BinaryOp.Coalesce {
-        let lt = check_expr(c, left_id, -1)
-        let mut inner_expect = expect_ty
-        match types.type_unwrap_option(c.types, lt) {
-            Some(inner) => {
-                if inner != types.TY_ERROR {
-                    inner_expect = inner
+                if d.ret_ty >= 0 {
+                    collect_private_types_in_ast(a, d.ret_ty, private_map, found)
                 }
-            }
-            none => {}
-        }
-        let rt = check_expr(c, right_id, inner_expect)
-        match types.type_unwrap_option(c.types, lt) {
-            Some(inner) => {
-                if inner != types.TY_ERROR {
-                    let _ = check_env.expect_compatible(c, inner, rt, right_id, rsp, "'??' fallback")
-                    return inner
-                }
-                return rt
-            }
-            none => {
-                if lt == types.TY_ERROR {
-                    return rt
-                }
-                let lstr = types.type_display(c.types, lt)
-                check_env.emit_error(
-                    c,
-                    "E4001",
-                    "Operator '??' requires 'Option<T>' ('T?') on left-hand side, found '{lstr}'.",
-                    lsp,
-                    "expected optional type, found '{lstr}'",
-                )
-                return rt
-            }
-        }
-    }
-
-    if e.bop == ast.BinaryOp.Eq or e.bop == ast.BinaryOp.Ne {
-        let lt = check_expr(c, left_id, -1)
-        let rt = check_expr(c, right_id, lt)
-        if not types.type_is_eq_compatible(c.types, lt, rt) {
-            let ls = types.type_display(c.types, lt)
-            let rs = types.type_display(c.types, rt)
-            check_env.emit_error(
-                c,
-                "E4001",
-                "Type mismatch in equality comparison: expected '{ls}', found '{rs}'.",
-                rsp,
-                "expected '{ls}', found '{rs}'",
-            )
-        }
-        return types.TY_BOOL
-    }
-
-    if e.bop == ast.BinaryOp.Lt or e.bop == ast.BinaryOp.Le or e.bop == ast.BinaryOp.Gt or e.bop == ast.BinaryOp.Ge {
-        let lt = check_expr(c, left_id, -1)
-        let rt = check_expr(c, right_id, lt)
-        if lt != types.TY_ERROR and not types.type_is_orderable(c.types, lt) {
-            let ls = types.type_display(c.types, lt)
-            check_env.emit_error(
-                c,
-                "E4001",
-                "Ordering comparison requires numeric or str operands, found '{ls}'.",
-                lsp,
-                "expected numeric or str type",
-            )
-        }
-        let _ = check_env.expect_compatible(c, lt, rt, right_id, rsp, "ordering comparison")
-        return types.TY_BOOL
-    }
-
-    if e.bop == ast.BinaryOp.BitAnd
-        or e.bop == ast.BinaryOp.BitXor
-        or e.bop == ast.BinaryOp.BitOr
-        or e.bop == ast.BinaryOp.Shl
-        or e.bop == ast.BinaryOp.Shr
-    {
-        let is_shift = e.bop == ast.BinaryOp.Shl or e.bop == ast.BinaryOp.Shr
-        let hint = check_env.effective_numeric_hint(c, expect_ty)
-        let lhs_hint = if hint >= 0 and types.type_is_int(hint) { hint } else { -1 }
-        let lt = check_expr(c, left_id, lhs_hint)
-        let rhs_hint = if is_shift { -1 } else { lt }
-        let rt = check_expr(c, right_id, rhs_hint)
-        if lt != types.TY_ERROR and not types.type_is_int(lt) {
-            let ls = types.type_display(c.types, lt)
-            check_env.emit_error(
-                c,
-                "E4001",
-                "Bitwise operator requires integer operands, found '{ls}'.",
-                lsp,
-                "expected integer type",
-            )
-        }
-        if rt != types.TY_ERROR and not types.type_is_int(rt) {
-            let rs = types.type_display(c.types, rt)
-            check_env.emit_error(
-                c,
-                "E4001",
-                "Bitwise operator requires integer operands, found '{rs}'.",
-                rsp,
-                "expected integer type",
-            )
-        }
-        if not is_shift {
-            let _ = check_env.expect_compatible(c, lt, rt, right_id, rsp, "bitwise operation")
-        }
-        return lt
-    }
-
-    // Arithmetic: +, -, *, /, %
-    let num_hint = check_env.effective_numeric_hint(c, expect_ty)
-    let lt = check_expr(c, left_id, num_hint)
-    let rhs_hint = if num_hint >= 0 and lt != num_hint { num_hint } else { lt }
-    let rt = check_expr(c, right_id, rhs_hint)
-
-    if e.bop == ast.BinaryOp.Add and lt == types.TY_STR {
-        let _ = check_env.expect_compatible(c, types.TY_STR, rt, right_id, rsp, "string concatenation")
-        return types.TY_STR
-    }
-    if e.bop == ast.BinaryOp.Mod {
-        if lt != types.TY_ERROR and not types.type_is_int(lt) {
-            let ls = types.type_display(c.types, lt)
-            check_env.emit_error(
-                c,
-                "E4001",
-                "Modulo operator '%' requires integer operands, found '{ls}'.",
-                lsp,
-                "expected integer type",
-            )
-        }
-    } else if lt != types.TY_ERROR and not types.type_is_numeric(lt) {
-        let ls = types.type_display(c.types, lt)
-        check_env.emit_error(
-            c,
-            "E4001",
-            "Arithmetic operator requires numeric operands, found '{ls}'.",
-            lsp,
-            "expected numeric type",
-        )
-    }
-
-    if num_hint >= 0 and types.type_is_numeric(lt) and rt == num_hint and lt != num_hint {
-        let _ = check_env.expect_compatible(c, num_hint, lt, left_id, lsp, "arithmetic operation")
-        return num_hint
-    }
-    let _ = check_env.expect_compatible(c, lt, rt, right_id, rsp, "arithmetic operation")
-    return lt
-}
-
-fn check_call_expr(c: mut check_env.Checker, expr_id: i64, expect_ty: i64) -> i64 {
-    let e = c.ast.exprs[expr_id]
-    if e.list0_len > 0 {
-        check_env.emit_unsupported(c, "Generic call arguments", e.span)
-        return types.TY_ERROR
-    }
-    let callee_id = e.node0
-    let callee = c.ast.exprs[callee_id]
-    if callee.kind != ast.ExprKind.Ident {
-        check_env.emit_unsupported(c, "Method or indirect function call", e.span)
-        return types.TY_ERROR
-    }
-
-    // Reject named arguments in Week 05 scalar subset.
-    let mut ai: i64 = 0
-    while ai < e.list1_len {
-        let arg_id = c.ast.id_pool[e.list1_start + ai]
-        let arg_node = c.ast.exprs[arg_id]
-        if arg_node.kind == ast.ExprKind.NamedArg {
-            check_env.emit_unsupported(c, "Named call argument", arg_node.span)
-            return types.TY_ERROR
-        }
-        ai += 1
-    }
-
-    let name = callee.text
-    let sym_id = check_env.lookup_symbol(c, name)
-
-    // 1. User-defined or local symbol shadows built-ins.
-    if sym_id >= 0 {
-        c.expr_symbols[callee_id] = sym_id
-        c.expr_symbols[expr_id] = sym_id
-        let sym = c.symbols[sym_id]
-        c.expr_types[callee_id] = sym.ty
-        if sym.kind != check_env.SymbolKind.Fn {
-            check_env.emit_error(
-                c,
-                "E4005",
-                "Cannot call non-function '{name}'.",
-                callee.span,
-                "not callable",
-            )
-            let mut k: i64 = 0
-            while k < e.list1_len {
-                let _ = check_expr(c, c.ast.id_pool[e.list1_start + k], -1)
-                k += 1
-            }
-            return types.TY_ERROR
-        }
-        let sig_idx = c.fn_by_sym[sym_id]
-        let sig = c.fn_sigs[sig_idx]
-        if e.list1_len != sig.params_len {
-            check_env.emit_error(
-                c,
-                "E4003",
-                "Function '{name}' expects {sig.params_len} argument(s), found {e.list1_len}.",
-                e.span,
-                "expected {sig.params_len} argument(s)",
-            )
-        }
-        let mut k: i64 = 0
-        while k < e.list1_len {
-            let arg_id = c.ast.id_pool[e.list1_start + k]
-            let arg_sp = c.ast.exprs[arg_id].span
-            if k < sig.params_len {
-                let pinfo = c.fn_params[sig.params_start + k]
-                let arg_ty = check_expr(c, arg_id, pinfo.ty)
-                let _ = check_env.expect_compatible(c, pinfo.ty, arg_ty, arg_id, arg_sp, "call argument")
-                if pinfo.is_mut {
-                    let arg_node = c.ast.exprs[arg_id]
-                    if arg_node.kind != ast.ExprKind.Ident {
+                let mut seen: {str: bool} = {:}
+                for id in found {
+                    if not seen.contains(id.name) {
+                        seen[id.name] = true
+                        let kw = private_map.get(id.name) ?? "type"
                         check_env.emit_error(
                             c,
-                            "E2042",
-                            "Argument for 'mut' parameter '{pinfo.name}' must be a mutable variable.",
-                            arg_sp,
-                            "requires mutable variable",
-                        )
-                    } else {
-                        let asym_id = c.expr_symbols[arg_id]
-                        if asym_id >= 0 {
-                            let asym = c.symbols[asym_id]
-                            if not asym.is_mut {
-                                check_env.emit_error(
-                                    c,
-                                    "E2042",
-                                    "Cannot pass immutable binding '{asym.name}' to 'mut' parameter '{pinfo.name}'.",
-                                    arg_sp,
-                                    "immutable binding",
-                                )
-                            }
-                        }
-                    }
-                }
-            } else {
-                let _ = check_expr(c, arg_id, -1)
-            }
-            k += 1
-        }
-        return sig.ret_ty
-    }
-
-    // 2. Built-in explicit numeric conversion constructors: i8(x)..u64(x), f32(x), f64(x)
-    match types.type_numeric_cast_target(name) {
-        Some(target_ty) => {
-            c.expr_casts[expr_id] = target_ty
-            let mut arg_tys: [i64] = []
-            let mut k: i64 = 0
-            while k < e.list1_len {
-                arg_tys.push(check_expr(c, c.ast.id_pool[e.list1_start + k], -1))
-                k += 1
-            }
-            if e.list1_len != 1 {
-                check_env.emit_error(
-                    c,
-                    "E4003",
-                    "Type conversion '{name}' expects 1 argument, found {e.list1_len}.",
-                    e.span,
-                    "expected 1 argument",
-                )
-            } else {
-                let src_ty = arg_tys[0]
-                if not types.type_check_numeric_cast(target_ty, src_ty) {
-                    let src_s = types.type_display(c.types, src_ty)
-                    let dst_s = types.type_display(c.types, target_ty)
-                    let arg0_sp = c.ast.exprs[c.ast.id_pool[e.list1_start]].span
-                    check_env.emit_error(
-                        c,
-                        "E4001",
-                        "Cannot convert '{src_s}' to numeric type '{dst_s}'; expected a numeric operand.",
-                        arg0_sp,
-                        "expected numeric value for '{dst_s}(...)'",
-                    )
-                }
-            }
-            return target_ty
-        }
-        none => {}
-    }
-
-    // 3. Built-in Some(x) constructor (enables explicit Option<T> testing alongside T -> T?)
-    if name == "Some" {
-        let mut inner_expect: i64 = -1
-        if expect_ty >= 0 {
-            match types.type_unwrap_option(c.types, expect_ty) {
-                Some(inner) => { inner_expect = inner }
-                none => {}
-            }
-        }
-        if e.list1_len != 1 {
-            check_env.emit_error(
-                c,
-                "E4003",
-                "'Some' expects 1 argument, found {e.list1_len}.",
-                e.span,
-                "expected 1 argument",
-            )
-            let mut k: i64 = 0
-            while k < e.list1_len {
-                let _ = check_expr(c, c.ast.id_pool[e.list1_start + k], -1)
-                k += 1
-            }
-            return types.type_option(c.types, types.TY_ERROR)
-        }
-        let arg0 = c.ast.id_pool[e.list1_start]
-        let inner_ty = check_expr(c, arg0, inner_expect)
-        return types.type_option(c.types, inner_ty)
-    }
-
-    // 4. Built-in print / println
-    if name == "print" or name == "println" {
-        if e.list1_len != 1 {
-            check_env.emit_error(
-                c,
-                "E4003",
-                "'{name}' expects 1 argument, found {e.list1_len}.",
-                e.span,
-                "expected 1 argument",
-            )
-            let mut k: i64 = 0
-            while k < e.list1_len {
-                let _ = check_expr(c, c.ast.id_pool[e.list1_start + k], -1)
-                k += 1
-            }
-            return types.TY_UNIT
-        }
-        let arg0 = c.ast.id_pool[e.list1_start]
-        let arg_ty = check_expr(c, arg0, -1)
-        if arg_ty != types.TY_ERROR and not check_env.is_printable_scalar(arg_ty) {
-            let ts = types.type_display(c.types, arg_ty)
-            check_env.emit_error(
-                c,
-                "E4001",
-                "Cannot print value of type '{ts}'.",
-                c.ast.exprs[arg0].span,
-                "type '{ts}' cannot be printed",
-            )
-        }
-        return types.TY_UNIT
-    }
-
-    // 5. Undefined function
-    check_env.emit_error(
-        c,
-        "E4002",
-        "Undefined function '{name}'.",
-        callee.span,
-        "not found in this scope",
-    )
-    let mut k: i64 = 0
-    while k < e.list1_len {
-        let _ = check_expr(c, c.ast.id_pool[e.list1_start + k], -1)
-        k += 1
-    }
-    return types.TY_ERROR
-}
-
-fn check_if_expr(c: mut check_env.Checker, expr_id: i64, expect_ty: i64) -> i64 {
-    let e = c.ast.exprs[expr_id]
-    let cond_ty = check_expr(c, e.node0, types.TY_BOOL)
-    let _ = check_env.expect_compatible(c, types.TY_BOOL, cond_ty, e.node0, c.ast.exprs[e.node0].span, "'if' condition")
-
-    if e.node2 < 0 {
-        let _ = check_block(c, e.node1, -1)
-        return types.TY_UNIT
-    }
-
-    let then_ty = check_block(c, e.node1, expect_ty)
-    let else_ty = if e.flag {
-        check_expr(c, e.node2, expect_ty)
-    } else {
-        check_block(c, e.node2, expect_ty)
-    }
-
-    match types.type_unify_branches(c.types, then_ty, else_ty) {
-        Some(joined) => {
-            // Record option wrapping on the non-optional branch if branches unified T and T?.
-            if types.type_needs_option_wrap(c.types, joined, then_ty) {
-                let tblk = c.ast.blocks[e.node1]
-                if tblk.tail_expr >= 0 {
-                    c.expr_option_wrap[tblk.tail_expr] = true
-                }
-            }
-            if types.type_needs_option_wrap(c.types, joined, else_ty) {
-                if e.flag {
-                    c.expr_option_wrap[e.node2] = true
-                } else {
-                    let eblk = c.ast.blocks[e.node2]
-                    if eblk.tail_expr >= 0 {
-                        c.expr_option_wrap[eblk.tail_expr] = true
-                    }
-                }
-            }
-            return joined
-        }
-        none => {
-            let ts = types.type_display(c.types, then_ty)
-            let es = types.type_display(c.types, else_ty)
-            let esp = if e.flag { c.ast.exprs[e.node2].span } else { c.ast.blocks[e.node2].span }
-            check_env.emit_error(
-                c,
-                "E4001",
-                "Incompatible types in 'if' branches: 'then' has '{ts}', 'else' has '{es}'.",
-                esp,
-                "expected '{ts}', found '{es}'",
-            )
-            return types.TY_ERROR
-        }
-    }
-}
-
-fn check_expr(c: mut check_env.Checker, expr_id: i64, expect_ty: i64) -> i64 {
-    if expr_id < 0 {
-        return types.TY_ERROR
-    }
-    let e = c.ast.exprs[expr_id]
-    let ty = match e.kind {
-        ast.ExprKind.Error => types.TY_ERROR
-        ast.ExprKind.IntLit => check_int_literal(c, e.text, expect_ty, e.span)
-        ast.ExprKind.FloatLit => {
-            let hint = check_env.effective_numeric_hint(c, expect_ty)
-            if hint >= 0 and types.type_is_float(hint) { hint } else { types.TY_F64 }
-        }
-        ast.ExprKind.StringLit => types.TY_STR
-        ast.ExprKind.BoolLit => types.TY_BOOL
-        ast.ExprKind.NoneLit => {
-            if expect_ty >= 0 and types.type_is_option(c.types, expect_ty) {
-                expect_ty
-            } else {
-                types.type_option(c.types, types.TY_ERROR)
-            }
-        }
-        ast.ExprKind.TupleLit => {
-            if e.list0_len == 0 {
-                types.TY_UNIT
-            } else {
-                check_env.emit_unsupported(c, "Tuple literal", e.span)
-                types.TY_ERROR
-            }
-        }
-        ast.ExprKind.Ident => {
-            let sym_id = check_env.lookup_symbol(c, e.text)
-            if sym_id < 0 {
-                check_env.emit_error(
-                    c,
-                    "E4002",
-                    "Undefined identifier '{e.text}'.",
-                    e.span,
-                    "not found in this scope",
-                )
-                types.TY_ERROR
-            } else {
-                c.expr_symbols[expr_id] = sym_id
-                let sym = c.symbols[sym_id]
-                sym.ty
-            }
-        }
-        ast.ExprKind.Unary => {
-            if e.uop == ast.UnaryOp.Not {
-                let it = check_expr(c, e.node0, types.TY_BOOL)
-                let _ = check_env.expect_compatible(c, types.TY_BOOL, it, e.node0, c.ast.exprs[e.node0].span, "'not' operand")
-                types.TY_BOOL
-            } else if e.uop == ast.UnaryOp.Neg {
-                let inner = c.ast.exprs[e.node0]
-                if inner.kind == ast.ExprKind.IntLit and not inner.text.starts_with("-") {
-                    let lit_ty = check_int_literal(c, "-" + inner.text, expect_ty, e.span)
-                    c.expr_types[e.node0] = lit_ty
-                    lit_ty
-                } else {
-                    let it = check_expr(c, e.node0, check_env.effective_numeric_hint(c, expect_ty))
-                    if it != types.TY_ERROR and not types.type_is_numeric(it) {
-                        let ts = types.type_display(c.types, it)
-                        check_env.emit_error(
-                            c,
-                            "E4001",
-                            "Unary negation '-' requires a numeric operand, found '{ts}'.",
-                            inner.span,
-                            "expected numeric operand",
+                            "E4028",
+                            "Public function '{d.name.name}' uses private {kw} '{id.name}' in its signature.",
+                            id.span,
+                            "'{id.name}' is private",
                         )
                     }
-                    it
                 }
-            } else if e.uop == ast.UnaryOp.BitNot {
-                let it = check_expr(c, e.node0, check_env.effective_numeric_hint(c, expect_ty))
-                if it != types.TY_ERROR and not types.type_is_int(it) {
-                    let ts = types.type_display(c.types, it)
-                    check_env.emit_error(
-                        c,
-                        "E4001",
-                        "Unary bitwise complement '~' requires an integer operand, found '{ts}'.",
-                        c.ast.exprs[e.node0].span,
-                        "expected integer type",
-                    )
-                }
-                it
-            } else {
-                check_env.emit_unsupported(c, "'await' expression", e.span)
-                types.TY_ERROR
             }
         }
-        ast.ExprKind.Binary => check_binary_expr(c, expr_id, expect_ty)
-        ast.ExprKind.Call => check_call_expr(c, expr_id, expect_ty)
-        ast.ExprKind.If => check_if_expr(c, expr_id, expect_ty)
-        ast.ExprKind.Block => check_block(c, e.node0, expect_ty)
-        ast.ExprKind.Return => {
-            check_return_value(c, e.node0, e.span)
-            types.TY_NEVER
-        }
-        ast.ExprKind.StringInterp => {
-            check_env.emit_unsupported(c, "String interpolation", e.span)
-            types.TY_ERROR
-        }
-        ast.ExprKind.ListLit => {
-            check_env.emit_unsupported(c, "List literal", e.span)
-            types.TY_ERROR
-        }
-        ast.ExprKind.MapLit => {
-            check_env.emit_unsupported(c, "Map literal", e.span)
-            types.TY_ERROR
-        }
-        ast.ExprKind.StructLit => {
-            check_env.emit_unsupported(c, "Struct literal", e.span)
-            types.TY_ERROR
-        }
-        ast.ExprKind.Lambda => {
-            check_env.emit_unsupported(c, "Lambda expression", e.span)
-            types.TY_ERROR
-        }
-        ast.ExprKind.Match => {
-            check_env.emit_unsupported(c, "'match' expression", e.span)
-            types.TY_ERROR
-        }
-        ast.ExprKind.Range => {
-            check_env.emit_unsupported(c, "Range expression", e.span)
-            types.TY_ERROR
-        }
-        ast.ExprKind.NamedArg => {
-            check_env.emit_unsupported(c, "Named argument", e.span)
-            types.TY_ERROR
-        }
-        ast.ExprKind.Instantiate => {
-            check_env.emit_unsupported(c, "Generic instantiation expression", e.span)
-            types.TY_ERROR
-        }
-        ast.ExprKind.Field => {
-            check_env.emit_unsupported(c, "Field or module member access", e.span)
-            types.TY_ERROR
-        }
-        ast.ExprKind.Index => {
-            check_env.emit_unsupported(c, "Index expression", e.span)
-            types.TY_ERROR
-        }
-        ast.ExprKind.Try => {
-            check_env.emit_unsupported(c, "Try operator '?'", e.span)
-            types.TY_ERROR
-        }
-        ast.ExprKind.Old => {
-            check_env.emit_unsupported(c, "'old(...)' contract expression", e.span)
-            types.TY_ERROR
-        }
-        ast.ExprKind.AsyncBlock => {
-            check_env.emit_unsupported(c, "'async' block", e.span)
-            types.TY_ERROR
-        }
-        ast.ExprKind.FfiBlock => {
-            check_env.emit_unsupported(c, "'ffi' block", e.span)
-            types.TY_ERROR
-        }
     }
-    c.expr_types[expr_id] = ty
-    return ty
 }
 
-// --- Statements and Blocks ---
+// --- Multi-pass item collection across all loaded modules ---
 
-fn check_return_value(c: mut check_env.Checker, val_expr: i64, ret_span: source.Span) {
-    if val_expr >= 0 {
-        let vt = check_expr(c, val_expr, c.current_ret_ty)
-        let _ = check_env.expect_compatible(c, c.current_ret_ty, vt, val_expr, c.ast.exprs[val_expr].span, "return statement")
-    } else {
-        if c.current_ret_ty != types.TY_UNIT and c.current_ret_ty != types.TY_ERROR {
-            let rs = types.type_display(c.types, c.current_ret_ty)
+fn register_module_imports(c: mut check_env.Checker, mod_id: i64) {
+    let m = c.prog.modules[mod_id]
+    let mut imps: {str: check_env.ImportBinding} = {:}
+    let mut i: i64 = 0
+    while i < m.imports_len {
+        let imp = c.prog.imports[m.imports_start + i]
+        if imp.is_foreign {
+            check_env.emit_unsupported(c, "Foreign FFI 'use' import", imp.decl_span)
+        } else if imp.is_std {
+            imps[imp.alias] = check_env.ImportBinding {
+                mod_path: imp.mod_path,
+                is_std: true,
+                target_mod_id: -1,
+            }
+        } else if imp.target_mod_id == -2 {
             check_env.emit_error(
                 c,
-                "E4001",
-                "Bare 'return' in function returning '{rs}'.",
-                ret_span,
-                "expected return value of type '{rs}'",
+                "E4002",
+                "Module '{imp.mod_path}' cannot be resolved: there is no file '{imp.missing_rel_path}' under the entry directory.",
+                imp.path_span,
+                "unresolved module",
             )
-        }
-    }
-}
-
-fn check_const_decl_body(c: mut check_env.Checker, const_idx: i64, sym_id: i64) {
-    let d = c.ast.const_decls[const_idx]
-    let decl_ty = c.symbols[sym_id].ty
-    let val_ty = check_expr(c, d.value_expr, decl_ty)
-    let _ = check_env.expect_compatible(c, decl_ty, val_ty, d.value_expr, c.ast.exprs[d.value_expr].span, "'const' initializer")
-    validate_const_expr(c, d.value_expr)
-    if types.type_is_int(decl_ty) {
-        let cv = eval_const_int(c, d.value_expr)
-        if cv.valid {
-            c.const_vals[sym_id] = cv
-        }
-    }
-}
-
-fn check_stmt(c: mut check_env.Checker, stmt_id: i64) {
-    let s = c.ast.stmts[stmt_id]
-    match s.kind {
-        ast.StmtKind.Let => {
-            if s.node0 >= 0 {
-                check_env.emit_unsupported(c, "Destructuring 'let' pattern", s.span)
-                let _ = check_expr(c, s.node2, -1)
-                return
+            imps[imp.alias] = check_env.ImportBinding {
+                mod_path: imp.mod_path,
+                is_std: false,
+                target_mod_id: -2,
             }
-            let mut decl_ty: i64 = -1
-            if s.node1 >= 0 {
-                decl_ty = check_env.resolve_type_expr(c, s.node1)
-            }
-            let val_ty = check_expr(c, s.node2, decl_ty)
-            let final_ty = if decl_ty >= 0 {
-                let _ = check_env.expect_compatible(c, decl_ty, val_ty, s.node2, c.ast.exprs[s.node2].span, "'let' binding")
-                decl_ty
-            } else {
-                val_ty
-            }
-            if s.name.name != "_" {
-                let sym_id = check_env.define_symbol(
-                    c,
-                    s.name.name,
-                    check_env.SymbolKind.Local,
-                    final_ty,
-                    s.flag,
-                    false,
-                    s.name.span,
-                    stmt_id,
-                )
-                c.stmt_symbols[stmt_id] = sym_id
-            }
-        }
-        ast.StmtKind.Const => {
-            let cid = s.node0
-            let d = c.ast.const_decls[cid]
-            let decl_ty = check_env.resolve_type_expr(c, d.ty)
-            let sym_id = check_env.define_symbol(
-                c,
-                d.name.name,
-                check_env.SymbolKind.Const,
-                decl_ty,
-                false,
-                false,
-                d.name.span,
-                stmt_id,
-            )
-            c.stmt_symbols[stmt_id] = sym_id
-            check_const_decl_body(c, cid, sym_id)
-        }
-        ast.StmtKind.Return => {
-            check_return_value(c, s.node0, s.span)
-        }
-        ast.StmtKind.Assert => {
-            let ct = check_expr(c, s.node0, types.TY_BOOL)
-            let _ = check_env.expect_compatible(c, types.TY_BOOL, ct, s.node0, c.ast.exprs[s.node0].span, "'assert' condition")
-            if s.node1 >= 0 {
-                let mt = check_expr(c, s.node1, types.TY_STR)
-                let _ = check_env.expect_compatible(c, types.TY_STR, mt, s.node1, c.ast.exprs[s.node1].span, "'assert' message")
-            }
-        }
-        ast.StmtKind.While => {
-            let ct = check_expr(c, s.node0, types.TY_BOOL)
-            let _ = check_env.expect_compatible(c, types.TY_BOOL, ct, s.node0, c.ast.exprs[s.node0].span, "'while' condition")
-            let _ = check_block(c, s.node1, -1)
-        }
-        ast.StmtKind.For => {
-            check_env.emit_unsupported(c, "'for' loop", s.span)
-        }
-        ast.StmtKind.Defer => {
-            check_env.emit_unsupported(c, "'defer' statement", s.span)
-        }
-        ast.StmtKind.Assign => {
-            let target_id = s.node0
-            let val_id = s.node1
-            let target = c.ast.exprs[target_id]
-            let val_sp = c.ast.exprs[val_id].span
-            if target.kind == ast.ExprKind.Error {
-                let _ = check_expr(c, val_id, -1)
-                return
-            }
-            if target.kind != ast.ExprKind.Ident {
-                check_env.emit_unsupported(c, "Field or index assignment", target.span)
-                let _ = check_expr(c, val_id, -1)
-                return
-            }
-            let sym_id = check_env.lookup_symbol(c, target.text)
-            if sym_id < 0 {
-                check_env.emit_error(
-                    c,
-                    "E4002",
-                    "Undefined variable '{target.text}'.",
-                    target.span,
-                    "not found in this scope",
-                )
-                let _ = check_expr(c, val_id, -1)
-                return
-            }
-            c.expr_symbols[target_id] = sym_id
-            let sym = c.symbols[sym_id]
-            c.expr_types[target_id] = sym.ty
-            if sym.kind == check_env.SymbolKind.Const or not sym.is_mut {
-                check_env.emit_error(
-                    c,
-                    "E2042",
-                    "Cannot assign to immutable binding '{target.text}'.",
-                    target.span,
-                    "binding is not mutable; declare with 'let mut' or 'mut'",
-                )
-            }
-            if s.op == ast.AssignOp.Assign {
-                let vt = check_expr(c, val_id, sym.ty)
-                let _ = check_env.expect_compatible(c, sym.ty, vt, val_id, val_sp, "assignment")
-            } else {
-                let is_shift = s.op == ast.AssignOp.ShlAssign or s.op == ast.AssignOp.ShrAssign
-                let is_int_op = s.op == ast.AssignOp.ModAssign
-                    or s.op == ast.AssignOp.BitAndAssign
-                    or s.op == ast.AssignOp.BitXorAssign
-                    or s.op == ast.AssignOp.BitOrAssign
-                    or is_shift
-                if sym.ty != types.TY_ERROR {
-                    if is_int_op and not types.type_is_int(sym.ty) {
-                        let ts = types.type_display(c.types, sym.ty)
-                        check_env.emit_error(c, "E4001", "Compound assignment requires an integer target, found '{ts}'.", target.span, "expected integer type")
-                    } else if not is_int_op and not types.type_is_numeric(sym.ty) {
-                        let ts = types.type_display(c.types, sym.ty)
-                        check_env.emit_error(c, "E4001", "Compound assignment requires a numeric target, found '{ts}'.", target.span, "expected numeric type")
-                    }
-                }
-                if is_shift {
-                    let vt = check_expr(c, val_id, -1)
-                    if vt != types.TY_ERROR and not types.type_is_int(vt) {
-                        let vs = types.type_display(c.types, vt)
-                        check_env.emit_error(c, "E4001", "Shift count requires an integer, found '{vs}'.", val_sp, "expected integer shift count")
-                    }
-                } else {
-                    let vt = check_expr(c, val_id, sym.ty)
-                    let _ = check_env.expect_compatible(c, sym.ty, vt, val_id, val_sp, "compound assignment")
-                }
-            }
-        }
-        ast.StmtKind.Expr => {
-            let _ = check_expr(c, s.node0, -1)
-        }
-    }
-}
-
-fn expr_definitely_returns(a: ast.Ast, expr_id: i64) -> bool {
-    if expr_id < 0 {
-        return false
-    }
-    let e = a.exprs[expr_id]
-    if e.kind == ast.ExprKind.Return {
-        return true
-    }
-    if e.kind == ast.ExprKind.Block {
-        return block_definitely_returns(a, e.node0)
-    }
-    if e.kind == ast.ExprKind.If and e.node2 >= 0 {
-        let then_ret = block_definitely_returns(a, e.node1)
-        let else_ret = if e.flag {
-            expr_definitely_returns(a, e.node2)
         } else {
-            block_definitely_returns(a, e.node2)
-        }
-        return then_ret and else_ret
-    }
-    return false
-}
-
-fn block_definitely_returns(a: ast.Ast, blk_id: i64) -> bool {
-    if blk_id < 0 {
-        return false
-    }
-    let blk = a.blocks[blk_id]
-    let mut i: i64 = 0
-    while i < blk.stmts_len {
-        let st = a.stmts[a.id_pool[blk.stmts_start + i]]
-        if st.kind == ast.StmtKind.Return {
-            return true
-        }
-        if st.kind == ast.StmtKind.Expr and expr_definitely_returns(a, st.node0) {
-            return true
+            imps[imp.alias] = check_env.ImportBinding {
+                mod_path: imp.mod_path,
+                is_std: false,
+                target_mod_id: imp.target_mod_id,
+            }
         }
         i += 1
     }
-    if blk.tail_expr >= 0 {
-        return expr_definitely_returns(a, blk.tail_expr)
-    }
-    return false
+    c.mod_imports[mod_id] = imps
 }
 
-fn check_block(c: mut check_env.Checker, blk_id: i64, expect_ty: i64) -> i64 {
-    if blk_id < 0 {
-        return types.TY_UNIT
-    }
-    check_env.push_scope(c)
-    let blk = c.ast.blocks[blk_id]
-    let mut i: i64 = 0
-    while i < blk.stmts_len {
-        check_stmt(c, c.ast.id_pool[blk.stmts_start + i])
-        i += 1
-    }
-    let res_ty = if blk.tail_expr >= 0 {
-        check_expr(c, blk.tail_expr, expect_ty)
-    } else if block_definitely_returns(c.ast, blk_id) {
-        types.TY_NEVER
-    } else {
-        types.TY_UNIT
-    }
-    check_env.pop_scope(c)
-    return res_ty
-}
-
-// --- Top-level item collection and body checking ---
-
-fn collect_top_level_items(c: mut check_env.Checker) {
+// Pass 1a: register struct and enum names (nominal TypeIds) across all modules so cross-module and mutual types resolve.
+fn collect_module_type_names(c: mut check_env.Checker, mod_id: i64) {
+    check_env.set_current_module(c, mod_id)
+    let a = c.cur_ast
     let mut idx: i64 = 0
-    while idx < c.ast.items.len {
-        let item = c.ast.items[idx]
+    while idx < a.items.len {
+        let item = a.items[idx]
+        if item.kind == ast.ItemKind.Struct {
+            let d = a.struct_decls[item.decl_idx]
+            if d.attrs_len > 0 {
+                check_env.emit_unsupported(c, "Declaration attributes", d.span)
+            }
+            if d.gparams_len > 0 {
+                check_env.emit_unsupported(c, "Generic struct '{d.name.name}'", d.span)
+            }
+            let canon = check_env.canonical_type_name(c, mod_id, d.name.name)
+            let ty = types.type_struct(c.hir.types, canon, [])
+            let st_id = c.hir.structs.len
+            c.hir.structs.push(hir.HirStruct {
+                id: st_id,
+                module_id: mod_id,
+                name: d.name.name,
+                canonical_name: canon,
+                ty: ty,
+                is_pub: d.is_pub,
+                fields_start: 0,
+                fields_len: 0,
+                span: d.span,
+            })
+            c.struct_by_name[canon] = st_id
+            if check_env.lookup_current_scope(c, d.name.name) >= 0 {
+                check_env.emit_error(c, "E4004", "Duplicate top-level definition '{d.name.name}'.", d.name.span, "duplicate definition")
+            } else {
+                let _ = check_env.define_symbol(
+                    c,
+                    d.name.name,
+                    check_env.SymbolKind.Struct,
+                    ty,
+                    false,
+                    d.is_pub,
+                    st_id,
+                    d.name.span,
+                    idx,
+                )
+            }
+        } else if item.kind == ast.ItemKind.Enum {
+            let d = a.enum_decls[item.decl_idx]
+            if d.attrs_len > 0 {
+                check_env.emit_unsupported(c, "Declaration attributes", d.span)
+            }
+            if d.gparams_len > 0 {
+                check_env.emit_unsupported(c, "Generic enum '{d.name.name}'", d.span)
+            }
+            let canon = check_env.canonical_type_name(c, mod_id, d.name.name)
+            let ty = types.type_enum(c.hir.types, canon, [])
+            let en_id = c.hir.enums.len
+            c.hir.enums.push(hir.HirEnum {
+                id: en_id,
+                module_id: mod_id,
+                name: d.name.name,
+                canonical_name: canon,
+                ty: ty,
+                is_pub: d.is_pub,
+                variants_start: 0,
+                variants_len: 0,
+                span: d.span,
+            })
+            c.enum_by_name[canon] = en_id
+            if check_env.lookup_current_scope(c, d.name.name) >= 0 {
+                check_env.emit_error(c, "E4004", "Duplicate top-level definition '{d.name.name}'.", d.name.span, "duplicate definition")
+            } else {
+                let _ = check_env.define_symbol(
+                    c,
+                    d.name.name,
+                    check_env.SymbolKind.Enum,
+                    ty,
+                    false,
+                    d.is_pub,
+                    en_id,
+                    d.name.span,
+                    idx,
+                )
+            }
+        }
+        idx += 1
+    }
+}
+
+fn enter_gparams(c: mut check_env.Checker, a: ast.Ast, start: i64, count: i64) {
+    let mut gp: {str: bool} = {:}
+    let mut i: i64 = 0
+    while i < count {
+        gp[a.ident_pool[start + i].name] = true
+        i += 1
+    }
+    c.active_gparams = gp
+}
+
+fn clear_gparams(c: mut check_env.Checker) {
+    c.active_gparams = {:}
+}
+
+// Pass 1b: resolve struct fields, enum variant payloads, const types, and fn signatures.
+fn collect_module_signatures(c: mut check_env.Checker, mod_id: i64) {
+    check_env.set_current_module(c, mod_id)
+    let a = c.cur_ast
+    let mut idx: i64 = 0
+    while idx < a.items.len {
+        let item = a.items[idx]
         match item.kind {
+            ast.ItemKind.Struct => {
+                let d = a.struct_decls[item.decl_idx]
+                enter_gparams(c, a, d.gparams_start, d.gparams_len)
+                let canon = check_env.canonical_type_name(c, mod_id, d.name.name)
+                let st_id = c.struct_by_name[canon]
+                let f_start = c.hir.struct_fields.len
+                let mut seen_fields: {str: bool} = {:}
+                let mut fi: i64 = 0
+                while fi < d.fields_len {
+                    let f = a.struct_fields[d.fields_start + fi]
+                    if seen_fields.contains(f.name.name) {
+                        check_env.emit_error(c, "E4004", "Duplicate field '{f.name.name}' in struct '{d.name.name}'.", f.name.span, "duplicate field")
+                    }
+                    seen_fields[f.name.name] = true
+                    let fty = check_env.resolve_type_expr(c, f.ty)
+                    c.hir.struct_fields.push(hir.HirStructField {
+                        name: f.name.name,
+                        ty: fty,
+                        is_pub: f.is_pub,
+                        default_expr: hir.NO_ID,
+                        span: f.span,
+                    })
+                    c.struct_field_ast_default.push(f.default_expr)
+                    c.struct_field_decl_mod.push(mod_id)
+                    fi += 1
+                }
+                let mut st = c.hir.structs[st_id]
+                st.fields_start = f_start
+                st.fields_len = d.fields_len
+                c.hir.structs[st_id] = st
+                clear_gparams(c)
+            }
+            ast.ItemKind.Enum => {
+                let d = a.enum_decls[item.decl_idx]
+                enter_gparams(c, a, d.gparams_start, d.gparams_len)
+                let canon = check_env.canonical_type_name(c, mod_id, d.name.name)
+                let en_id = c.enum_by_name[canon]
+                let v_start = c.hir.enum_variants.len
+                let mut seen_vars: {str: bool} = {:}
+                let mut vi: i64 = 0
+                while vi < d.variants_len {
+                    let v = a.enum_variants[d.variants_start + vi]
+                    if seen_vars.contains(v.name.name) {
+                        check_env.emit_error(c, "E4004", "Duplicate variant '{v.name.name}' in enum '{d.name.name}'.", v.name.span, "duplicate variant")
+                    }
+                    seen_vars[v.name.name] = true
+                    let mut p_start = c.hir.variant_payload_tys.len
+                    let mut p_len: i64 = 0
+                    let mut vf_start = c.hir.variant_fields.len
+                    let mut vf_len: i64 = 0
+                    if v.kind == ast.EnumVariantKind.Tuple {
+                        let mut pi: i64 = 0
+                        while pi < v.tuple_len {
+                            let pt = check_env.resolve_type_expr(c, a.type_id_pool[v.tuple_start + pi])
+                            c.hir.variant_payload_tys.push(pt)
+                            pi += 1
+                        }
+                        p_len = v.tuple_len
+                    } else if v.kind == ast.EnumVariantKind.Struct {
+                        let mut fi: i64 = 0
+                        while fi < v.fields_len {
+                            let f = a.struct_fields[v.fields_start + fi]
+                            let fty = check_env.resolve_type_expr(c, f.ty)
+                            c.hir.variant_fields.push(hir.HirStructField {
+                                name: f.name.name,
+                                ty: fty,
+                                is_pub: true,
+                                default_expr: hir.NO_ID,
+                                span: f.span,
+                            })
+                            c.variant_field_ast_default.push(f.default_expr)
+                            c.variant_field_decl_mod.push(mod_id)
+                            fi += 1
+                        }
+                        vf_len = v.fields_len
+                    }
+                    c.hir.enum_variants.push(hir.HirEnumVariant {
+                        name: v.name.name,
+                        kind: v.kind,
+                        payload_start: p_start,
+                        payload_len: p_len,
+                        fields_start: vf_start,
+                        fields_len: vf_len,
+                        span: v.span,
+                    })
+                    vi += 1
+                }
+                let mut en = c.hir.enums[en_id]
+                en.variants_start = v_start
+                en.variants_len = d.variants_len
+                c.hir.enums[en_id] = en
+                clear_gparams(c)
+            }
+            ast.ItemKind.Const => {
+                let d = a.const_decls[item.decl_idx]
+                if d.attrs_len > 0 {
+                    check_env.emit_unsupported(c, "Declaration attributes", d.span)
+                }
+                let ty = check_env.resolve_type_expr(c, d.ty)
+                if check_env.lookup_current_scope(c, d.name.name) >= 0 {
+                    check_env.emit_error(c, "E4004", "Duplicate top-level definition '{d.name.name}'.", d.name.span, "duplicate definition")
+                } else {
+                    let const_id = c.hir.consts.len
+                    let sym_id = check_env.define_symbol(
+                        c,
+                        d.name.name,
+                        check_env.SymbolKind.Const,
+                        ty,
+                        false,
+                        d.is_pub,
+                        const_id,
+                        d.name.span,
+                        idx,
+                    )
+                    c.const_by_sym[sym_id] = const_id
+                    c.hir.consts.push(hir.HirConst {
+                        id: const_id,
+                        module_id: mod_id,
+                        sym_id: sym_id,
+                        name: d.name.name,
+                        ty: ty,
+                        is_pub: d.is_pub,
+                        init_expr: hir.NO_ID,
+                        span: d.span,
+                    })
+                }
+            }
             ast.ItemKind.Fn => {
-                let d = c.ast.fn_decls[item.decl_idx]
+                let d = a.fn_decls[item.decl_idx]
+                enter_gparams(c, a, d.gparams_start, d.gparams_len)
                 if d.attrs_len > 0 {
                     check_env.emit_unsupported(c, "Declaration attributes", d.span)
                 }
@@ -1141,24 +423,26 @@ fn collect_top_level_items(c: mut check_env.Checker) {
                 if d.contracts_len > 0 {
                     check_env.emit_unsupported(c, "Contract clauses ('requires'/'ensures')", d.span)
                 }
-                let p_start = c.fn_params.len
+                let p_start = c.hir.fn_params.len
                 let mut param_tys: [i64] = []
                 let mut pi: i64 = 0
                 while pi < d.params_len {
-                    let p = c.ast.params[d.params_start + pi]
+                    let p = a.params[d.params_start + pi]
                     if p.is_self {
                         check_env.emit_unsupported(c, "'self' parameter", p.span)
                     }
-                    if p.default_expr >= 0 {
-                        check_env.emit_unsupported(c, "Default parameter value", p.span)
-                    }
                     let pty = check_env.resolve_type_expr(c, p.ty)
                     param_tys.push(pty)
-                    c.fn_params.push(check_env.FnParamInfo {
+                    c.hir.fn_params.push(hir.HirParam {
                         name: p.name.name,
+                        local_id: hir.NO_ID,
                         ty: pty,
                         is_mut: p.is_mut,
+                        default_expr: hir.NO_ID,
+                        span: p.span,
                     })
+                    c.fn_param_ast_default.push(p.default_expr)
+                    c.fn_param_decl_mod.push(mod_id)
                     pi += 1
                 }
                 let ret_ty = if d.ret_ty >= 0 {
@@ -1166,10 +450,12 @@ fn collect_top_level_items(c: mut check_env.Checker) {
                 } else {
                     types.TY_UNIT
                 }
-                let fn_ty = types.type_fn(c.types, param_tys, ret_ty)
+                clear_gparams(c)
+                let fn_ty = types.type_fn(c.hir.types, param_tys, ret_ty)
                 if check_env.lookup_current_scope(c, d.name.name) >= 0 {
                     check_env.emit_error(c, "E4004", "Duplicate top-level definition '{d.name.name}'.", d.name.span, "duplicate definition")
                 } else {
+                    let fn_id = c.hir.fns.len
                     let sym_id = check_env.define_symbol(
                         c,
                         d.name.name,
@@ -1177,76 +463,240 @@ fn collect_top_level_items(c: mut check_env.Checker) {
                         fn_ty,
                         false,
                         d.is_pub,
+                        fn_id,
                         d.name.span,
                         idx,
                     )
-                    let sig_idx = c.fn_sigs.len
-                    c.fn_sigs.push(check_env.FnSigInfo {
+                    c.fn_by_sym[sym_id] = fn_id
+                    c.hir.fns.push(hir.HirFn {
+                        id: fn_id,
+                        module_id: mod_id,
                         sym_id: sym_id,
                         name: d.name.name,
+                        ty: fn_ty,
+                        ret_ty: ret_ty,
+                        is_pub: d.is_pub,
+                        is_async: d.is_async,
                         params_start: p_start,
                         params_len: d.params_len,
-                        ret_ty: ret_ty,
+                        locals_start: 0,
+                        locals_len: 0,
+                        body_block: hir.NO_ID,
                         span: d.span,
                     })
-                    c.fn_by_sym[sym_id] = sig_idx
-                    c.item_symbols[idx] = sym_id
-                }
-            }
-            ast.ItemKind.Const => {
-                let d = c.ast.const_decls[item.decl_idx]
-                if d.attrs_len > 0 {
-                    check_env.emit_unsupported(c, "Declaration attributes", d.span)
-                }
-                let ty = check_env.resolve_type_expr(c, d.ty)
-                if check_env.lookup_current_scope(c, d.name.name) >= 0 {
-                    check_env.emit_error(c, "E4004", "Duplicate top-level definition '{d.name.name}'.", d.name.span, "duplicate definition")
-                } else {
-                    let sym_id = check_env.define_symbol(
-                        c,
-                        d.name.name,
-                        check_env.SymbolKind.Const,
-                        ty,
-                        false,
-                        d.is_pub,
-                        d.name.span,
-                        idx,
-                    )
-                    c.item_symbols[idx] = sym_id
                 }
             }
             ast.ItemKind.Test => {
-                let d = c.ast.test_decls[item.decl_idx]
+                let d = a.test_decls[item.decl_idx]
                 if d.attrs_len > 0 {
                     check_env.emit_unsupported(c, "Declaration attributes", d.span)
                 }
             }
-            ast.ItemKind.Use => check_env.emit_unsupported(c, "'use' declaration", item.span)
-            ast.ItemKind.Struct => check_env.emit_unsupported(c, "'struct' declaration", item.span)
-            ast.ItemKind.Enum => check_env.emit_unsupported(c, "'enum' declaration", item.span)
+            ast.ItemKind.Use => {}
             ast.ItemKind.Trait => check_env.emit_unsupported(c, "'trait' declaration", item.span)
-            ast.ItemKind.Impl => check_env.emit_unsupported(c, "'impl' block", item.span)
+            ast.ItemKind.Impl => {
+                let imp = a.impl_decls[item.decl_idx]
+                check_env.emit_unsupported(c, "'impl' block", item.span)
+                if imp.target_ty >= 0 {
+                    let tn = a.types[imp.target_ty]
+                    if tn.kind == ast.TypeKind.Named {
+                        let pnode = a.paths[tn.path_id]
+                        if pnode.segs_len == 1 {
+                            let seg = a.ident_pool[pnode.segs_start]
+                            let canon = check_env.canonical_type_name(c, mod_id, seg.name)
+                            c.types_with_unsupported_impl[canon] = true
+                        } else if pnode.segs_len == 2 {
+                            let s0 = a.ident_pool[pnode.segs_start]
+                            let s1 = a.ident_pool[pnode.segs_start + 1]
+                            match check_env.lookup_import(c, s0.name) {
+                                Some(ib) => {
+                                    if ib.target_mod_id >= 0 {
+                                        let canon = check_env.canonical_type_name(c, ib.target_mod_id, s1.name)
+                                        c.types_with_unsupported_impl[canon] = true
+                                    }
+                                }
+                                none => {}
+                            }
+                        }
+                    }
+                }
+            }
             ast.ItemKind.ExternFn => check_env.emit_unsupported(c, "'extern fn' declaration", item.span)
         }
         idx += 1
     }
 }
 
-fn check_fn_body(c: mut check_env.Checker, fn_idx: i64, sym_id: i64) {
-    let d = c.ast.fn_decls[fn_idx]
-    let sig_idx = c.fn_by_sym[sym_id]
-    let sig = c.fn_sigs[sig_idx]
+// Pass 2: check struct field defaults & invariants, enum variant defaults, const bodies, fn bodies, and test blocks.
+fn check_module_bodies(c: mut check_env.Checker, mod_id: i64) {
+    check_env.set_current_module(c, mod_id)
+    let a = c.cur_ast
+
+    // 2a. Top-level const initializers first so functions and defaults can read them.
+    let mut idx: i64 = 0
+    while idx < a.items.len {
+        let item = a.items[idx]
+        if item.kind == ast.ItemKind.Const {
+            let d = a.const_decls[item.decl_idx]
+            let sym_id = check_env.lookup_module_global(c, mod_id, d.name.name)
+            if sym_id >= 0 and c.symbols[sym_id].decl_node == idx {
+                let const_id = c.const_by_sym[sym_id]
+                let init_hir = check_expr.check_const_decl_body(c, item.decl_idx, sym_id)
+                let mut hc = c.hir.consts[const_id]
+                hc.init_expr = init_hir
+                c.hir.consts[const_id] = hc
+            }
+        }
+        idx += 1
+    }
+
+    // 2b. Struct field defaults, struct invariants, and enum struct-variant defaults.
+    idx = 0
+    while idx < a.items.len {
+        let item = a.items[idx]
+        if item.kind == ast.ItemKind.Struct {
+            let d = a.struct_decls[item.decl_idx]
+            let canon = check_env.canonical_type_name(c, mod_id, d.name.name)
+            let st_id = c.struct_by_name[canon]
+            let st = c.hir.structs[st_id]
+            let mut fi: i64 = 0
+            while fi < st.fields_len {
+                let f_idx = st.fields_start + fi
+                let def_ast = c.struct_field_ast_default[f_idx]
+                if def_ast >= 0 {
+                    let f = c.hir.struct_fields[f_idx]
+                    let dh = check_expr.check_expr(c, def_ast, f.ty)
+                    let (_, coerced) = check_env.expect_compatible(c, f.ty, dh, a.exprs[def_ast].span, "field default value")
+                    let mut uf = c.hir.struct_fields[f_idx]
+                    uf.default_expr = coerced
+                    c.hir.struct_fields[f_idx] = uf
+                }
+                fi += 1
+            }
+            if d.invs_len > 0 {
+                check_env.push_scope(c)
+                let mut k: i64 = 0
+                while k < st.fields_len {
+                    let f = c.hir.struct_fields[st.fields_start + k]
+                    let lid = hir.hir_add_local(c.hir, f.name, f.ty, false, f.span)
+                    let _ = check_env.define_symbol(c, f.name, check_env.SymbolKind.Local, f.ty, false, false, lid, f.span, k)
+                    k += 1
+                }
+                let mut ii: i64 = 0
+                while ii < d.invs_len {
+                    let inv = a.invariants[d.invs_start + ii]
+                    let ch = check_expr.check_expr(c, inv.cond_expr, types.TY_BOOL)
+                    let _ = check_env.expect_compatible(c, types.TY_BOOL, ch, a.exprs[inv.cond_expr].span, "struct invariant")
+                    ii += 1
+                }
+                check_env.pop_scope(c)
+            }
+        } else if item.kind == ast.ItemKind.Enum {
+            let d = a.enum_decls[item.decl_idx]
+            let canon = check_env.canonical_type_name(c, mod_id, d.name.name)
+            let en_id = c.enum_by_name[canon]
+            let en = c.hir.enums[en_id]
+            let mut vi: i64 = 0
+            while vi < en.variants_len {
+                let v = c.hir.enum_variants[en.variants_start + vi]
+                let mut fi: i64 = 0
+                while fi < v.fields_len {
+                    let vf_idx = v.fields_start + fi
+                    let def_ast = c.variant_field_ast_default[vf_idx]
+                    if def_ast >= 0 {
+                        let vf = c.hir.variant_fields[vf_idx]
+                        let dh = check_expr.check_expr(c, def_ast, vf.ty)
+                        let (_, coerced) = check_env.expect_compatible(c, vf.ty, dh, a.exprs[def_ast].span, "field default value")
+                        let mut uvf = c.hir.variant_fields[vf_idx]
+                        uvf.default_expr = coerced
+                        c.hir.variant_fields[vf_idx] = uvf
+                    }
+                    fi += 1
+                }
+                vi += 1
+            }
+        }
+        idx += 1
+    }
+
+    // 2c. Function bodies and inline tests.
+    let mut j: i64 = 0
+    while j < a.items.len {
+        let item = a.items[j]
+        if item.kind == ast.ItemKind.Fn {
+            let d = a.fn_decls[item.decl_idx]
+            let sym_id = check_env.lookup_module_global(c, mod_id, d.name.name)
+            if sym_id >= 0 and c.symbols[sym_id].decl_node == j {
+                check_fn_body(c, item.decl_idx, sym_id)
+            } else {
+                // Still check duplicate function body for inner errors (matches err_duplicate_and_missing_return.avo).
+                check_duplicate_fn_body(c, item.decl_idx)
+            }
+        } else if item.kind == ast.ItemKind.Test {
+            let d = a.test_decls[item.decl_idx]
+            let saved_ret = c.current_ret_ty
+            c.current_ret_ty = types.TY_UNIT
+            check_env.reset_fn_open_state(c)
+            let loc_start = c.hir.locals.len
+            let body_blk = check_expr.check_block(c, d.body_block, -1)
+            check_env.check_unresolved_open_locals(c)
+            let loc_len = c.hir.locals.len - loc_start
+            let tid = c.hir.tests.len
+            c.hir.tests.push(hir.HirTest {
+                id: tid,
+                module_id: mod_id,
+                name: d.name,
+                locals_start: loc_start,
+                locals_len: loc_len,
+                body_block: body_blk,
+                span: d.span,
+            })
+            c.current_ret_ty = saved_ret
+        }
+        j += 1
+    }
+}
+
+fn check_fn_body(c: mut check_env.Checker, fn_ast_idx: i64, sym_id: i64) {
+    let d = c.cur_ast.fn_decls[fn_ast_idx]
+    if d.gparams_len > 0 {
+        return
+    }
+    let fn_id = c.fn_by_sym[sym_id]
+    let f = c.hir.fns[fn_id]
+
+    // Check parameter default expressions in module scope (cannot reference other params).
+    let mut di: i64 = 0
+    while di < f.params_len {
+        let p_idx = f.params_start + di
+        let def_ast = c.fn_param_ast_default[p_idx]
+        if def_ast >= 0 {
+            let pinfo = c.hir.fn_params[p_idx]
+            let dh = check_expr.check_expr(c, def_ast, pinfo.ty)
+            let (_, coerced) = check_env.expect_compatible(c, pinfo.ty, dh, c.cur_ast.exprs[def_ast].span, "default parameter value")
+            let mut up = c.hir.fn_params[p_idx]
+            up.default_expr = coerced
+            c.hir.fn_params[p_idx] = up
+        }
+        di += 1
+    }
 
     let saved_ret = c.current_ret_ty
     let saved_in_fn = c.in_fn
-    c.current_ret_ty = sig.ret_ty
+    c.current_ret_ty = f.ret_ty
     c.in_fn = true
+    check_env.reset_fn_open_state(c)
 
+    let loc_start = c.hir.locals.len
     check_env.push_scope(c)
     let mut pi: i64 = 0
     while pi < d.params_len {
-        let p = c.ast.params[d.params_start + pi]
-        let pinfo = c.fn_params[sig.params_start + pi]
+        let p = c.cur_ast.params[d.params_start + pi]
+        let pinfo = c.hir.fn_params[f.params_start + pi]
+        let lid = hir.hir_add_local(c.hir, p.name.name, pinfo.ty, pinfo.is_mut, p.name.span)
+        let mut up = c.hir.fn_params[f.params_start + pi]
+        up.local_id = lid
+        c.hir.fn_params[f.params_start + pi] = up
         if p.name.name != "_" {
             if check_env.lookup_current_scope(c, p.name.name) >= 0 {
                 check_env.emit_error(c, "E4004", "Duplicate parameter '{p.name.name}'.", p.name.span, "duplicate parameter")
@@ -1258,6 +708,7 @@ fn check_fn_body(c: mut check_env.Checker, fn_idx: i64, sym_id: i64) {
                     pinfo.ty,
                     pinfo.is_mut,
                     false,
+                    lid,
                     p.name.span,
                     pi,
                 )
@@ -1266,113 +717,253 @@ fn check_fn_body(c: mut check_env.Checker, fn_idx: i64, sym_id: i64) {
         pi += 1
     }
 
-    let blk = c.ast.blocks[d.body_block]
-    let tail_is_if_no_else = blk.tail_expr >= 0
-        and c.ast.exprs[blk.tail_expr].kind == ast.ExprKind.If
-        and c.ast.exprs[blk.tail_expr].node2 < 0
-
-    let body_ty = check_block(c, d.body_block, sig.ret_ty)
-    let needs_ret = sig.ret_ty != types.TY_UNIT and sig.ret_ty != types.TY_ERROR
+    let expected_body = if f.ret_ty == types.TY_UNIT { -1 } else { f.ret_ty }
+    let body_blk = check_expr.check_block(c, d.body_block, expected_body)
+    let needs_ret = f.ret_ty != types.TY_UNIT and f.ret_ty != types.TY_ERROR
     if needs_ret {
-        let def_ret = block_definitely_returns(c.ast, d.body_block)
-        if blk.tail_expr < 0 or tail_is_if_no_else {
-            if not def_ret {
-                let rs = types.type_display(c.types, sig.ret_ty)
-                check_env.emit_error(
-                    c,
-                    "E4006",
-                    "Function '{d.name.name}' does not return a value of type '{rs}' on all control paths.",
-                    d.name.span,
-                    "missing return path",
-                )
+        let hblk = c.hir.blocks[body_blk]
+        if hblk.tail_expr >= 0 {
+            // Week 05 diff #2 fix: if body ends in an expression (even `if` without `else`),
+            // check tail compatibility directly -> E4001 at tail span when incompatible!
+            if not check_expr.hir_expr_diverges(c.hir, hblk.tail_expr) {
+                let tail_sp = c.hir.exprs[hblk.tail_expr].span
+                let (_, coerced) = check_env.expect_compatible(c, f.ret_ty, hblk.tail_expr, tail_sp, "return value")
+                let mut ub = c.hir.blocks[body_blk]
+                ub.tail_expr = coerced
+                ub.ty = c.hir.exprs[coerced].ty
+                c.hir.blocks[body_blk] = ub
             }
-        } else {
-            let _ = check_env.expect_compatible(c, sig.ret_ty, body_ty, blk.tail_expr, c.ast.exprs[blk.tail_expr].span, "function return value")
+        } else if not check_expr.hir_block_diverges(c.hir, body_blk) {
+            let rs = types.type_display(c.hir.types, f.ret_ty)
+            check_env.emit_error(
+                c,
+                "E4006",
+                "Function '{d.name.name}' must return a value of type '{rs}'.",
+                c.cur_ast.blocks[d.body_block].span,
+                "missing return value of type '{rs}'",
+            )
         }
     }
 
+    check_env.check_unresolved_open_locals(c)
+    check_env.pop_scope(c)
+
+    let loc_len = c.hir.locals.len - loc_start
+    let mut uf = c.hir.fns[fn_id]
+    uf.locals_start = loc_start
+    uf.locals_len = loc_len
+    uf.body_block = body_blk
+    c.hir.fns[fn_id] = uf
+
+    c.current_ret_ty = saved_ret
+    c.in_fn = saved_in_fn
+}
+
+fn check_duplicate_fn_body(c: mut check_env.Checker, fn_ast_idx: i64) {
+    let d = c.cur_ast.fn_decls[fn_ast_idx]
+    let ret_ty = if d.ret_ty >= 0 { check_env.resolve_type_expr(c, d.ret_ty) } else { types.TY_UNIT }
+    let saved_ret = c.current_ret_ty
+    let saved_in_fn = c.in_fn
+    c.current_ret_ty = ret_ty
+    c.in_fn = true
+    check_env.reset_fn_open_state(c)
+
+    check_env.push_scope(c)
+    let mut pi: i64 = 0
+    while pi < d.params_len {
+        let p = c.cur_ast.params[d.params_start + pi]
+        let pty = check_env.resolve_type_expr(c, p.ty)
+        let lid = hir.hir_add_local(c.hir, p.name.name, pty, p.is_mut, p.name.span)
+        if p.name.name != "_" {
+            let _ = check_env.define_symbol(c, p.name.name, check_env.SymbolKind.Param, pty, p.is_mut, false, lid, p.name.span, pi)
+        }
+        pi += 1
+    }
+    let expected_body = if ret_ty == types.TY_UNIT { -1 } else { ret_ty }
+    let body_blk = check_expr.check_block(c, d.body_block, expected_body)
+    let needs_ret = ret_ty != types.TY_UNIT and ret_ty != types.TY_ERROR
+    if needs_ret {
+        let hblk = c.hir.blocks[body_blk]
+        if hblk.tail_expr >= 0 {
+            if not check_expr.hir_expr_diverges(c.hir, hblk.tail_expr) {
+                let tail_sp = c.hir.exprs[hblk.tail_expr].span
+                let _ = check_env.expect_compatible(c, ret_ty, hblk.tail_expr, tail_sp, "return value")
+            }
+        } else if not check_expr.hir_block_diverges(c.hir, body_blk) {
+            let rs = types.type_display(c.hir.types, ret_ty)
+            check_env.emit_error(
+                c,
+                "E4006",
+                "Function '{d.name.name}' must return a value of type '{rs}'.",
+                c.cur_ast.blocks[d.body_block].span,
+                "missing return value of type '{rs}'",
+            )
+        }
+    }
     check_env.pop_scope(c)
     c.current_ret_ty = saved_ret
     c.in_fn = saved_in_fn
 }
 
-pub fn check_ast(src: source.SourceFile, a: ast.Ast) -> check_env.CheckResult {
-    let mut c = check_env.checker_new(src, a)
-    collect_top_level_items(c)
+// --- Public checker entry points ---
 
-    // Pass 2a: check top-level constants first so function bodies can observe them.
-    let mut idx: i64 = 0
-    while idx < c.ast.items.len {
-        let item = c.ast.items[idx]
-        if item.kind == ast.ItemKind.Const {
-            let sym_id = c.item_symbols[idx]
-            if sym_id >= 0 {
-                check_const_decl_body(c, item.decl_idx, sym_id)
-            }
+pub fn check_loaded_program(loaded: loader.LoadedProgram) -> check_env.CheckResult {
+    let mut c = check_env.checker_new(loaded)
+
+    // Collect parse diagnostics from all loaded modules first.
+    for m in c.prog.modules {
+        for d in m.parse_diags {
+            c.diagnostics.push(d)
         }
-        idx += 1
     }
 
-    // Pass 2b: check function bodies and test blocks.
-    let mut j: i64 = 0
-    while j < c.ast.items.len {
-        let item = c.ast.items[j]
-        if item.kind == ast.ItemKind.Fn {
-            let sym_id = c.item_symbols[j]
-            if sym_id >= 0 {
-                check_fn_body(c, item.decl_idx, sym_id)
-            }
-        } else if item.kind == ast.ItemKind.Test {
-            let d = c.ast.test_decls[item.decl_idx]
-            let saved_ret = c.current_ret_ty
-            c.current_ret_ty = types.TY_UNIT
-            let _ = check_block(c, d.body_block, -1)
-            c.current_ret_ty = saved_ret
-        }
-        j += 1
+    // Pass 0: register imports for every module.
+    let mut mi: i64 = 0
+    while mi < c.prog.modules.len {
+        register_module_imports(c, mi)
+        mi += 1
     }
 
-    return check_env.checker_finish(c)
+    // Pass 1a: register struct & enum names across all modules.
+    mi = 0
+    while mi < c.prog.modules.len {
+        collect_module_type_names(c, mi)
+        mi += 1
+    }
+
+    // Pass 1b: resolve fields, variants, const types, fn signatures, and E4028 public API checks.
+    mi = 0
+    while mi < c.prog.modules.len {
+        let st_start = c.hir.structs.len
+        let en_start = c.hir.enums.len
+        let co_start = c.hir.consts.len
+        let fn_start = c.hir.fns.len
+        let te_start = c.hir.tests.len
+        collect_module_signatures(c, mi)
+        check_module_public_signatures(c, mi)
+        let m = c.prog.modules[mi]
+        c.hir.modules.push(hir.HirModule {
+            id: mi,
+            name: m.name,
+            file_id: m.src.id,
+            structs_start: st_start,
+            structs_len: 0,
+            enums_start: en_start,
+            enums_len: 0,
+            consts_start: co_start,
+            consts_len: c.hir.consts.len - co_start,
+            fns_start: fn_start,
+            fns_len: c.hir.fns.len - fn_start,
+            tests_start: te_start,
+            tests_len: 0,
+        })
+        mi += 1
+    }
+
+    // Pass 2: check bodies across all modules.
+    mi = 0
+    while mi < c.prog.modules.len {
+        let te_start = c.hir.tests.len
+        check_module_bodies(c, mi)
+        let mut hm = c.hir.modules[mi]
+        hm.tests_start = te_start
+        hm.tests_len = c.hir.tests.len - te_start
+        c.hir.modules[mi] = hm
+        mi += 1
+    }
+
+    // Populate per-module struct/enum counts for clean HIR dumps (structs/enums added in Pass 1a in module order).
+    let mut ms_counts: [i64] = []
+    let mut ms_starts: [i64] = []
+    let mut me_counts: [i64] = []
+    let mut me_starts: [i64] = []
+    mi = 0
+    while mi < c.hir.modules.len {
+        ms_counts.push(0)
+        ms_starts.push(-1)
+        me_counts.push(0)
+        me_starts.push(-1)
+        mi += 1
+    }
+    let mut si: i64 = 0
+    while si < c.hir.structs.len {
+        let sm = c.hir.structs[si].module_id
+        if sm >= 0 and sm < c.hir.modules.len {
+            if ms_starts[sm] < 0 { ms_starts[sm] = si }
+            ms_counts[sm] += 1
+        }
+        si += 1
+    }
+    let mut ei: i64 = 0
+    while ei < c.hir.enums.len {
+        let em = c.hir.enums[ei].module_id
+        if em >= 0 and em < c.hir.modules.len {
+            if me_starts[em] < 0 { me_starts[em] = ei }
+            me_counts[em] += 1
+        }
+        ei += 1
+    }
+    mi = 0
+    while mi < c.hir.modules.len {
+        let mut hm = c.hir.modules[mi]
+        hm.structs_start = if ms_starts[mi] >= 0 { ms_starts[mi] } else { 0 }
+        hm.structs_len = ms_counts[mi]
+        hm.enums_start = if me_starts[mi] >= 0 { me_starts[mi] } else { 0 }
+        hm.enums_len = me_counts[mi]
+        c.hir.modules[mi] = hm
+        mi += 1
+    }
+
+    // Export resolved symbols into HIR.
+    for s in c.symbols {
+        let hk = match s.kind {
+            check_env.SymbolKind.Fn => hir.HirSymbolKind.Fn
+            check_env.SymbolKind.Const => hir.HirSymbolKind.Const
+            check_env.SymbolKind.Struct => hir.HirSymbolKind.Struct
+            check_env.SymbolKind.Enum => hir.HirSymbolKind.Enum
+            check_env.SymbolKind.Param => hir.HirSymbolKind.Param
+            check_env.SymbolKind.Local => hir.HirSymbolKind.Local
+        }
+        c.hir.symbols.push(hir.HirSymbol {
+            id: s.id,
+            module_id: s.module_id,
+            name: s.name,
+            kind: hk,
+            ty: s.ty,
+            is_mut: s.is_mut,
+            is_pub: s.is_pub,
+            def_idx: s.def_idx,
+            span: s.decl_span,
+        })
+    }
+
+    let sorted_diags = diag.diag_sort_by_files(c.hir.sources, c.diagnostics)
+    let verify_errs = if diag.diag_has_errors(sorted_diags) {
+        []
+    } else {
+        hir.hir_verify(c.hir)
+    }
+
+    return check_env.CheckResult {
+        hir: c.hir,
+        diagnostics: sorted_diags,
+        verify_errors: verify_errs,
+    }
 }
 
 pub fn check_source(src: source.SourceFile) -> check_env.CheckResult {
-    let parsed = parser.parse(src)
-    let mut res = check_ast(src, parsed.ast)
-    if not parsed.diagnostics.is_empty() {
-        let mut combined: [diag.Diagnostic] = []
-        for d in parsed.diagnostics {
-            combined.push(d)
-        }
-        for d in res.diagnostics {
-            combined.push(d)
-        }
-        res.diagnostics = diag.diag_sort(combined)
+    let loaded = loader.load_single_source(src)
+    return check_loaded_program(loaded)
+}
+
+pub fn check_file(entry_path: str) -> Result<check_env.CheckResult, str> {
+    match loader.load_entry_file(entry_path) {
+        Ok(loaded) => return Ok(check_loaded_program(loaded))
+        Err(err) => return Err(err)
     }
-    return res
 }
 
-// --- Inline tests: type checking, compatibility, conversions, const, returns, E2042, E4017 ---
-
-test "conversion boundaries, shadowing, and branch option unification" {
-    let code = "const C_U8_MAX: u8 = u8(255)\nconst C_I8_MIN: i8 = i8(-128)\nconst C_F32: f32 = f32(42)\nconst UMAX: u64 = 18446744073709551615\nconst C_F64: f64 = f64(UMAX)\nfn convs(a: u64, b: f64, c: i8) -> f32 \{\n    let x: i64 = i64(a)\n    let y: u8 = u8(b)\n    let z: u64 = u64(c)\n    let _ = f64(x) + f64(y) + f64(z)\n    return f32(b)\n\}\nfn opt_branch(cond: bool) -> i64? \{\n    return if cond \{ 7 \} else \{ none \}\n\}\nfn shadow() -> str \{\n    let i64 = \"local\"\n    return i64\n\}\n"
-    let src = source.source_new(0, "conv_ok.avo", code)
-    let res = check_source(src)
-    assert res.diagnostics.is_empty()
-
-    // Const signed/unsigned overflow and invalid shift count
-    let s_neg_u8 = source.source_new(0, "neg_u8.avo", "const X: u8 = u8(-1)\n")
-    assert has_code(check_source(s_neg_u8).diagnostics, "E3021")
-
-    let s_add_ovf = source.source_new(0, "add_ovf.avo", "const X: i8 = 100 + 50\n")
-    assert has_code(check_source(s_add_ovf).diagnostics, "E3021")
-
-    let s_bad_shl = source.source_new(0, "bad_shl.avo", "const X: i32 = 1 << 32\n")
-    assert has_code(check_source(s_bad_shl).diagnostics, "E3024")
-
-    // Shadowing a numeric constructor with a local makes calling it E4005 (not callable)
-    let s_shadow_call = source.source_new(0, "shadow_call.avo", "fn f() -> i64 \{ let i64 = 1\n return i64(2) \}\n")
-    assert has_code(check_source(s_shadow_call).diagnostics, "E4005")
-}
+// --- Inline tests ---
 
 fn has_code(diags: [diag.Diagnostic], code: str) -> bool {
     for d in diags {
@@ -1383,72 +974,192 @@ fn has_code(diags: [diag.Diagnostic], code: str) -> bool {
     return false
 }
 
-test "checks valid scalar, str, optional injection, conversions, and consts" {
-    let code = "const MAX: u8 = 255\nconst NEG_MIN: i64 = -9223372036854775808\nconst BIG_U64: u64 = 18446744073709551615\nconst CASTED: f64 = f64(10) + 2.5\nfn inc(x: mut i64, step: i64) -> i64 \{\n    x += step\n    return x\n\}\nfn opt_demo(flag: bool, n: i32) -> i64? \{\n    let mut v: i64 = i64(n)\n    let _ = inc(v, 1)\n    let msg: str = \"hi\" + \"!\"\n    println(msg)\n    if flag \{\n        return v\n    \} else \{\n        return none\n    \}\n\}\nfn coalesce_demo(x: i64?) -> i64 \{\n    let y = x ?? 42\n    while y > 100 \{\n        return y\n    \}\n    return y\n\}\n"
-    let src = source.source_new(0, "ok.avo", code)
+test "conversion boundaries, shadowing, and branch option unification" {
+    let code = "const C_U8_MAX: u8 = u8(255)\nconst C_I8_MIN: i8 = i8(-128)\nconst C_F32: f32 = f32(42)\nconst UMAX: u64 = 18446744073709551615\nconst C_F64: f64 = f64(UMAX)\nfn convs(a: u64, b: f64, c: i8) -> f32 \{\n    let x: i64 = i64(a)\n    let y: u8 = u8(b)\n    let z: u64 = u64(c)\n    let _ = f64(x) + f64(y) + f64(z)\n    return f32(b)\n\}\nfn opt_branch(cond: bool) -> i64? \{\n    return if cond \{ 7 \} else \{ none \}\n\}\nfn shadow() -> str \{\n    let i64 = \"local\"\n    return i64\n\}\n"
+    let src = source.source_new(0, "conv_ok.avo", code)
     let res = check_source(src)
     assert res.diagnostics.is_empty()
-    // Verify per-expr types and option wrap were recorded
-    let mut saw_wrap = false
-    for w in res.expr_option_wrap {
-        if w {
-            saw_wrap = true
+    assert res.verify_errors.is_empty()
+
+    let s_neg_u8 = source.source_new(0, "neg_u8.avo", "const X: u8 = u8(-1)\n")
+    assert has_code(check_source(s_neg_u8).diagnostics, "E3021")
+
+    let s_add_ovf = source.source_new(0, "add_ovf.avo", "const X: i8 = 100 + 50\n")
+    assert has_code(check_source(s_add_ovf).diagnostics, "E3021")
+
+    let s_bad_shl = source.source_new(0, "bad_shl.avo", "const X: i64 = 1 << 64\n")
+    assert has_code(check_source(s_bad_shl).diagnostics, "E3024")
+
+    let s_u8_shl = source.source_new(0, "u8_shl.avo", "const C: u8 = 1 << 8\n")
+    let r_u8_shl = check_source(s_u8_shl)
+    assert has_code(r_u8_shl.diagnostics, "E4001")
+    assert not has_code(r_u8_shl.diagnostics, "E3024")
+
+    let s_shadow_call = source.source_new(0, "shadow_call.avo", "fn f() -> i64 \{ let i64 = 1\n return i64(2) \}\n")
+    assert has_code(check_source(s_shadow_call).diagnostics, "E4005")
+}
+
+test "checks composites: structs with defaults, enums, tuples, lists, maps, match, delayed inference, and HIR" {
+    let code = "struct Item \{\n    pub id: i64\n    pub label: str = \"def\"\n\}\nenum Ev \{\n    Click\n    Key(i64)\n    Move \{ x: i64, y: i64 \}\n\}\nfn double(n: i64) -> i64 \{ return n * 2 \}\nfn demo(flag: bool) -> Result<[i64], str> \{\n    let mut xs = []\n    xs.push(1)\n    xs.push(2)\n    let ys = xs.map(|x| x + 1).filter(|x| x > 1)\n    let f: fn(i64) -> i64 = double\n    let v = f(ys[0])\n    let mut m = \{:\}\n    m[\"k\"] = v\n    let mut sum = 0\n    for (_, val) in m \{ sum += val \}\n    for i in 0..3 \{ sum += i \}\n    let it = Item \{ id: sum \}\n    let ev = Ev.Move \{ x: it.id, y: 1 \}\n    let code = match ev \{\n        Ev.Click => 0\n        Ev.Key(k) => k\n        Ev.Move \{ x, y \} => x + y\n    \}\n    let out = none\n    let opt_res: i64? = out\n    let final_v = opt_res ?? code\n    let (a, b) = (final_v, it.label)\n    let msg = \"\{b\}=\{a:>4\}\"\n    println(msg)\n    if flag \{ return Ok(ys) \}\n    return Err(\"nope\")\n\}\n"
+    let src = source.source_new(0, "comp_ok.avo", code)
+    let res = check_source(src)
+    assert res.diagnostics.is_empty()
+    assert res.verify_errors.is_empty()
+    let dumped = hir.hir_dump(res.hir)
+    assert dumped.contains("StructLit Item")
+    assert dumped.contains("[default]")
+    assert dumped.contains("ForRange")
+    assert dumped.contains("ForMap")
+}
+
+test "nested types, exhaustiveness, let refutability, E4028, E4009, E4008, E4015, E4016, and inference failures" {
+    // Nested missing match witness: Some(Ev.Key(_))
+    let s_nest = source.source_new(0, "nest.avo", "enum Ev \{ Key(i64)\n Click \}\nfn f(e: Ev?) -> i64 \{\n    return match e \{\n        Some(Ev.Click) => 1\n        none => 0\n    \}\n\}\n")
+    let r_nest = check_source(s_nest)
+    assert has_code(r_nest.diagnostics, "E4012")
+    let d0 = r_nest.diagnostics[0]
+    assert d0.message.contains("Some(Ev.Key(_))")
+
+    // Unreachable match arm W4013
+    let s_w4013 = source.source_new(0, "w4013.avo", "fn f(b: bool) -> i64 \{\n    return match b \{\n        true => 1\n        _ => 0\n        false => 2\n    \}\n\}\n")
+    assert has_code(check_source(s_w4013).diagnostics, "W4013")
+
+    // Refutable let pattern E4012
+    let s_let = source.source_new(0, "refut.avo", "fn f(x: i64?) \{ let Some(v) = x \}\n")
+    assert has_code(check_source(s_let).diagnostics, "E4012")
+
+    // Missing struct field E4009 & unknown field E4008
+    let s_st = source.source_new(0, "st.avo", "struct S \{ a: i64\n b: str \}\nfn f() \{ let _ = S \{ a: 1, c: 2 \} \}\n")
+    let r_st = check_source(s_st)
+    assert has_code(r_st.diagnostics, "E4009")
+    assert has_code(r_st.diagnostics, "E4008")
+
+    // Private type in pub fn signature E4028
+    let s_pub = source.source_new(0, "priv.avo", "struct Row \{ id: i64 \}\npub fn first(rows: [Row]) -> i64 \{ return rows[0].id \}\n")
+    assert has_code(check_source(s_pub).diagnostics, "E4028")
+
+    // Inline closure escape E4015 & bad format spec E4016
+    let s_esc = source.source_new(0, "esc.avo", "fn f(xs: [i64]) -> i64 \{\n    let _ = xs.map(|x| \{ return x \})\n    return 0\n\}\n")
+    assert has_code(check_source(s_esc).diagnostics, "E4015")
+
+    let s_fmt = source.source_new(0, "fmt.avo", "fn f(s: str) -> str \{ return \"\{s:+5\}\" \}\n")
+    assert has_code(check_source(s_fmt).diagnostics, "E4016")
+
+    // Unresolved open binding inference failure (E4001)
+    let s_inf = source.source_new(0, "inf.avo", "fn f() \{ let x = none \}\n")
+    assert has_code(check_source(s_inf).diagnostics, "E4001")
+
+    // Unsupported generics/traits still E4017
+    let s_gen = source.source_new(0, "gen.avo", "struct Box<T> \{ v: T \}\ntrait Show \{ fn show(self) -> str \}\n")
+    assert has_code(check_source(s_gen).diagnostics, "E4017")
+}
+
+test "deeply nested composite types, function values, delayed inference chains, and HIR invariants" {
+    let code = "struct Pair \{\n    left: i64\n    right: str = \"ok\"\n\}\nenum Msg \{\n    Ping\n    Set(i64)\n    Update \{ delta: i64, tag: str = \"t\" \}\n\}\nstruct Holder \{\n    cb: fn(i64) -> i64\n\}\nfn add1(x: i64) -> i64 \{ return x + 1 \}\nfn nested_demo() -> \{str: [(i64, Result<Pair, Msg>?)]\} \{\n    let h = Holder \{ cb: add1 \}\n    let tup_fn = (add1, 5)\n    let v0 = h.cb(tup_fn.0(tup_fn.1))\n    let ctor: fn(i64) -> Msg = Msg.Set\n    let _m1 = ctor(v0)\n    let _m2 = Msg.Update \{ delta: 3 \}\n    let a = none\n    let b = a\n    let opt_pair: Result<Pair, Msg>? = b\n    let mut xs = []\n    xs.push((v0, opt_pair))\n    xs.push((2, Ok(Pair \{ left: 9 \})))\n    let mut out = \{:\}\n    out[\"k\"] = xs\n    let mut chars_n = 0\n    for c in \"ab\" \{ chars_n += c.len \}\n    let nums = [3, 1, 2].sort_by(|x, y| x < y)\n    let total = nums.fold(chars_n, |acc, x| acc + x)\n    assert total == 8\n    return out\n\}\n"
+    let src = source.source_new(0, "nested_ok.avo", code)
+    let res = check_source(src)
+    assert res.diagnostics.is_empty()
+    assert res.verify_errors.is_empty()
+    let dumped = hir.hir_dump(res.hir)
+    assert dumped.contains("CoerceSome")
+    assert dumped.contains("CallIndirect")
+    assert dumped.contains("ForStr")
+    assert dumped.contains("EnumStruct Msg.Update")
+    assert dumped.contains("[default]")
+}
+
+test "unresolved names and inference failure diagnostics" {
+    // Unresolved module, type, qualified type, function, variable, struct literal, field, variant, std fn, method
+    let s1 = source.source_new(0, "unres.avo", "use no_such.mod\nuse std.fs\nstruct S \{ a: i64 \}\nenum E \{ A \}\nfn f(a: MissingType, b: fs.NoType, s: S, e: E) -> i64 \{\n    let _ = missing_fn(missing_var)\n    let _ = NoStruct \{ x: 1 \}\n    let _ = s.no_field\n    let _ = E.NoVar\n    let _ = fs.no_std_fn(\"x\")\n    let _ = \"hi\".no_method()\n    let _ = match e \{\n        E.A => 1\n        E.BadPat => 2\n    \}\n    return 0\n\}\n")
+    let r1 = check_source(s1)
+    assert has_code(r1.diagnostics, "E4002")
+    assert has_code(r1.diagnostics, "E4008")
+    assert r1.diagnostics.len >= 10
+
+    // Inference failures: open list, open map, open Ok, lambda param without context
+    let s_list = source.source_new(0, "inf_list.avo", "fn f() \{ let xs = [] \}\n")
+    assert has_code(check_source(s_list).diagnostics, "E4001")
+
+    let s_map = source.source_new(0, "inf_map.avo", "fn f() \{ let m = \{:\} \}\n")
+    assert has_code(check_source(s_map).diagnostics, "E4001")
+
+    let s_lam = source.source_new(0, "inf_lam.avo", "fn f() \{ let g = |x| x + 1 \}\n")
+    assert has_code(check_source(s_lam).diagnostics, "E4001")
+
+    // Invalid map key type and non-comparable fn equality
+    let s_mkey = source.source_new(0, "mkey.avo", "fn f(m: \{f64: i64\}) \{\}\n")
+    assert has_code(check_source(s_mkey).diagnostics, "E4001")
+
+    let s_fneq = source.source_new(0, "fneq.avo", "fn id(x: i64) -> i64 \{ return x \}\nfn f() -> bool \{ let a: fn(i64) -> i64 = id\n return a == a \}\n")
+    assert has_code(check_source(s_fneq).diagnostics, "E4001")
+}
+
+test "HIR invariants verified on lowered code and catch injected corruption" {
+    let code = "struct Item \{ id: i64\n tag: str = \"def\" \}\nenum Op \{ NoneOp\n Val(i64) \}\nfn bump(x: i64) -> i64? \{\n    let y: f64 = f64(x)\n    let _ = i64(y)\n    let it = Item \{ id: x \}\n    let mut sum: i64 = it.id\n    for i in 0..3 \{ sum += i \}\n    return sum\n\}\n"
+    let src = source.source_new(0, "hir_inv.avo", code)
+    let res = check_source(src)
+    assert res.diagnostics.is_empty()
+    assert res.verify_errors.is_empty()
+
+    // Inspect lowered HIR nodes directly to verify concrete types and explicit coercions/casts/defaults.
+    let mut saw_coerce = false
+    let mut saw_cast = false
+    let mut saw_struct_default = false
+    for e in res.hir.exprs {
+        assert not types.type_contains_error(res.hir.types, e.ty)
+        if e.kind == hir.HirExprKind.CoerceSome {
+            saw_coerce = true
+            assert types.type_is_option(res.hir.types, e.ty)
+        }
+        if e.kind == hir.HirExprKind.Cast {
+            saw_cast = true
+            assert types.type_is_numeric(e.ty)
+        }
+        if e.kind == hir.HirExprKind.StructLit {
+            let mut k: i64 = 0
+            while k < e.list0_len {
+                let fi = res.hir.struct_inits[e.list0_start + k]
+                if fi.is_default {
+                    saw_struct_default = true
+                }
+                k += 1
+            }
         }
     }
-    assert saw_wrap
+    assert saw_coerce and saw_cast and saw_struct_default
+
+    // Corrupting a lowered HIR expression type must be caught by hir_verify (H-01).
+    let mut broken = res.hir
+    let mut e0 = broken.exprs[0]
+    e0.ty = types.TY_ERROR
+    broken.exprs[0] = e0
+    let errs = hir.hir_verify(broken)
+    assert not errs.is_empty()
 }
 
-test "rejects implicit numeric casts, out-of-range literals, and bad conversions (E4001/E4002/E4003)" {
-    let src1 = source.source_new(0, "imp.avo", "fn f(x: i32) -> i64 \{ return x \}\n")
-    assert has_code(check_source(src1).diagnostics, "E4001")
+test "review fixes: W4013 trailing wildcard, E4003 tuple arity, E4008 bad index, E4001 before E2042" {
+    // Trailing `_` after exhaustive true/false gives NO W4013
+    let s_ok_wild = source.source_new(0, "wild.avo", "fn f(b: bool) -> i64 \{\n    return match b \{ true => 1\n false => 2\n _ => 3 \}\n\}\n")
+    let r_ok_wild = check_source(s_ok_wild)
+    assert r_ok_wild.diagnostics.is_empty()
 
-    let src2 = source.source_new(0, "lit_hi.avo", "fn f() -> u8 \{ return 256 \}\n")
-    assert has_code(check_source(src2).diagnostics, "E4001")
+    // Duplicate literal arm DOES give W4013
+    let s_dup_arm = source.source_new(0, "dup_arm.avo", "fn f(b: bool) -> i64 \{\n    return match b \{ true => 1\n true => 2\n false => 3 \}\n\}\n")
+    assert has_code(check_source(s_dup_arm).diagnostics, "W4013")
 
-    let src3 = source.source_new(0, "lit_neg_u8.avo", "fn f() -> u8 \{ return -1 \}\n")
-    assert has_code(check_source(src3).diagnostics, "E4001")
+    // Tuple pattern arity mismatch is E4003
+    let s_tup = source.source_new(0, "tup.avo", "fn f() \{ let (a, b, c) = (1, 2) \}\n")
+    assert has_code(check_source(s_tup).diagnostics, "E4003")
 
-    let src4 = source.source_new(0, "lit_i8_min.avo", "fn f() -> i8 \{ return -128 \}\n")
-    assert check_source(src4).diagnostics.is_empty()
+    // Indexing non-indexable value ("abc"[0]) is E4008
+    let s_idx = source.source_new(0, "idx.avo", "fn f() \{ let _ = \"abc\"[0] \}\n")
+    assert has_code(check_source(s_idx).diagnostics, "E4008")
 
-    let src5 = source.source_new(0, "lit_i8_under.avo", "fn f() -> i8 \{ return -129 \}\n")
-    assert has_code(check_source(src5).diagnostics, "E4001")
-
-    let src6 = source.source_new(0, "bad_cast_ty.avo", "fn f() -> i64 \{ return i64(\"12\") \}\n")
-    assert has_code(check_source(src6).diagnostics, "E4001")
-
-    let src7 = source.source_new(0, "bad_cast_arity.avo", "fn f() -> i64 \{ return i64(1, 2) \}\n")
-    assert has_code(check_source(src7).diagnostics, "E4003")
-
-    let src8 = source.source_new(0, "bad_bool_cast.avo", "fn f() -> bool \{ return bool(1) \}\n")
-    assert has_code(check_source(src8).diagnostics, "E4002")
-
-    let src9 = source.source_new(0, "eq_opt.avo", "fn f(a: i64?, b: i64) -> bool \{ return a == b \}\n")
-    assert has_code(check_source(src9).diagnostics, "E4001")
-
-    let src10 = source.source_new(0, "eq_none.avo", "fn f(a: i64?) -> bool \{ return a == none \}\n")
-    assert check_source(src10).diagnostics.is_empty()
-}
-
-test "checks E4006 missing return, E4007 non-const, E2042 immutability, const overflow, and E4017" {
-    let src_ret = source.source_new(0, "ret.avo", "fn f(c: bool) -> i64 \{\n    if c \{ return 1 \}\n\}\n")
-    assert has_code(check_source(src_ret).diagnostics, "E4006")
-
-    let src_const = source.source_new(0, "nonconst.avo", "fn g() -> i64 \{ return 1 \}\nconst X: i64 = g()\n")
-    assert has_code(check_source(src_const).diagnostics, "E4007")
-
-    let src_const_ovf = source.source_new(0, "const_ovf.avo", "const X: u8 = u8(300)\n")
-    assert has_code(check_source(src_const_ovf).diagnostics, "E3021")
-
-    let src_const_div0 = source.source_new(0, "const_div0.avo", "const X: i64 = 10 / 0\n")
-    assert has_code(check_source(src_const_div0).diagnostics, "E3020")
-
-    let src_mut = source.source_new(0, "immut.avo", "fn f(x: i64) \{\n    x = 2\n\}\n")
-    assert has_code(check_source(src_mut).diagnostics, "E2042")
-
-    let src_mut_arg = source.source_new(0, "immut_arg.avo", "fn bump(x: mut i64) \{ x += 1 \}\nfn f() \{\n    let a = 1\n    bump(a)\n\}\n")
-    assert has_code(check_source(src_mut_arg).diagnostics, "E2042")
-
-    let src_unsup = source.source_new(0, "unsup.avo", "struct S \{ x: i64 \}\nfn f() \{ let xs = [1, 2] \}\n")
-    assert has_code(check_source(src_unsup).diagnostics, "E4017")
+    // Compound assign on immutable str emits E4001 before E2042 at the same position
+    let s_ord = source.source_new(0, "ord.avo", "fn f() \{\n    let k = \"a\"\n    k += 1\n\}\n")
+    let r_ord = check_source(s_ord)
+    assert r_ord.diagnostics.len >= 2
+    let d0 = r_ord.diagnostics[0]
+    let d1 = r_ord.diagnostics[1]
+    assert d0.code == "E4001" and d1.code == "E2042"
 }
