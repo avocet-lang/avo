@@ -26,6 +26,8 @@ body #1 main -> () entry=bb1
     assign _9 = use[;](const(1))
     call _10 = body#0(copy(_9))
     assign _11 = struct[def=7,variant=-1;2,1,0](copy(_6), copy(_8), copy(_10))
+    storage_live _4
     assign _4 = use[;](copy(_11))
     assign _12 = use[;](unit)
+    storage_dead _4
     return operand=- targets=-1,-1 cases=[] code="" message=""

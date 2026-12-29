@@ -31,17 +31,25 @@ body #0 main -> () entry=bb0
     assign _10 = tuple[;0,1](copy(_6), copy(_9))
     assign _11 = use[;](copy(_10.tuple(0,variant=-1,def=-1)))
     assign _12 = use[;](copy(_11.tuple(0,variant=-1,def=-1)))
+    storage_live _0
     assign _0 = use[;](copy(_12))
     assign _13 = use[;](copy(_11.tuple(1,variant=-1,def=-1)))
+    storage_live _1
     assign _1 = use[;](copy(_13))
     assign _14 = use[;](copy(_10.tuple(1,variant=-1,def=-1)))
     assign _15 = use[;](copy(_14.tuple(1,variant=-1,def=-1)))
+    storage_live _2
     assign _2 = use[;](copy(_15))
     assign _16 = use[;](copy(_0))
     assign _17 = use[;](copy(_1))
     assign _18 = use[;](copy(_2))
     assign _19 = tuple[;0,1](copy(_17), copy(_18))
     assign _20 = tuple[;0,1](copy(_16), copy(_19))
+    storage_live _3
     assign _3 = use[;](copy(_20))
     assign _21 = use[;](unit)
+    storage_dead _3
+    storage_dead _2
+    storage_dead _1
+    storage_dead _0
     return operand=- targets=-1,-1 cases=[] code="" message=""

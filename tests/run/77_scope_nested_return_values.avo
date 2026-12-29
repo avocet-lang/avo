@@ -1,0 +1,25 @@
+fn pick(xs: [str], wanted: i64) -> str {
+    let mut index = 0
+    for item in xs {
+        if index == wanted {
+            let nested = item + "!"
+            if nested.len > 0 {
+                return nested
+            }
+        }
+        index += 1
+    }
+    return "missing"
+}
+
+fn main() {
+    let xs = ["alpha", "beta"]
+    let result = if xs.len > 1 {
+        let inner = pick(xs, 1)
+        inner + "?"
+    } else {
+        "none"
+    }
+    println(result)
+    println(xs[0])
+}

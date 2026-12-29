@@ -1,0 +1,14 @@
+fn search(rows: [[str]], target: str) -> str {
+    for row in rows {
+        for s in row {
+            let answer = s + "!"
+            if s == target { return answer }
+        }
+    }
+    return "none"
+}
+fn main() {
+    let rows = [["a", "b"], ["c"]]
+    println(search(rows, "c"))
+    println(rows[0][1])
+}

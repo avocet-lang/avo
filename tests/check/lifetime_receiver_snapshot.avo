@@ -1,0 +1,12 @@
+struct Bag { xs: [i64] }
+impl Bag {
+    fn add(mut self, saved: [i64]) -> i64 {
+        self.xs.push(2)
+        return saved.len
+    }
+}
+fn main() {
+    let mut b = Bag { xs: [1] }
+    let n = b.add(b.xs)
+    println("{n} {b.xs.len}")
+}

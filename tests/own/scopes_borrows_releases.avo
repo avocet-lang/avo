@@ -1,0 +1,25 @@
+fn append_len(xs: mut [str], snap: [str]) {
+    xs.push(snap[0])
+}
+
+fn process(xs: mut [str], early: bool) -> str {
+    let first = "one"
+    {
+        let mut mid = ["mid"]
+        mid.push("tail")
+    }
+    for s in xs {
+        if early {
+            return s
+        }
+        let _ = s.len
+    }
+    append_len(xs, xs)
+    return first
+}
+
+fn main() {
+    let mut items = ["a", "b"]
+    let out = process(items, false)
+    println("{out}:{items.len}")
+}

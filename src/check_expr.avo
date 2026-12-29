@@ -680,6 +680,12 @@ fn check_callable_hir_fn(
     }
 
     // Now verify argument compatibility, mutability, and materialize omitted defaults with concrete param types.
+    let mut mut_arg_hirs: [i64] = []
+    let mut mut_arg_spans: [source.Span] = []
+    if is_method and f.is_mut_self and recv_hir >= 0 {
+        mut_arg_hirs.push(recv_hir)
+        mut_arg_spans.push(c.hir.exprs[recv_hir].span)
+    }
     let mut ri: i64 = 0
     while ri < raw_arg_hirs.len {
         let p_k = raw_arg_param_idx[ri]
@@ -692,11 +698,15 @@ fn check_callable_hir_fn(
         let ah = raw_arg_hirs[ri]
         let (_, coerced) = check_env.expect_compatible(c, concrete_pty, ah, raw_arg_spans[ri], "call argument")
         if pinfo.is_mut {
-            let _ = check_safety.check_hir_place_mutable(c, coerced, raw_arg_spans[ri])
+            if check_safety.check_hir_place_mutable(c, coerced, raw_arg_spans[ri]) {
+                mut_arg_hirs.push(coerced)
+                mut_arg_spans.push(raw_arg_spans[ri])
+            }
         }
         provided[p_k] = coerced
         ri += 1
     }
+    check_safety.check_hir_call_mut_borrows(c, mut_arg_hirs, mut_arg_spans)
 
     let mut final_args: [i64] = []
     let mut fi: i64 = 0

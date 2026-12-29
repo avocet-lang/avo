@@ -1022,3 +1022,222 @@ pub fn check_hir_place_mutable(c: mut check_env.Checker, hir_expr_id: i64, repor
     )
     return false
 }
+
+// --- Exclusive mutable borrow conflict analysis (E2041) ---
+
+enum HirPathStepKind {
+    Field
+    TupleIndex
+    ListIndex
+    MapKey
+}
+
+struct HirPathStep {
+    kind: HirPathStepKind
+    index: i64
+    has_const: bool
+    const_key: str
+    display: str
+}
+
+struct HirPlacePath {
+    valid: bool
+    root_local: i64
+    steps_start: i64
+    steps_len: i64
+    display: str
+}
+
+fn extract_hir_index_const(c: check_env.Checker, expr_id: i64) -> (bool, str, str) {
+    if expr_id < 0 or expr_id >= c.hir.exprs.len {
+        return (false, "", "*")
+    }
+    let e = c.hir.exprs[expr_id]
+    if e.kind == hir.HirExprKind.IntLit {
+        let ci = check_env.parse_const_int(e.text, e.ty)
+        if ci.valid {
+            let neg = if ci.is_neg and ci.mag != u64(0) { "-" } else { "" }
+            let disp = "{neg}{ci.mag}"
+            return (true, "i:{disp}", disp)
+        }
+        return (false, "", "*")
+    }
+    if e.kind == hir.HirExprKind.Unary and e.uop == ast.UnaryOp.Neg and e.node0 >= 0 {
+        let inner = c.hir.exprs[e.node0]
+        if inner.kind == hir.HirExprKind.IntLit {
+            let ci = check_env.parse_const_int(inner.text, inner.ty)
+            if ci.valid {
+                let is_neg = not ci.is_neg and ci.mag != u64(0)
+                let neg = if is_neg { "-" } else { "" }
+                let disp = "{neg}{ci.mag}"
+                return (true, "i:{disp}", disp)
+            }
+        }
+        return (false, "", "*")
+    }
+    if e.kind == hir.HirExprKind.BoolLit {
+        let disp = if e.flag { "true" } else { "false" }
+        return (true, "b:{disp}", disp)
+    }
+    if e.kind == hir.HirExprKind.StringLit {
+        return (true, "s:{e.text}", "\"{e.text}\"")
+    }
+    if e.kind == hir.HirExprKind.ConstRef {
+        match c.const_vals.get(e.sym_id) {
+            Some(cv) => {
+                if cv.kind == check_env.ConstValKind.Int {
+                    let neg = if cv.is_neg and cv.mag != u64(0) { "-" } else { "" }
+                    let disp = "{neg}{cv.mag}"
+                    return (true, "i:{disp}", disp)
+                }
+                if cv.kind == check_env.ConstValKind.Bool {
+                    let disp = if cv.flag { "true" } else { "false" }
+                    return (true, "b:{disp}", disp)
+                }
+                if cv.kind == check_env.ConstValKind.Str {
+                    return (true, "s:{cv.text}", "\"{cv.text}\"")
+                }
+            }
+            none => {}
+        }
+    }
+    return (false, "", "*")
+}
+
+fn extract_hir_place_path(c: check_env.Checker, expr_id: i64, steps: mut [HirPathStep]) -> HirPlacePath {
+    let mut chain: [i64] = []
+    let mut cur = expr_id
+    let mut guard: i64 = 0
+    while cur >= 0 and cur < c.hir.exprs.len and guard < 1024 {
+        let e = c.hir.exprs[cur]
+        if e.kind == hir.HirExprKind.Local {
+            let start = steps.len
+            let loc = c.hir.locals[e.sym_id]
+            let mut disp_parts: [str] = [loc.name]
+            let mut i = chain.len - 1
+            while i >= 0 {
+                let pe = c.hir.exprs[chain[i]]
+                if pe.kind == hir.HirExprKind.Field {
+                    let sd = ".{pe.text}"
+                    steps.push(HirPathStep { kind: HirPathStepKind.Field, index: pe.extra_id, has_const: false, const_key: "", display: sd })
+                    disp_parts.push(sd)
+                } else if pe.kind == hir.HirExprKind.TupleIndex {
+                    let sd = ".{pe.extra_id}"
+                    steps.push(HirPathStep { kind: HirPathStepKind.TupleIndex, index: pe.extra_id, has_const: false, const_key: "", display: sd })
+                    disp_parts.push(sd)
+                } else if pe.kind == hir.HirExprKind.Index {
+                    let (hc, ck, cd) = extract_hir_index_const(c, pe.node1)
+                    let kind = if pe.flag { HirPathStepKind.MapKey } else { HirPathStepKind.ListIndex }
+                    let sd = "[{cd}]"
+                    steps.push(HirPathStep { kind: kind, index: 0, has_const: hc, const_key: ck, display: sd })
+                    disp_parts.push(sd)
+                }
+                i -= 1
+            }
+            return HirPlacePath {
+                valid: true,
+                root_local: e.sym_id,
+                steps_start: start,
+                steps_len: steps.len - start,
+                display: disp_parts.join(""),
+            }
+        }
+        if e.kind == hir.HirExprKind.Field or e.kind == hir.HirExprKind.TupleIndex or e.kind == hir.HirExprKind.Index {
+            chain.push(cur)
+            cur = e.node0
+        } else {
+            return HirPlacePath { valid: false, root_local: -1, steps_start: 0, steps_len: 0, display: "" }
+        }
+        guard += 1
+    }
+    return HirPlacePath { valid: false, root_local: -1, steps_start: 0, steps_len: 0, display: "" }
+}
+
+// Returns (overlaps, via_dynamic_index).
+fn hir_paths_overlap(steps: [HirPathStep], a: HirPlacePath, b: HirPlacePath) -> (bool, bool) {
+    if not a.valid or not b.valid or a.root_local != b.root_local {
+        return (false, false)
+    }
+    let min_len = if a.steps_len < b.steps_len { a.steps_len } else { b.steps_len }
+    let mut saw_dynamic = false
+    let mut k: i64 = 0
+    while k < min_len {
+        let sa = steps[a.steps_start + k]
+        let sb = steps[b.steps_start + k]
+        if sa.kind != sb.kind {
+            return (false, false)
+        }
+        if sa.kind == HirPathStepKind.Field or sa.kind == HirPathStepKind.TupleIndex {
+            if sa.index != sb.index {
+                return (false, false)
+            }
+        } else {
+            if sa.has_const and sb.has_const {
+                if sa.const_key != sb.const_key {
+                    return (false, false)
+                }
+            } else {
+                saw_dynamic = true
+            }
+        }
+        k += 1
+    }
+    return (true, saw_dynamic)
+}
+
+pub fn check_hir_call_mut_borrows(c: mut check_env.Checker, mut_exprs: [i64], mut_spans: [source.Span]) {
+    if mut_exprs.len < 2 {
+        return
+    }
+    let mut steps: [HirPathStep] = []
+    let mut paths: [HirPlacePath] = []
+    let mut i: i64 = 0
+    while i < mut_exprs.len {
+        paths.push(extract_hir_place_path(c, mut_exprs[i], steps))
+        i += 1
+    }
+    // Group mut places by root local using flat linked lists to avoid quadratic scans across distinct locals.
+    let mut root_head: {i64: i64} = {:}
+    let mut node_idx: [i64] = []
+    let mut node_next: [i64] = []
+    let mut j: i64 = 0
+    while j < paths.len {
+        let pj = paths[j]
+        if pj.valid {
+            let mut cur = match root_head.get(pj.root_local) { Some(h) => h none => -1 }
+            let mut conflict_idx: i64 = -1
+            let mut conflict_dyn = false
+            while cur >= 0 {
+                let pi_idx = node_idx[cur]
+                let (ov, is_dyn) = hir_paths_overlap(steps, paths[pi_idx], pj)
+                if ov {
+                    conflict_idx = pi_idx
+                    conflict_dyn = is_dyn
+                }
+                cur = node_next[cur]
+            }
+            if conflict_idx >= 0 {
+                let first_disp = paths[conflict_idx].display
+                let second_disp = pj.display
+                let msg = if conflict_dyn {
+                    "Potentially overlapping mutable access to '{first_disp}' and '{second_disp}' via dynamic index in the same call."
+                } else if first_disp == second_disp {
+                    if pj.steps_len == 0 {
+                        "Variable '{second_disp}' is passed as 'mut' more than once in the same call."
+                    } else {
+                        "Place '{second_disp}' is passed as 'mut' more than once in the same call."
+                    }
+                } else {
+                    "Overlapping mutable access to '{first_disp}' and '{second_disp}' in the same call."
+                }
+                check_env.emit_error(c, "E2041", msg, mut_spans[j], "conflicting mutable access to '{second_disp}'")
+            }
+            let nid = node_idx.len
+            node_idx.push(j)
+            let prev_h = match root_head.get(pj.root_local) { Some(h) => h none => -1 }
+            node_next.push(prev_h)
+            root_head[pj.root_local] = nid
+        }
+        j += 1
+    }
+}

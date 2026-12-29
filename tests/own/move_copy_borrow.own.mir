@@ -29,14 +29,19 @@ body #1 demo -> str entry=bb1
   bb1:
     assign _10 = use[;](copy(_3))
     call _11 = body#0(borrow(_10))
+    storage_live _5
     assign _5 = use[;](copy(_11))
     assign _12 = use[;](copy(_3))
+    storage_live _6
     assign _6 = use[;](move(_12))
     assign _13 = use[;](copy(_6))
+    storage_live _7
     assign _7 = use[;](move(_13))
     assign _14 = use[;](move(_6))
+    storage_live _8
     assign _8 = use[;](move(_14))
     assign _15 = use[;](move(_4))
+    storage_live _9
     assign _9 = use[;](move(_15))
     assign _16 = use[;](move(_7))
     assign _4 = use[;](move(_16))
@@ -45,6 +50,11 @@ body #1 demo -> str entry=bb1
     assign _19 = len[;](borrow(_18))
     assign _20 = binary[+;](copy(_17), copy(_19))
     assign _21 = use[;](move(_8))
+    storage_dead _9
+    storage_dead _8
+    storage_dead _7
+    storage_dead _6
+    storage_dead _5
     return operand=move(_21) targets=-1,-1 cases=[] code="" message=""
 body #2 main -> () entry=bb2
   local _22 m: str (binding)
@@ -54,8 +64,16 @@ body #2 main -> () entry=bb2
   local _26 : () (temp)
   bb2:
     assign _23 = use[;](str("start"))
+    storage_live _22
     assign _22 = use[;](move(_23))
     assign _24 = use[;](str("hello"))
     call _25 = body#1(borrow(_24), mut _22)
     assign _26 = use[;](unit)
+    storage_dead _22
     return operand=- targets=-1,-1 cases=[] code="" message=""
+call-borrow body#1 bb1 stmt#3 arg#0 shared _10
+call-borrow body#2 bb2 stmt#34 arg#0 shared _24
+call-borrow body#2 bb2 stmt#34 arg#1 mut _22
+release-edge body#0 bb0->return [return] [_1]
+release-edge body#1 bb1->return [return] [_18, _10]
+release-edge body#2 bb2->return [return] [_22, _25, _24]

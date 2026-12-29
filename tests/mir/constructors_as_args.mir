@@ -40,6 +40,8 @@ body #1 main -> () entry=bb1
     assign _17 = struct[def=7,variant=-1;0,1](copy(_15), copy(_16))
     assign _18 = list[;0,1](copy(_14), copy(_17))
     call _19 = body#0(copy(_8), copy(_11), copy(_18))
+    storage_live _5
     assign _5 = use[;](copy(_19))
     assign _20 = use[;](unit)
+    storage_dead _5
     return operand=- targets=-1,-1 cases=[] code="" message=""

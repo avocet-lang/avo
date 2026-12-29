@@ -54,6 +54,7 @@ body #2 main -> () entry=bb2
   local _40 : () (temp)
   bb2:
     assign _9 = use[;](const(1))
+    storage_live _6
     assign _6 = use[;](copy(_9))
     assign _10 = use[;](const(2))
     assign _6 = use[;](copy(_10))
@@ -68,6 +69,7 @@ body #2 main -> () entry=bb2
     assign _17 = use[;](const(10))
     assign _18 = use[;](const(20))
     assign _19 = tuple[;0,1](copy(_17), copy(_18))
+    storage_live _7
     assign _7 = use[;](copy(_19))
     assign _20 = use[;](const(30))
     assign _7.tuple(0,variant=-1,def=-1) = use[;](copy(_20))
@@ -82,6 +84,7 @@ body #2 main -> () entry=bb2
     assign _28 = list[;0,1](copy(_26), copy(_27))
     assign _29 = struct[def=7,variant=-1;0,1](copy(_25), copy(_28))
     assign _30 = map[;](copy(_24), copy(_29))
+    storage_live _8
     assign _8 = use[;](copy(_30))
     assign _31 = use[;](str("a"))
     call _32 = body#0()
@@ -95,4 +98,7 @@ body #2 main -> () entry=bb2
     assign _39 = struct[def=7,variant=-1;0,1](copy(_37), copy(_38))
     assign _8.key(copy(_36)) = use[;](copy(_39))
     assign _40 = use[;](unit)
+    storage_dead _8
+    storage_dead _7
+    storage_dead _6
     return operand=- targets=-1,-1 cases=[] code="" message=""

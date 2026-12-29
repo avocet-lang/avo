@@ -1,0 +1,132 @@
+body #0 append_len -> () entry=bb0
+  local _0 xs: [str] (param)
+  local _1 snap: [str] (param)
+  local _2 : [str] (temp)
+  local _3 : i64 (temp)
+  local _4 : str (temp)
+  local _5 : () (temp)
+  bb0:
+    assign _2 = use[;](copy(_1))
+    assign _3 = use[;](const(0))
+    assign _4 = use[;](copy(_2.index(copy(_3))))
+    call _5 = builtin#51(mut _0, move(_4))
+    return operand=- targets=-1,-1 cases=[] code="" message=""
+body #1 process -> str entry=bb1
+  local _6 xs: [str] (param)
+  local _7 early: bool (param)
+  local _8 first: str (binding)
+  local _9 mid: [str] (binding)
+  local _10 s: str (binding)
+  local _11 : str (temp)
+  local _12 : str (temp)
+  local _13 : [str] (temp)
+  local _14 : str (temp)
+  local _15 : () (temp)
+  local _16 : [str] (temp)
+  local _17 : i64 (temp)
+  local _18 : i64 (temp)
+  local _19 : bool (temp)
+  local _20 : i64 (temp)
+  local _21 : str (temp)
+  local _22 : bool (temp)
+  local _23 : str (temp)
+  local _24 : () (temp)
+  local _25 : str (temp)
+  local _26 : i64 (temp)
+  local _27 : () (temp)
+  local _28 : i64 (temp)
+  local _29 : [str] (temp)
+  local _30 : () (temp)
+  local _31 : str (temp)
+  bb1:
+    assign _11 = use[;](str("one"))
+    storage_live _8
+    assign _8 = use[;](move(_11))
+    assign _12 = use[;](str("mid"))
+    assign _13 = list[;0](move(_12))
+    storage_live _9
+    assign _9 = use[;](move(_13))
+    assign _14 = use[;](str("tail"))
+    call _15 = builtin#51(mut _9, move(_14))
+    storage_dead _9
+    assign _16 = use[;](copy(_6))
+    assign _17 = len[;](borrow(_16))
+    assign _18 = use[;](const(0))
+    goto operand=- targets=2,-1 cases=[] code="" message=""
+  bb2:
+    assign _19 = binary[<;](copy(_18), copy(_17))
+    branch operand=copy(_19) targets=3,4 cases=[] code="" message=""
+  bb3:
+    assign _20 = use[;](copy(_18))
+    assign _21 = use[;](copy(_16.index(copy(_20))))
+    storage_live _10
+    assign _10 = use[;](move(_21))
+    assign _22 = use[;](copy(_7))
+    branch operand=copy(_22) targets=5,6 cases=[] code="" message=""
+  bb4:
+    assign _29 = use[;](copy(_6))
+    call _30 = body#0(mut _6, borrow(_29))
+    assign _31 = use[;](move(_8))
+    storage_dead _8
+    return operand=move(_31) targets=-1,-1 cases=[] code="" message=""
+  bb5:
+    assign _23 = use[;](move(_10))
+    storage_dead _10
+    storage_dead _8
+    return operand=move(_23) targets=-1,-1 cases=[] code="" message=""
+  bb6:
+    assign _24 = use[;](unit)
+    assign _25 = use[;](move(_10))
+    assign _26 = len[;](borrow(_25))
+    assign _27 = use[;](unit)
+    storage_dead _10
+    assign _28 = binary[+;](copy(_18), const(1))
+    assign _18 = use[;](copy(_28))
+    goto operand=- targets=2,-1 cases=[] code="" message=""
+body #2 main -> () entry=bb7
+  local _32 items: [str] (binding)
+  local _33 out: str (binding)
+  local _34 : str (temp)
+  local _35 : str (temp)
+  local _36 : [str] (temp)
+  local _37 : bool (temp)
+  local _38 : str (temp)
+  local _39 : str (temp)
+  local _40 : str (temp)
+  local _41 : [str] (temp)
+  local _42 : i64 (temp)
+  local _43 : str (temp)
+  local _44 : () (temp)
+  bb7:
+    assign _34 = use[;](str("a"))
+    assign _35 = use[;](str("b"))
+    assign _36 = list[;0,1](move(_34), move(_35))
+    storage_live _32
+    assign _32 = use[;](move(_36))
+    assign _37 = use[;](bool(false))
+    call _38 = body#1(mut _32, copy(_37))
+    storage_live _33
+    assign _33 = use[;](move(_38))
+    assign _39 = use[;](move(_33))
+    assign _40 = use[;](str(":"))
+    assign _41 = use[;](move(_32))
+    assign _42 = len[;](borrow(_41))
+    assign _43 = interpolate[;format(fill="",align=default,sign=false,zero=false,width=-1,precision=-1,kind=default),literal,format(fill="",align=default,sign=false,zero=false,width=-1,precision=-1,kind=default)](borrow(_39), borrow(_40), copy(_42))
+    call _44 = builtin#1(borrow(_43))
+    storage_dead _33
+    storage_dead _32
+    return operand=- targets=-1,-1 cases=[] code="" message=""
+call-borrow body#0 bb0 stmt#3 arg#0 mut _0
+call-borrow body#1 bb1 stmt#12 arg#0 mut _9
+call-borrow body#1 bb4 stmt#34 arg#0 mut _6
+call-borrow body#1 bb4 stmt#34 arg#1 shared _29
+call-borrow body#2 bb7 stmt#43 arg#0 mut _32
+call-borrow body#2 bb7 stmt#51 arg#0 shared _43
+release-mid body#1 bb1 stmt#13 _9
+release-edge body#0 bb0->return [return] [_2]
+release-edge body#1 bb2->bb4 [branch-exit] [_16]
+release-edge body#1 bb3->bb5 [branch-exit] [_16]
+release-edge body#1 bb4->return [return] [_29]
+release-edge body#1 bb5->return [return] [_8]
+release-edge body#1 bb6->bb2 [loop-back] [_25]
+release-edge body#2 bb7->return [return] [_43, _41, _40, _39]

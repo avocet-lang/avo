@@ -275,3 +275,63 @@ test "user defined PyError remains a valid local type" {
     assert res.diagnostics.is_empty()
     assert res.verify_errors.is_empty()
 }
+
+test "lexical block bindings do not escape and ordinary call arguments are snapshots" {
+    let bad = "fn main() \{ if true \{ let inner = 1 println(inner) \} println(inner) \}\n"
+    let bad_result = check.check_source(source.source_new(0, "scope.avo", bad))
+    assert count_diag_code(bad_result.diagnostics, "E4002") == 1
+    let good = "fn extend(xs: mut [i64], snapshot: [i64]) \{ xs.push(2) assert snapshot.len == 1 \}\nfn main() \{ let mut xs = [1] extend(xs, xs) \}\n"
+    let good_result = check.check_source(source.source_new(0, "snapshot.avo", good))
+    assert good_result.diagnostics.is_empty()
+    assert good_result.verify_errors.is_empty()
+}
+
+test "match scrutinee and mutable receiver allow ordinary snapshots" {
+    let matched = "enum Choice \{ Data([i64]) Empty \}\nfn main() \{ let mut value = Choice.Data([1]) match value \{ Choice.Data(xs) => \{ value = Choice.Empty println(xs.len) \} Choice.Empty => \{ println(0) \} \} \}\n"
+    let mr = check.check_source(source.source_new(0, "match_snapshot.avo", matched))
+    assert mr.diagnostics.is_empty()
+    assert mr.verify_errors.is_empty()
+    let receiver = "struct Bag \{ xs: [i64] \}\nimpl Bag \{ fn add(mut self, saved: [i64]) -> i64 \{ self.xs.push(2) return saved.len \} \}\nfn main() \{ let mut b = Bag \{ xs: [1] \} let n = b.add(b.xs) println(n) \}\n"
+    let rr = check.check_source(source.source_new(0, "receiver_snapshot.avo", receiver))
+    assert rr.diagnostics.is_empty()
+    assert rr.verify_errors.is_empty()
+}
+
+test "overlapping mutable borrows report E2041 while disjoint fields and distinct const indices pass" {
+    let lines = [
+        "struct Pt \{ x: i64, y: i64 \}",
+        "struct Rect \{ tl: Pt, br: Pt \}",
+        "impl Pt \{ fn absorb(mut self, v: mut i64) \{ self.x += v \} \}",
+        "fn sw(a: mut i64, b: mut i64) \{ let t = a a = b b = t \}",
+        "fn touch(r: mut Rect, c: mut i64) \{ r.tl.x += c \}",
+        "fn ok_cases(i: i64, j: i64) \{",
+        "    let mut r = Rect \{ tl: Pt \{ x: 1, y: 2 \}, br: Pt \{ x: 3, y: 4 \} \}",
+        "    sw(r.tl.x, r.tl.y)",
+        "    sw(r.tl.x, r.br.x)",
+        "    let mut xs = [1, 2, 3]",
+        "    sw(xs[0], xs[1])",
+        "    let mut ps = [Pt \{ x: 1, y: 2 \}, Pt \{ x: 3, y: 4 \}]",
+        "    sw(ps[i].x, ps[j].y)",
+        "    sw(ps[0].x, ps[1].x)",
+        "    let mut m: \{str: i64\} = \{\"a\": 1, \"b\": 2\}",
+        "    sw(m[\"a\"], m[\"b\"])",
+        "\}",
+        "fn bad_cases(i: i64, j: i64) \{",
+        "    let mut x = 1",
+        "    sw(x, x)",
+        "    let mut r = Rect \{ tl: Pt \{ x: 1, y: 2 \}, br: Pt \{ x: 3, y: 4 \} \}",
+        "    touch(r, r.tl.x)",
+        "    let mut pt = Pt \{ x: 5, y: 6 \}",
+        "    pt.absorb(pt.x)",
+        "    let mut xs = [1, 2, 3]",
+        "    sw(xs[0], xs[0])",
+        "    sw(xs[i], xs[j])",
+        "    let mut ps = [Pt \{ x: 1, y: 2 \}]",
+        "    sw(ps[i].x, ps[j].x)",
+        "    let mut m: \{str: i64\} = \{\"a\": 1\}",
+        "    sw(m[\"a\"], m[\"a\"])",
+        "\}",
+    ]
+    let res = check.check_source(source.source_new(0, "e2041.avo", lines.join("\n") + "\n"))
+    assert count_diag_code(res.diagnostics, "E2041") == 7
+}

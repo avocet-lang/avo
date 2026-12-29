@@ -1,0 +1,7 @@
+struct Inner { n: i64 }
+struct Outer { inner: Inner }
+fn take(x: mut i64) { x += 1 }
+fn main() {
+    let p = Outer { inner: Inner { n: 1 } }
+    take(p.inner.n)
+}

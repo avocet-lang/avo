@@ -138,6 +138,8 @@ pub enum StatementKind {
     Drop
     MakeUnique
     Call
+    StorageLive
+    StorageDead
 }
 
 pub enum TerminatorKind {
@@ -430,7 +432,15 @@ fn value_name(k: RvalueKind) -> str {
     }
 }
 fn stmt_name(k: StatementKind) -> str {
-    match k { StatementKind.Assign => return "assign" StatementKind.Dup => return "dup" StatementKind.Drop => return "drop" StatementKind.MakeUnique => return "make_unique" StatementKind.Call => return "call" }
+    match k {
+        StatementKind.Assign => return "assign"
+        StatementKind.Dup => return "dup"
+        StatementKind.Drop => return "drop"
+        StatementKind.MakeUnique => return "make_unique"
+        StatementKind.Call => return "call"
+        StatementKind.StorageLive => return "storage_live"
+        StatementKind.StorageDead => return "storage_dead"
+    }
 }
 fn term_name(k: TerminatorKind) -> str {
     match k { TerminatorKind.Missing => return "missing" TerminatorKind.Return => return "return" TerminatorKind.Goto => return "goto" TerminatorKind.Branch => return "branch" TerminatorKind.Switch => return "switch" TerminatorKind.Trap => return "trap" TerminatorKind.Unreachable => return "unreachable" }
@@ -450,7 +460,7 @@ fn quote(s: str) -> str {
     return "\"" + parts.join("") + "\""
 }
 
-fn format_place(p: MirProgram, id: i64) -> str {
+pub fn format_place(p: MirProgram, id: i64) -> str {
     let place = p.places[id]
     let mut result = "_{place.local}"
     for pi in place.projections {

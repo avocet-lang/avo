@@ -9,11 +9,15 @@ body #0 main -> () entry=bb0
   bb0:
     assign _2 = use[;](const(42))
     call _3 = body#1(copy(_2))
+    storage_live _0
     assign _0 = use[;](copy(_3))
     assign _4 = use[;](str("text"))
     call _5 = body#2(copy(_4))
+    storage_live _1
     assign _1 = use[;](copy(_5))
     assign _6 = use[;](unit)
+    storage_dead _1
+    storage_dead _0
     return operand=- targets=-1,-1 cases=[] code="" message=""
 body #1 nest -> Wrap<Wrap<i64>> entry=bb1
   local _7 x: i64 (param)

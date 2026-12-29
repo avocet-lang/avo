@@ -1,0 +1,7 @@
+fn main() {
+    if true {
+        let inner = 1
+        println(inner)
+    }
+    println(inner)
+}

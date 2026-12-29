@@ -1,0 +1,9 @@
+struct Node { xs: [i64] }
+fn increase(x: mut i64) { x += 1 }
+fn go(node: mut Node) { increase(node.xs[0]) }
+fn main() {
+    let mut node = Node { xs: [3] }
+    let snapshot = node
+    go(node)
+    println("{node.xs[0]} {snapshot.xs[0]}")
+}

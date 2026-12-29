@@ -111,6 +111,7 @@ body #0 sum_all -> i64 entry=bb0
     assign _16 = use[;](copy(_3))
     assign _17 = len[;](copy(_16))
     assign _18 = binary[+;](copy(_15), copy(_17))
+    storage_live _4
     assign _4 = use[;](copy(_18))
     assign _19 = use[;](copy(_0))
     assign _20 = len[;](copy(_19))
@@ -145,16 +146,19 @@ body #0 sum_all -> i64 entry=bb0
     branch operand=copy(_40) targets=4,5 cases=[] code="" message=""
   bb4:
     assign _41 = use[;](copy(_38))
+    storage_live _5
     assign _5 = use[;](copy(_41))
     assign _42 = use[;](copy(_4))
     assign _43 = use[;](copy(_5))
     assign _44 = binary[+;](copy(_42), copy(_43))
     assign _4 = use[;](copy(_44))
     assign _45 = use[;](unit)
+    storage_dead _5
     assign _46 = binary[<=;](copy(_38), copy(_39))
     branch operand=copy(_46) targets=6,5 cases=[] code="" message=""
   bb5:
     assign _48 = use[;](const(-2))
+    storage_live _6
     assign _6 = use[;](copy(_48))
     assign _49 = use[;](const(6))
     assign _50 = cast[checked=true;](copy(_49))
@@ -177,6 +181,7 @@ body #0 sum_all -> i64 entry=bb0
     branch operand=copy(_56) targets=14,15 cases=[] code="" message=""
   bb10:
     assign _60 = use[;](copy(_55))
+    storage_live _7
     assign _7 = use[;](copy(_60))
     assign _61 = use[;](copy(_4))
     assign _62 = use[;](copy(_7))
@@ -184,6 +189,7 @@ body #0 sum_all -> i64 entry=bb0
     assign _64 = binary[+;](copy(_61), copy(_63))
     assign _4 = use[;](copy(_64))
     assign _65 = use[;](unit)
+    storage_dead _7
     branch operand=copy(_56) targets=16,17 cases=[] code="" message=""
   bb11:
     assign _69 = use[;](const(0))
@@ -227,6 +233,7 @@ body #0 sum_all -> i64 entry=bb0
     branch operand=copy(_78) targets=22,23 cases=[] code="" message=""
   bb22:
     assign _79 = use[;](copy(_76))
+    storage_live _8
     assign _8 = use[;](copy(_79))
     assign _80 = use[;](copy(_4))
     assign _81 = use[;](copy(_8))
@@ -234,6 +241,7 @@ body #0 sum_all -> i64 entry=bb0
     assign _83 = binary[+;](copy(_80), copy(_82))
     assign _4 = use[;](copy(_83))
     assign _84 = use[;](unit)
+    storage_dead _8
     assign _85 = binary[<=;](copy(_76), copy(_77))
     branch operand=copy(_85) targets=24,23 cases=[] code="" message=""
   bb23:
@@ -252,8 +260,10 @@ body #0 sum_all -> i64 entry=bb0
     assign _91 = use[;](copy(_89))
     assign _92 = use[;](copy(_87.index(copy(_91))))
     assign _93 = use[;](copy(_92.tuple(0,variant=-1,def=-1)))
+    storage_live _9
     assign _9 = use[;](copy(_93))
     assign _94 = use[;](copy(_92.tuple(1,variant=-1,def=-1)))
+    storage_live _10
     assign _10 = use[;](copy(_94))
     assign _95 = use[;](copy(_4))
     assign _96 = use[;](copy(_9))
@@ -262,11 +272,15 @@ body #0 sum_all -> i64 entry=bb0
     assign _99 = binary[+;](copy(_95), copy(_98))
     assign _4 = use[;](copy(_99))
     assign _100 = use[;](unit)
+    storage_dead _10
+    storage_dead _9
     assign _101 = binary[+;](copy(_89), const(1))
     assign _89 = use[;](copy(_101))
     goto operand=- targets=25,-1 cases=[] code="" message=""
   bb27:
     assign _102 = use[;](copy(_4))
+    storage_dead _6
+    storage_dead _4
     return operand=copy(_102) targets=-1,-1 cases=[] code="" message=""
 body #1 main -> () entry=bb28
   local _103 : i64 (temp)

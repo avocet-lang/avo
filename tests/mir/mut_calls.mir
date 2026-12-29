@@ -43,17 +43,23 @@ body #3 main -> () entry=bb3
     assign _12 = use[;](const(2))
     assign _13 = struct[def=7,variant=-1;0,1](copy(_11), copy(_12))
     assign _14 = list[;0](copy(_13))
+    storage_live _8
     assign _8 = use[;](copy(_14))
     call _15 = body#1()
     call _16 = body#2()
     call _17 = body#4(mut _8.index(copy(_15)).field(0,variant=-1,def=7), mut _8.index(copy(_16)).field(1,variant=-1,def=7))
     assign _18 = use[;](const(3))
+    storage_live _9
     assign _9 = use[;](copy(_18))
     assign _19 = use[;](copy(_9))
     call _20 = body#0(mut _9, copy(_19))
+    storage_live _10
     assign _10 = use[;](copy(_20))
     assign _21 = use[;](copy(_10))
     call _22 = builtin#1(copy(_21))
+    storage_dead _10
+    storage_dead _9
+    storage_dead _8
     return operand=- targets=-1,-1 cases=[] code="" message=""
 body #4 swap -> () entry=bb4
   local _23 a: i64 (param)
@@ -65,10 +71,12 @@ body #4 swap -> () entry=bb4
   local _29 : () (temp)
   bb4:
     assign _26 = use[;](copy(_23))
+    storage_live _25
     assign _25 = use[;](copy(_26))
     assign _27 = use[;](copy(_24))
     assign _23 = use[;](copy(_27))
     assign _28 = use[;](copy(_25))
     assign _24 = use[;](copy(_28))
     assign _29 = use[;](unit)
+    storage_dead _25
     return operand=- targets=-1,-1 cases=[] code="" message=""

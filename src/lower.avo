@@ -37,6 +37,8 @@ struct Lowerer {
     mir_locals_start: i64
     subst: [i64]
     ended: bool
+    scope_starts: [i64]
+    scope_locals: [i64]
 }
 
 fn fn_key(id: i64, args: [i64]) -> str {
@@ -141,6 +143,44 @@ fn add_block(c: mut Lowerer, span: source.Span) -> i64 {
 fn emit_stmt(c: mut Lowerer, stmt: mir.MirStatement) {
     let id = mir.add_statement(c.p, stmt)
     c.pending_statements.push(id)
+}
+
+fn open_scope(c: mut Lowerer) {
+    c.scope_starts.push(c.scope_locals.len)
+}
+
+fn emit_storage_marker(c: mut Lowerer, kind: mir.StatementKind, mir_local: i64, span: source.Span) {
+    let ty = c.p.locals[mir_local].ty
+    let pl = place_local(c, mir_local, ty, span)
+    emit_stmt(c, mir.MirStatement { kind: kind, place: pl, value: -1, call: -1, span: span })
+}
+
+fn register_scope_local(c: mut Lowerer, mir_local: i64, span: source.Span) {
+    emit_storage_marker(c, mir.StatementKind.StorageLive, mir_local, span)
+    c.scope_locals.push(mir_local)
+}
+
+fn emit_storage_dead_from(c: mut Lowerer, start_idx: i64, span: source.Span) {
+    let mut i = c.scope_locals.len - 1
+    while i >= start_idx {
+        emit_storage_marker(c, mir.StatementKind.StorageDead, c.scope_locals[i], span)
+        i -= 1
+    }
+}
+
+fn close_scope(c: mut Lowerer, span: source.Span) {
+    let start = c.scope_starts[c.scope_starts.len - 1]
+    let _ = c.scope_starts.pop()
+    if not c.ended {
+        emit_storage_dead_from(c, start, span)
+    }
+    while c.scope_locals.len > start {
+        let _ = c.scope_locals.pop()
+    }
+}
+
+fn emit_return_storage_deads(c: mut Lowerer, span: source.Span) {
+    emit_storage_dead_from(c, 0, span)
 }
 
 fn switch_block(c: mut Lowerer, blk: i64) {
@@ -487,6 +527,7 @@ fn lower_expr(c: mut Lowerer, id: i64) -> i64 {
     if e.kind == hir.HirExprKind.Return {
         let op = if e.node0 >= 0 { lower_expr(c, e.node0) } else { -1 }
         if not c.ended {
+            emit_return_storage_deads(c, e.span)
             let b = c.p.bodies[c.body]
             if b.ret_ty == types.TY_UNIT { terminate(c, mir.TerminatorKind.Return, -1, e.span) }
             else if op >= 0 { terminate(c, mir.TerminatorKind.Return, op, e.span) }
@@ -815,6 +856,7 @@ fn is_inlineable_callback(c: Lowerer, cb_expr_id: i64) -> bool {
 fn lower_apply_callback(c: mut Lowerer, cb_expr_id: i64, arg_ops: [i64], ret_ty: i64, span: source.Span) -> i64 {
     let cb = c.h.exprs[cb_expr_id]
     if cb.kind == hir.HirExprKind.Lambda {
+        open_scope(c)
         let mut i: i64 = 0
         while i < cb.list0_len and i < arg_ops.len {
             let lid = c.h.id_pool[cb.list0_start + i]
@@ -822,11 +864,14 @@ fn lower_apply_callback(c: mut Lowerer, cb_expr_id: i64, arg_ops: [i64], ret_ty:
             let aty = c.p.operands[aop].ty
             let pl = local_place(c, lid, aty, cb.span)
             if pl >= 0 {
+                register_scope_local(c, c.p.places[pl].local, cb.span)
                 assign(c, pl, make_value(mir.RvalueKind.Use, aty, [aop], cb.span))
             }
             i += 1
         }
-        return lower_expr(c, cb.node0)
+        let res = lower_expr(c, cb.node0)
+        close_scope(c, cb.span)
+        return res
     }
     if cb.kind == hir.HirExprKind.FnRef {
         let mut targs: [i64] = []
@@ -1532,7 +1577,10 @@ fn lower_pattern(c: mut Lowerer, pat_id: i64, op: i64) {
     if pat.kind == hir.HirPatKind.Binding {
         let ty = substituted(c, pat.ty)
         let dest = local_place(c, pat.local_id, ty, pat.span)
-        if dest >= 0 { assign(c, dest, make_value(mir.RvalueKind.Use, ty, [op], pat.span)) }
+        if dest >= 0 {
+            register_scope_local(c, c.p.places[dest].local, pat.span)
+            assign(c, dest, make_value(mir.RvalueKind.Use, ty, [op], pat.span))
+        }
         return
     }
     if pat.kind == hir.HirPatKind.Tuple {
@@ -1703,9 +1751,11 @@ fn lower_for_range(c: mut Lowerer, st: hir.HirStmt) {
         let _ = terminate_branch(c, cond, body_bb, exit_bb, st.span)
 
         switch_block(c, body_bb)
+        open_scope(c)
         let item = materialize_operand(c, operand_place(c, cur_place, st.span), st.span)
         lower_pattern(c, st.node0, item)
         let _ = lower_block(c, st.extra_id)
+        close_scope(c, st.span)
         if not c.ended {
             let mut adv_cmp = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, cur_place, st.span), limit_op], st.span)
             adv_cmp.binary_op = ast.BinaryOp.Le
@@ -1766,9 +1816,11 @@ fn lower_for_range(c: mut Lowerer, st: hir.HirStmt) {
     let _ = terminate_branch(c, neg_cond, body_bb, exit_bb, st.span)
 
     switch_block(c, body_bb)
+    open_scope(c)
     let item = materialize_operand(c, operand_place(c, cur_place, st.span), st.span)
     lower_pattern(c, st.node0, item)
     let _ = lower_block(c, st.extra_id)
+    close_scope(c, st.span)
     if not c.ended {
         let pos_adv_bb = add_block(c, st.span)
         let neg_adv_bb = add_block(c, st.span)
@@ -1820,6 +1872,7 @@ fn lower_for_list(c: mut Lowerer, st: hir.HirStmt) {
     let _ = terminate_branch(c, cond, body_bb, exit_bb, st.span)
 
     switch_block(c, body_bb)
+    open_scope(c)
     let elem_ty = substituted(c, c.h.pats[st.node0].ty)
     let idx_snap = materialize_operand(c, operand_place(c, idx_place, st.span), st.span)
     let list_place = c.p.operands[list_op].place
@@ -1827,6 +1880,7 @@ fn lower_for_list(c: mut Lowerer, st: hir.HirStmt) {
     let elem_op = materialize_operand(c, operand_place(c, elem_place, st.span), st.span)
     lower_pattern(c, st.node0, elem_op)
     let _ = lower_block(c, st.extra_id)
+    close_scope(c, st.span)
     if not c.ended {
         let one_op = constant(c, mir.ConstantKind.Int, types.TY_I64, "1", false, -1, st.span)
         let mut add_v = make_value(mir.RvalueKind.Binary, types.TY_I64, [operand_place(c, idx_place, st.span), one_op], st.span)
@@ -1843,12 +1897,13 @@ fn lower_stmt(c: mut Lowerer, id: i64) {
     let st = c.h.stmts[id]
     if st.kind == hir.HirStmtKind.Let {
         let op = lower_expr(c, st.node1)
-        if op >= 0 { lower_pattern(c, st.node0, op) } else { scan_pattern(c, st.node0) }
+        if not c.ended and op >= 0 { lower_pattern(c, st.node0, op) } else { scan_pattern(c, st.node0) }
     } else if st.kind == hir.HirStmtKind.Const {
         // Local const initializers have their own constant bodies.
     } else if st.kind == hir.HirStmtKind.Return {
         let op = if st.node0 >= 0 { lower_expr(c, st.node0) } else { -1 }
         if c.ended { return }
+        emit_return_storage_deads(c, st.span)
         let b = c.p.bodies[c.body]
         if b.ret_ty == types.TY_UNIT { terminate(c, mir.TerminatorKind.Return, -1, st.span) }
         else if op >= 0 { terminate(c, mir.TerminatorKind.Return, op, st.span) }
@@ -1869,6 +1924,7 @@ fn lower_stmt(c: mut Lowerer, id: i64) {
 
 fn lower_block(c: mut Lowerer, id: i64) -> i64 {
     let block = c.h.blocks[id]
+    open_scope(c)
     let mut i: i64 = 0
     while i < block.stmts_len {
         let sid = c.h.id_pool[block.stmts_start + i]
@@ -1876,11 +1932,22 @@ fn lower_block(c: mut Lowerer, id: i64) -> i64 {
         i += 1
     }
     if block.tail_expr >= 0 {
-        if c.ended { scan_expr(c, block.tail_expr) return -1 }
-        return lower_expr(c, block.tail_expr)
+        if c.ended {
+            scan_expr(c, block.tail_expr)
+            close_scope(c, block.span)
+            return -1
+        }
+        let res = lower_expr(c, block.tail_expr)
+        close_scope(c, block.span)
+        return res
     }
-    if c.ended { return -1 }
-    return materialize_operand(c, constant(c, mir.ConstantKind.Unit, types.TY_UNIT, "", false, -1, block.span), block.span)
+    if c.ended {
+        close_scope(c, block.span)
+        return -1
+    }
+    let unit_res = materialize_operand(c, constant(c, mir.ConstantKind.Unit, types.TY_UNIT, "", false, -1, block.span), block.span)
+    close_scope(c, block.span)
+    return unit_res
 }
 
 fn lower_plan(c: mut Lowerer, id: i64) {
@@ -1889,6 +1956,8 @@ fn lower_plan(c: mut Lowerer, id: i64) {
     c.subst = plan.subst
     c.ended = false
     c.pending_statements = []
+    c.scope_starts = []
+    c.scope_locals = []
     c.hir_locals_start = 0
     c.hir_locals_len = 0
     let mut b = c.p.bodies[id]
@@ -1993,7 +2062,7 @@ fn reject_const_cycles(c: mut Lowerer) {
 }
 
 pub fn lower(h: hir.HirProgram) -> LowerResult {
-    let mut c = Lowerer { h: h, p: mir.mir_new(h.types), diagnostics: [], reported: {:}, plans: [], fn_bodies: {:}, const_bodies: {:}, definitions: {:}, body: -1, block: -1, pending_statements: [], hir_locals_start: 0, hir_locals_len: 0, mir_locals_start: 0, subst: [], ended: false }
+    let mut c = Lowerer { h: h, p: mir.mir_new(h.types), diagnostics: [], reported: {:}, plans: [], fn_bodies: {:}, const_bodies: {:}, definitions: {:}, body: -1, block: -1, pending_statements: [], hir_locals_start: 0, hir_locals_len: 0, mir_locals_start: 0, subst: [], ended: false, scope_starts: [], scope_locals: [] }
     mir.copy_hir_definitions(c.p, h)
     let mut i: i64 = 0
     for definition in c.p.definitions { c.definitions[definition.ty] = i i += 1 }
@@ -2062,7 +2131,7 @@ test "lower simple binding into exact MIR" {
     let result = lower(checked.hir)
     assert result.diagnostics.is_empty()
     assert verify.verify(result.program).is_empty()
-    let expected = "body #0 main -> () entry=bb0\n  local _0 x: i64 (binding)\n  local _1 : i64 (temp)\n  local _2 : () (temp)\n  bb0:\n    assign _1 = use[;](const(1))\n    assign _0 = use[;](copy(_1))\n    assign _2 = use[;](unit)\n    return operand=- targets=-1,-1 cases=[] code=\"\" message=\"\""
+    let expected = "body #0 main -> () entry=bb0\n  local _0 x: i64 (binding)\n  local _1 : i64 (temp)\n  local _2 : () (temp)\n  bb0:\n    assign _1 = use[;](const(1))\n    storage_live _0\n    assign _0 = use[;](copy(_1))\n    assign _2 = use[;](unit)\n    storage_dead _0\n    return operand=- targets=-1,-1 cases=[] code=\"\" message=\"\""
     assert mir.mir_dump(result.program) == expected
 }
 
@@ -2074,7 +2143,7 @@ test "lower explicit fields before default into exact MIR" {
     let result = lower(checked.hir)
     assert result.diagnostics.is_empty()
     assert verify.verify(result.program).is_empty()
-    let expected = "body #0 main -> () entry=bb0\n  local _0 s: S (binding)\n  local _1 : i64 (temp)\n  local _2 : i64 (temp)\n  local _3 : S (temp)\n  local _4 : () (temp)\n  bb0:\n    assign _1 = use[;](const(2))\n    assign _2 = use[;](const(1))\n    assign _3 = struct[def=7,variant=-1;1,0](copy(_1), copy(_2))\n    assign _0 = use[;](copy(_3))\n    assign _4 = use[;](unit)\n    return operand=- targets=-1,-1 cases=[] code=\"\" message=\"\""
+    let expected = "body #0 main -> () entry=bb0\n  local _0 s: S (binding)\n  local _1 : i64 (temp)\n  local _2 : i64 (temp)\n  local _3 : S (temp)\n  local _4 : () (temp)\n  bb0:\n    assign _1 = use[;](const(2))\n    assign _2 = use[;](const(1))\n    assign _3 = struct[def=7,variant=-1;1,0](copy(_1), copy(_2))\n    storage_live _0\n    assign _0 = use[;](copy(_3))\n    assign _4 = use[;](unit)\n    storage_dead _0\n    return operand=- targets=-1,-1 cases=[] code=\"\" message=\"\""
     assert mir.mir_dump(result.program) == expected
 }
 

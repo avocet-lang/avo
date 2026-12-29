@@ -10,8 +10,10 @@ body #0 main -> () entry=bb0
     assign _2 = use[;](const(2))
     assign _3 = struct[def=7,variant=-1;0,1](copy(_1), copy(_2))
     call _4 = body#1(copy(_3))
+    storage_live _0
     assign _0 = use[;](copy(_4))
     assign _5 = use[;](unit)
+    storage_dead _0
     return operand=- targets=-1,-1 cases=[] code="" message=""
 body #1 identity -> modules.shapes.Point entry=bb1
   local _6 p: modules.shapes.Point (param)

@@ -59,7 +59,7 @@ MIR 계층의 `OperandKind.Move`는 언어 표면 규칙을 바꾸는 기능이 
 | 범주 | 항목 | 성격 | 진단 코드 / 처리 |
 | --- | --- | --- | --- |
 | 불변 위치 변경 | `let` 바인딩·불변 매개변수·상수·임시값·`Id<T>` 읽기 전용 필드 변경 | **사용자 가시적 오류** | `E2042` (`src/check_safety.avo` 구현 완료) |
-| 배타적 가변 별칭 위반 | 단일 호출에서 겹치는 경로를 두 `mut` 매개변수에 전달 (`f(p, p.x)`, `swap(xs[i], xs[j])`) | **사용자 가시적 오류** | `E2041` (Phase 3 Week 13 예정) |
+| 배타적 가변 별칭 위반 | 단일 호출에서 겹치는 경로를 두 `mut` 매개변수에 전달 (`f(p, p.x)`, `swap(xs[i], xs[j])`) | **사용자 가시적 오류** | `E2041` (`src/check_safety.avo`·`src/own_borrow.avo` 구현 완료; [빌림과 생명주기](borrow-and-lifetime.md)) |
 | 빌림 탈출 | 빌린 참조가 호출·뷰 수명 밖으로 나감 | **사용자 가시적 오류** | `E2043` (Phase 3 Week 12 / Phase 6 예정) |
 | 스코프 제한 타입 위반 | `TaskHandle`/`TaskScope`(`E2044`), `ffi.View`/`ffi.PinGuard`(`E6010`)의 컨테이너 저장·스코프 탈출. 예외적으로 `ffi.PinGuard<T>` 단독 반환은 호출자로 소유권 이전(명세 §3 규칙 8) | **사용자 가시적 오류** | `E2044` / `E6010` (저장 제한 구현 완료; 선형 자원 이전·뷰 수명은 Week 12 / Phase 6 예정) |
 | 일반 값의 이동 후 사용 | MIR `Move` 이후 동일 지역을 `Copy`/`Borrow`/투영 쓰기/`mut` 인자/`Dup`/`MakeUnique`로 접근 | **컴파일러 내부 불변식 위반(ICE)** | `own.OwnErrorKind.UseAfterMove` |
@@ -68,6 +68,7 @@ MIR 계층의 `OperandKind.Move`는 언어 표면 규칙을 바꾸는 기능이 
 | 빌린 매개변수 이동·해제·대입 | `BorrowedParam`에 대한 `Move`, `Drop`, 대입 | **컴파일러 내부 불변식 위반(ICE)** | `MoveOfBorrowedParam`, `DropOfBorrowedParam`, `AssignToBorrowedParam` |
 | `mut` 매개변수 반환 미초기화 | `Return` 종결자 시점에 `MutPlace` 매개변수가 `Owned` 상태가 아님(호출자 writeback 불가) | **컴파일러 내부 불변식 위반(ICE)** | `own.OwnErrorKind.UninitMutParamAtReturn` |
 | 미초기화 사용 / 투영 이동·해제 | 초기화 전 지역 읽기, 투영 경로(`x.f`, `xs[i]`)의 `Move`/`Drop` | **컴파일러 내부 불변식 위반(ICE)** | `UseOfUninitialized`, `MoveOfProjectedPlace`, `DropOfProjectedPlace` |
+| 호출 중 빌린 지역 이동 | 공유 빌림 인자 또는 간접 호출 대상의 루트를 같은 호출에서 `Move` | **컴파일러 내부 불변식 위반(ICE)** | `MoveWhileBorrowed` |
 
 > [!IMPORTANT]
 > 정상적으로 타입 검사와 MIR lowering을 통과한 모든 Avocet 프로그램은 `own.mark_program` 이후 `own.check_program`과 `verify.verify`를 **오류 0건**으로 통과해야 한다. `own.check_program`의 오류는 사용자 코드 오류가 아니라 MIR 생성 또는 소유권 변환 단계의 결함을 잡는 내부 검증기다.

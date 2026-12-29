@@ -123,11 +123,12 @@
       ],
       "missing_avo": []
     },
-    "fail_mir/err_alias_swap.avo": {
-      "cause": "Week 13 ownership/aliasing pass: E2041 overlapping mut argument analysis not yet implemented in L3/L4"
-    },
-    "fail_mir/err_complex_struct_aliasing.avo": {
-      "cause": "Week 13 ownership/aliasing pass: E2041 overlapping mut argument analysis on struct/index places not yet implemented in L3/L4"
+    "pass/bank_alias.avo": {
+      "cause": "Week 15 contracts: matches E2041@15:30, plus E4017 on requires/ensures contract clauses at line 2",
+      "extra_avo": [
+        "bank_alias.avo:E4017@2:1"
+      ],
+      "missing_avo": []
     },
     "fail_mir/err_immut_mut_arg.avo": {
       "cause": "Week 15 contracts: matches E2042@11:21, plus E4017 on requires contract clause at line 1"

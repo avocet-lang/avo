@@ -86,8 +86,12 @@ body #0 main -> () entry=bb0
     assign _40 = use[;](copy(_39.tuple(0,variant=-1,def=-1)))
     assign _41 = use[;](copy(_40.tuple(0,variant=-1,def=-1)))
     assign _42 = use[;](copy(_41.tuple(0,variant=-1,def=-1)))
+    storage_live _0
     assign _0 = use[;](copy(_42))
     assign _43 = use[;](copy(_0))
+    storage_live _1
     assign _1 = use[;](copy(_43))
     assign _44 = use[;](unit)
+    storage_dead _1
+    storage_dead _0
     return operand=- targets=-1,-1 cases=[] code="" message=""

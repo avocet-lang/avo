@@ -28,6 +28,14 @@ const AXES = {
   assignments: [4000, (n) => body(n, (i) => `    a = a + ${i}`)],
   compound_assign: [2000, (n) => `fn g(xs: mut [i64]) -> i64 {\n${rep(n, (i) => `    xs[0] += ${i}`)}\n    return xs[0]\n}${MAIN}`],
   mut_calls: [2000, (n) => `fn inc(v: mut i64, d: i64) { v += d }\nfn g(x: i64) -> i64 {\n    let mut a = x\n${rep(n, (i) => `    inc(a, ${i})`)}\n    return a\n}${MAIN}`],
+  nested_mut_reborrow: [1000, (n) => `fn append(xs: mut [i64], n: i64) { xs.push(n) }\nfn update(xs: mut [i64], snapshot: [i64]) -> i64 { append(xs, snapshot.len)\n return snapshot.len }\nfn g() -> i64 {\n let mut xs = [1]\n let mut result = 0\n${rep(n, () => ` result += update(xs, xs)`)}\n return result\n}${MAIN}`],
+  nested_scopes: [12, (n) => rep(100, (f) => `fn g${f}() {\n${rep(n, (i) => ` if true { let s${i} = "${i}"`)}\n println("inside")\n${rep(n, () => ` }`)}\n}`) + MAIN],
+  early_returns: [500, (n) => `fn g(x: i64) -> str {\n${rep(n, (i) => ` if x == ${i} { let s = "v${i}"\n return s }`)}\n return "end"\n}${MAIN}`],
+  nested_loop_returns: [100, (n) => `fn g(xs: [str]) -> str {\n${rep(n, (i) => ` for s in xs { for t in xs { if s == "${i}" { return t } } }`)}\n return "none"\n}${MAIN}`],
+  call_borrow_regions: [1000, (n) => `fn f(xs: mut [str], snapshot: [str]) { xs.push(snapshot[0]) }\nfn g() {\n let mut xs = ["x"]\n${rep(n, () => ` f(xs, xs)`)}\n}${MAIN}`],
+  many_borrowed_args: [2000, (n) => `fn f(${rep(n, (i) => `a${i}: [str]`, ", ")}) {}\nfn main() { let xs = ["a"] f(${rep(n, () => "xs", ", ")}) }\n`],
+  disjoint_mut_borrows: [1000, (n) => `struct P { a: i64, b: i64 }\nfn sw(x: mut i64, y: mut i64) { let t = x\n x = y\n y = t }\nfn g(i: i64, j: i64) {\n let mut ps = [P { a: 1, b: 2 }, P { a: 3, b: 4 }]\n${rep(n, () => ` sw(ps[i].a, ps[j].b)`)}\n}${MAIN}`],
+  scope_release_edges: [500, (n) => `fn g(xs: [str], flag: bool) -> str {\n${rep(n, (i) => ` { let mut a = ["v${i}"]\n a.push("x")\n if flag { let b = "r${i}"\n return b } }`)}\n return "done"\n}${MAIN}`],
   index_access: [2000, (n) => `fn g(xs: mut [i64], m: mut {i64: i64}) -> i64 {\n    let mut s = xs.len + m.len\n${rep(n, (i) => `    xs[0] = ${i}\n    s += xs[0]\n    m[${i}] = s`)}\n    return s\n}${MAIN}`],
   locals: [4000, (n) => `fn g() -> i64 {\n let v0 = 1\n` + rep(n, (i) => ` let v${i + 1} = v${i} + 1`) + `\n return v${n} }` + MAIN],
   shadowing: [4000, (n) => `fn g() -> i64 {\n let v = 1\n` + rep(n, () => ` let v = v + 1`) + `\n return v }` + MAIN],
@@ -93,6 +101,7 @@ const AXES = {
 
 // Axes that must be rejected. The others must pass, or stop only at lowering that is not written yet.
 const REJECTED = { recursive_type: "E4001", type_errors: "E4001", name_errors: "E4002", syntax_errors: "E102" };
+const MUST_SUCCEED = new Set(["nested_mut_reborrow", "nested_scopes", "early_returns", "nested_loop_returns", "call_borrow_regions", "many_borrowed_args", "disjoint_mut_borrows", "scope_release_edges"]);
 
 function writeAxis(root, axis, n) {
   const dir = path.join(root, `${axis}-${n}`);
@@ -123,6 +132,7 @@ function judge(axis, small, large) {
   for (const r of [small, large]) {
     if (r.code !== 0 && r.code !== 1) return `did not finish normally (exit=${r.code}) ${r.err.slice(0, 200)}`;
     if (r.err.includes("internal compiler error")) return `internal compiler error: ${r.err.slice(0, 200)}`;
+    if (MUST_SUCCEED.has(axis) && r.code !== 0) return `expected successful lowering (exit=${r.code}): ${r.err.slice(0, 200)}`;
     const codes = [...r.err.matchAll(/^error\[(E\d+)\]/gm)].map((m) => m[1]);
     const want = REJECTED[axis] || "E4017";
     if ((r.code === 1 || axis in REJECTED) && (!codes.length || codes.some((c) => !c.startsWith(want)))) {

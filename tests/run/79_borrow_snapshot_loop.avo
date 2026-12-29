@@ -1,0 +1,13 @@
+fn change(xs: mut [str], snapshot: [str]) -> str {
+    let mut out = ""
+    for v in snapshot {
+        xs.push(v + "!")
+        out = out + v
+    }
+    return out
+}
+fn main() {
+    let mut xs = ["a", "b"]
+    println(change(xs, xs))
+    println(xs.join(","))
+}

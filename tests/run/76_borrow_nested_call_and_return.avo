@@ -1,0 +1,23 @@
+fn append_value(xs: mut [i64], v: i64) -> i64 {
+    xs.push(v)
+    return xs.len
+}
+
+fn update(xs: mut [i64], snapshot: [i64], n: i64) -> [i64] {
+    let _ = append_value(xs, n)
+    if n > 1 {
+        return snapshot
+    }
+    return xs
+}
+
+fn main() {
+    let mut xs = [1]
+    let count = append_value(xs, 2)
+    let before = xs
+    let returned = update(xs, before, count)
+    println("{xs.len} {before.len} {returned.len}")
+    for item in returned {
+        println(item)
+    }
+}

@@ -12,14 +12,22 @@ body #0 main -> () entry=bb0
   local _10 : () (temp)
   bb0:
     assign _4 = list[;]()
+    storage_live _0
     assign _0 = use[;](copy(_4))
     assign _5 = map[;]()
+    storage_live _1
     assign _1 = use[;](copy(_5))
     assign _6 = use[;](none)
+    storage_live _2
     assign _2 = use[;](copy(_6))
     assign _7 = list[;]()
     assign _8 = map[;]()
     assign _9 = struct[def=7,variant=-1;0,1](copy(_7), copy(_8))
+    storage_live _3
     assign _3 = use[;](copy(_9))
     assign _10 = use[;](unit)
+    storage_dead _3
+    storage_dead _2
+    storage_dead _1
+    storage_dead _0
     return operand=- targets=-1,-1 cases=[] code="" message=""

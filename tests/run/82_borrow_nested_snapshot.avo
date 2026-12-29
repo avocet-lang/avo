@@ -1,0 +1,8 @@
+struct Box { values: [[i64]] }
+fn append(xs: mut [i64], snapshot: [i64]) -> i64 { xs.push(snapshot[0]) return snapshot.len }
+fn main() {
+    let mut b = Box { values: [[1], [2]] }
+    let snapshot = b
+    let n = append(b.values[0], snapshot.values[0])
+    println("{n} {b.values[0].len} {snapshot.values[0].len}")
+}

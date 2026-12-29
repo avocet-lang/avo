@@ -1,0 +1,9 @@
+fn extend(xs: mut [i64], snapshot: [i64]) {
+    xs.push(2)
+    assert snapshot.len == 1
+}
+
+fn main() {
+    let mut xs = [1]
+    extend(xs, xs)
+}

@@ -1,0 +1,11 @@
+enum Choice { Data([i64]) Empty }
+fn main() {
+    let mut value = Choice.Data([1])
+    match value {
+        Choice.Data(xs) => {
+            value = Choice.Empty
+            println(xs.len)
+        }
+        Choice.Empty => { println(0) }
+    }
+}

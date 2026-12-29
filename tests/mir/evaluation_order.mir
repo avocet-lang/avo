@@ -40,6 +40,8 @@ body #2 main -> () entry=bb2
     assign _16 = use[;](const(3))
     call _17 = body#0(copy(_16))
     call _18 = body#1(copy(_13), copy(_15), copy(_17))
+    storage_live _11
     assign _11 = use[;](copy(_18))
     assign _19 = use[;](unit)
+    storage_dead _11
     return operand=- targets=-1,-1 cases=[] code="" message=""

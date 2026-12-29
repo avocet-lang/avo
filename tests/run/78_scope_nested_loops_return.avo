@@ -1,0 +1,23 @@
+fn find(xs: [str], target: str) -> str {
+    let mut total = ""
+    for item in xs {
+        total = total + item
+        let total = total + "!"
+        let mut i = 0
+        while i < 2 {
+            let copy = total + i.to_str()
+            if item == target and i == 1 {
+                return copy
+            }
+            i += 1
+        }
+    }
+    return total + "none"
+}
+
+fn main() {
+    let xs = ["a", "b", "c"]
+    println(find(xs, "b"))
+    println(find(xs, "z"))
+    println(xs[1])
+}

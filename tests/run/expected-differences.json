@@ -1,6 +1,9 @@
 {
   "run_known_mismatches": {},
   "pass_test_known_mismatches": {
+    "pass/bank_alias.avo": {
+      "reason": "Both compilers reject transfer(acc, acc, 300) with E2041 and exit 1 (Avo also reports E4017 for contracts); pinned `avocet test` prints a 0 passed / 1 failed summary while Avo stops at compile error."
+    },
     "pass/remediation_r2_memory.avo": {
       "reason": "Native memory-reclamation stress test runs 1,000,000 iterations of 32-element list + string interpolation (~55M MIR statements), exceeding the interpreter's 50M step limit."
     }

@@ -10,6 +10,7 @@ use check
 use lower
 use verify
 use own
+use own_borrow
 use interp
 use interp_val
 
@@ -58,6 +59,25 @@ fn verify_before_after_interp(src_text: str, want_stdout: str, want_trap_code: s
         assert ra.stdout == want_stdout
     }
     return stats
+}
+
+test "call borrow records follow marked MIR arguments and retain projections" {
+    let src = "fn use_both(x: mut i64, snap: [i64]) \{ x += snap.len \}\nfn main() \{ let mut xs = [1] let snap = [2] use_both(xs[0], snap) \}\n"
+    let mut p = lower_source(src)
+    let (_, errs) = own.analyze_and_check(p)
+    assert errs.is_empty()
+    assert verify.verify(p).is_empty()
+    let regions = own_borrow.collect_call_borrows(p)
+    let mut saw_mut = false
+    let mut saw_shared = false
+    for region in regions {
+        if region.kind == own_borrow.CallBorrowKind.Mutable {
+            let place = p.places[region.place]
+            if not place.projections.is_empty() { saw_mut = true }
+        }
+        if region.kind == own_borrow.CallBorrowKind.Shared { saw_shared = true }
+    }
+    assert saw_mut and saw_shared
 }
 
 test "surface assignment shares without invalidating source and preserves interpreter results" {
@@ -200,4 +220,148 @@ test "self-referential acyclic update and collection adapters preserve results a
     let stats = verify_before_after_interp(lines.join("\n"), "2:1:2:5:7\n", "")
     assert stats.marked_move > 0
     assert stats.marked_borrow > 0
+}
+
+test "nested reborrows, loop borrow regions, and release plans on early returns, loops, and mid-block scopes" {
+    let lines = [
+        "fn push_one(xs: mut [str], v: str) \{",
+        "    xs.push(v)",
+        "\}",
+        "fn helper(xs: mut [str], cond: bool) -> str \{",
+        "    let outer = \"outer\"",
+        "    \{",
+        "        let mut mid = [\"mid\"]",
+        "        println(mid[0])",
+        "        mid.push(\"x\")",
+        "    \}",
+        "    for s in xs \{",
+        "        let local_copy = s",
+        "        if cond \{",
+        "            return local_copy",
+        "        \}",
+        "        println(local_copy)",
+        "    \}",
+        "    push_one(xs, outer)",
+        "    return outer",
+        "\}",
+        "fn main() \{",
+        "    let mut xs = [\"a\", \"b\"]",
+        "    let r = helper(xs, false)",
+        "    println(\"\{r\}:\{xs.len\}\")",
+        "\}",
+    ]
+    let src = lines.join("\n") + "\n"
+    let mut p = lower_source(src)
+    let (_, errs) = own.analyze_and_check(p)
+    assert errs.is_empty()
+    assert verify.verify(p).is_empty()
+
+    let analysis = own_borrow.analyze_program(p)
+    assert analysis.diagnostics.is_empty()
+
+    // Check nested reborrow (ReborrowMut in helper calling push_one(xs, ...)) and loop borrows (in_loop == true).
+    let mut saw_reborrow = false
+    let mut saw_loop_borrow = false
+    let mut saw_nested_depth = false
+    for r in analysis.regions {
+        if r.kind == own_borrow.BorrowRegionKind.ReborrowMut and r.parent_is_mut_param { saw_reborrow = true }
+        if r.in_loop { saw_loop_borrow = true }
+        if r.scope_depth >= 2 { saw_nested_depth = true }
+    }
+    assert saw_reborrow
+    assert saw_loop_borrow
+    assert saw_nested_depth
+
+    // Check release plan:
+    // 1. Mid-block release for `mid` (destroyed inside inline block before loop while still owned).
+    assert not analysis.release_plan.mid_block.is_empty()
+    let mut saw_mid_release = false
+    for m in analysis.release_plan.mid_block {
+        if p.locals[m.local].name == "mid" { saw_mid_release = true }
+    }
+    assert saw_mid_release
+    // 2. Early return edge releases `outer` and `s` (NOT `local_copy`, which was moved into return!).
+    let mut saw_early_return_releases_outer = false
+    let mut saw_loop_back_release = false
+    for e in analysis.release_plan.edges {
+        if e.body == 1 and e.kind == own_borrow.ReleaseEdgeKind.Return {
+            let mut has_outer = false
+            let mut has_local_copy = false
+            let mut has_xs_param = false
+            let mut k: i64 = 0
+            while k < e.locals_len {
+                let lid = analysis.release_plan.edge_locals[e.locals_start + k]
+                let lname = p.locals[lid].name
+                if lname == "outer" { has_outer = true }
+                if lname == "local_copy" { has_local_copy = true }
+                if lname == "xs" { has_xs_param = true }
+                k += 1
+            }
+            assert not has_xs_param
+            if has_outer and not has_local_copy { saw_early_return_releases_outer = true }
+        }
+        if e.body == 1 and e.kind == own_borrow.ReleaseEdgeKind.LoopBack {
+            saw_loop_back_release = true
+        }
+    }
+    assert saw_early_return_releases_outer
+    assert saw_loop_back_release
+
+    // Dynamic equivalence check before/after ownership marking (with StorageDead active in interpreter).
+    let _ = verify_before_after_interp(src, "mid\na\nb\nouter:3\n", "")
+}
+
+test "release plan preserves reverse declaration order and excludes traps, scalars, and borrowed params" {
+    let lines = [
+        "fn work(borrowed: str, flag: bool) \{",
+        "    let mut first = [\"1\"]",
+        "    let scalar = 42",
+        "    let mut second = [\"2\"]",
+        "    first.push(borrowed)",
+        "    second.push(\"x\")",
+        "    assert flag",
+        "    println(\"\{borrowed\}:\{scalar\}\")",
+        "\}",
+        "fn main() \{",
+        "    work(\"p\", true)",
+        "\}",
+    ]
+    let src = lines.join("\n") + "\n"
+    let mut p = lower_source(src)
+    let (_, errs) = own.analyze_and_check(p)
+    assert errs.is_empty()
+    assert verify.verify(p).is_empty()
+
+    let analysis = own_borrow.analyze_program(p)
+    assert analysis.diagnostics.is_empty()
+
+    // Ensure no ReleaseEdge originates from a Trap terminator block.
+    for e in analysis.release_plan.edges {
+        let blk = p.blocks[e.from_block]
+        let term = p.terminators[blk.terminator]
+        assert term.kind != mir.TerminatorKind.Trap
+    }
+
+    // In `work` (body 0), return edge must release `second` BEFORE `first`, and NEVER `borrowed` or `scalar`.
+    let mut found_order = false
+    for e in analysis.release_plan.edges {
+        if e.body == 0 and e.kind == own_borrow.ReleaseEdgeKind.Return {
+            let mut pos_second: i64 = -1
+            let mut pos_first: i64 = -1
+            let mut k: i64 = 0
+            while k < e.locals_len {
+                let lid = analysis.release_plan.edge_locals[e.locals_start + k]
+                let lname = p.locals[lid].name
+                assert lname != "borrowed"
+                assert lname != "scalar"
+                if lname == "second" { pos_second = k }
+                if lname == "first" { pos_first = k }
+                k += 1
+            }
+            if pos_second >= 0 and pos_first >= 0 and pos_second < pos_first {
+                found_order = true
+            }
+        }
+    }
+    assert found_order
 }

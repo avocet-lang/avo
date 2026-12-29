@@ -21,7 +21,7 @@
 
 ## 진행 현황
 
-2026-12-29 기준 Week 04–11을 완료했고 Phase 1과 Phase 2를 마쳤습니다. 근거는 [개발 로그](logs/), [Phase 1 점검 보고서](design/type-phase-report.md), [Phase 2 점검 보고서](design/value-phase-report.md)에 있습니다. Week 07부터는 Linux 호스트에서 작업하므로 Windows 결과는 검증하지 못했으며, Windows에서 다시 실행해야 합니다. Week 11 소유권 분류·표시·검사와 테스트를 추가하고 생존 및 MIR 초기화 분석을 비트 단위로 변경했으나 일부 덤프의 기존 결과 동일성과 시간 목표가 미해결이므로 완료로 표시하지 않습니다. [Week 11 로그](logs/weeklog-11.md)를 참조합니다. 이후 기간은 계속 재산정 상태로 둡니다.
+2026-12-29 기준 Week 04–12를 완료했고 Phase 1과 Phase 2, Phase 3의 소유권 분류·이동 분석(Week 11)과 빌림·생명주기·스코프 마커·해제 계획(Week 12)을 마쳤습니다. 근거는 [개발 로그](logs/), [Phase 1 점검 보고서](design/type-phase-report.md), [Phase 2 점검 보고서](design/value-phase-report.md), [빌림과 생명주기](design/borrow-and-lifetime.md)에 있습니다. Week 07부터는 Linux 호스트에서 작업하므로 Windows 결과는 검증하지 못했으며, Windows에서 다시 실행해야 합니다. 이후 기간은 계속 재산정 상태로 둡니다.
 
 ## 부트스트랩 마일스톤
 

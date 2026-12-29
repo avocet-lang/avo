@@ -63,6 +63,7 @@ body #0 classify -> i64 entry=bb0
     assign _11 = use[;](bool(true))
     goto operand=- targets=6,-1 cases=[] code="" message=""
   bb6:
+    storage_live _3
     assign _3 = use[;](copy(_11))
     assign _13 = use[;](copy(_3))
     branch operand=copy(_13) targets=7,8 cases=[] code="" message=""
@@ -77,6 +78,7 @@ body #0 classify -> i64 entry=bb0
     branch operand=copy(_18) targets=9,10 cases=[] code="" message=""
   bb9:
     assign _20 = use[;](const(-1))
+    storage_dead _3
     return operand=copy(_20) targets=-1,-1 cases=[] code="" message=""
   bb10:
     assign _21 = use[;](const(20))
@@ -86,8 +88,10 @@ body #0 classify -> i64 entry=bb0
     assign _14 = use[;](copy(_19))
     goto operand=- targets=12,-1 cases=[] code="" message=""
   bb12:
+    storage_live _4
     assign _4 = use[;](copy(_14))
     assign _22 = use[;](copy(_4))
+    storage_live _5
     assign _5 = use[;](copy(_22))
     goto operand=- targets=13,-1 cases=[] code="" message=""
   bb13:
@@ -127,6 +131,9 @@ body #0 classify -> i64 entry=bb0
     trap operand=- targets=-1,-1 cases=[] code="E3099" message="assertion failed"
   bb21:
     assign _41 = use[;](copy(_5))
+    storage_dead _5
+    storage_dead _4
+    storage_dead _3
     return operand=copy(_41) targets=-1,-1 cases=[] code="" message=""
   bb22:
     assign _40 = use[;](str("out of range"))

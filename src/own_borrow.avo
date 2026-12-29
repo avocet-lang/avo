@@ -1,0 +1,1805 @@
+// L6 Borrow regions, lexical scope/loop lifetime analysis, E2041 MIR diagnostics,
+// and edge-based release planning for Weeks 14/18 (SC-03 / Week 12).
+
+use source
+use diag
+use types
+use ast
+use mir
+use verify
+use own
+
+// --- Public borrow region, conflict diagnostic, and release plan types ---
+
+pub enum CallBorrowKind { Shared Mutable }
+
+pub struct CallBorrow {
+    pub body: i64
+    pub block: i64
+    pub statement: i64
+    pub argument: i64
+    pub place: i64
+    pub kind: CallBorrowKind
+}
+
+pub enum BorrowRegionKind {
+    CallShared
+    CallMutable
+    ReborrowMut
+    EvalBorrow
+}
+
+pub struct BorrowRegion {
+    pub body: i64
+    pub block: i64
+    pub statement: i64
+    pub argument: i64
+    pub place: i64
+    pub root_local: i64
+    pub kind: BorrowRegionKind
+    pub scope_depth: i64
+    pub in_loop: bool
+    pub parent_is_mut_param: bool
+    pub span: source.Span
+}
+
+pub enum ReleaseEdgeKind {
+    Return
+    ScopeExit
+    LoopBack
+    BranchExit
+}
+
+pub struct ReleaseEdge {
+    pub body: i64
+    pub from_block: i64
+    pub to_block: i64
+    pub kind: ReleaseEdgeKind
+    pub locals_start: i64
+    pub locals_len: i64
+}
+
+pub struct MidBlockRelease {
+    pub body: i64
+    pub block: i64
+    pub statement: i64
+    pub local: i64
+}
+
+pub struct ReleasePlan {
+    pub edges: [ReleaseEdge]
+    pub edge_locals: [i64]
+    pub mid_block: [MidBlockRelease]
+}
+
+pub struct BorrowAnalysis {
+    pub regions: [BorrowRegion]
+    pub call_borrows: [CallBorrow]
+    pub diagnostics: [diag.Diagnostic]
+    pub release_plan: ReleasePlan
+}
+
+// --- CFG, loop membership (iterative Tarjan SCC), and back-edge detection ---
+
+struct BorrowCfg {
+    body_id: i64
+    bcount: i64
+    blocks_start: i64
+    locals_start: i64
+    w: i64
+    entry_rel: i64
+    succ_head: [i64]
+    succ_to: [i64]
+    succ_next: [i64]
+    succ_is_back: [bool]
+    pred_head: [i64]
+    pred_from: [i64]
+    pred_next: [i64]
+    reachable: [bool]
+    in_loop: [bool]
+    rpo: [i64]
+    rpo_index: [i64]
+    return_blocks: [i64]
+}
+
+fn add_edge(cfg: mut BorrowCfg, from: i64, to: i64) {
+    let se = cfg.succ_to.len
+    cfg.succ_to.push(to)
+    cfg.succ_next.push(cfg.succ_head[from])
+    cfg.succ_is_back.push(false)
+    cfg.succ_head[from] = se
+
+    let pe = cfg.pred_from.len
+    cfg.pred_from.push(from)
+    cfg.pred_next.push(cfg.pred_head[to])
+    cfg.pred_head[to] = pe
+}
+
+fn build_borrow_cfg(p: mir.MirProgram, body_id: i64) -> BorrowCfg {
+    let body = p.bodies[body_id]
+    let bcount = body.blocks_len
+    let entry_rel = body.entry - body.blocks_start
+    let mut cfg = BorrowCfg {
+        body_id: body_id,
+        bcount: bcount,
+        blocks_start: body.blocks_start,
+        locals_start: body.locals_start,
+        w: body.locals_len,
+        entry_rel: entry_rel,
+        succ_head: [],
+        succ_to: [],
+        succ_next: [],
+        succ_is_back: [],
+        pred_head: [],
+        pred_from: [],
+        pred_next: [],
+        reachable: [],
+        in_loop: [],
+        rpo: [],
+        rpo_index: [],
+        return_blocks: [],
+    }
+    let mut i: i64 = 0
+    while i < bcount {
+        cfg.succ_head.push(-1)
+        cfg.pred_head.push(-1)
+        cfg.reachable.push(false)
+        cfg.in_loop.push(false)
+        cfg.rpo_index.push(-1)
+        i += 1
+    }
+    if bcount == 0 {
+        return cfg
+    }
+    // Add outgoing edges in reverse order so linked-list traversal visits in natural target order.
+    i = 0
+    while i < bcount {
+        let block = p.blocks[body.blocks_start + i]
+        let term = p.terminators[block.terminator]
+        if term.kind == mir.TerminatorKind.Goto {
+            add_edge(cfg, i, term.target0 - body.blocks_start)
+        } else if term.kind == mir.TerminatorKind.Branch {
+            add_edge(cfg, i, term.target1 - body.blocks_start)
+            add_edge(cfg, i, term.target0 - body.blocks_start)
+        } else if term.kind == mir.TerminatorKind.Switch {
+            let mut ci = term.cases.len - 1
+            while ci >= 0 {
+                let sc = p.switch_cases[term.cases[ci]]
+                add_edge(cfg, i, sc.target - body.blocks_start)
+                ci -= 1
+            }
+            add_edge(cfg, i, term.target0 - body.blocks_start)
+        }
+        i += 1
+    }
+
+    // BFS reachability and Return block collection.
+    let mut q: [i64] = [entry_rel]
+    cfg.reachable[entry_rel] = true
+    let mut pos: i64 = 0
+    while pos < q.len {
+        let cur = q[pos]
+        pos += 1
+        let blk = p.blocks[body.blocks_start + cur]
+        if p.terminators[blk.terminator].kind == mir.TerminatorKind.Return {
+            cfg.return_blocks.push(cur)
+        }
+        let mut e = cfg.succ_head[cur]
+        while e >= 0 {
+            let dest = cfg.succ_to[e]
+            if not cfg.reachable[dest] {
+                cfg.reachable[dest] = true
+                q.push(dest)
+            }
+            e = cfg.succ_next[e]
+        }
+    }
+
+    // Iterative DFS from entry_rel: compute RPO and mark DFS back-edges in O(B + E).
+    let mut color: [i64] = []
+    i = 0
+    while i < bcount { color.push(0) i += 1 }
+    let mut stack: [i64] = [entry_rel]
+    let mut edges: [i64] = [cfg.succ_head[entry_rel]]
+    let mut post: [i64] = []
+    color[entry_rel] = 1
+    while not stack.is_empty() {
+        let top = stack.len - 1
+        let e = edges[top]
+        if e < 0 {
+            let done_b = stack[top]
+            color[done_b] = 2
+            post.push(done_b)
+            let _ = stack.pop()
+            let _ = edges.pop()
+        } else {
+            edges[top] = cfg.succ_next[e]
+            let dest = cfg.succ_to[e]
+            if color[dest] == 0 {
+                color[dest] = 1
+                stack.push(dest)
+                edges.push(cfg.succ_head[dest])
+            } else if color[dest] == 1 {
+                cfg.succ_is_back[e] = true
+            }
+        }
+    }
+    let mut j = post.len - 1
+    while j >= 0 {
+        let b = post[j]
+        cfg.rpo_index[b] = cfg.rpo.len
+        cfg.rpo.push(b)
+        j -= 1
+    }
+
+    // Iterative Tarjan SCC to compute exact loop membership (in_loop[b]) in O(B + E).
+    let mut disc: [i64] = []
+    let mut low: [i64] = []
+    let mut on_tarjan: [bool] = []
+    i = 0
+    while i < bcount {
+        disc.push(-1)
+        low.push(0)
+        on_tarjan.push(false)
+        i += 1
+    }
+    let mut tarjan_stack: [i64] = []
+    let mut dfs_v: [i64] = []
+    let mut dfs_e: [i64] = []
+    let mut timer: i64 = 0
+
+    let mut start: i64 = 0
+    while start < bcount {
+        if cfg.reachable[start] and disc[start] < 0 {
+            disc[start] = timer
+            low[start] = timer
+            timer += 1
+            tarjan_stack.push(start)
+            on_tarjan[start] = true
+            dfs_v.push(start)
+            dfs_e.push(cfg.succ_head[start])
+
+            while not dfs_v.is_empty() {
+                let top = dfs_v.len - 1
+                let u = dfs_v[top]
+                let e = dfs_e[top]
+                if e >= 0 {
+                    dfs_e[top] = cfg.succ_next[e]
+                    let w = cfg.succ_to[e]
+                    if w == u {
+                        cfg.in_loop[u] = true
+                    }
+                    if disc[w] < 0 {
+                        disc[w] = timer
+                        low[w] = timer
+                        timer += 1
+                        tarjan_stack.push(w)
+                        on_tarjan[w] = true
+                        dfs_v.push(w)
+                        dfs_e.push(cfg.succ_head[w])
+                    } else if on_tarjan[w] and disc[w] < low[u] {
+                        low[u] = disc[w]
+                    }
+                } else {
+                    let _ = dfs_v.pop()
+                    let _ = dfs_e.pop()
+                    if not dfs_v.is_empty() {
+                        let parent = dfs_v[dfs_v.len - 1]
+                        if low[u] < low[parent] { low[parent] = low[u] }
+                    }
+                    if low[u] == disc[u] {
+                        let mut members: [i64] = []
+                        let mut done = false
+                        while not done {
+                            let m = tarjan_stack[tarjan_stack.len - 1]
+                            let _ = tarjan_stack.pop()
+                            on_tarjan[m] = false
+                            members.push(m)
+                            if m == u { done = true }
+                        }
+                        if members.len >= 2 {
+                            for m in members { cfg.in_loop[m] = true }
+                        }
+                    }
+                }
+            }
+        }
+        start += 1
+    }
+    return cfg
+}
+
+// --- Place overlap check for MIR places (supporting constant-origin index/key resolution) ---
+
+fn const_operand_key(
+    p: mir.MirProgram,
+    oid: i64,
+    locals_start: i64,
+    const_stamp: [i64],
+    const_key: [str],
+    cur_stamp: i64,
+) -> (bool, str) {
+    if oid < 0 or oid >= p.operands.len {
+        return (false, "")
+    }
+    let op = p.operands[oid]
+    if op.kind == mir.OperandKind.Constant {
+        if op.constant_kind == mir.ConstantKind.Int {
+            return (true, "i:{op.text}")
+        }
+        if op.constant_kind == mir.ConstantKind.Bool {
+            let b = if op.bool_value { "1" } else { "0" }
+            return (true, "b:{b}")
+        }
+        if op.constant_kind == mir.ConstantKind.String {
+            return (true, "s:{op.text}")
+        }
+        if op.constant_kind == mir.ConstantKind.ConstRef and op.reference_id >= 0 and op.reference_id < p.bodies.len {
+            let cb = p.bodies[op.reference_id]
+            if cb.kind == mir.BodyKind.ConstInitializer and cb.blocks_len == 1 {
+                let blk = p.blocks[cb.entry]
+                let term = p.terminators[blk.terminator]
+                if term.kind == mir.TerminatorKind.Return and term.operand >= 0 {
+                    let rop = p.operands[term.operand]
+                    if rop.kind == mir.OperandKind.Constant {
+                        return const_operand_key(p, term.operand, locals_start, const_stamp, const_key, cur_stamp)
+                    }
+                    if blk.statements.len == 1 {
+                        let st = p.statements[blk.statements[0]]
+                        if st.kind == mir.StatementKind.Assign {
+                            let rv = p.values[st.value]
+                            if rv.kind == mir.RvalueKind.Use and rv.operands.len == 1 {
+                                let dst = p.places[st.place]
+                                let rpl = p.places[rop.place]
+                                if dst.projections.is_empty() and rpl.projections.is_empty() and dst.local == rpl.local {
+                                    return const_operand_key(p, rv.operands[0], locals_start, const_stamp, const_key, cur_stamp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return (false, "")
+    }
+    let pl = p.places[op.place]
+    if pl.projections.is_empty() {
+        let rel = pl.local - locals_start
+        if rel >= 0 and rel < const_stamp.len and const_stamp[rel] == cur_stamp {
+            return (true, const_key[rel])
+        }
+    }
+    return (false, "")
+}
+
+// Returns (overlaps, via_dynamic_index).
+fn mir_places_overlap_ctx(
+    p: mir.MirProgram,
+    place_a: i64,
+    place_b: i64,
+    locals_start: i64,
+    const_stamp: [i64],
+    const_key: [str],
+    cur_stamp: i64,
+) -> (bool, bool) {
+    let pa = p.places[place_a]
+    let pb = p.places[place_b]
+    if pa.local != pb.local {
+        return (false, false)
+    }
+    let len_a = pa.projections.len
+    let len_b = pb.projections.len
+    let min_len = if len_a < len_b { len_a } else { len_b }
+    let mut saw_dynamic = false
+    let mut k: i64 = 0
+    while k < min_len {
+        let ra = p.projections[pa.projections[k]]
+        let rb = p.projections[pb.projections[k]]
+        if ra.kind != rb.kind {
+            return (false, false)
+        }
+        if ra.kind == mir.ProjectionKind.Field or ra.kind == mir.ProjectionKind.TupleIndex {
+            if ra.index != rb.index {
+                return (false, false)
+            }
+        } else if ra.kind == mir.ProjectionKind.ListIndex or ra.kind == mir.ProjectionKind.MapKey {
+            let (ha, ka) = const_operand_key(p, ra.index, locals_start, const_stamp, const_key, cur_stamp)
+            let (hb, kb) = const_operand_key(p, rb.index, locals_start, const_stamp, const_key, cur_stamp)
+            if ha and hb {
+                if ka != kb {
+                    return (false, false)
+                }
+            } else {
+                saw_dynamic = true
+            }
+        }
+        k += 1
+    }
+    return (true, saw_dynamic)
+}
+
+pub fn places_overlap(p: mir.MirProgram, place_a: i64, place_b: i64) -> bool {
+    let (ov, _) = mir_places_overlap_ctx(p, place_a, place_b, 0, [], [], -1)
+    return ov
+}
+
+// --- Borrow region collection & E2041 diagnostic pass per body ---
+
+fn record_eval_place_borrows(
+    p: mir.MirProgram,
+    body_id: i64,
+    block_id: i64,
+    sid: i64,
+    pid: i64,
+    depth: i64,
+    in_loop: bool,
+    regions: mut [BorrowRegion],
+) {
+    let place = p.places[pid]
+    for prid in place.projections {
+        let proj = p.projections[prid]
+        if proj.kind == mir.ProjectionKind.ListIndex or proj.kind == mir.ProjectionKind.MapKey {
+            record_eval_operand_borrow(p, body_id, block_id, sid, proj.index, depth, in_loop, regions)
+        }
+    }
+}
+
+fn record_eval_operand_borrow(
+    p: mir.MirProgram,
+    body_id: i64,
+    block_id: i64,
+    sid: i64,
+    oid: i64,
+    depth: i64,
+    in_loop: bool,
+    regions: mut [BorrowRegion],
+) {
+    if oid < 0 { return }
+    let op = p.operands[oid]
+    if op.kind == mir.OperandKind.Constant { return }
+    if op.kind == mir.OperandKind.Borrow {
+        let pl = p.places[op.place]
+        let loc = p.locals[pl.local]
+        let p_mut = loc.origin == mir.LocalOrigin.Param and loc.is_mut
+        regions.push(BorrowRegion {
+            body: body_id,
+            block: block_id,
+            statement: sid,
+            argument: -1,
+            place: op.place,
+            root_local: pl.local,
+            kind: BorrowRegionKind.EvalBorrow,
+            scope_depth: depth,
+            in_loop: in_loop,
+            parent_is_mut_param: p_mut,
+            span: op.span,
+        })
+    }
+    record_eval_place_borrows(p, body_id, block_id, sid, op.place, depth, in_loop, regions)
+}
+
+fn compute_scope_depths(p: mir.MirProgram, cfg: BorrowCfg) -> [i64] {
+    let mut entry_depth: [i64] = []
+    let mut seen: [bool] = []
+    let mut delta: [i64] = []
+    let mut b: i64 = 0
+    while b < cfg.bcount {
+        entry_depth.push(0)
+        seen.push(false)
+        let mut d: i64 = 0
+        if cfg.reachable[b] {
+            let blk = p.blocks[cfg.blocks_start + b]
+            for sid in blk.statements {
+                let k = p.statements[sid].kind
+                if k == mir.StatementKind.StorageLive { d += 1 }
+                else if k == mir.StatementKind.StorageDead { d -= 1 }
+            }
+        }
+        delta.push(d)
+        b += 1
+    }
+    if cfg.bcount == 0 { return entry_depth }
+    let mut q: [i64] = [cfg.entry_rel]
+    seen[cfg.entry_rel] = true
+    let mut pos: i64 = 0
+    while pos < q.len {
+        let cur = q[pos]
+        pos += 1
+        let mut out_d = entry_depth[cur] + delta[cur]
+        if out_d < 0 { out_d = 0 }
+        let mut e = cfg.succ_head[cur]
+        while e >= 0 {
+            let succ = cfg.succ_to[e]
+            if not seen[succ] {
+                seen[succ] = true
+                entry_depth[succ] = out_d
+                q.push(succ)
+            }
+            e = cfg.succ_next[e]
+        }
+    }
+    return entry_depth
+}
+
+fn collect_body_borrows(
+    p: mir.MirProgram,
+    cfg: BorrowCfg,
+    regions: mut [BorrowRegion],
+    calls_out: mut [CallBorrow],
+    diags: mut [diag.Diagnostic],
+) {
+    if cfg.bcount == 0 { return }
+    let entry_depth = compute_scope_depths(p, cfg)
+
+    // Per-block constant origin tracking (O(1) reset per block via stamp).
+    let mut const_stamp: [i64] = []
+    let mut const_key: [str] = []
+    // Per-call root grouping for linear-time E2041 checking across distinct locals.
+    let mut call_root_stamp: [i64] = []
+    let mut call_root_head: [i64] = []
+    let mut v: i64 = 0
+    while v < cfg.w {
+        const_stamp.push(0)
+        const_key.push("")
+        call_root_stamp.push(0)
+        call_root_head.push(-1)
+        v += 1
+    }
+    let mut call_check_stamp: i64 = 0
+
+    let mut b: i64 = 0
+    while b < cfg.bcount {
+        if cfg.reachable[b] {
+            let block_id = cfg.blocks_start + b
+            let block = p.blocks[block_id]
+            let block_stamp = b + 1
+            let mut cur_depth = entry_depth[b]
+            let in_loop = cfg.in_loop[b]
+
+            for sid in block.statements {
+                let st = p.statements[sid]
+                if st.kind == mir.StatementKind.StorageLive {
+                    cur_depth += 1
+                    const_stamp[p.places[st.place].local - cfg.locals_start] = 0
+                } else if st.kind == mir.StatementKind.StorageDead {
+                    if cur_depth > 0 { cur_depth -= 1 }
+                    const_stamp[p.places[st.place].local - cfg.locals_start] = 0
+                } else if st.kind == mir.StatementKind.Assign {
+                    let rv = p.values[st.value]
+                    for oid in rv.operands {
+                        record_eval_operand_borrow(p, cfg.body_id, block_id, sid, oid, cur_depth, in_loop, regions)
+                    }
+                    record_eval_place_borrows(p, cfg.body_id, block_id, sid, st.place, cur_depth, in_loop, regions)
+                    let dst = p.places[st.place]
+                    let dv = dst.local - cfg.locals_start
+                    if dst.projections.is_empty() {
+                        if rv.kind == mir.RvalueKind.Use and rv.operands.len == 1 {
+                            let (hc, ck) = const_operand_key(p, rv.operands[0], cfg.locals_start, const_stamp, const_key, block_stamp)
+                            if hc {
+                                const_stamp[dv] = block_stamp
+                                const_key[dv] = ck
+                            } else {
+                                const_stamp[dv] = 0
+                            }
+                        } else {
+                            const_stamp[dv] = 0
+                        }
+                    } else {
+                        const_stamp[dv] = 0
+                    }
+                } else if st.kind == mir.StatementKind.Call {
+                    let call = p.calls[st.call]
+                    if call.callee_kind == mir.CalleeKind.Indirect {
+                        let cop = p.operands[call.callee]
+                        if cop.kind == mir.OperandKind.Borrow {
+                            let pl = p.places[cop.place]
+                            let loc = p.locals[pl.local]
+                            let p_mut = loc.origin == mir.LocalOrigin.Param and loc.is_mut
+                            calls_out.push(CallBorrow { body: cfg.body_id, block: block_id, statement: sid, argument: -1, place: cop.place, kind: CallBorrowKind.Shared })
+                            regions.push(BorrowRegion {
+                                body: cfg.body_id,
+                                block: block_id,
+                                statement: sid,
+                                argument: -1,
+                                place: cop.place,
+                                root_local: pl.local,
+                                kind: BorrowRegionKind.CallShared,
+                                scope_depth: cur_depth,
+                                in_loop: in_loop,
+                                parent_is_mut_param: p_mut,
+                                span: cop.span,
+                            })
+                        }
+                        record_eval_place_borrows(p, cfg.body_id, block_id, sid, cop.place, cur_depth, in_loop, regions)
+                    }
+
+                    let mut mut_places: [i64] = []
+                    let mut mut_spans: [source.Span] = []
+                    let mut ai: i64 = 0
+                    while ai < call.args.len {
+                        let arg = p.call_arguments[call.args[ai]]
+                        if arg.kind == mir.CallArgumentKind.MutPlace {
+                            let pl = p.places[arg.id]
+                            let loc = p.locals[pl.local]
+                            let p_mut = loc.origin == mir.LocalOrigin.Param and loc.is_mut
+                            calls_out.push(CallBorrow { body: cfg.body_id, block: block_id, statement: sid, argument: ai, place: arg.id, kind: CallBorrowKind.Mutable })
+                            regions.push(BorrowRegion {
+                                body: cfg.body_id,
+                                block: block_id,
+                                statement: sid,
+                                argument: ai,
+                                place: arg.id,
+                                root_local: pl.local,
+                                kind: if p_mut { BorrowRegionKind.ReborrowMut } else { BorrowRegionKind.CallMutable },
+                                scope_depth: cur_depth,
+                                in_loop: in_loop,
+                                parent_is_mut_param: p_mut,
+                                span: arg.span,
+                            })
+                            record_eval_place_borrows(p, cfg.body_id, block_id, sid, arg.id, cur_depth, in_loop, regions)
+                            mut_places.push(arg.id)
+                            mut_spans.push(arg.span)
+                        } else {
+                            let aop = p.operands[arg.id]
+                            if aop.kind == mir.OperandKind.Borrow {
+                                let pl = p.places[aop.place]
+                                let loc = p.locals[pl.local]
+                                let p_mut = loc.origin == mir.LocalOrigin.Param and loc.is_mut
+                                calls_out.push(CallBorrow { body: cfg.body_id, block: block_id, statement: sid, argument: ai, place: aop.place, kind: CallBorrowKind.Shared })
+                                regions.push(BorrowRegion {
+                                    body: cfg.body_id,
+                                    block: block_id,
+                                    statement: sid,
+                                    argument: ai,
+                                    place: aop.place,
+                                    root_local: pl.local,
+                                    kind: BorrowRegionKind.CallShared,
+                                    scope_depth: cur_depth,
+                                    in_loop: in_loop,
+                                    parent_is_mut_param: p_mut,
+                                    span: arg.span,
+                                })
+                                record_eval_place_borrows(p, cfg.body_id, block_id, sid, aop.place, cur_depth, in_loop, regions)
+                            } else if aop.kind != mir.OperandKind.Constant {
+                                record_eval_place_borrows(p, cfg.body_id, block_id, sid, aop.place, cur_depth, in_loop, regions)
+                            }
+                        }
+                        ai += 1
+                    }
+
+                    // Check overlapping mutable borrows in this call (E2041).
+                    if mut_places.len >= 2 {
+                        call_check_stamp += 1
+                        let mut node_idx: [i64] = []
+                        let mut node_next: [i64] = []
+                        let mut j: i64 = 0
+                        while j < mut_places.len {
+                            let pj = mut_places[j]
+                            let rv = p.places[pj].local - cfg.locals_start
+                            let mut cur = if call_root_stamp[rv] == call_check_stamp { call_root_head[rv] } else { -1 }
+                            let mut conflict_place: i64 = -1
+                            let mut conflict_dyn = false
+                            while cur >= 0 {
+                                let pi = mut_places[node_idx[cur]]
+                                let (ov, is_dyn) = mir_places_overlap_ctx(p, pi, pj, cfg.locals_start, const_stamp, const_key, block_stamp)
+                                if ov {
+                                    conflict_place = pi
+                                    conflict_dyn = is_dyn
+                                }
+                                cur = node_next[cur]
+                            }
+                            if conflict_place >= 0 {
+                                let first_s = mir.format_place(p, conflict_place)
+                                let second_s = mir.format_place(p, pj)
+                                let msg = if conflict_dyn {
+                                    "Potentially overlapping mutable borrow of '{first_s}' and '{second_s}' via dynamic index in the same call."
+                                } else {
+                                    "Overlapping mutable borrow of '{first_s}' and '{second_s}' in the same call."
+                                }
+                                diags.push(diag.diag_error("E2041", msg, mut_spans[j], "conflicting mutable borrow"))
+                            }
+                            let nid = node_idx.len
+                            node_idx.push(j)
+                            let prev_h = if call_root_stamp[rv] == call_check_stamp { call_root_head[rv] } else { -1 }
+                            node_next.push(prev_h)
+                            call_root_stamp[rv] = call_check_stamp
+                            call_root_head[rv] = nid
+                            j += 1
+                        }
+                    }
+
+                    // Clear constant origins for mutated arguments and call destination.
+                    for mp in mut_places {
+                        const_stamp[p.places[mp].local - cfg.locals_start] = 0
+                    }
+                    record_eval_place_borrows(p, cfg.body_id, block_id, sid, st.place, cur_depth, in_loop, regions)
+                    const_stamp[p.places[st.place].local - cfg.locals_start] = 0
+                } else {
+                    record_eval_place_borrows(p, cfg.body_id, block_id, sid, st.place, cur_depth, in_loop, regions)
+                }
+            }
+
+            let term = p.terminators[block.terminator]
+            if term.operand != mir.NO_ID {
+                record_eval_operand_borrow(p, cfg.body_id, block_id, -1, term.operand, cur_depth, in_loop, regions)
+            }
+        }
+        b += 1
+    }
+}
+
+// --- Release planning per body (bit-parallel, linear in blocks + edges + events) ---
+
+struct RelTouch {
+    locals_start: i64
+    cur_block: i64
+    is_heap: [bool]
+    has_marker: [bool]
+    first_block: [i64]
+    multi_block: [bool]
+    // Per-(block, local) ownership summary for OwnedHeap locals
+    touch_var: [i64]
+    touch_block: [i64]
+    touch_has_mod: [bool]
+    touch_exit_state: [i64]
+    touch_in_state: [i64]
+    touch_next_var: [i64]
+    touch_next_block: [i64]
+    var_touch_head: [i64]
+    block_touch_head: [i64]
+    local_stamp: [i64]
+    local_touch_id: [i64]
+    // Upward-exposed uses and whole defs for non-marked OwnedHeap liveness
+    def_stamp: [i64]
+    use_stamp: [i64]
+    ue_head: [i64]
+    ue_block: [i64]
+    ue_next: [i64]
+    def_head: [i64]
+    def_block: [i64]
+    def_next: [i64]
+}
+
+fn rel_get_or_add(rt: mut RelTouch, v: i64) -> i64 {
+    if rt.local_stamp[v] == rt.cur_block {
+        return rt.local_touch_id[v]
+    }
+    let tid = rt.touch_var.len
+    rt.touch_var.push(v)
+    rt.touch_block.push(rt.cur_block)
+    rt.touch_has_mod.push(false)
+    rt.touch_exit_state.push(own.STATE_BOTTOM)
+    rt.touch_in_state.push(own.STATE_UNINIT)
+    rt.touch_next_var.push(rt.var_touch_head[v])
+    rt.var_touch_head[v] = tid
+    rt.touch_next_block.push(rt.block_touch_head[rt.cur_block])
+    rt.block_touch_head[rt.cur_block] = tid
+    let fb = rt.first_block[v]
+    if fb == -1 { rt.first_block[v] = rt.cur_block }
+    else if fb != rt.cur_block { rt.multi_block[v] = true }
+    rt.local_stamp[v] = rt.cur_block
+    rt.local_touch_id[v] = tid
+    return tid
+}
+
+fn rel_note_use(rt: mut RelTouch, v: i64) {
+    if not rt.is_heap[v] { return }
+    let _ = rel_get_or_add(rt, v)
+    if rt.def_stamp[v] != rt.cur_block and rt.use_stamp[v] != rt.cur_block {
+        rt.use_stamp[v] = rt.cur_block
+        let id = rt.ue_block.len
+        rt.ue_block.push(rt.cur_block)
+        rt.ue_next.push(rt.ue_head[v])
+        rt.ue_head[v] = id
+    }
+}
+
+fn rel_note_def(rt: mut RelTouch, v: i64, state: i64, is_whole_def: bool) {
+    if not rt.is_heap[v] { return }
+    let tid = rel_get_or_add(rt, v)
+    rt.touch_has_mod[tid] = true
+    rt.touch_exit_state[tid] = state
+    if is_whole_def and rt.def_stamp[v] != rt.cur_block {
+        rt.def_stamp[v] = rt.cur_block
+        let id = rt.def_block.len
+        rt.def_block.push(rt.cur_block)
+        rt.def_next.push(rt.def_head[v])
+        rt.def_head[v] = id
+    }
+}
+
+fn rel_scan_place_read(p: mir.MirProgram, rt: mut RelTouch, pid: i64) {
+    let pl = p.places[pid]
+    rel_note_use(rt, pl.local - rt.locals_start)
+    for prid in pl.projections {
+        let proj = p.projections[prid]
+        if proj.kind == mir.ProjectionKind.ListIndex or proj.kind == mir.ProjectionKind.MapKey {
+            rel_scan_operand(p, rt, proj.index)
+        }
+    }
+}
+
+fn rel_scan_operand(p: mir.MirProgram, rt: mut RelTouch, oid: i64) {
+    if oid < 0 { return }
+    let op = p.operands[oid]
+    if op.kind == mir.OperandKind.Constant { return }
+    let pl = p.places[op.place]
+    rel_scan_place_read(p, rt, op.place)
+    if op.kind == mir.OperandKind.Move and pl.projections.is_empty() {
+        rel_note_def(rt, pl.local - rt.locals_start, own.STATE_MOVED, false)
+    }
+}
+
+fn rel_scan_write(p: mir.MirProgram, rt: mut RelTouch, pid: i64) {
+    let pl = p.places[pid]
+    if pl.projections.is_empty() {
+        rel_note_def(rt, pl.local - rt.locals_start, own.STATE_OWNED, true)
+    } else {
+        rel_scan_place_read(p, rt, pid)
+    }
+}
+
+fn rel_sim_operand(p: mir.MirProgram, locals_start: i64, oid: i64, is_heap: [bool], cur_state: mut [i64]) {
+    if oid < 0 { return }
+    let op = p.operands[oid]
+    if op.kind == mir.OperandKind.Constant { return }
+    if op.kind == mir.OperandKind.Move {
+        let pl = p.places[op.place]
+        if pl.projections.is_empty() {
+            let v = pl.local - locals_start
+            if is_heap[v] { cur_state[v] = own.STATE_MOVED }
+        }
+    }
+}
+
+fn sort_i64_desc(arr: [i64]) -> [i64] {
+    if arr.len <= 1 { return arr }
+    let mid = arr.len / 2
+    let mut left: [i64] = []
+    let mut right: [i64] = []
+    let mut i: i64 = 0
+    while i < mid { left.push(arr[i]) i += 1 }
+    while i < arr.len { right.push(arr[i]) i += 1 }
+    let sl = sort_i64_desc(left)
+    let sr = sort_i64_desc(right)
+    let mut out: [i64] = []
+    let mut li: i64 = 0
+    let mut ri: i64 = 0
+    while li < sl.len and ri < sr.len {
+        if sl[li] >= sr[ri] { out.push(sl[li]) li += 1 }
+        else { out.push(sr[ri]) ri += 1 }
+    }
+    while li < sl.len { out.push(sl[li]) li += 1 }
+    while ri < sr.len { out.push(sr[ri]) ri += 1 }
+    return out
+}
+
+fn rel_work_before(rpo_index: [i64], a: i64, b: i64, reverse: bool) -> bool {
+    if reverse { return rpo_index[a] > rpo_index[b] }
+    return rpo_index[a] < rpo_index[b]
+}
+
+fn rel_work_push(rpo_index: [i64], heap: mut [i64], block: i64, reverse: bool) {
+    heap.push(block)
+    let mut i = heap.len - 1
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if not rel_work_before(rpo_index, heap[i], heap[parent], reverse) { return }
+        let tmp = heap[parent]
+        heap[parent] = heap[i]
+        heap[i] = tmp
+        i = parent
+    }
+}
+
+fn rel_work_pop(rpo_index: [i64], heap: mut [i64], reverse: bool) -> i64 {
+    let result = heap[0]
+    let last = heap[heap.len - 1]
+    let _ = heap.pop()
+    if heap.is_empty() { return result }
+    heap[0] = last
+    let mut i: i64 = 0
+    let mut done = false
+    while not done {
+        let left = i * 2 + 1
+        if left >= heap.len { done = true }
+        else {
+            let right = left + 1
+            let mut child = left
+            if right < heap.len and rel_work_before(rpo_index, heap[right], heap[left], reverse) { child = right }
+            if not rel_work_before(rpo_index, heap[child], heap[i], reverse) { done = true }
+            else {
+                let tmp = heap[i]
+                heap[i] = heap[child]
+                heap[child] = tmp
+                i = child
+            }
+        }
+    }
+    return result
+}
+
+fn plan_body_releases(p: mir.MirProgram, cfg: BorrowCfg, plan: mut ReleasePlan) {
+    if cfg.bcount == 0 or cfg.w == 0 { return }
+
+    let mut rt = RelTouch {
+        locals_start: cfg.locals_start,
+        cur_block: 0,
+        is_heap: [],
+        has_marker: [],
+        first_block: [],
+        multi_block: [],
+        touch_var: [],
+        touch_block: [],
+        touch_has_mod: [],
+        touch_exit_state: [],
+        touch_in_state: [],
+        touch_next_var: [],
+        touch_next_block: [],
+        var_touch_head: [],
+        block_touch_head: [],
+        local_stamp: [],
+        local_touch_id: [],
+        def_stamp: [],
+        use_stamp: [],
+        ue_head: [],
+        ue_block: [],
+        ue_next: [],
+        def_head: [],
+        def_block: [],
+        def_next: [],
+    }
+    let mut any_heap = false
+    let mut v: i64 = 0
+    while v < cfg.w {
+        let is_h = own.classify_local(p, cfg.locals_start + v) == own.LocalOwnClass.OwnedHeap
+        if is_h { any_heap = true }
+        rt.is_heap.push(is_h)
+        rt.has_marker.push(false)
+        rt.first_block.push(-1)
+        rt.multi_block.push(false)
+        rt.var_touch_head.push(-1)
+        rt.local_stamp.push(-1)
+        rt.local_touch_id.push(-1)
+        rt.def_stamp.push(-1)
+        rt.use_stamp.push(-1)
+        rt.ue_head.push(-1)
+        rt.def_head.push(-1)
+        v += 1
+    }
+    if not any_heap { return }
+
+    let mut b: i64 = 0
+    while b < cfg.bcount {
+        rt.block_touch_head.push(-1)
+        b += 1
+    }
+
+    // Step 1: Summarize all OwnedHeap events across reachable blocks.
+    b = 0
+    while b < cfg.bcount {
+        if cfg.reachable[b] {
+            rt.cur_block = b
+            let block = p.blocks[cfg.blocks_start + b]
+            for sid in block.statements {
+                let st = p.statements[sid]
+                if st.kind == mir.StatementKind.StorageLive or st.kind == mir.StatementKind.StorageDead {
+                    let lv = p.places[st.place].local - cfg.locals_start
+                    rt.has_marker[lv] = true
+                    rel_note_def(rt, lv, own.STATE_UNINIT, true)
+                } else if st.kind == mir.StatementKind.Assign {
+                    let rv = p.values[st.value]
+                    for oid in rv.operands { rel_scan_operand(p, rt, oid) }
+                    rel_scan_write(p, rt, st.place)
+                } else if st.kind == mir.StatementKind.Call {
+                    let call = p.calls[st.call]
+                    if call.callee_kind == mir.CalleeKind.Indirect { rel_scan_operand(p, rt, call.callee) }
+                    for aid in call.args {
+                        let arg = p.call_arguments[aid]
+                        if arg.kind == mir.CallArgumentKind.Value { rel_scan_operand(p, rt, arg.id) }
+                        else { rel_scan_place_read(p, rt, arg.id) }
+                    }
+                    rel_scan_write(p, rt, st.place)
+                } else if st.kind == mir.StatementKind.Drop {
+                    let pl = p.places[st.place]
+                    if pl.projections.is_empty() {
+                        rel_note_def(rt, pl.local - cfg.locals_start, own.STATE_MOVED, false)
+                    } else {
+                        rel_scan_place_read(p, rt, st.place)
+                    }
+                } else {
+                    rel_scan_place_read(p, rt, st.place)
+                }
+            }
+            let term = p.terminators[block.terminator]
+            if term.operand != mir.NO_ID { rel_scan_operand(p, rt, term.operand) }
+        }
+        b += 1
+    }
+
+    // Collect cross-block OwnedHeap candidates (single-block locals start STATE_UNINIT and never cross edges).
+    let mut cross: [i64] = []
+    v = 0
+    while v < cfg.w {
+        if rt.is_heap[v] and rt.multi_block[v] {
+            cross.push(v)
+        }
+        v += 1
+    }
+
+    // Per-edge and per-return-block extra releases for cross-block non-marked OwnedHeap temps.
+    let ecount = cfg.succ_to.len
+    let mut edge_extra_head: [i64] = []
+    let mut ei: i64 = 0
+    while ei < ecount { edge_extra_head.push(-1) ei += 1 }
+    let mut ret_extra_head: [i64] = []
+    b = 0
+    while b < cfg.bcount { ret_extra_head.push(-1) b += 1 }
+    let mut extra_local: [i64] = []
+    let mut extra_next: [i64] = []
+
+    if not cross.is_empty() {
+        let mut in_o: [u64] = []
+        let mut out_o: [u64] = []
+        let mut in_no: [u64] = []
+        let mut out_no: [u64] = []
+        let mut go: [u64] = []
+        let mut gm: [u64] = []
+        let mut gu: [u64] = []
+        let mut live_in: [u64] = []
+        let mut live_out: [u64] = []
+        let mut ue_gen: [u64] = []
+        let mut def_kill: [u64] = []
+        let mut queued: [bool] = []
+        let mut active_stamp: [i64] = []
+        b = 0
+        while b < cfg.bcount {
+            in_o.push(0) out_o.push(0) in_no.push(0) out_no.push(0)
+            go.push(0) gm.push(0) gu.push(0)
+            live_in.push(0) live_out.push(0) ue_gen.push(0) def_kill.push(0)
+            queued.push(false) active_stamp.push(0)
+            b += 1
+        }
+
+        let all: u64 = 18446744073709551615
+        let mut batch_id: i64 = 0
+        let mut base: i64 = 0
+        while base < cross.len {
+            batch_id += 1
+            let mut batch_count = cross.len - base
+            if batch_count > 64 { batch_count = 64 }
+            let mut active: [i64] = []
+            let mut nonmarked_mask: u64 = 0
+            let mut marked_mask: u64 = 0
+            let mut n: i64 = 0
+            while n < batch_count {
+                let cv = cross[base + n]
+                let one: u64 = 1
+                let bit = one << n
+                if rt.has_marker[cv] {
+                    marked_mask = marked_mask | bit
+                } else {
+                    nonmarked_mask = nonmarked_mask | bit
+                }
+                let mut t = rt.var_touch_head[cv]
+                while t >= 0 {
+                    let tb = rt.touch_block[t]
+                    if active_stamp[tb] != batch_id { active_stamp[tb] = batch_id active.push(tb) }
+                    if rt.touch_has_mod[t] {
+                        if rt.touch_exit_state[t] == own.STATE_OWNED { go[tb] = go[tb] | bit }
+                        else if rt.touch_exit_state[t] == own.STATE_MOVED { gm[tb] = gm[tb] | bit }
+                        else { gu[tb] = gu[tb] | bit }
+                    }
+                    t = rt.touch_next_var[t]
+                }
+                if not rt.has_marker[cv] {
+                    let mut ue = rt.ue_head[cv]
+                    while ue >= 0 {
+                        let ub = rt.ue_block[ue]
+                        if active_stamp[ub] != batch_id { active_stamp[ub] = batch_id active.push(ub) }
+                        ue_gen[ub] = ue_gen[ub] | bit
+                        ue = rt.ue_next[ue]
+                    }
+                    let mut de = rt.def_head[cv]
+                    while de >= 0 {
+                        let db = rt.def_block[de]
+                        if active_stamp[db] != batch_id { active_stamp[db] = batch_id active.push(db) }
+                        def_kill[db] = def_kill[db] | bit
+                        de = rt.def_next[de]
+                    }
+                }
+                n += 1
+            }
+
+            // Step A: Sparse reverse-RPO backward liveness for non-marked OwnedHeap temps.
+            let mut work: [i64] = []
+            if nonmarked_mask != 0 {
+                for ab in active {
+                    if ue_gen[ab] != 0 and not queued[ab] {
+                        queued[ab] = true
+                        rel_work_push(cfg.rpo_index, work, ab, true)
+                    }
+                }
+                while not work.is_empty() {
+                    let cur = rel_work_pop(cfg.rpo_index, work, true)
+                    queued[cur] = false
+                    let li = (ue_gen[cur] | (live_out[cur] & (def_kill[cur] ^ all))) & nonmarked_mask
+                    if li != live_in[cur] {
+                        live_in[cur] = li
+                        let mut pe = cfg.pred_head[cur]
+                        while pe >= 0 {
+                            let pred = cfg.pred_from[pe]
+                            if cfg.reachable[pred] {
+                                let add = li & (live_out[pred] ^ all)
+                                if add != 0 {
+                                    if active_stamp[pred] != batch_id { active_stamp[pred] = batch_id active.push(pred) }
+                                    live_out[pred] = live_out[pred] | add
+                                    if not queued[pred] { queued[pred] = true rel_work_push(cfg.rpo_index, work, pred, true) }
+                                }
+                            }
+                            pe = cfg.pred_next[pe]
+                        }
+                    }
+                }
+            }
+
+            // Step B: Sparse RPO forward OWNED propagation seeded only at definition blocks (go[ab] != 0).
+            for ab in active {
+                if go[ab] != 0 and not queued[ab] {
+                    queued[ab] = true
+                    rel_work_push(cfg.rpo_index, work, ab, false)
+                }
+            }
+            while not work.is_empty() {
+                let cur = rel_work_pop(cfg.rpo_index, work, false)
+                queued[cur] = false
+                let yo = (in_o[cur] & ((gm[cur] | gu[cur]) ^ all)) | go[cur]
+                if yo != out_o[cur] {
+                    out_o[cur] = yo
+                    let mut se = cfg.succ_head[cur]
+                    while se >= 0 {
+                        let succ = cfg.succ_to[se]
+                        let prop = yo & (marked_mask | live_in[succ])
+                        let add = prop & (in_o[succ] ^ all)
+                        if add != 0 {
+                            if active_stamp[succ] != batch_id { active_stamp[succ] = batch_id active.push(succ) }
+                            in_o[succ] = in_o[succ] | add
+                            if not queued[succ] { queued[succ] = true rel_work_push(cfg.rpo_index, work, succ, false) }
+                        }
+                        se = cfg.succ_next[se]
+                    }
+                }
+            }
+
+            // Step C: Sparse RPO forward NOT-OWNED propagation strictly inside OWNED blocks.
+            for cur in active {
+                if in_o[cur] != 0 {
+                    let mut seed_no: u64 = if cur == cfg.entry_rel { in_o[cur] } else { 0 }
+                    let mut pe = cfg.pred_head[cur]
+                    while pe >= 0 {
+                        let pred = cfg.pred_from[pe]
+                        if cfg.reachable[pred] {
+                            seed_no = seed_no | (in_o[cur] & (out_o[pred] ^ all))
+                        }
+                        pe = cfg.pred_next[pe]
+                    }
+                    if seed_no != 0 {
+                        in_no[cur] = seed_no
+                        if not queued[cur] { queued[cur] = true rel_work_push(cfg.rpo_index, work, cur, false) }
+                    }
+                }
+            }
+            while not work.is_empty() {
+                let cur = rel_work_pop(cfg.rpo_index, work, false)
+                queued[cur] = false
+                let yno = (in_no[cur] & (go[cur] ^ all)) & out_o[cur]
+                if yno != out_no[cur] {
+                    out_no[cur] = yno
+                    let mut se = cfg.succ_head[cur]
+                    while se >= 0 {
+                        let succ = cfg.succ_to[se]
+                        let add = yno & in_o[succ] & (in_no[succ] ^ all)
+                        if add != 0 {
+                            in_no[succ] = in_no[succ] | add
+                            if not queued[succ] { queued[succ] = true rel_work_push(cfg.rpo_index, work, succ, false) }
+                        }
+                        se = cfg.succ_next[se]
+                    }
+                }
+            }
+
+            // Record exact definitely-OWNED entry state on every touch node for this batch.
+            n = 0
+            while n < batch_count {
+                let cv = cross[base + n]
+                let one: u64 = 1
+                let bit = one << n
+                let mut t = rt.var_touch_head[cv]
+                while t >= 0 {
+                    let tb = rt.touch_block[t]
+                    let is_def_owned = (in_o[tb] & bit) != 0 and (in_no[tb] & bit) == 0
+                    rt.touch_in_state[t] = if is_def_owned { own.STATE_OWNED } else { own.STATE_UNINIT }
+                    t = rt.touch_next_var[t]
+                }
+                n += 1
+            }
+
+            // Materialize exact non-marked temp deaths on CFG edges and Return exits.
+            if nonmarked_mask != 0 {
+                for cur in active {
+                    let def_owned_out = out_o[cur] & (out_no[cur] ^ all) & nonmarked_mask
+                    if def_owned_out != 0 {
+                        let term_kind = p.terminators[p.blocks[cfg.blocks_start + cur].terminator].kind
+                        if term_kind == mir.TerminatorKind.Return {
+                            let ret_mask = def_owned_out & (def_kill[cur] | live_in[cur])
+                            if ret_mask != 0 {
+                                n = 0
+                                while n < batch_count {
+                                    let one: u64 = 1
+                                    if (ret_mask & (one << n)) != 0 {
+                                        let nid = extra_local.len
+                                        extra_local.push(cfg.locals_start + cross[base + n])
+                                        extra_next.push(ret_extra_head[cur])
+                                        ret_extra_head[cur] = nid
+                                    }
+                                    n += 1
+                                }
+                            }
+                        } else if term_kind == mir.TerminatorKind.Goto or term_kind == mir.TerminatorKind.Branch or term_kind == mir.TerminatorKind.Switch {
+                            let mut se = cfg.succ_head[cur]
+                            while se >= 0 {
+                                let succ = cfg.succ_to[se]
+                                let death_mask = def_owned_out & (
+                                    (live_out[cur] & (live_in[succ] ^ all))
+                                    | ((live_out[cur] ^ all) & (def_kill[cur] | live_in[cur]))
+                                )
+                                if death_mask != 0 {
+                                    n = 0
+                                    while n < batch_count {
+                                        let one: u64 = 1
+                                        if (death_mask & (one << n)) != 0 {
+                                            let nid = extra_local.len
+                                            extra_local.push(cfg.locals_start + cross[base + n])
+                                            extra_next.push(edge_extra_head[se])
+                                            edge_extra_head[se] = nid
+                                        }
+                                        n += 1
+                                    }
+                                }
+                                se = cfg.succ_next[se]
+                            }
+                        }
+                    }
+                }
+            }
+
+            for cur in active {
+                in_o[cur] = 0 out_o[cur] = 0 in_no[cur] = 0 out_no[cur] = 0
+                go[cur] = 0 gm[cur] = 0 gu[cur] = 0
+                live_in[cur] = 0 live_out[cur] = 0 ue_gen[cur] = 0 def_kill[cur] = 0
+            }
+            base += batch_count
+        }
+    }
+
+    // Step 3: Simulate each reachable block to collect exact StorageDead releases
+    // (preserving reverse declaration order) and single-block temp releases.
+    let mut cur_state: [i64] = []
+    v = 0
+    while v < cfg.w { cur_state.push(own.STATE_UNINIT) v += 1 }
+
+    b = 0
+    while b < cfg.bcount {
+        if cfg.reachable[b] {
+            let block_id = cfg.blocks_start + b
+            let block = p.blocks[block_id]
+            let stmts = block.statements
+
+            let mut single_nonmarked: [i64] = []
+            let mut tid = rt.block_touch_head[b]
+            while tid >= 0 {
+                let tv = rt.touch_var[tid]
+                cur_state[tv] = if rt.multi_block[tv] { rt.touch_in_state[tid] } else { own.STATE_UNINIT }
+                if not rt.multi_block[tv] and not rt.has_marker[tv] {
+                    single_nonmarked.push(tv)
+                }
+                tid = rt.touch_next_block[tid]
+            }
+
+            // Find trailing StorageDead suffix of this block.
+            let mut trailing_sd_start = stmts.len
+            while trailing_sd_start > 0 and p.statements[stmts[trailing_sd_start - 1]].kind == mir.StatementKind.StorageDead {
+                trailing_sd_start -= 1
+            }
+
+            let mut trailing_releases: [i64] = []
+            let mut si: i64 = 0
+            while si < stmts.len {
+                let sid = stmts[si]
+                let st = p.statements[sid]
+                if st.kind == mir.StatementKind.StorageLive {
+                    let lv = p.places[st.place].local - cfg.locals_start
+                    cur_state[lv] = own.STATE_UNINIT
+                } else if st.kind == mir.StatementKind.StorageDead {
+                    let lv = p.places[st.place].local - cfg.locals_start
+                    if rt.is_heap[lv] and cur_state[lv] == own.STATE_OWNED {
+                        if si >= trailing_sd_start {
+                            trailing_releases.push(cfg.locals_start + lv)
+                        } else {
+                            plan.mid_block.push(MidBlockRelease {
+                                body: cfg.body_id,
+                                block: block_id,
+                                statement: sid,
+                                local: cfg.locals_start + lv,
+                            })
+                        }
+                    }
+                    cur_state[lv] = own.STATE_UNINIT
+                } else if st.kind == mir.StatementKind.Assign {
+                    let rv = p.values[st.value]
+                    for oid in rv.operands { rel_sim_operand(p, cfg.locals_start, oid, rt.is_heap, cur_state) }
+                    let dst = p.places[st.place]
+                    if dst.projections.is_empty() {
+                        let dv = dst.local - cfg.locals_start
+                        if rt.is_heap[dv] { cur_state[dv] = own.STATE_OWNED }
+                    }
+                } else if st.kind == mir.StatementKind.Call {
+                    let call = p.calls[st.call]
+                    if call.callee_kind == mir.CalleeKind.Indirect {
+                        rel_sim_operand(p, cfg.locals_start, call.callee, rt.is_heap, cur_state)
+                    }
+                    for aid in call.args {
+                        let arg = p.call_arguments[aid]
+                        if arg.kind == mir.CallArgumentKind.Value {
+                            rel_sim_operand(p, cfg.locals_start, arg.id, rt.is_heap, cur_state)
+                        }
+                    }
+                    let dst = p.places[st.place]
+                    if dst.projections.is_empty() {
+                        let dv = dst.local - cfg.locals_start
+                        if rt.is_heap[dv] { cur_state[dv] = own.STATE_OWNED }
+                    }
+                } else if st.kind == mir.StatementKind.Drop {
+                    let pl = p.places[st.place]
+                    if pl.projections.is_empty() {
+                        let dv = pl.local - cfg.locals_start
+                        if rt.is_heap[dv] { cur_state[dv] = own.STATE_MOVED }
+                    }
+                }
+                si += 1
+            }
+
+            let term = p.terminators[block.terminator]
+            if term.operand != mir.NO_ID {
+                rel_sim_operand(p, cfg.locals_start, term.operand, rt.is_heap, cur_state)
+            }
+
+            let mut single_owned_temps: [i64] = []
+            for sv in single_nonmarked {
+                if cur_state[sv] == own.STATE_OWNED {
+                    single_owned_temps.push(cfg.locals_start + sv)
+                }
+            }
+
+            if term.kind == mir.TerminatorKind.Return {
+                let mut extra_temps: [i64] = []
+                for loc_id in single_owned_temps { extra_temps.push(loc_id) }
+                let mut ec = ret_extra_head[b]
+                while ec >= 0 {
+                    extra_temps.push(extra_local[ec])
+                    ec = extra_next[ec]
+                }
+                let sorted_temps = sort_i64_desc(extra_temps)
+                if not trailing_releases.is_empty() or not sorted_temps.is_empty() {
+                    let start = plan.edge_locals.len
+                    for loc_id in trailing_releases { plan.edge_locals.push(loc_id) }
+                    for loc_id in sorted_temps { plan.edge_locals.push(loc_id) }
+                    plan.edges.push(ReleaseEdge {
+                        body: cfg.body_id,
+                        from_block: block_id,
+                        to_block: -1,
+                        kind: ReleaseEdgeKind.Return,
+                        locals_start: start,
+                        locals_len: plan.edge_locals.len - start,
+                    })
+                }
+            } else if term.kind == mir.TerminatorKind.Goto or term.kind == mir.TerminatorKind.Branch or term.kind == mir.TerminatorKind.Switch {
+                let mut se = cfg.succ_head[b]
+                while se >= 0 {
+                    let succ = cfg.succ_to[se]
+                    let mut extra_temps: [i64] = []
+                    for loc_id in single_owned_temps { extra_temps.push(loc_id) }
+                    let mut ec = edge_extra_head[se]
+                    while ec >= 0 {
+                        extra_temps.push(extra_local[ec])
+                        ec = extra_next[ec]
+                    }
+                    let sorted_temps = sort_i64_desc(extra_temps)
+                    if not trailing_releases.is_empty() or not sorted_temps.is_empty() {
+                        let kind = if cfg.succ_is_back[se] {
+                            ReleaseEdgeKind.LoopBack
+                        } else if not trailing_releases.is_empty() {
+                            ReleaseEdgeKind.ScopeExit
+                        } else {
+                            ReleaseEdgeKind.BranchExit
+                        }
+                        let start = plan.edge_locals.len
+                        for loc_id in trailing_releases { plan.edge_locals.push(loc_id) }
+                        for loc_id in sorted_temps { plan.edge_locals.push(loc_id) }
+                        plan.edges.push(ReleaseEdge {
+                            body: cfg.body_id,
+                            from_block: block_id,
+                            to_block: cfg.blocks_start + succ,
+                            kind: kind,
+                            locals_start: start,
+                            locals_len: plan.edge_locals.len - start,
+                        })
+                    }
+                    se = cfg.succ_next[se]
+                }
+            }
+        }
+        b += 1
+    }
+}
+
+// --- Public entry points & deterministic dumpers ---
+
+pub fn analyze_program(p: mir.MirProgram) -> BorrowAnalysis {
+    let mut regions: [BorrowRegion] = []
+    let mut calls_out: [CallBorrow] = []
+    let mut diags: [diag.Diagnostic] = []
+    let mut plan = ReleasePlan { edges: [], edge_locals: [], mid_block: [] }
+
+    let mut bid: i64 = 0
+    while bid < p.bodies.len {
+        let cfg = build_borrow_cfg(p, bid)
+        collect_body_borrows(p, cfg, regions, calls_out, diags)
+        plan_body_releases(p, cfg, plan)
+        bid += 1
+    }
+    return BorrowAnalysis {
+        regions: regions,
+        call_borrows: calls_out,
+        diagnostics: diags,
+        release_plan: plan,
+    }
+}
+
+fn append_call_borrows(p: mir.MirProgram, body: i64, block: i64, sid: i64, out: mut [CallBorrow]) {
+    let call = p.calls[p.statements[sid].call]
+    if call.callee_kind == mir.CalleeKind.Indirect {
+        let op = p.operands[call.callee]
+        if op.kind == mir.OperandKind.Borrow {
+            out.push(CallBorrow { body: body, block: block, statement: sid, argument: -1, place: op.place, kind: CallBorrowKind.Shared })
+        }
+    }
+    let mut index: i64 = 0
+    for arg_id in call.args {
+        let arg = p.call_arguments[arg_id]
+        if arg.kind == mir.CallArgumentKind.MutPlace {
+            out.push(CallBorrow { body: body, block: block, statement: sid, argument: index, place: arg.id, kind: CallBorrowKind.Mutable })
+        } else {
+            let op = p.operands[arg.id]
+            if op.kind == mir.OperandKind.Borrow {
+                out.push(CallBorrow { body: body, block: block, statement: sid, argument: index, place: op.place, kind: CallBorrowKind.Shared })
+            }
+        }
+        index += 1
+    }
+}
+
+// `sid` identifies a verified call statement in the given body and block.
+pub fn call_borrows(p: mir.MirProgram, body: i64, block: i64, sid: i64) -> [CallBorrow] {
+    let mut out: [CallBorrow] = []
+    append_call_borrows(p, body, block, sid, out)
+    return out
+}
+
+// The input must have passed MIR verification and ownership marking.
+pub fn collect_call_borrows(p: mir.MirProgram) -> [CallBorrow] {
+    let mut out: [CallBorrow] = []
+    let mut bid: i64 = 0
+    while bid < p.bodies.len {
+        let body = p.bodies[bid]
+        let mut bb = body.blocks_start
+        while bb < body.blocks_start + body.blocks_len {
+            let block = p.blocks[bb]
+            for sid in block.statements {
+                let stmt = p.statements[sid]
+                if stmt.kind == mir.StatementKind.Call {
+                    append_call_borrows(p, bid, bb, sid, out)
+                }
+            }
+            bb += 1
+        }
+        bid += 1
+    }
+    return out
+}
+
+pub fn dump_call_borrows(p: mir.MirProgram, regions: [CallBorrow]) -> str {
+    let mut lines: [str] = []
+    for region in regions {
+        let mode = if region.kind == CallBorrowKind.Mutable { "mut" } else { "shared" }
+        let place = mir.format_place(p, region.place)
+        lines.push("call-borrow body#{region.body} bb{region.block} stmt#{region.statement} arg#{region.argument} {mode} {place}")
+    }
+    return lines.join("\n")
+}
+
+fn borrow_region_kind_name(k: BorrowRegionKind) -> str {
+    return match k {
+        BorrowRegionKind.CallShared => "call-shared"
+        BorrowRegionKind.CallMutable => "call-mut"
+        BorrowRegionKind.ReborrowMut => "reborrow-mut"
+        BorrowRegionKind.EvalBorrow => "eval-shared"
+    }
+}
+
+pub fn dump_borrow_regions(p: mir.MirProgram, regions: [BorrowRegion]) -> str {
+    let mut lines: [str] = []
+    for r in regions {
+        let place = mir.format_place(p, r.place)
+        let loop_tag = if r.in_loop { " loop" } else { "" }
+        let reborrow_tag = if r.parent_is_mut_param { " reborrow" } else { "" }
+        lines.push("borrow-region body#{r.body} bb{r.block} stmt#{r.statement} arg#{r.argument} {borrow_region_kind_name(r.kind)} depth={r.scope_depth}{loop_tag}{reborrow_tag} {place}")
+    }
+    return lines.join("\n")
+}
+
+fn release_edge_kind_name(k: ReleaseEdgeKind) -> str {
+    return match k {
+        ReleaseEdgeKind.Return => "return"
+        ReleaseEdgeKind.ScopeExit => "scope-exit"
+        ReleaseEdgeKind.LoopBack => "loop-back"
+        ReleaseEdgeKind.BranchExit => "branch-exit"
+    }
+}
+
+pub fn dump_release_plan(p: mir.MirProgram, plan: ReleasePlan) -> str {
+    let mut lines: [str] = []
+    for m in plan.mid_block {
+        lines.push("release-mid body#{m.body} bb{m.block} stmt#{m.statement} _{m.local}")
+    }
+    for e in plan.edges {
+        let target = if e.to_block < 0 { "return" } else { "bb{e.to_block}" }
+        let mut locs: [str] = []
+        let mut i: i64 = 0
+        while i < e.locals_len {
+            let lid = plan.edge_locals[e.locals_start + i]
+            locs.push("_{lid}")
+            i += 1
+        }
+        let joined = locs.join(", ")
+        lines.push("release-edge body#{e.body} bb{e.from_block}->{target} [{release_edge_kind_name(e.kind)}] [{joined}]")
+    }
+    return lines.join("\n")
+}
+
+// --- Inline tests ---
+
+test "collect call scoped shared and mutable borrows in argument order" {
+    let s = source.span_point(0, 0)
+    let mut p = mir.mir_new(types.type_table_new())
+    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 1, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "f", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    let local = mir.add_local(p, mir.MirLocal { body: body, name: "n", ty: types.TY_I64, origin: mir.LocalOrigin.Param, is_mut: true, span: s })
+    let place = mir.add_place(p, mir.MirPlace { local: local, projections: [], ty: types.TY_I64, span: s })
+    let dest_local = mir.add_local(p, mir.MirLocal { body: body, name: "", ty: types.TY_UNIT, origin: mir.LocalOrigin.Temp, is_mut: false, span: s })
+    let dest = mir.add_place(p, mir.MirPlace { local: dest_local, projections: [], ty: types.TY_UNIT, span: s })
+    let borrowed = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Borrow, constant_kind: mir.ConstantKind.Unit, reference_id: -1, bool_value: false, ty: types.TY_I64, place: place, text: "", span: s })
+    let copied = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Copy, constant_kind: mir.ConstantKind.Unit, reference_id: -1, bool_value: false, ty: types.TY_I64, place: place, text: "", span: s })
+    let arg0 = mir.add_call_argument(p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: borrowed, span: s })
+    let arg1 = mir.add_call_argument(p, mir.MirCallArgument { kind: mir.CallArgumentKind.MutPlace, id: place, span: s })
+    let arg2 = mir.add_call_argument(p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: copied, span: s })
+    let sig_ty = types.type_fn(p.types, [types.TY_I64, types.TY_I64, types.TY_I64], types.TY_UNIT)
+    let sig = mir.add_signature(p, mir.MirSignature { ty: sig_ty, mut_params: [false, true, false] })
+    let target = mir.add_callable_def(p, mir.MirCallableDef { kind: mir.CalleeKind.Builtin, id: 0, signature: sig })
+    let call = mir.add_call(p, mir.MirCall { signature: sig, callee_kind: mir.CalleeKind.Builtin, callee: target, args: [arg0, arg1, arg2], span: s })
+    let stmt = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Call, place: dest, value: -1, call: call, span: s })
+    let term = mir.add_terminator(p, mir.MirTerminator { kind: mir.TerminatorKind.Return, operand: -1, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    mir.add_block(p, mir.MirBlock { body: body, statements: [stmt], terminator: term, span: s })
+    assert verify.verify(p).is_empty()
+    let analysis = analyze_program(p)
+    assert analysis.diagnostics.is_empty()
+    assert analysis.call_borrows.len == 2
+    let first = analysis.call_borrows[0]
+    let second = analysis.call_borrows[1]
+    assert first.kind == CallBorrowKind.Shared and first.argument == 0 and first.place == place
+    assert second.kind == CallBorrowKind.Mutable and second.argument == 1 and second.place == place
+    assert dump_call_borrows(p, analysis.call_borrows).contains("stmt#0 arg#1 mut _0")
+    // Reborrowing a mut parameter is tagged as ReborrowMut.
+    let mut saw_reborrow = false
+    for r in analysis.regions {
+        if r.kind == BorrowRegionKind.ReborrowMut and r.parent_is_mut_param { saw_reborrow = true }
+    }
+    assert saw_reborrow
+}
+
+test "indirect borrowed callee is part of the call interval" {
+    let s = source.span_point(0, 0)
+    let mut tt = types.type_table_new()
+    let list_ty = types.type_list(tt, types.TY_I64)
+    let fn_ty = types.type_fn(tt, [list_ty], types.TY_UNIT)
+    let mut p = mir.mir_new(tt)
+    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 2, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "f", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    let fn_local = mir.add_local(p, mir.MirLocal { body: body, name: "callee", ty: fn_ty, origin: mir.LocalOrigin.Param, is_mut: false, span: s })
+    let list_local = mir.add_local(p, mir.MirLocal { body: body, name: "xs", ty: list_ty, origin: mir.LocalOrigin.Param, is_mut: false, span: s })
+    let result_local = mir.add_local(p, mir.MirLocal { body: body, name: "", ty: types.TY_UNIT, origin: mir.LocalOrigin.Temp, is_mut: false, span: s })
+    let fn_place = mir.add_place(p, mir.MirPlace { local: fn_local, projections: [], ty: fn_ty, span: s })
+    let list_place = mir.add_place(p, mir.MirPlace { local: list_local, projections: [], ty: list_ty, span: s })
+    let result_place = mir.add_place(p, mir.MirPlace { local: result_local, projections: [], ty: types.TY_UNIT, span: s })
+    let callee = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Borrow, constant_kind: mir.ConstantKind.Unit, reference_id: -1, bool_value: false, ty: fn_ty, place: fn_place, text: "", span: s })
+    let list_op = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Borrow, constant_kind: mir.ConstantKind.Unit, reference_id: -1, bool_value: false, ty: list_ty, place: list_place, text: "", span: s })
+    let arg = mir.add_call_argument(p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: list_op, span: s })
+    let sig = mir.add_signature(p, mir.MirSignature { ty: fn_ty, mut_params: [false] })
+    let call = mir.add_call(p, mir.MirCall { signature: sig, callee_kind: mir.CalleeKind.Indirect, callee: callee, args: [arg], span: s })
+    let stmt = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Call, place: result_place, value: -1, call: call, span: s })
+    let term = mir.add_terminator(p, mir.MirTerminator { kind: mir.TerminatorKind.Return, operand: -1, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    mir.add_block(p, mir.MirBlock { body: body, statements: [stmt], terminator: term, span: s })
+    assert verify.verify(p).is_empty()
+    let regions = collect_call_borrows(p)
+    assert regions.len == 2
+    let first = regions[0]
+    let second = regions[1]
+    assert first.argument == -1 and first.place == fn_place
+    assert second.argument == 0 and second.place == list_place
+}
+
+test "MIR borrow analysis rejects overlapping mutable borrows with E2041 and accepts disjoint fields/const indices" {
+    let s = source.span_point(0, 0)
+    let mut tt = types.type_table_new()
+    let pt_ty = types.type_struct(tt, "Pt", [])
+    let list_ty = types.type_list(tt, types.TY_I64)
+    let fn_ty = types.type_fn(tt, [types.TY_I64, types.TY_I64], types.TY_UNIT)
+    let fn_pt_ty = types.type_fn(tt, [pt_ty, types.TY_I64], types.TY_UNIT)
+    let mut p = mir.mir_new(tt)
+    p.field_types.push(types.TY_I64)
+    p.field_types.push(types.TY_I64)
+    let pt_def = mir.add_definition(p, mir.MirAggregateDef { kind: mir.AggregateKind.Struct, ty: pt_ty, fields_start: 0, fields_len: 2, variants_start: 0, variants_len: 0 })
+
+    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 3, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "f", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    let pt_loc = mir.add_local(p, mir.MirLocal { body: body, name: "pt", ty: pt_ty, origin: mir.LocalOrigin.Param, is_mut: true, span: s })
+    let xs_loc = mir.add_local(p, mir.MirLocal { body: body, name: "xs", ty: list_ty, origin: mir.LocalOrigin.Param, is_mut: true, span: s })
+    let dyn_loc = mir.add_local(p, mir.MirLocal { body: body, name: "i", ty: types.TY_I64, origin: mir.LocalOrigin.Param, is_mut: false, span: s })
+    let t0_loc = mir.add_local(p, mir.MirLocal { body: body, name: "", ty: types.TY_I64, origin: mir.LocalOrigin.Temp, is_mut: false, span: s })
+    let t1_loc = mir.add_local(p, mir.MirLocal { body: body, name: "", ty: types.TY_I64, origin: mir.LocalOrigin.Temp, is_mut: false, span: s })
+    let dest_loc = mir.add_local(p, mir.MirLocal { body: body, name: "", ty: types.TY_UNIT, origin: mir.LocalOrigin.Temp, is_mut: false, span: s })
+
+    let pt_root = mir.add_place(p, mir.MirPlace { local: pt_loc, projections: [], ty: pt_ty, span: s })
+    let fx_proj = mir.add_projection(p, mir.MirProjection { kind: mir.ProjectionKind.Field, index: 0, variant: -1, definition: pt_def, ty: types.TY_I64, span: s })
+    let fy_proj = mir.add_projection(p, mir.MirProjection { kind: mir.ProjectionKind.Field, index: 1, variant: -1, definition: pt_def, ty: types.TY_I64, span: s })
+    let pt_x = mir.add_place(p, mir.MirPlace { local: pt_loc, projections: [fx_proj], ty: types.TY_I64, span: s })
+    let pt_y = mir.add_place(p, mir.MirPlace { local: pt_loc, projections: [fy_proj], ty: types.TY_I64, span: s })
+
+    let t0_pl = mir.add_place(p, mir.MirPlace { local: t0_loc, projections: [], ty: types.TY_I64, span: s })
+    let t1_pl = mir.add_place(p, mir.MirPlace { local: t1_loc, projections: [], ty: types.TY_I64, span: s })
+    let dyn_pl = mir.add_place(p, mir.MirPlace { local: dyn_loc, projections: [], ty: types.TY_I64, span: s })
+    let dest_pl = mir.add_place(p, mir.MirPlace { local: dest_loc, projections: [], ty: types.TY_UNIT, span: s })
+
+    let c0 = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.Int, reference_id: -1, bool_value: false, ty: types.TY_I64, place: -1, text: "0", span: s })
+    let c1 = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.Int, reference_id: -1, bool_value: false, ty: types.TY_I64, place: -1, text: "1", span: s })
+    let rv0 = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: types.TY_I64, operands: [c0], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let rv1 = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: types.TY_I64, operands: [c1], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let st_t0 = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: t0_pl, value: rv0, call: -1, span: s })
+    let st_t1 = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: t1_pl, value: rv1, call: -1, span: s })
+
+    let op_t0 = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Copy, constant_kind: mir.ConstantKind.Unit, reference_id: -1, bool_value: false, ty: types.TY_I64, place: t0_pl, text: "", span: s })
+    let op_t1 = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Copy, constant_kind: mir.ConstantKind.Unit, reference_id: -1, bool_value: false, ty: types.TY_I64, place: t1_pl, text: "", span: s })
+    let op_dyn = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Copy, constant_kind: mir.ConstantKind.Unit, reference_id: -1, bool_value: false, ty: types.TY_I64, place: dyn_pl, text: "", span: s })
+
+    let idx0 = mir.add_projection(p, mir.MirProjection { kind: mir.ProjectionKind.ListIndex, index: op_t0, variant: -1, definition: -1, ty: types.TY_I64, span: s })
+    let idx1 = mir.add_projection(p, mir.MirProjection { kind: mir.ProjectionKind.ListIndex, index: op_t1, variant: -1, definition: -1, ty: types.TY_I64, span: s })
+    let idxd = mir.add_projection(p, mir.MirProjection { kind: mir.ProjectionKind.ListIndex, index: op_dyn, variant: -1, definition: -1, ty: types.TY_I64, span: s })
+    let xs0 = mir.add_place(p, mir.MirPlace { local: xs_loc, projections: [idx0], ty: types.TY_I64, span: s })
+    let xs1 = mir.add_place(p, mir.MirPlace { local: xs_loc, projections: [idx1], ty: types.TY_I64, span: s })
+    let xsd = mir.add_place(p, mir.MirPlace { local: xs_loc, projections: [idxd], ty: types.TY_I64, span: s })
+
+    let sig2 = mir.add_signature(p, mir.MirSignature { ty: fn_ty, mut_params: [true, true] })
+    let target2 = mir.add_callable_def(p, mir.MirCallableDef { kind: mir.CalleeKind.Builtin, id: 0, signature: sig2 })
+    let sig_pt = mir.add_signature(p, mir.MirSignature { ty: fn_pt_ty, mut_params: [true, true] })
+    let target_pt = mir.add_callable_def(p, mir.MirCallableDef { kind: mir.CalleeKind.Builtin, id: 0, signature: sig_pt })
+
+    // 1. Disjoint fields (pt.x, pt.y) -> OK
+    let c_ok1 = mir.add_call(p, mir.MirCall { signature: sig2, callee_kind: mir.CalleeKind.Builtin, callee: target2, args: [
+        mir.add_call_argument(p, mir.MirCallArgument { kind: mir.CallArgumentKind.MutPlace, id: pt_x, span: s }),
+        mir.add_call_argument(p, mir.MirCallArgument { kind: mir.CallArgumentKind.MutPlace, id: pt_y, span: s }),
+    ], span: s })
+    let s_ok1 = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Call, place: dest_pl, value: -1, call: c_ok1, span: s })
+
+    // 2. Distinct const list indices (xs[0], xs[1]) -> OK
+    let c_ok2 = mir.add_call(p, mir.MirCall { signature: sig2, callee_kind: mir.CalleeKind.Builtin, callee: target2, args: [
+        mir.add_call_argument(p, mir.MirCallArgument { kind: mir.CallArgumentKind.MutPlace, id: xs0, span: s }),
+        mir.add_call_argument(p, mir.MirCallArgument { kind: mir.CallArgumentKind.MutPlace, id: xs1, span: s }),
+    ], span: s })
+    let s_ok2 = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Call, place: dest_pl, value: -1, call: c_ok2, span: s })
+
+    // 3. Parent and field (pt, pt.x) -> E2041
+    let c_bad1 = mir.add_call(p, mir.MirCall { signature: sig_pt, callee_kind: mir.CalleeKind.Builtin, callee: target_pt, args: [
+        mir.add_call_argument(p, mir.MirCallArgument { kind: mir.CallArgumentKind.MutPlace, id: pt_root, span: s }),
+        mir.add_call_argument(p, mir.MirCallArgument { kind: mir.CallArgumentKind.MutPlace, id: pt_x, span: s }),
+    ], span: s })
+    let s_bad1 = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Call, place: dest_pl, value: -1, call: c_bad1, span: s })
+
+    // 4. Const and dynamic list index (xs[0], xs[i]) -> E2041
+    let c_bad2 = mir.add_call(p, mir.MirCall { signature: sig2, callee_kind: mir.CalleeKind.Builtin, callee: target2, args: [
+        mir.add_call_argument(p, mir.MirCallArgument { kind: mir.CallArgumentKind.MutPlace, id: xs0, span: s }),
+        mir.add_call_argument(p, mir.MirCallArgument { kind: mir.CallArgumentKind.MutPlace, id: xsd, span: s }),
+    ], span: s })
+    let s_bad2 = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Call, place: dest_pl, value: -1, call: c_bad2, span: s })
+
+    let term = mir.add_terminator(p, mir.MirTerminator { kind: mir.TerminatorKind.Return, operand: -1, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    mir.add_block(p, mir.MirBlock { body: body, statements: [st_t0, st_t1, s_ok1, s_ok2], terminator: term, span: s })
+    assert verify.verify(p).is_empty()
+    let good = analyze_program(p)
+    assert good.diagnostics.is_empty()
+
+    p.blocks[0].statements = [st_t0, st_t1, s_ok1, s_ok2, s_bad1, s_bad2]
+    assert verify.verify(p).is_empty()
+    let bad = analyze_program(p)
+    assert bad.diagnostics.len == 2
+    let d0 = bad.diagnostics[0]
+    let d1 = bad.diagnostics[1]
+    assert d0.code == "E2041" and d1.code == "E2041"
+}
+
+test "release plan tracks reverse declaration order, moved locals, early returns, and loop back-edges" {
+    let s = source.span_point(0, 0)
+    let mut p = mir.mir_new(types.type_table_new())
+    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 1, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "rel_demo", ret_ty: types.TY_STR, entry: 0, span: s })
+    let flag = mir.add_local(p, mir.MirLocal { body: body, name: "flag", ty: types.TY_BOOL, origin: mir.LocalOrigin.Param, is_mut: false, span: s })
+    let a = mir.add_local(p, mir.MirLocal { body: body, name: "a", ty: types.TY_STR, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
+    let b_loc = mir.add_local(p, mir.MirLocal { body: body, name: "b", ty: types.TY_STR, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
+    let ret_tmp = mir.add_local(p, mir.MirLocal { body: body, name: "", ty: types.TY_STR, origin: mir.LocalOrigin.Temp, is_mut: false, span: s })
+
+    let pl_flag = mir.add_place(p, mir.MirPlace { local: flag, projections: [], ty: types.TY_BOOL, span: s })
+    let pl_a = mir.add_place(p, mir.MirPlace { local: a, projections: [], ty: types.TY_STR, span: s })
+    let pl_b = mir.add_place(p, mir.MirPlace { local: b_loc, projections: [], ty: types.TY_STR, span: s })
+    let pl_ret = mir.add_place(p, mir.MirPlace { local: ret_tmp, projections: [], ty: types.TY_STR, span: s })
+
+    let str_a = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.String, reference_id: -1, bool_value: false, ty: types.TY_STR, place: -1, text: "a", span: s })
+    let str_b = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.String, reference_id: -1, bool_value: false, ty: types.TY_STR, place: -1, text: "b", span: s })
+    let op_flag = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Copy, constant_kind: mir.ConstantKind.Bool, reference_id: -1, bool_value: false, ty: types.TY_BOOL, place: pl_flag, text: "", span: s })
+    let op_move_b = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Move, constant_kind: mir.ConstantKind.Unit, reference_id: -1, bool_value: false, ty: types.TY_STR, place: pl_b, text: "", span: s })
+    let op_move_a = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Move, constant_kind: mir.ConstantKind.Unit, reference_id: -1, bool_value: false, ty: types.TY_STR, place: pl_a, text: "", span: s })
+    let op_move_ret = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Move, constant_kind: mir.ConstantKind.Unit, reference_id: -1, bool_value: false, ty: types.TY_STR, place: pl_ret, text: "", span: s })
+
+    let rv_a = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: types.TY_STR, operands: [str_a], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let rv_b = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: types.TY_STR, operands: [str_b], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let rv_mb = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: types.TY_STR, operands: [op_move_b], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let rv_ma = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: types.TY_STR, operands: [op_move_a], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+
+    // bb0: StorageLive(a); a = "a"; StorageLive(b); b = "b"; branch flag -> bb1 (early return b), bb2 (return a)
+    let st_sl_a = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.StorageLive, place: pl_a, value: -1, call: -1, span: s })
+    let st_as_a = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: pl_a, value: rv_a, call: -1, span: s })
+    let st_sl_b = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.StorageLive, place: pl_b, value: -1, call: -1, span: s })
+    let st_as_b = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: pl_b, value: rv_b, call: -1, span: s })
+    let t_br = mir.add_terminator(p, mir.MirTerminator { kind: mir.TerminatorKind.Branch, operand: op_flag, target0: 1, target1: 2, text: "", trap_code: "", cases: [], span: s })
+    mir.add_block(p, mir.MirBlock { body: body, statements: [st_sl_a, st_as_a, st_sl_b, st_as_b], terminator: t_br, span: s })
+
+    // bb1: ret_tmp = move(b); StorageDead(b); StorageDead(a); return move(ret_tmp) -> only `a` released!
+    let st_ret_b = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: pl_ret, value: rv_mb, call: -1, span: s })
+    let st_sd_b1 = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: pl_b, value: -1, call: -1, span: s })
+    let st_sd_a1 = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: pl_a, value: -1, call: -1, span: s })
+    let t_ret1 = mir.add_terminator(p, mir.MirTerminator { kind: mir.TerminatorKind.Return, operand: op_move_ret, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    mir.add_block(p, mir.MirBlock { body: body, statements: [st_ret_b, st_sd_b1, st_sd_a1], terminator: t_ret1, span: s })
+
+    // bb2: ret_tmp = move(a); StorageDead(b); StorageDead(a); return move(ret_tmp) -> only `b` released!
+    let st_ret_a = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: pl_ret, value: rv_ma, call: -1, span: s })
+    let st_sd_b2 = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: pl_b, value: -1, call: -1, span: s })
+    let st_sd_a2 = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: pl_a, value: -1, call: -1, span: s })
+    let t_ret2 = mir.add_terminator(p, mir.MirTerminator { kind: mir.TerminatorKind.Return, operand: op_move_ret, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    mir.add_block(p, mir.MirBlock { body: body, statements: [st_ret_a, st_sd_b2, st_sd_a2], terminator: t_ret2, span: s })
+
+    assert verify.verify(p).is_empty()
+    assert own.check_program(p).is_empty()
+    let res = analyze_program(p)
+    assert res.diagnostics.is_empty()
+    assert res.release_plan.edges.len == 2
+    let e0 = res.release_plan.edges[0]
+    let e1 = res.release_plan.edges[1]
+    assert e0.from_block == 1 and e0.to_block == -1 and e0.kind == ReleaseEdgeKind.Return and e0.locals_len == 1
+    assert res.release_plan.edge_locals[e0.locals_start] == a
+    assert e1.from_block == 2 and e1.to_block == -1 and e1.kind == ReleaseEdgeKind.Return and e1.locals_len == 1
+    assert res.release_plan.edge_locals[e1.locals_start] == b_loc
+}
