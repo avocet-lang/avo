@@ -102,6 +102,7 @@ body #0 sum_all -> i64 entry=bb0
   local _100 : () (temp)
   local _101 : i64 (temp)
   local _102 : i64 (temp)
+  local _103 : i64 (temp)
   bb0:
     assign _11 = use[;](copy(_0))
     assign _12 = len[;](copy(_11))
@@ -279,35 +280,42 @@ body #0 sum_all -> i64 entry=bb0
     goto operand=- targets=25,-1 cases=[] code="" message=""
   bb27:
     assign _102 = use[;](copy(_4))
-    storage_dead _6
-    storage_dead _4
-    return operand=copy(_102) targets=-1,-1 cases=[] code="" message=""
-body #1 main -> () entry=bb28
-  local _103 : i64 (temp)
-  local _104 : i64 (temp)
-  local _105 : [i64] (temp)
-  local _106 : i64 (temp)
-  local _107 : i64 (temp)
-  local _108 : (i64, i64) (temp)
-  local _109 : [(i64, i64)] (temp)
-  local _110 : str (temp)
-  local _111 : i64 (temp)
-  local _112 : {str: i64} (temp)
-  local _113 : str (temp)
-  local _114 : i64 (temp)
-  local _115 : () (temp)
+    assign _103 = use[;](copy(_102))
+    goto operand=- targets=30,-1 cases=[] code="" message=""
   bb28:
-    assign _103 = use[;](const(1))
-    assign _104 = use[;](const(2))
-    assign _105 = list[;0,1](copy(_103), copy(_104))
-    assign _106 = use[;](const(3))
-    assign _107 = use[;](const(4))
-    assign _108 = tuple[;0,1](copy(_106), copy(_107))
-    assign _109 = list[;0](copy(_108))
-    assign _110 = use[;](str("k"))
-    assign _111 = use[;](const(5))
-    assign _112 = map[;](copy(_110), copy(_111))
-    assign _113 = use[;](str("hi"))
-    call _114 = body#0(copy(_105), copy(_109), copy(_112), copy(_113))
-    assign _115 = use[;](unit)
+    return operand=copy(_103) targets=-1,-1 cases=[] code="" message=""
+  bb29:
+    storage_dead _4
+    goto operand=- targets=28,-1 cases=[] code="" message=""
+  bb30:
+    storage_dead _6
+    goto operand=- targets=29,-1 cases=[] code="" message=""
+body #1 main -> () entry=bb31
+  local _104 : i64 (temp)
+  local _105 : i64 (temp)
+  local _106 : [i64] (temp)
+  local _107 : i64 (temp)
+  local _108 : i64 (temp)
+  local _109 : (i64, i64) (temp)
+  local _110 : [(i64, i64)] (temp)
+  local _111 : str (temp)
+  local _112 : i64 (temp)
+  local _113 : {str: i64} (temp)
+  local _114 : str (temp)
+  local _115 : i64 (temp)
+  local _116 : () (temp)
+  bb31:
+    assign _104 = use[;](const(1))
+    assign _105 = use[;](const(2))
+    assign _106 = list[;0,1](copy(_104), copy(_105))
+    assign _107 = use[;](const(3))
+    assign _108 = use[;](const(4))
+    assign _109 = tuple[;0,1](copy(_107), copy(_108))
+    assign _110 = list[;0](copy(_109))
+    assign _111 = use[;](str("k"))
+    assign _112 = use[;](const(5))
+    assign _113 = map[;](copy(_111), copy(_112))
+    assign _114 = use[;](str("hi"))
+    call _115 = body#0(copy(_106), copy(_110), copy(_113), copy(_114))
+    assign _116 = use[;](unit)
     return operand=- targets=-1,-1 cases=[] code="" message=""

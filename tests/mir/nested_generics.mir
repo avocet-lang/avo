@@ -24,18 +24,26 @@ body #1 nest -> Wrap<Wrap<i64>> entry=bb1
   local _8 : i64 (temp)
   local _9 : Wrap<i64> (temp)
   local _10 : Wrap<Wrap<i64>> (temp)
+  local _11 : Wrap<Wrap<i64>> (temp)
   bb1:
     assign _8 = use[;](copy(_7))
     assign _9 = struct[def=7,variant=-1;0](copy(_8))
     assign _10 = struct[def=8,variant=-1;0](copy(_9))
-    return operand=copy(_10) targets=-1,-1 cases=[] code="" message=""
-body #2 nest -> Wrap<Wrap<str>> entry=bb2
-  local _11 x: str (param)
-  local _12 : str (temp)
-  local _13 : Wrap<str> (temp)
-  local _14 : Wrap<Wrap<str>> (temp)
+    assign _11 = use[;](copy(_10))
+    goto operand=- targets=2,-1 cases=[] code="" message=""
   bb2:
-    assign _12 = use[;](copy(_11))
-    assign _13 = struct[def=9,variant=-1;0](copy(_12))
-    assign _14 = struct[def=10,variant=-1;0](copy(_13))
-    return operand=copy(_14) targets=-1,-1 cases=[] code="" message=""
+    return operand=copy(_11) targets=-1,-1 cases=[] code="" message=""
+body #2 nest -> Wrap<Wrap<str>> entry=bb3
+  local _12 x: str (param)
+  local _13 : str (temp)
+  local _14 : Wrap<str> (temp)
+  local _15 : Wrap<Wrap<str>> (temp)
+  local _16 : Wrap<Wrap<str>> (temp)
+  bb3:
+    assign _13 = use[;](copy(_12))
+    assign _14 = struct[def=9,variant=-1;0](copy(_13))
+    assign _15 = struct[def=10,variant=-1;0](copy(_14))
+    assign _16 = use[;](copy(_15))
+    goto operand=- targets=4,-1 cases=[] code="" message=""
+  bb4:
+    return operand=copy(_16) targets=-1,-1 cases=[] code="" message=""

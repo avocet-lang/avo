@@ -18,6 +18,10 @@ body #0 main -> () entry=bb0
 body #1 identity -> modules.shapes.Point entry=bb1
   local _6 p: modules.shapes.Point (param)
   local _7 : modules.shapes.Point (temp)
+  local _8 : modules.shapes.Point (temp)
   bb1:
     assign _7 = use[;](copy(_6))
-    return operand=copy(_7) targets=-1,-1 cases=[] code="" message=""
+    assign _8 = use[;](copy(_7))
+    goto operand=- targets=2,-1 cases=[] code="" message=""
+  bb2:
+    return operand=copy(_8) targets=-1,-1 cases=[] code="" message=""

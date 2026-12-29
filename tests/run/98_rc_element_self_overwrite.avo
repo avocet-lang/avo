@@ -1,0 +1,8 @@
+fn main() {
+    let mut a = [[1], [2, 3]]
+    let saved = a
+    a[0] = a[0]
+    a[1] = a[0]
+    a[0].push(8)
+    println("{saved[0].len}:{saved[1].len}|{a[0].len}:{a[1].len}:{a[1][0]}")
+}

@@ -39,6 +39,12 @@ struct Lowerer {
     ended: bool
     scope_starts: [i64]
     scope_places: [i64]
+    scope_nodes: [i64]
+    cleanup_places: [i64]
+    cleanup_parents: [i64]
+    cleanup_blocks: [i64]
+    return_block: i64
+    return_place: i64
 }
 
 fn fn_key(id: i64, args: [i64]) -> str {
@@ -154,6 +160,12 @@ fn register_scope_local(c: mut Lowerer, mir_local: i64, span: source.Span) {
     let pl = place_local(c, mir_local, ty, span)
     emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.StorageLive, place: pl, value: -1, call: -1, span: span })
     c.scope_places.push(pl)
+    let parent = if c.scope_nodes.is_empty() { -1 } else { c.scope_nodes[c.scope_nodes.len - 1] }
+    let node = c.cleanup_places.len
+    c.cleanup_places.push(pl)
+    c.cleanup_parents.push(parent)
+    c.cleanup_blocks.push(-1)
+    c.scope_nodes.push(node)
 }
 
 fn emit_storage_dead_from(c: mut Lowerer, start_idx: i64, span: source.Span) {
@@ -174,11 +186,8 @@ fn close_scope(c: mut Lowerer, span: source.Span) {
     }
     while c.scope_places.len > start {
         let _ = c.scope_places.pop()
+        let _ = c.scope_nodes.pop()
     }
-}
-
-fn emit_return_storage_deads(c: mut Lowerer, span: source.Span) {
-    emit_storage_dead_from(c, 0, span)
 }
 
 fn switch_block(c: mut Lowerer, blk: i64) {
@@ -256,6 +265,43 @@ fn materialize_operand(c: mut Lowerer, op: i64, span: source.Span) -> i64 {
     if op < 0 { return -1 }
     let o = c.p.operands[op]
     return materialize(c, make_value(mir.RvalueKind.Use, o.ty, [op], span))
+}
+
+fn shared_return(c: mut Lowerer, op: i64, span: source.Span) {
+    let ty = c.p.bodies[c.body].ret_ty
+    if ty != types.TY_UNIT and op < 0 {
+        terminate(c, mir.TerminatorKind.Unreachable, -1, span)
+        return
+    }
+    if c.return_block < 0 {
+        let mut ret_op: i64 = -1
+        if ty != types.TY_UNIT {
+            c.return_place = temp_mut(c, ty, span)
+            ret_op = operand_place(c, c.return_place, span)
+        }
+        let tid = mir.add_terminator(c.p, mir.MirTerminator { kind: mir.TerminatorKind.Return, operand: ret_op, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: span })
+        c.return_block = mir.add_block(c.p, mir.MirBlock { body: c.body, statements: [], terminator: tid, span: span })
+    }
+    if ty != types.TY_UNIT {
+        assign(c, c.return_place, make_value(mir.RvalueKind.Use, ty, [op], span))
+    }
+    let mut node = if c.scope_nodes.is_empty() { -1 } else { c.scope_nodes[c.scope_nodes.len - 1] }
+    let mut missing: [i64] = []
+    while node >= 0 and c.cleanup_blocks[node] < 0 {
+        missing.push(node)
+        node = c.cleanup_parents[node]
+    }
+    let mut next = if node < 0 { c.return_block } else { c.cleanup_blocks[node] }
+    while not missing.is_empty() {
+        let current = missing[missing.len - 1]
+        let _ = missing.pop()
+        let pl = c.cleanup_places[current]
+        let st = mir.add_statement(c.p, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: pl, value: -1, call: -1, span: span })
+        let tid = mir.add_terminator(c.p, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: next, target1: -1, text: "", trap_code: "", cases: [], span: span })
+        next = mir.add_block(c.p, mir.MirBlock { body: c.body, statements: [st], terminator: tid, span: span })
+        c.cleanup_blocks[current] = next
+    }
+    let _ = terminate_goto(c, next, span)
 }
 
 fn local_place(c: mut Lowerer, hir_id: i64, ty: i64, span: source.Span) -> i64 {
@@ -525,11 +571,7 @@ fn lower_expr(c: mut Lowerer, id: i64) -> i64 {
     if e.kind == hir.HirExprKind.Return {
         let op = if e.node0 >= 0 { lower_expr(c, e.node0) } else { -1 }
         if not c.ended {
-            emit_return_storage_deads(c, e.span)
-            let b = c.p.bodies[c.body]
-            if b.ret_ty == types.TY_UNIT { terminate(c, mir.TerminatorKind.Return, -1, e.span) }
-            else if op >= 0 { terminate(c, mir.TerminatorKind.Return, op, e.span) }
-            else { terminate(c, mir.TerminatorKind.Unreachable, -1, e.span) }
+            shared_return(c, op, e.span)
         }
         return -1
     }
@@ -1901,10 +1943,7 @@ fn lower_stmt(c: mut Lowerer, id: i64) {
     } else if st.kind == hir.HirStmtKind.Return {
         let op = if st.node0 >= 0 { lower_expr(c, st.node0) } else { -1 }
         if c.ended { return }
-        emit_return_storage_deads(c, st.span)
-        let b = c.p.bodies[c.body]
-        if b.ret_ty == types.TY_UNIT { terminate(c, mir.TerminatorKind.Return, -1, st.span) }
-        else if op >= 0 { terminate(c, mir.TerminatorKind.Return, op, st.span) }
+        shared_return(c, op, st.span)
     } else if st.kind == hir.HirStmtKind.Assign {
         lower_assign(c, st)
     } else if st.kind == hir.HirStmtKind.Assert {
@@ -1956,6 +1995,12 @@ fn lower_plan(c: mut Lowerer, id: i64) {
     c.pending_statements = []
     c.scope_starts = []
     c.scope_places = []
+    c.scope_nodes = []
+    c.cleanup_places = []
+    c.cleanup_parents = []
+    c.cleanup_blocks = []
+    c.return_block = -1
+    c.return_place = -1
     c.hir_locals_start = 0
     c.hir_locals_len = 0
     let mut b = c.p.bodies[id]
@@ -2060,7 +2105,7 @@ fn reject_const_cycles(c: mut Lowerer) {
 }
 
 pub fn lower(h: hir.HirProgram) -> LowerResult {
-    let mut c = Lowerer { h: h, p: mir.mir_new(h.types), diagnostics: [], reported: {:}, plans: [], fn_bodies: {:}, const_bodies: {:}, definitions: {:}, body: -1, block: -1, pending_statements: [], hir_locals_start: 0, hir_locals_len: 0, mir_locals_start: 0, subst: [], ended: false, scope_starts: [], scope_places: [] }
+    let mut c = Lowerer { h: h, p: mir.mir_new(h.types), diagnostics: [], reported: {:}, plans: [], fn_bodies: {:}, const_bodies: {:}, definitions: {:}, body: -1, block: -1, pending_statements: [], hir_locals_start: 0, hir_locals_len: 0, mir_locals_start: 0, subst: [], ended: false, scope_starts: [], scope_places: [], scope_nodes: [], cleanup_places: [], cleanup_parents: [], cleanup_blocks: [], return_block: -1, return_place: -1 }
     mir.copy_hir_definitions(c.p, h)
     let mut i: i64 = 0
     for definition in c.p.definitions { c.definitions[definition.ty] = i i += 1 }
@@ -2395,12 +2440,41 @@ test "lower compound assignment preserves spec section 5 order" {
     assert verify.verify(result.program).is_empty()
     let dump = mir.mir_dump(result.program)
     // Verify order: call idx -> read old at fixed place -> call rhs -> binary add -> assign back to same fixed place.
-    let p_idx = dump.find("call _5 = body#0()") ?? -1
-    let p_old = dump.find("assign _6 = use[;](copy(_2.index(copy(_5))))") ?? -1
-    let p_rhs = dump.find("call _7 = body#1()") ?? -1
-    let p_add = dump.find("assign _8 = binary[+;](copy(_6), copy(_7))") ?? -1
-    let p_put = dump.find("assign _2.index(copy(_5)) = use[;](copy(_8))") ?? -1
+    let p_idx = dump.find("call _7 = body#0()") ?? -1
+    let p_old = dump.find("assign _8 = use[;](copy(_4.index(copy(_7))))") ?? -1
+    let p_rhs = dump.find("call _9 = body#1()") ?? -1
+    let p_add = dump.find("assign _10 = binary[+;](copy(_8), copy(_9))") ?? -1
+    let p_put = dump.find("assign _4.index(copy(_7)) = use[;](copy(_10))") ?? -1
     assert p_idx >= 0 and p_old > p_idx and p_rhs > p_old and p_add > p_rhs and p_put > p_add
+}
+
+test "early returns share cleanup after storing the return value" {
+    let src = "fn choose(c: bool) -> [i64] \{ let a = [1] let b = [2] if c \{ return a \} return b \}\nfn main() \{\}\n"
+    let checked = check.check_source(source.source_new(0, "test.avo", src))
+    assert checked.diagnostics.is_empty()
+    let result = lower(checked.hir)
+    assert result.diagnostics.is_empty()
+    let p = result.program
+    assert verify.verify(p).is_empty()
+    let body = p.bodies[0]
+    let mut dead_a: i64 = 0
+    let mut dead_b: i64 = 0
+    let mut returns: i64 = 0
+    let mut b = body.blocks_start
+    while b < body.blocks_start + body.blocks_len {
+        let block = p.blocks[b]
+        if p.terminators[block.terminator].kind == mir.TerminatorKind.Return { returns += 1 }
+        for sid in block.statements {
+            let st = p.statements[sid]
+            if st.kind == mir.StatementKind.StorageDead {
+                let local = p.locals[p.places[st.place].local]
+                if local.name == "a" { dead_a += 1 }
+                if local.name == "b" { dead_b += 1 }
+            }
+        }
+        b += 1
+    }
+    assert returns == 1 and dead_a == 1 and dead_b == 1
 }
 
 test "lower direct calls with borrowed and mut nested places" {

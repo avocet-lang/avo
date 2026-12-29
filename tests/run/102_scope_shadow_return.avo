@@ -1,0 +1,17 @@
+fn select(flag: bool) -> [i64] {
+    let a = [1, 2]
+    {
+        let a = [3]
+        if flag {
+            let b = a
+            return b
+        }
+    }
+    return a
+}
+
+fn main() {
+    let first = select(true)
+    let second = select(false)
+    println("{first[0]}:{first.len}|{second[0]}:{second.len}")
+}

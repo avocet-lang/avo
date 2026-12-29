@@ -1,0 +1,9 @@
+fn main() {
+    let mut a = [1]
+    let mut snapshots: [[i64]] = []
+    for i in 0..4 {
+        snapshots.push(a)
+        a.push(i)
+    }
+    println("{snapshots[0].len}:{snapshots[1].len}:{snapshots[3].len}|{a.len}:{a[4]}")
+}

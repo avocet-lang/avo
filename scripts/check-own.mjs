@@ -103,6 +103,12 @@ async function main() {
     captureStdout: true,
     timeoutMs: 30000,
   });
+  const rcSpec = (file) => ({
+    bin: ctx.targetAvo,
+    args: ["rc", toTargetPath(ctx, file)],
+    captureStdout: true,
+    timeoutMs: 30000,
+  });
   const interpSpec = (file, extra) => ({
     bin: ctx.targetAvo,
     args: ["interp", ...extra, toTargetPath(ctx, file)],
@@ -110,7 +116,7 @@ async function main() {
     timeoutMs: 30000,
   });
 
-  // Batch 1: golden (2x each) + tests/run (2x own + before/after interp) + pass/modules/self (1x own)
+  // Batch 1: golden (2x each) + tests/run (2x own + 2x rc + before/after/rc interp) + pass/modules/self (1x own)
   const sweepOwn = [
     ...passFiles.map((file) => ({ file, label: `pass/${path.relative(passDir, file).replace(/\\/g, "/")}`, isPass: true })),
     ...moduleFiles.map((file) => ({ file, label: `modules/${path.relative(modulesDir, file).replace(/\\/g, "/")}`, isPass: false })),
@@ -119,7 +125,15 @@ async function main() {
 
   const batch1Specs = [
     ...golden.flatMap(({ file }) => [ownSpec(file), ownSpec(file)]),
-    ...runFiles.flatMap((file) => [ownSpec(file), ownSpec(file), interpSpec(file, []), interpSpec(file, ["--own"])]),
+    ...runFiles.flatMap((file) => [
+      ownSpec(file),
+      ownSpec(file),
+      rcSpec(file),
+      rcSpec(file),
+      interpSpec(file, []),
+      interpSpec(file, ["--own"]),
+      interpSpec(file, ["--rc"]),
+    ]),
     ...sweepOwn.map(({ file }) => ownSpec(file)),
   ];
   const batch1 = await runBatch(ctx, batch1Specs);
@@ -130,6 +144,9 @@ async function main() {
   let totalCopies = 0;
   let totalSkipCow = 0;
   let totalCheckCow = 0;
+  let totalDups = 0;
+  let totalDrops = 0;
+  let totalMakeUniques = 0;
 
   for (const item of golden) {
     const first = batch1[at++];
@@ -151,10 +168,15 @@ async function main() {
     const rel = path.relative(repoRoot, file).replace(/\\/g, "/");
     const own1 = batch1[at++];
     const own2 = batch1[at++];
+    const rc1 = batch1[at++];
+    const rc2 = batch1[at++];
     const rb = batch1[at++];
     const ra = batch1[at++];
+    const rr = batch1[at++];
     const out1 = normLf(own1.stdout);
     const out2 = normLf(own2.stdout);
+    const rcOut1 = normLf(rc1.stdout);
+    const rcOut2 = normLf(rc2.stdout);
     if (own1.code !== 0 || own2.code !== 0 || own1.stderr || own2.stderr) {
       errors.push(`${rel}: avo own failed (code=${own1.code}): ${own1.stderr.slice(0, 400)}`);
       continue;
@@ -163,14 +185,31 @@ async function main() {
       errors.push(`${rel}: avo own dump is non-deterministic`);
       continue;
     }
+    if (rc1.code !== 0 || rc2.code !== 0 || rc1.stderr || rc2.stderr) {
+      errors.push(`${rel}: avo rc failed (code=${rc1.code}): ${rc1.stderr.slice(0, 400)}`);
+      continue;
+    }
+    if (rcOut1 !== rcOut2) {
+      errors.push(`${rel}: avo rc dump is non-deterministic`);
+      continue;
+    }
     totalMoves += (out1.match(/move\(/g) || []).length;
     totalBorrows += (out1.match(/borrow\(/g) || []).length;
     totalCopies += (out1.match(/copy\(/g) || []).length;
     totalSkipCow += (out1.match(/cow=skip-root-cow/g) || []).length;
     totalCheckCow += (out1.match(/cow=check-cow-path/g) || []).length;
+    totalDups += (rcOut1.match(/^\s+dup /gm) || []).length;
+    totalDrops += (rcOut1.match(/^\s+drop /gm) || []).length;
+    totalMakeUniques += (rcOut1.match(/^\s+make_unique /gm) || []).length;
     if ([null, 124, 137].includes(rb.code) || [null, 124, 137].includes(ra.code) || rb.code !== ra.code || normLf(rb.stdout) !== normLf(ra.stdout) || normLf(rb.stderr) !== normLf(ra.stderr)) {
       errors.push(
         `${rel}: interp before/after --own mismatch (code=${rb.code} vs ${ra.code}, stdout=${JSON.stringify(normLf(rb.stdout).slice(0, 120))} vs ${JSON.stringify(normLf(ra.stdout).slice(0, 120))})`
+      );
+      continue;
+    }
+    if ([null, 124, 137].includes(rr.code) || rb.code !== rr.code || normLf(rb.stdout) !== normLf(rr.stdout) || normLf(rb.stderr) !== normLf(rr.stderr)) {
+      errors.push(
+        `${rel}: interp before/after --rc mismatch (code=${rb.code} vs ${rr.code}, err=${rr.stderr.slice(0, 200)})`
       );
       continue;
     }
@@ -197,14 +236,15 @@ async function main() {
     }
   }
 
-  // Batch 2: determinism check for lowered sweep + before/after `interp --test` on lowered pass files
+  // Batch 2: determinism check for lowered sweep (`own` + `rc`) + before/after/rc `interp --test` on lowered pass files
   const passInterpCandidates = loweredSweep.filter(({ item }) => item.isPass);
   const batch2Specs = [
     ...rejected.map(({ item }) => ({ bin: ctx.targetAvocet, args: ["check", "--error-format", "ai-json", toTargetPath(ctx, item.file)], captureStdout: true, timeoutMs: 30000 })),
-    ...loweredSweep.map(({ item }) => ownSpec(item.file)),
+    ...loweredSweep.flatMap(({ item }) => [ownSpec(item.file), rcSpec(item.file), rcSpec(item.file)]),
     ...passInterpCandidates.flatMap(({ item }) => [
       interpSpec(item.file, ["--test"]),
       interpSpec(item.file, ["--own", "--test"]),
+      interpSpec(item.file, ["--rc", "--test"]),
     ]),
   ];
   const batch2 = await runBatch(ctx, batch2Specs);
@@ -236,16 +276,30 @@ async function main() {
   }
   for (const entry of loweredSweep) {
     const rep = batch2[at2++];
+    const rc1 = batch2[at2++];
+    const rc2 = batch2[at2++];
     if (rep.code !== 0 || rep.stderr || normLf(rep.stdout) !== entry.firstOut) {
       errors.push(`${entry.item.label}: avo own dump differed on second run`);
+    }
+    if (rc1.code !== 0 || rc2.code !== 0 || rc1.stderr || rc2.stderr) {
+      errors.push(`${entry.item.label}: avo rc failed (code=${rc1.code}): ${rc1.stderr.slice(0, 400)}`);
+    } else if (normLf(rc1.stdout) !== normLf(rc2.stdout)) {
+      errors.push(`${entry.item.label}: avo rc dump differed on second run`);
     }
   }
   let passInterpMatched = 0;
   for (const entry of passInterpCandidates) {
     const rb = batch2[at2++];
     const ra = batch2[at2++];
-    if ([null, 124, 137].includes(rb.code) || [null, 124, 137].includes(ra.code) || rb.code !== ra.code || normLf(rb.stdout) !== normLf(ra.stdout) || normLf(rb.stderr) !== normLf(ra.stderr)) {
+    const rr = batch2[at2++];
+    const bothStepLimit = (a, b) =>
+      a.code === 1 && b.code === 1 &&
+      normLf(a.stdout) === normLf(b.stdout) &&
+      a.stderr.includes("Step limit (") && b.stderr.includes("Step limit (");
+    if ([null, 124, 137].includes(rb.code) || [null, 124, 137].includes(ra.code) || rb.code !== ra.code || normLf(rb.stdout) !== normLf(ra.stdout) || (!bothStepLimit(rb, ra) && normLf(rb.stderr) !== normLf(ra.stderr))) {
       errors.push(`${entry.item.label}: interp --test before/after --own mismatch (code=${rb.code} vs ${ra.code})`);
+    } else if ([null, 124, 137].includes(rr.code) || rb.code !== rr.code || normLf(rb.stdout) !== normLf(rr.stdout) || (!bothStepLimit(rb, rr) && normLf(rb.stderr) !== normLf(rr.stderr))) {
+      errors.push(`${entry.item.label}: interp --test before/after --rc mismatch (code=${rb.code} vs ${rr.code}, err=${rr.stderr.slice(0, 200)})`);
     } else {
       passInterpMatched++;
     }
@@ -257,14 +311,17 @@ async function main() {
   if (totalSkipCow === 0 || totalCheckCow === 0) {
     errors.push(`expected nonzero skip-root-cow and check-cow-path mutation sites across tests/run (skip=${totalSkipCow}, check=${totalCheckCow})`);
   }
+  if (totalDups === 0 || totalDrops === 0 || totalMakeUniques === 0) {
+    errors.push(`expected nonzero dup/drop/make_unique across tests/run (dup=${totalDups}, drop=${totalDrops}, make_unique=${totalMakeUniques})`);
+  }
 
   console.log(`mode: ${ctx.useWsl ? "wsl-linux" : ctx.targetLinux ? "native-linux" : "windows"}; jobs=${ctx.jobs}`);
-  console.log(`golden: ${golden.length}/${golden.length}; tests/run before/after: ${runMatched}/${runFiles.length} (move=${totalMoves}, borrow=${totalBorrows}, copy=${totalCopies}, skip_cow=${totalSkipCow}, check_cow=${totalCheckCow})`);
+  console.log(`golden: ${golden.length}/${golden.length}; tests/run before/after/rc: ${runMatched}/${runFiles.length} (move=${totalMoves}, borrow=${totalBorrows}, copy=${totalCopies}, skip_cow=${totalSkipCow}, check_cow=${totalCheckCow}, dup=${totalDups}, drop=${totalDrops}, make_unique=${totalMakeUniques})`);
   console.log(`sweep: lowered=${loweredSweep.length}, unsupported=${sweepUnsupported}, rejected=${sweepRejected}, pass_interp_equiv=${passInterpMatched}/${passInterpCandidates.length}`);
   for (const e of errors) console.log(`FAIL ${e}`);
   const ok = errors.length === 0;
   console.log(
-    `SUMMARY: ${ok ? "PASS" : "FAIL"} check-own (golden=${golden.length}, run_equiv=${runMatched}/${runFiles.length}, sweep_lowered=${loweredSweep.length}, pass_equiv=${passInterpMatched}/${passInterpCandidates.length}, moves=${totalMoves}, borrows=${totalBorrows}, skip_cow=${totalSkipCow}, check_cow=${totalCheckCow}, errors=${errors.length}, ${Date.now() - start} ms)`
+    `SUMMARY: ${ok ? "PASS" : "FAIL"} check-own (golden=${golden.length}, run_equiv=${runMatched}/${runFiles.length}, sweep_lowered=${loweredSweep.length}, pass_equiv=${passInterpMatched}/${passInterpCandidates.length}, moves=${totalMoves}, borrows=${totalBorrows}, skip_cow=${totalSkipCow}, check_cow=${totalCheckCow}, dup=${totalDups}, drop=${totalDrops}, make_unique=${totalMakeUniques}, errors=${errors.length}, ${Date.now() - start} ms)`
   );
   if (!ok) process.exitCode = 1;
 }

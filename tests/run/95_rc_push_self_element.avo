@@ -1,0 +1,6 @@
+fn main() {
+    let mut rows = [[1, 2], [3]]
+    rows.push(rows[0])
+    rows[0][0] = 9
+    println("{rows[0][0]}:{rows[2][0]}:{rows.len}")
+}

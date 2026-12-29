@@ -326,6 +326,10 @@ fn collect_body_borrows(
                     }
                     record_eval_place_borrows(p, cfg.body_id, block_id, sid, st.place, cur_depth, in_loop, regions)
                     const_stamp[p.places[st.place].local - cfg.locals_start] = 0
+                } else if st.kind == mir.StatementKind.Dup and st.value >= 0 {
+                    record_eval_place_borrows(p, cfg.body_id, block_id, sid, st.value, cur_depth, in_loop, regions)
+                    record_eval_place_borrows(p, cfg.body_id, block_id, sid, st.place, cur_depth, in_loop, regions)
+                    const_stamp[p.places[st.place].local - cfg.locals_start] = 0
                 } else {
                     record_eval_place_borrows(p, cfg.body_id, block_id, sid, st.place, cur_depth, in_loop, regions)
                 }
@@ -570,10 +574,14 @@ fn plan_body_releases(p: mir.MirProgram, cfg: own_alias.MirCfg, plan: mut Releas
                 } else if st.kind == mir.StatementKind.Drop {
                     let pl = p.places[st.place]
                     if pl.projections.is_empty() {
+                        rel_note_use(rt, pl.local - cfg.locals_start)
                         rel_note_def(rt, pl.local - cfg.locals_start, own.STATE_MOVED, false)
                     } else {
                         rel_scan_place_read(p, rt, st.place)
                     }
+                } else if st.kind == mir.StatementKind.Dup and st.value >= 0 {
+                    rel_scan_place_read(p, rt, st.value)
+                    rel_scan_write(p, rt, st.place)
                 } else {
                     rel_scan_place_read(p, rt, st.place)
                 }
@@ -1071,6 +1079,12 @@ fn plan_body_releases(p: mir.MirProgram, cfg: own_alias.MirCfg, plan: mut Releas
                     if pl.projections.is_empty() {
                         let dv = pl.local - cfg.locals_start
                         if rt.is_heap[dv] { cur_state[dv] = own.STATE_MOVED }
+                    }
+                } else if st.kind == mir.StatementKind.Dup and st.value >= 0 {
+                    let dst = p.places[st.place]
+                    if dst.projections.is_empty() {
+                        let dv = dst.local - cfg.locals_start
+                        if rt.is_heap[dv] { cur_state[dv] = own.STATE_OWNED }
                     }
                 }
                 si += 1

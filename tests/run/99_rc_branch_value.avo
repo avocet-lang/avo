@@ -1,0 +1,14 @@
+fn choose(flag: bool) -> [i64] {
+    let a = [1]
+    let b = [2, 3]
+    if flag {
+        let x = a
+        return x
+    }
+    return b
+}
+fn main() {
+    let x = choose(true)
+    let y = choose(false)
+    println("{x[0]}:{x.len}|{y[0]}:{y.len}")
+}

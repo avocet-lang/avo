@@ -1160,10 +1160,25 @@ pub fn analyze_body_sharing(p: mir.MirProgram, cfg: MirCfg, mutations: mut [Muta
                         sh_set_sym(st, lv, SYM_UNIQUE, -1, bstamp, mod_list)
                     }
                 } else if stmt.kind == mir.StatementKind.Dup {
-                    let lv = p.places[stmt.place].local - cfg.locals_start
-                    if st.is_tracked[lv] {
-                        sh_note_use(st, lv)
-                        sh_set_sym(st, lv, SYM_SHARE, -1, bstamp, mod_list)
+                    if stmt.value >= 0 {
+                        let spl = p.places[stmt.value]
+                        let sv = spl.local - cfg.locals_start
+                        sh_scan_place_index_ops(p, st, stmt.value, bstamp, mod_list)
+                        if spl.projections.is_empty() and st.is_tracked[sv] {
+                            sh_note_use(st, sv)
+                            sh_set_sym(st, sv, SYM_SHARE, -1, bstamp, mod_list)
+                        }
+                        let dv = p.places[stmt.place].local - cfg.locals_start
+                        if st.is_tracked[dv] {
+                            sh_note_whole_def(st, dv)
+                            sh_set_sym(st, dv, SYM_SHARE, -1, bstamp, mod_list)
+                        }
+                    } else {
+                        let lv = p.places[stmt.place].local - cfg.locals_start
+                        if st.is_tracked[lv] {
+                            sh_note_use(st, lv)
+                            sh_set_sym(st, lv, SYM_SHARE, -1, bstamp, mod_list)
+                        }
                     }
                 } else if stmt.kind == mir.StatementKind.MakeUnique {
                     let lv = p.places[stmt.place].local - cfg.locals_start
@@ -1175,7 +1190,8 @@ pub fn analyze_body_sharing(p: mir.MirProgram, cfg: MirCfg, mutations: mut [Muta
                     let pl = p.places[stmt.place]
                     let lv = pl.local - cfg.locals_start
                     if st.is_tracked[lv] and pl.projections.is_empty() {
-                        sh_note_use(st, lv)
+                        sh_note_whole_def(st, lv)
+                        sh_set_sym(st, lv, SYM_UNIQUE, -1, bstamp, mod_list)
                     }
                 } else if stmt.kind == mir.StatementKind.Assign {
                     let rv = p.values[stmt.value]
@@ -2077,11 +2093,27 @@ pub fn analyze_body_sharing(p: mir.MirProgram, cfg: MirCfg, mutations: mut [Muta
                     let lv = p.places[stmt.place].local - cfg.locals_start
                     if st.is_tracked[lv] { cur_share[lv] = ShareState.Bottom }
                 } else if stmt.kind == mir.StatementKind.Dup {
-                    let lv = p.places[stmt.place].local - cfg.locals_start
-                    if st.is_tracked[lv] { cur_share[lv] = ShareState.MayShare }
+                    if stmt.value >= 0 {
+                        let spl = p.places[stmt.value]
+                        let sv = spl.local - cfg.locals_start
+                        if spl.projections.is_empty() and st.is_tracked[sv] {
+                            cur_share[sv] = ShareState.MayShare
+                        }
+                        let dv = p.places[stmt.place].local - cfg.locals_start
+                        if st.is_tracked[dv] { cur_share[dv] = ShareState.MayShare }
+                    } else {
+                        let lv = p.places[stmt.place].local - cfg.locals_start
+                        if st.is_tracked[lv] { cur_share[lv] = ShareState.MayShare }
+                    }
                 } else if stmt.kind == mir.StatementKind.MakeUnique {
                     let lv = p.places[stmt.place].local - cfg.locals_start
                     if st.is_tracked[lv] { cur_share[lv] = ShareState.Unique }
+                } else if stmt.kind == mir.StatementKind.Drop {
+                    let pl = p.places[stmt.place]
+                    let lv = pl.local - cfg.locals_start
+                    if st.is_tracked[lv] and pl.projections.is_empty() {
+                        cur_share[lv] = ShareState.Bottom
+                    }
                 } else if stmt.kind == mir.StatementKind.Assign {
                     let rv = p.values[stmt.value]
                     let dst = p.places[stmt.place]

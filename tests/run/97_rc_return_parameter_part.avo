@@ -1,0 +1,10 @@
+struct Box { xs: [i64], tag: i64 }
+fn identity(xs: [i64]) -> [i64] { return xs }
+fn part(b: Box) -> [i64] { return b.xs }
+fn main() {
+    let mut b = Box { xs: [1, 2], tag: 3 }
+    let x = identity(b.xs)
+    let y = part(b)
+    b.xs.push(7)
+    println("{x.len}:{y.len}:{b.xs.len}:{b.tag}")
+}

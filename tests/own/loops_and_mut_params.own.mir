@@ -5,6 +5,7 @@ body #0 step -> [str] entry=bb0
   local _3 : [str] (temp)
   local _4 : [str] (temp)
   local _5 : [str] (temp)
+  local _6 : [str] (temp)
   bb0:
     assign _3 = use[;](move(_0))
     storage_live _2
@@ -12,63 +13,68 @@ body #0 step -> [str] entry=bb0
     assign _4 = use[;](copy(_1))
     assign _0 = use[;](move(_4))
     assign _5 = use[;](move(_2))
+    assign _6 = use[;](move(_5))
+    goto operand=- targets=2,-1 cases=[] code="" message=""
+  bb1:
+    return operand=move(_6) targets=-1,-1 cases=[] code="" message=""
+  bb2:
     storage_dead _2
-    return operand=move(_5) targets=-1,-1 cases=[] code="" message=""
-body #1 main -> () entry=bb1
-  local _6 cur: [str] (binding)
-  local _7 i: i64 (binding)
-  local _8 prev: [str] (binding)
-  local _9 : str (temp)
-  local _10 : [str] (temp)
-  local _11 : i64 (temp)
+    goto operand=- targets=1,-1 cases=[] code="" message=""
+body #1 main -> () entry=bb3
+  local _7 cur: [str] (binding)
+  local _8 i: i64 (binding)
+  local _9 prev: [str] (binding)
+  local _10 : str (temp)
+  local _11 : [str] (temp)
   local _12 : i64 (temp)
   local _13 : i64 (temp)
-  local _14 : bool (temp)
-  local _15 : str (temp)
-  local _16 : [str] (temp)
+  local _14 : i64 (temp)
+  local _15 : bool (temp)
+  local _16 : str (temp)
   local _17 : [str] (temp)
   local _18 : [str] (temp)
-  local _19 : i64 (temp)
+  local _19 : [str] (temp)
   local _20 : i64 (temp)
   local _21 : i64 (temp)
   local _22 : i64 (temp)
-  local _23 : () (temp)
+  local _23 : i64 (temp)
   local _24 : () (temp)
-  bb1:
-    assign _9 = use[;](str("a"))
-    assign _10 = list[;0](move(_9))
-    storage_live _6
-    assign _6 = use[;](move(_10))
-    assign _11 = use[;](const(0))
-    storage_live _7
-    assign _7 = use[;](copy(_11))
-    goto operand=- targets=2,-1 cases=[] code="" message=""
-  bb2:
-    assign _12 = use[;](copy(_7))
-    assign _13 = use[;](const(2))
-    assign _14 = binary[<;](copy(_12), copy(_13))
-    branch operand=copy(_14) targets=3,4 cases=[] code="" message=""
+  local _25 : () (temp)
   bb3:
-    assign _15 = use[;](str("b"))
-    assign _16 = list[;0](move(_15))
-    call _17 = body#0(mut _6, borrow(_16))
+    assign _10 = use[;](str("a"))
+    assign _11 = list[;0](move(_10))
+    storage_live _7
+    assign _7 = use[;](move(_11))
+    assign _12 = use[;](const(0))
     storage_live _8
-    assign _8 = use[;](move(_17))
-    assign _18 = use[;](move(_8))
-    assign _19 = len[;](borrow(_18))
-    assign _20 = use[;](copy(_7))
-    assign _21 = use[;](const(1))
-    assign _22 = binary[+;](copy(_20), copy(_21))
-    assign _7 = use[;](copy(_22))
-    assign _23 = use[;](unit)
-    storage_dead _8
-    goto operand=- targets=2,-1 cases=[] code="" message=""
+    assign _8 = use[;](copy(_12))
+    goto operand=- targets=4,-1 cases=[] code="" message=""
   bb4:
+    assign _13 = use[;](copy(_8))
+    assign _14 = use[;](const(2))
+    assign _15 = binary[<;](copy(_13), copy(_14))
+    branch operand=copy(_15) targets=5,6 cases=[] code="" message=""
+  bb5:
+    assign _16 = use[;](str("b"))
+    assign _17 = list[;0](move(_16))
+    call _18 = body#0(mut _7, borrow(_17))
+    storage_live _9
+    assign _9 = use[;](move(_18))
+    assign _19 = use[;](move(_9))
+    assign _20 = len[;](borrow(_19))
+    assign _21 = use[;](copy(_8))
+    assign _22 = use[;](const(1))
+    assign _23 = binary[+;](copy(_21), copy(_22))
+    assign _8 = use[;](copy(_23))
     assign _24 = use[;](unit)
+    storage_dead _9
+    goto operand=- targets=4,-1 cases=[] code="" message=""
+  bb6:
+    assign _25 = use[;](unit)
+    storage_dead _8
     storage_dead _7
-    storage_dead _6
     return operand=- targets=-1,-1 cases=[] code="" message=""
-call-borrow body#1 bb3 stmt#19 arg#0 mut _6
-call-borrow body#1 bb3 stmt#19 arg#1 shared _16
-release-edge body#1 bb3->bb2 [loop-back] [_18, _16]
-release-edge body#1 bb4->return [return] [_6]
+call-borrow body#1 bb5 stmt#20 arg#0 mut _7
+call-borrow body#1 bb5 stmt#20 arg#1 shared _17
+release-edge body#1 bb5->bb4 [loop-back] [_19, _17]
+release-edge body#1 bb6->return [return] [_7]

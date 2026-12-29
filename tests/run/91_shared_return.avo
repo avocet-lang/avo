@@ -1,0 +1,13 @@
+fn choose(c: bool) -> i64 {
+    let a = [1]
+    let b = [2]
+    if c {
+        let x = a
+        return x[0]
+    }
+    return b[0]
+}
+
+fn main() {
+    println("{choose(true)}:{choose(false)}")
+}

@@ -5,78 +5,90 @@ body #0 add_from -> i64 entry=bb0
   local _3 : i64 (temp)
   local _4 : i64 (temp)
   local _5 : i64 (temp)
+  local _6 : i64 (temp)
   bb0:
     assign _2 = use[;](copy(_0))
     assign _3 = use[;](copy(_1))
     assign _4 = binary[+;](copy(_2), copy(_3))
     assign _0 = use[;](copy(_4))
     assign _5 = use[;](copy(_0))
-    return operand=copy(_5) targets=-1,-1 cases=[] code="" message=""
-body #1 index_a -> i64 entry=bb1
-  local _6 : i64 (temp)
+    assign _6 = use[;](copy(_5))
+    goto operand=- targets=1,-1 cases=[] code="" message=""
   bb1:
-    assign _6 = use[;](const(0))
     return operand=copy(_6) targets=-1,-1 cases=[] code="" message=""
-body #2 index_b -> i64 entry=bb2
+body #1 index_a -> i64 entry=bb2
   local _7 : i64 (temp)
+  local _8 : i64 (temp)
   bb2:
     assign _7 = use[;](const(0))
-    return operand=copy(_7) targets=-1,-1 cases=[] code="" message=""
-body #3 main -> () entry=bb3
-  local _8 ps: [Point] (binding)
-  local _9 n: i64 (binding)
-  local _10 r: i64 (binding)
-  local _11 : i64 (temp)
-  local _12 : i64 (temp)
-  local _13 : Point (temp)
-  local _14 : [Point] (temp)
+    assign _8 = use[;](copy(_7))
+    goto operand=- targets=3,-1 cases=[] code="" message=""
+  bb3:
+    return operand=copy(_8) targets=-1,-1 cases=[] code="" message=""
+body #2 index_b -> i64 entry=bb4
+  local _9 : i64 (temp)
+  local _10 : i64 (temp)
+  bb4:
+    assign _9 = use[;](const(0))
+    assign _10 = use[;](copy(_9))
+    goto operand=- targets=5,-1 cases=[] code="" message=""
+  bb5:
+    return operand=copy(_10) targets=-1,-1 cases=[] code="" message=""
+body #3 main -> () entry=bb6
+  local _11 ps: [Point] (binding)
+  local _12 n: i64 (binding)
+  local _13 r: i64 (binding)
+  local _14 : i64 (temp)
   local _15 : i64 (temp)
-  local _16 : i64 (temp)
-  local _17 : () (temp)
+  local _16 : Point (temp)
+  local _17 : [Point] (temp)
   local _18 : i64 (temp)
   local _19 : i64 (temp)
-  local _20 : i64 (temp)
+  local _20 : () (temp)
   local _21 : i64 (temp)
-  local _22 : () (temp)
-  bb3:
-    assign _11 = use[;](const(1))
-    assign _12 = use[;](const(2))
-    assign _13 = struct[def=7,variant=-1;0,1](copy(_11), copy(_12))
-    assign _14 = list[;0](copy(_13))
-    storage_live _8
-    assign _8 = use[;](copy(_14))
-    call _15 = body#1()
-    call _16 = body#2()
-    call _17 = body#4(mut _8.index(copy(_15)).field(0,variant=-1,def=7), mut _8.index(copy(_16)).field(1,variant=-1,def=7))
-    assign _18 = use[;](const(3))
-    storage_live _9
-    assign _9 = use[;](copy(_18))
-    assign _19 = use[;](copy(_9))
-    call _20 = body#0(mut _9, copy(_19))
-    storage_live _10
-    assign _10 = use[;](copy(_20))
-    assign _21 = use[;](copy(_10))
-    call _22 = builtin#1(copy(_21))
-    storage_dead _10
-    storage_dead _9
-    storage_dead _8
+  local _22 : i64 (temp)
+  local _23 : i64 (temp)
+  local _24 : i64 (temp)
+  local _25 : () (temp)
+  bb6:
+    assign _14 = use[;](const(1))
+    assign _15 = use[;](const(2))
+    assign _16 = struct[def=7,variant=-1;0,1](copy(_14), copy(_15))
+    assign _17 = list[;0](copy(_16))
+    storage_live _11
+    assign _11 = use[;](copy(_17))
+    call _18 = body#1()
+    call _19 = body#2()
+    call _20 = body#4(mut _11.index(copy(_18)).field(0,variant=-1,def=7), mut _11.index(copy(_19)).field(1,variant=-1,def=7))
+    assign _21 = use[;](const(3))
+    storage_live _12
+    assign _12 = use[;](copy(_21))
+    assign _22 = use[;](copy(_12))
+    call _23 = body#0(mut _12, copy(_22))
+    storage_live _13
+    assign _13 = use[;](copy(_23))
+    assign _24 = use[;](copy(_13))
+    call _25 = builtin#1(copy(_24))
+    storage_dead _13
+    storage_dead _12
+    storage_dead _11
     return operand=- targets=-1,-1 cases=[] code="" message=""
-body #4 swap -> () entry=bb4
-  local _23 a: i64 (param)
-  local _24 b: i64 (param)
-  local _25 tmp: i64 (binding)
-  local _26 : i64 (temp)
-  local _27 : i64 (temp)
-  local _28 : i64 (temp)
-  local _29 : () (temp)
-  bb4:
-    assign _26 = use[;](copy(_23))
-    storage_live _25
-    assign _25 = use[;](copy(_26))
-    assign _27 = use[;](copy(_24))
-    assign _23 = use[;](copy(_27))
-    assign _28 = use[;](copy(_25))
-    assign _24 = use[;](copy(_28))
-    assign _29 = use[;](unit)
-    storage_dead _25
+body #4 swap -> () entry=bb7
+  local _26 a: i64 (param)
+  local _27 b: i64 (param)
+  local _28 tmp: i64 (binding)
+  local _29 : i64 (temp)
+  local _30 : i64 (temp)
+  local _31 : i64 (temp)
+  local _32 : () (temp)
+  bb7:
+    assign _29 = use[;](copy(_26))
+    storage_live _28
+    assign _28 = use[;](copy(_29))
+    assign _30 = use[;](copy(_27))
+    assign _26 = use[;](copy(_30))
+    assign _31 = use[;](copy(_28))
+    assign _27 = use[;](copy(_31))
+    assign _32 = use[;](unit)
+    storage_dead _28
     return operand=- targets=-1,-1 cases=[] code="" message=""

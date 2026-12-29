@@ -1,0 +1,1352 @@
+// Post-RC MIR verifier (Week 14 / W14-04):
+// Checks structural validity, RC instruction types/places, absence of unlowered heap Copy,
+// path-sensitive ownership balance on every CFG path (each owned local dropped or moved
+// exactly once, no leaks at return, no overwrite/storage-end without Drop, no inconsistent
+// joins, no double drop/use-after-move), and mutation uniqueness (MakeUnique preconditions).
+
+use mir
+use source
+use types
+use ast
+use verify
+use own
+use own_alias
+use own_borrow
+use own_rc
+use interp
+use check
+use lower
+
+fn rvalue_is_consuming(k: mir.RvalueKind) -> bool {
+    return k == mir.RvalueKind.Use
+        or k == mir.RvalueKind.Tuple
+        or k == mir.RvalueKind.List
+        or k == mir.RvalueKind.Map
+        or k == mir.RvalueKind.Struct
+        or k == mir.RvalueKind.Enum
+        or k == mir.RvalueKind.Some
+        or k == mir.RvalueKind.Ok
+        or k == mir.RvalueKind.Err
+}
+
+fn call_arg_is_consuming(p: mir.MirProgram, call: mir.MirCall, arg_idx: i64) -> bool {
+    if call.callee_kind == mir.CalleeKind.Builtin {
+        let def = p.callable_defs[call.callee]
+        if def.id == mir.BUILTIN_LIST_PUSH and arg_idx == 1 { return true }
+        if def.id == mir.BUILTIN_LIST_INSERT and arg_idx == 2 { return true }
+    }
+    return false
+}
+
+pub fn verify_instruction_types(p: mir.MirProgram) -> [str] {
+    let mut errors: [str] = []
+    let mut bid: i64 = 0
+    while bid < p.bodies.len {
+        let body = p.bodies[bid]
+        let mut bb = body.blocks_start
+        while bb < body.blocks_start + body.blocks_len {
+            let block = p.blocks[bb]
+            for sid in block.statements {
+                let st = p.statements[sid]
+                if st.kind == mir.StatementKind.Dup or st.kind == mir.StatementKind.Drop or st.kind == mir.StatementKind.MakeUnique {
+                    if st.place < 0 or st.place >= p.places.len {
+                        errors.push("RC-PLACE-01: function {body.name} bb{bb} statement {sid} local -1: invalid place")
+                    } else {
+                        let place = p.places[st.place]
+                        if place.local < 0 or place.local >= p.locals.len {
+                            errors.push("RC-PLACE-01: function {body.name} bb{bb} statement {sid} local {place.local}: invalid local")
+                        } else if place.ty < 0 or place.ty >= p.types.entries.len {
+                            errors.push("RC-TYPE-01: function {body.name} bb{bb} statement {sid} local {place.local}: invalid type")
+                        } else if not types.type_is_heap(p.types, place.ty) {
+                            errors.push("RC-TYPE-01: function {body.name} bb{bb} statement {sid} local {place.local}: RC instruction requires a heap type")
+                        } else {
+                            let lc = own.classify_local(p, place.local)
+                            if st.kind == mir.StatementKind.Dup {
+                                if not place.projections.is_empty() {
+                                    errors.push("RC-DUP-01: function {body.name} bb{bb} statement {sid} local {place.local}: Dup destination cannot be projected")
+                                }
+                                if lc == own.LocalOwnClass.BorrowedParam {
+                                    errors.push("RC-DUP-01: function {body.name} bb{bb} statement {sid} local {place.local}: Dup destination cannot be a borrowed parameter")
+                                }
+                                if st.value < 0 or st.value >= p.places.len {
+                                    errors.push("RC-PLACE-01: function {body.name} bb{bb} statement {sid} local {place.local}: Dup requires valid source place")
+                                } else {
+                                    let src = p.places[st.value]
+                                    if src.local < body.locals_start or src.local >= body.locals_start + body.locals_len {
+                                        errors.push("RC-PLACE-01: function {body.name} bb{bb} statement {sid} local {src.local}: Dup source local out of body range")
+                                    } else if src.ty != place.ty or not types.type_is_heap(p.types, src.ty) {
+                                        errors.push("RC-DUP-01: function {body.name} bb{bb} statement {sid} local {place.local}: Dup source/destination type mismatch")
+                                    }
+                                }
+                            } else if st.kind == mir.StatementKind.Drop {
+                                if not place.projections.is_empty() {
+                                    errors.push("RC-DROP-01: function {body.name} bb{bb} statement {sid} local {place.local}: Drop target cannot be projected")
+                                }
+                                if lc == own.LocalOwnClass.BorrowedParam {
+                                    errors.push("RC-DROP-01: function {body.name} bb{bb} statement {sid} local {place.local}: cannot Drop borrowed parameter")
+                                }
+                            } else if st.kind == mir.StatementKind.MakeUnique {
+                                if lc == own.LocalOwnClass.BorrowedParam {
+                                    errors.push("RC-UNIQUE-01: function {body.name} bb{bb} statement {sid} local {place.local}: cannot MakeUnique borrowed parameter")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            bb += 1
+        }
+        bid += 1
+    }
+    return errors
+}
+
+// Requires a release plan computed for this structurally valid, ownership-marked MIR.
+pub fn verify_missing_releases(p: mir.MirProgram, plan: own_borrow.ReleasePlan) -> [str] {
+    let mut errors: [str] = []
+    for edge in plan.edges {
+        let body = p.bodies[edge.body]
+        let mut i: i64 = 0
+        while i < edge.locals_len {
+            let local = plan.edge_locals[edge.locals_start + i]
+            errors.push("RC-RELEASE-01: function {body.name} bb{edge.from_block} edge {edge.to_block} local {local}: owned reference requires Drop")
+            i += 1
+        }
+    }
+    for mid in plan.mid_block {
+        let body = p.bodies[mid.body]
+        errors.push("RC-RELEASE-01: function {body.name} bb{mid.block} statement {mid.statement} local {mid.local}: owned reference requires Drop")
+    }
+    return errors
+}
+
+// --- Operand form checks (no unlowered heap Copy, no Borrow in consuming slots) ---
+
+fn check_operand_form(p: mir.MirProgram, fn_name: str, bb: i64, sid: i64, oid: i64, consuming: bool, errors: mut [str]) {
+    if oid < 0 { return }
+    let op = p.operands[oid]
+    if op.kind == mir.OperandKind.Constant { return }
+    if types.type_is_heap(p.types, op.ty) {
+        if consuming {
+            if op.kind != mir.OperandKind.Move {
+                let loc = p.places[op.place].local
+                errors.push("RC-COPY-01: function {fn_name} bb{bb} statement {sid} local {loc}: consuming heap operand must be Move or Constant")
+            }
+        } else {
+            if op.kind == mir.OperandKind.Copy {
+                let loc = p.places[op.place].local
+                errors.push("RC-COPY-01: function {fn_name} bb{bb} statement {sid} local {loc}: non-consuming heap operand cannot be Copy (expected Borrow or Move)")
+            }
+        }
+    }
+    check_place_proj_forms(p, fn_name, bb, sid, op.place, errors)
+}
+
+fn check_place_proj_forms(p: mir.MirProgram, fn_name: str, bb: i64, sid: i64, pid: i64, errors: mut [str]) {
+    let pl = p.places[pid]
+    for prid in pl.projections {
+        let proj = p.projections[prid]
+        if proj.kind == mir.ProjectionKind.ListIndex or proj.kind == mir.ProjectionKind.MapKey {
+            check_operand_form(p, fn_name, bb, sid, proj.index, false, errors)
+        }
+    }
+}
+
+// --- Place prefix equality for MakeUnique precondition checking ---
+
+fn operand_same(p: mir.MirProgram, a: i64, b: i64) -> bool {
+    if a == b { return true }
+    if a < 0 or b < 0 { return false }
+    let oa = p.operands[a]
+    let ob = p.operands[b]
+    if oa.kind != ob.kind { return false }
+    if oa.kind == mir.OperandKind.Constant {
+        return oa.constant_kind == ob.constant_kind and oa.text == ob.text and oa.bool_value == ob.bool_value and oa.reference_id == ob.reference_id
+    }
+    let pa = p.places[oa.place]
+    let pb = p.places[ob.place]
+    return pa.local == pb.local and pa.projections.len == pb.projections.len and pa.projections.is_empty()
+}
+
+fn place_matches_prefix(p: mir.MirProgram, uniq_pid: i64, mut_pid: i64, expected_depth: i64) -> bool {
+    let up = p.places[uniq_pid]
+    let mp = p.places[mut_pid]
+    if up.local != mp.local or up.projections.len != expected_depth { return false }
+    let mut i: i64 = 0
+    while i < expected_depth {
+        let pu = p.projections[up.projections[i]]
+        let pm = p.projections[mp.projections[i]]
+        if pu.kind != pm.kind { return false }
+        if pu.kind == mir.ProjectionKind.ListIndex or pu.kind == mir.ProjectionKind.MapKey {
+            if not operand_same(p, pu.index, pm.index) { return false }
+        } else {
+            if pu.index != pm.index or pu.variant != pm.variant { return false }
+        }
+        i += 1
+    }
+    return true
+}
+
+// --- Per-body path-sensitive ownership balance & uniqueness verifier ---
+
+struct BalTouch {
+    locals_start: i64
+    cur_block: i64
+    is_heap_local: [bool]
+    local_class: [own.LocalOwnClass]
+    has_slive: [bool]
+    has_sdead: [bool]
+    has_move: [bool]
+    unmatched_drop_sdead: [bool]
+    slive_uninit_exit: [bool]
+    touch_var: [i64]
+    touch_block: [i64]
+    touch_has_mod: [bool]
+    touch_has_slive: [bool]
+    touch_exit_state: [i64]
+    touch_in_state: [i64]
+    touch_next_var: [i64]
+    touch_next_block: [i64]
+    var_touch_head: [i64]
+    block_touch_head: [i64]
+    local_stamp: [i64]
+    local_touch_id: [i64]
+    first_block: [i64]
+    multi_block: [bool]
+}
+
+fn bal_get_or_add(bt: mut BalTouch, v: i64) -> i64 {
+    if bt.local_stamp[v] == bt.cur_block {
+        return bt.local_touch_id[v]
+    }
+    let tid = bt.touch_var.len
+    bt.touch_var.push(v)
+    bt.touch_block.push(bt.cur_block)
+    bt.touch_has_mod.push(false)
+    bt.touch_has_slive.push(false)
+    bt.touch_exit_state.push(own.STATE_BOTTOM)
+    bt.touch_in_state.push(own.STATE_BOTTOM)
+    bt.touch_next_var.push(bt.var_touch_head[v])
+    bt.var_touch_head[v] = tid
+    bt.touch_next_block.push(bt.block_touch_head[bt.cur_block])
+    bt.block_touch_head[bt.cur_block] = tid
+    let fb = bt.first_block[v]
+    if fb == -1 { bt.first_block[v] = bt.cur_block }
+    else if fb != bt.cur_block { bt.multi_block[v] = true }
+    bt.local_stamp[v] = bt.cur_block
+    bt.local_touch_id[v] = tid
+    return tid
+}
+
+fn bal_note_read(bt: mut BalTouch, v: i64) {
+    if not bt.is_heap_local[v] { return }
+    let _ = bal_get_or_add(bt, v)
+}
+
+fn bal_note_mod(bt: mut BalTouch, v: i64, state: i64) {
+    if not bt.is_heap_local[v] { return }
+    let tid = bal_get_or_add(bt, v)
+    if bt.local_class[v] != own.LocalOwnClass.BorrowedParam {
+        bt.touch_has_mod[tid] = true
+        bt.touch_exit_state[tid] = state
+    }
+}
+
+fn bal_scan_place_read(p: mir.MirProgram, bt: mut BalTouch, pid: i64) {
+    let pl = p.places[pid]
+    bal_note_read(bt, pl.local - bt.locals_start)
+    for prid in pl.projections {
+        let proj = p.projections[prid]
+        if proj.kind == mir.ProjectionKind.ListIndex or proj.kind == mir.ProjectionKind.MapKey {
+            bal_scan_op(p, bt, proj.index)
+        }
+    }
+}
+
+fn bal_scan_op(p: mir.MirProgram, bt: mut BalTouch, oid: i64) {
+    if oid < 0 { return }
+    let op = p.operands[oid]
+    if op.kind == mir.OperandKind.Constant { return }
+    let pl = p.places[op.place]
+    bal_scan_place_read(p, bt, op.place)
+    if op.kind == mir.OperandKind.Move and pl.projections.is_empty() {
+        bal_note_mod(bt, pl.local - bt.locals_start, own.STATE_MOVED)
+    }
+}
+
+fn bal_scan_write(p: mir.MirProgram, bt: mut BalTouch, pid: i64) {
+    let pl = p.places[pid]
+    if pl.projections.is_empty() {
+        bal_note_mod(bt, pl.local - bt.locals_start, own.STATE_OWNED)
+    } else {
+        bal_scan_place_read(p, bt, pid)
+    }
+}
+
+fn sim_check_read(p: mir.MirProgram, fn_name: str, bb: i64, sid: i64, locals_start: i64, v: i64, is_heap: [bool], cur_state: [i64], errors: mut [str]) {
+    if not is_heap[v] { return }
+    let s = cur_state[v]
+    if not own.state_is_definitely_live(s) {
+        let loc_id = locals_start + v
+        errors.push("RC-USE-01: function {fn_name} bb{bb} statement {sid} local {loc_id}: use of non-live heap local (state={own.state_name(s)})")
+    }
+}
+
+fn sim_check_place_read(p: mir.MirProgram, fn_name: str, bb: i64, sid: i64, locals_start: i64, pid: i64, is_heap: [bool], local_class: [own.LocalOwnClass], cur_state: mut [i64], errors: mut [str]) {
+    let pl = p.places[pid]
+    sim_check_read(p, fn_name, bb, sid, locals_start, pl.local - locals_start, is_heap, cur_state, errors)
+    for prid in pl.projections {
+        let proj = p.projections[prid]
+        if proj.kind == mir.ProjectionKind.ListIndex or proj.kind == mir.ProjectionKind.MapKey {
+            sim_check_operand(p, fn_name, bb, sid, locals_start, proj.index, is_heap, local_class, cur_state, errors)
+        }
+    }
+}
+
+fn sim_check_operand(p: mir.MirProgram, fn_name: str, bb: i64, sid: i64, locals_start: i64, oid: i64, is_heap: [bool], local_class: [own.LocalOwnClass], cur_state: mut [i64], errors: mut [str]) {
+    if oid < 0 { return }
+    let op = p.operands[oid]
+    if op.kind == mir.OperandKind.Constant { return }
+    let pl = p.places[op.place]
+    let v = pl.local - locals_start
+    if op.kind == mir.OperandKind.Move {
+        if not pl.projections.is_empty() {
+            errors.push("RC-MOVE-01: function {fn_name} bb{bb} statement {sid} local {pl.local}: move of projected place")
+            sim_check_place_read(p, fn_name, bb, sid, locals_start, op.place, is_heap, local_class, cur_state, errors)
+            return
+        }
+        if not is_heap[v] { return }
+        if local_class[v] == own.LocalOwnClass.BorrowedParam {
+            errors.push("RC-BORROW-01: function {fn_name} bb{bb} statement {sid} local {pl.local}: cannot move borrowed parameter")
+            return
+        }
+        let s = cur_state[v]
+        if s == own.STATE_OWNED {
+            cur_state[v] = own.STATE_MOVED
+            return
+        }
+        if own.state_has(s, own.STATE_MOVED) {
+            errors.push("RC-DOUBLE-MOVE-01: function {fn_name} bb{bb} statement {sid} local {pl.local}: double move (state={own.state_name(s)})")
+        } else {
+            errors.push("RC-USE-01: function {fn_name} bb{bb} statement {sid} local {pl.local}: move of uninitialized heap local (state={own.state_name(s)})")
+        }
+        cur_state[v] = own.STATE_MOVED
+        return
+    }
+    sim_check_place_read(p, fn_name, bb, sid, locals_start, op.place, is_heap, local_class, cur_state, errors)
+}
+
+fn sim_check_write(p: mir.MirProgram, fn_name: str, bb: i64, sid: i64, locals_start: i64, pid: i64, is_heap: [bool], local_class: [own.LocalOwnClass], cur_state: mut [i64], errors: mut [str]) {
+    let pl = p.places[pid]
+    let v = pl.local - locals_start
+    if local_class[v] == own.LocalOwnClass.BorrowedParam {
+        errors.push("RC-BORROW-01: function {fn_name} bb{bb} statement {sid} local {pl.local}: cannot assign to borrowed parameter")
+        return
+    }
+    if pl.projections.is_empty() {
+        if is_heap[v] {
+            if own.state_has(cur_state[v], own.STATE_OWNED) {
+                errors.push("RC-OVERWRITE-01: function {fn_name} bb{bb} statement {sid} local {pl.local}: overwrites owned heap local without Drop")
+            }
+            cur_state[v] = own.STATE_OWNED
+        }
+    } else {
+        sim_check_place_read(p, fn_name, bb, sid, locals_start, pid, is_heap, local_class, cur_state, errors)
+    }
+}
+
+fn flow_state_at(iu: u64, io: u64, ib: u64, im: u64, bit: u64) -> i64 {
+    let mut s: i64 = 0
+    if (iu & bit) != 0 { s = s | own.STATE_UNINIT }
+    if (io & bit) != 0 { s = s | own.STATE_OWNED }
+    if (ib & bit) != 0 { s = s | own.STATE_BORROWED }
+    if (im & bit) != 0 { s = s | own.STATE_MOVED }
+    return s
+}
+
+fn verify_body_rc(p: mir.MirProgram, bid: i64, errors: mut [str]) {
+    let body = p.bodies[bid]
+    if body.blocks_len == 0 { return }
+    let cfg = own_alias.build_mir_cfg(p, bid)
+
+    // 1. Check operand forms on reachable blocks.
+    let mut b: i64 = 0
+    while b < cfg.bcount {
+        if cfg.reachable[b] {
+            let block_id = cfg.blocks_start + b
+            let block = p.blocks[block_id]
+            for sid in block.statements {
+                let st = p.statements[sid]
+                if st.kind == mir.StatementKind.Assign {
+                    let rv = p.values[st.value]
+                    let cons = rvalue_is_consuming(rv.kind)
+                    for oid in rv.operands { check_operand_form(p, body.name, block_id, sid, oid, cons, errors) }
+                    check_place_proj_forms(p, body.name, block_id, sid, st.place, errors)
+                } else if st.kind == mir.StatementKind.Call {
+                    let call = p.calls[st.call]
+                    if call.callee_kind == mir.CalleeKind.Indirect {
+                        check_operand_form(p, body.name, block_id, sid, call.callee, false, errors)
+                    }
+                    let mut ai: i64 = 0
+                    while ai < call.args.len {
+                        let arg = p.call_arguments[call.args[ai]]
+                        if arg.kind == mir.CallArgumentKind.Value {
+                            check_operand_form(p, body.name, block_id, sid, arg.id, call_arg_is_consuming(p, call, ai), errors)
+                        } else {
+                            check_place_proj_forms(p, body.name, block_id, sid, arg.id, errors)
+                        }
+                        ai += 1
+                    }
+                    check_place_proj_forms(p, body.name, block_id, sid, st.place, errors)
+                } else if st.kind == mir.StatementKind.Dup and st.value >= 0 {
+                    check_place_proj_forms(p, body.name, block_id, sid, st.value, errors)
+                } else if st.kind == mir.StatementKind.MakeUnique {
+                    check_place_proj_forms(p, body.name, block_id, sid, st.place, errors)
+                }
+            }
+            let term = p.terminators[block.terminator]
+            if term.operand != mir.NO_ID {
+                check_operand_form(p, body.name, block_id, -1, term.operand, term.kind == mir.TerminatorKind.Return, errors)
+            }
+        }
+        b += 1
+    }
+
+    if cfg.w == 0 { return }
+
+    // 2. Summarize heap-local ownership events per block.
+    let mut bt = BalTouch {
+        locals_start: cfg.locals_start,
+        cur_block: 0,
+        is_heap_local: [],
+        local_class: [],
+        has_slive: [],
+        has_sdead: [],
+        has_move: [],
+        unmatched_drop_sdead: [],
+        slive_uninit_exit: [],
+        touch_var: [],
+        touch_block: [],
+        touch_has_mod: [],
+        touch_has_slive: [],
+        touch_exit_state: [],
+        touch_in_state: [],
+        touch_next_var: [],
+        touch_next_block: [],
+        var_touch_head: [],
+        block_touch_head: [],
+        local_stamp: [],
+        local_touch_id: [],
+        first_block: [],
+        multi_block: [],
+    }
+    let mut any_heap = false
+    let mut v: i64 = 0
+    while v < cfg.w {
+        let loc_id = cfg.locals_start + v
+        let lc = own.classify_local(p, loc_id)
+        let is_h = types.type_is_heap(p.types, p.locals[loc_id].ty)
+        if is_h { any_heap = true }
+        bt.is_heap_local.push(is_h)
+        bt.local_class.push(lc)
+        bt.has_slive.push(false)
+        bt.has_sdead.push(false)
+        bt.has_move.push(false)
+        bt.unmatched_drop_sdead.push(false)
+        bt.slive_uninit_exit.push(false)
+        bt.var_touch_head.push(-1)
+        bt.local_stamp.push(-1)
+        bt.local_touch_id.push(-1)
+        bt.first_block.push(-1)
+        bt.multi_block.push(false)
+        v += 1
+    }
+    if not any_heap { return }
+
+    b = 0
+    while b < cfg.bcount { bt.block_touch_head.push(-1) b += 1 }
+
+    b = 0
+    while b < cfg.bcount {
+        if cfg.reachable[b] {
+            bt.cur_block = b
+            let block = p.blocks[cfg.blocks_start + b]
+            let stmts = block.statements
+            let mut si: i64 = 0
+            while si < stmts.len {
+                let sid = stmts[si]
+                let st = p.statements[sid]
+                if st.kind == mir.StatementKind.Assign {
+                    let rv = p.values[st.value]
+                    for oid in rv.operands {
+                        let op = p.operands[oid]
+                        if op.kind == mir.OperandKind.Move {
+                            let opl = p.places[op.place]
+                            if opl.projections.is_empty() { bt.has_move[opl.local - cfg.locals_start] = true }
+                        }
+                        bal_scan_op(p, bt, oid)
+                    }
+                    bal_scan_write(p, bt, st.place)
+                } else if st.kind == mir.StatementKind.Call {
+                    let call = p.calls[st.call]
+                    if call.callee_kind == mir.CalleeKind.Indirect { bal_scan_op(p, bt, call.callee) }
+                    for aid in call.args {
+                        let arg = p.call_arguments[aid]
+                        if arg.kind == mir.CallArgumentKind.Value {
+                            let op = p.operands[arg.id]
+                            if op.kind == mir.OperandKind.Move {
+                                let opl = p.places[op.place]
+                                if opl.projections.is_empty() { bt.has_move[opl.local - cfg.locals_start] = true }
+                            }
+                            bal_scan_op(p, bt, arg.id)
+                        }
+                        else { bal_scan_place_read(p, bt, arg.id) }
+                    }
+                    bal_scan_write(p, bt, st.place)
+                } else if st.kind == mir.StatementKind.Drop {
+                    let pl = p.places[st.place]
+                    bal_scan_place_read(p, bt, st.place)
+                    if pl.projections.is_empty() {
+                        let lv = pl.local - cfg.locals_start
+                        // Check if Drop(lv) is immediately followed by StorageDead(lv).
+                        let mut matched_sd = false
+                        if si + 1 < stmts.len {
+                            let nxt = p.statements[stmts[si + 1]]
+                            if nxt.kind == mir.StatementKind.StorageDead and p.places[nxt.place].local == pl.local {
+                                matched_sd = true
+                            }
+                        }
+                        if not matched_sd { bt.unmatched_drop_sdead[lv] = true }
+                        bal_note_mod(bt, lv, own.STATE_MOVED)
+                    }
+                } else if st.kind == mir.StatementKind.StorageLive {
+                    let lv = p.places[st.place].local - cfg.locals_start
+                    bt.has_slive[lv] = true
+                    if bt.is_heap_local[lv] {
+                        let tid = bal_get_or_add(bt, lv)
+                        bt.touch_has_slive[tid] = true
+                    }
+                    bal_note_mod(bt, lv, own.STATE_UNINIT)
+                } else if st.kind == mir.StatementKind.StorageDead {
+                    let pl = p.places[st.place]
+                    let lv = pl.local - cfg.locals_start
+                    bt.has_sdead[lv] = true
+                    let mut matched_drop = false
+                    if si > 0 {
+                        let prv = p.statements[stmts[si - 1]]
+                        if prv.kind == mir.StatementKind.Drop and p.places[prv.place].local == pl.local {
+                            matched_drop = true
+                        }
+                    }
+                    if not matched_drop { bt.unmatched_drop_sdead[lv] = true }
+                    bal_note_mod(bt, lv, own.STATE_UNINIT)
+                } else if st.kind == mir.StatementKind.Dup and st.value >= 0 {
+                    bal_scan_place_read(p, bt, st.value)
+                    bal_scan_write(p, bt, st.place)
+                } else {
+                    bal_scan_place_read(p, bt, st.place)
+                }
+                si += 1
+            }
+            let term = p.terminators[block.terminator]
+            if term.operand != mir.NO_ID {
+                let top = p.operands[term.operand]
+                if top.kind == mir.OperandKind.Move {
+                    let tpl = p.places[top.place]
+                    if tpl.projections.is_empty() { bt.has_move[tpl.local - cfg.locals_start] = true }
+                }
+                bal_scan_op(p, bt, term.operand)
+            }
+            let mut tid = bt.block_touch_head[b]
+            while tid >= 0 {
+                if bt.touch_has_slive[tid] and bt.touch_exit_state[tid] != own.STATE_OWNED {
+                    bt.slive_uninit_exit[bt.touch_var[tid]] = true
+                }
+                tid = bt.touch_next_block[tid]
+            }
+        }
+        b += 1
+    }
+
+    // 3. Bit-parallel forward ownership solver (up to 512 locals = 8 x 64-bit words per batch).
+    // Propagates may-OWNED (`in_o`/`out_o`) seeded at definitions, then may-NOT-OWNED (`in_no`/`out_no`)
+    // strictly clamped inside `in_o` so blocks outside a local's owned range are never visited.
+    let mut cand_bindings: [i64] = []
+    let mut cand_temps: [i64] = []
+    v = 0
+    while v < cfg.w {
+        if bt.is_heap_local[v] {
+            let lc = bt.local_class[v]
+            let is_temp = p.locals[cfg.locals_start + v].origin == mir.LocalOrigin.Temp
+            if lc == own.LocalOwnClass.BorrowedParam {
+                let mut t = bt.var_touch_head[v]
+                while t >= 0 {
+                    bt.touch_in_state[t] = own.STATE_BORROWED
+                    t = bt.touch_next_var[t]
+                }
+            } else if lc == own.LocalOwnClass.OwnedHeap
+                and bt.multi_block[v]
+                and bt.has_slive[v]
+                and bt.has_sdead[v]
+                and not bt.has_move[v]
+                and not bt.unmatched_drop_sdead[v]
+                and not bt.slive_uninit_exit[v]
+            {
+                // Owned state is provably identical to StorageLive..StorageDead scope (verified by M-06):
+                // every block without StorageLive(v) enters definitely OWNED.
+                let mut t = bt.var_touch_head[v]
+                while t >= 0 {
+                    bt.touch_in_state[t] = if bt.touch_has_slive[t] { own.STATE_UNINIT } else { own.STATE_OWNED }
+                    t = bt.touch_next_var[t]
+                }
+            } else if lc == own.LocalOwnClass.MutPlace or bt.multi_block[v] {
+                if is_temp { cand_temps.push(v) } else { cand_bindings.push(v) }
+            } else if bt.var_touch_head[v] >= 0 {
+                let tid = bt.var_touch_head[v]
+                if bt.touch_has_mod[tid] and bt.touch_exit_state[tid] == own.STATE_OWNED {
+                    let tb = bt.touch_block[tid]
+                    let tk = p.terminators[p.blocks[cfg.blocks_start + tb].terminator].kind
+                    if tk == mir.TerminatorKind.Goto or tk == mir.TerminatorKind.Branch or tk == mir.TerminatorKind.Switch {
+                        if is_temp { cand_temps.push(v) } else { cand_bindings.push(v) }
+                    } else {
+                        bt.touch_in_state[tid] = own.STATE_UNINIT
+                    }
+                } else {
+                    bt.touch_in_state[tid] = own.STATE_UNINIT
+                }
+            }
+        }
+        v += 1
+    }
+    let mut candidates: [i64] = []
+    for cv in cand_bindings { candidates.push(cv) }
+    for cv in cand_temps { candidates.push(cv) }
+
+    if not candidates.is_empty() {
+        let wshift = if candidates.len > 256 { 3 } else if candidates.len > 128 { 2 } else if candidates.len > 64 { 1 } else { 0 }
+        let max_batch = 64 << wshift
+        let max_words = 1 << wshift
+        let total_words = cfg.bcount << wshift
+
+        let mut in_o: [u64] = []
+        let mut out_o: [u64] = []
+        let mut in_no: [u64] = []
+        let mut out_no: [u64] = []
+        let mut go: [u64] = []
+        let mut gm: [u64] = []
+        let mut gu: [u64] = []
+        let mut touched: [u64] = []
+        let mut active_stamp: [i64] = []
+        let mut pred_reach_count: [i64] = []
+
+        let mut wi: i64 = 0
+        while wi < total_words {
+            in_o.push(0) out_o.push(0) in_no.push(0) out_no.push(0)
+            go.push(0) gm.push(0) gu.push(0) touched.push(0)
+            wi += 1
+        }
+        b = 0
+        while b < cfg.bcount {
+            active_stamp.push(0)
+            let mut pc: i64 = 0
+            let mut pe = cfg.pred_head[b]
+            while pe >= 0 {
+                if cfg.reachable[cfg.pred_from[pe]] { pc += 1 }
+                pe = cfg.pred_next[pe]
+            }
+            pred_reach_count.push(pc)
+            b += 1
+        }
+
+        let mut wl = verify.rpo_work_new(cfg.rpo.len)
+        let all: u64 = 18446744073709551615
+        let one: u64 = 1
+        let mut batch_id: i64 = 0
+        let mut base: i64 = 0
+        let mut ybuf: [u64] = []
+        let mut owned_heap_mask: [u64] = []
+        let mut mut_param_mask: [u64] = []
+        let mut reported_join: [u64] = []
+        wi = 0
+        while wi < max_words {
+            ybuf.push(0) owned_heap_mask.push(0) mut_param_mask.push(0) reported_join.push(0)
+            wi += 1
+        }
+
+        let split_at = cand_bindings.len
+        while base < candidates.len {
+            batch_id += 1
+            let group_end = if base < split_at { split_at } else { candidates.len }
+            let mut batch_count = group_end - base
+            if batch_count > max_batch { batch_count = max_batch }
+            let words = (batch_count + 63) >> 6
+            let mut active: [i64] = []
+            let mut k: i64 = 0
+            while k < words {
+                owned_heap_mask[k] = 0
+                mut_param_mask[k] = 0
+                reported_join[k] = 0
+                k += 1
+            }
+            let mut any_mut_entry = false
+
+            let mut n: i64 = 0
+            while n < batch_count {
+                let cv = candidates[base + n]
+                let w = n >> 6
+                let bit = one << (n & 63)
+                if bt.local_class[cv] == own.LocalOwnClass.MutPlace {
+                    mut_param_mask[w] = mut_param_mask[w] | bit
+                    any_mut_entry = true
+                } else {
+                    owned_heap_mask[w] = owned_heap_mask[w] | bit
+                }
+                let mut t = bt.var_touch_head[cv]
+                while t >= 0 {
+                    let tb = bt.touch_block[t]
+                    if active_stamp[tb] != batch_id { active_stamp[tb] = batch_id active.push(tb) }
+                    let idx = (tb << wshift) + w
+                    touched[idx] = touched[idx] | bit
+                    if bt.touch_has_mod[t] {
+                        if bt.touch_exit_state[t] == own.STATE_OWNED { go[idx] = go[idx] | bit }
+                        else if bt.touch_exit_state[t] == own.STATE_MOVED { gm[idx] = gm[idx] | bit }
+                        else { gu[idx] = gu[idx] | bit }
+                    }
+                    t = bt.touch_next_var[t]
+                }
+                n += 1
+            }
+
+            // Step 3A: Forward may-OWNED propagation.
+            if any_mut_entry {
+                if active_stamp[cfg.entry_rel] != batch_id { active_stamp[cfg.entry_rel] = batch_id active.push(cfg.entry_rel) }
+                let eoff = cfg.entry_rel << wshift
+                k = 0
+                while k < words { in_o[eoff + k] = in_o[eoff + k] | mut_param_mask[k] k += 1 }
+                verify.rpo_work_push(wl, cfg.rpo_index[cfg.entry_rel])
+            }
+            for ab in active {
+                let aoff = ab << wshift
+                let mut any_g: u64 = 0
+                k = 0
+                while k < words { any_g = any_g | go[aoff + k] k += 1 }
+                if any_g != 0 { verify.rpo_work_push(wl, cfg.rpo_index[ab]) }
+            }
+            while wl.count > 0 {
+                let cur = cfg.rpo[verify.rpo_work_pop_fwd(wl)]
+                let coff = cur << wshift
+                let mut out_changed = false
+                k = 0
+                while k < words {
+                    let ck = coff + k
+                    let yo = (in_o[ck] & ((gm[ck] | gu[ck]) ^ all)) | go[ck]
+                    ybuf[k] = yo
+                    if yo != out_o[ck] {
+                        out_o[ck] = yo
+                        out_changed = true
+                    }
+                    k += 1
+                }
+                if out_changed {
+                    let mut se = cfg.succ_head[cur]
+                    while se >= 0 {
+                        let succ = cfg.succ_to[se]
+                        let soff = succ << wshift
+                        let mut pushed = false
+                        k = 0
+                        while k < words {
+                            let sk = soff + k
+                            let add = ybuf[k] & (in_o[sk] ^ all)
+                            if add != 0 {
+                                in_o[sk] = in_o[sk] | add
+                                pushed = true
+                            }
+                            k += 1
+                        }
+                        if pushed {
+                            if active_stamp[succ] != batch_id { active_stamp[succ] = batch_id active.push(succ) }
+                            verify.rpo_work_push(wl, cfg.rpo_index[succ])
+                        }
+                        se = cfg.succ_next[se]
+                    }
+                }
+            }
+
+            // Step 3B: Forward may-NOT-OWNED strictly inside in_o.
+            let mut any_no_seeded = false
+            for cur in active {
+                if pred_reach_count[cur] >= 2 or (cur == cfg.entry_rel and pred_reach_count[cur] > 0) {
+                    let coff = cur << wshift
+                    let mut seeded = false
+                    k = 0
+                    while k < words {
+                        let ck = coff + k
+                        let cur_io = in_o[ck]
+                        if cur_io != 0 {
+                            let mut seed_no: u64 = if cur == cfg.entry_rel { cur_io & owned_heap_mask[k] } else { 0 }
+                            let mut pe = cfg.pred_head[cur]
+                            while pe >= 0 {
+                                let pred = cfg.pred_from[pe]
+                                if cfg.reachable[pred] {
+                                    seed_no = seed_no | (cur_io & (out_o[(pred << wshift) + k] ^ all))
+                                }
+                                pe = cfg.pred_next[pe]
+                            }
+                            if seed_no != 0 {
+                                in_no[ck] = seed_no
+                                seeded = true
+                            }
+                        }
+                        k += 1
+                    }
+                    if seeded { any_no_seeded = true verify.rpo_work_push(wl, cfg.rpo_index[cur]) }
+                }
+            }
+            while wl.count > 0 {
+                let cur = cfg.rpo[verify.rpo_work_pop_fwd(wl)]
+                let coff = cur << wshift
+                let mut out_changed = false
+                k = 0
+                while k < words {
+                    let ck = coff + k
+                    let yno = (in_no[ck] & (go[ck] ^ all)) & out_o[ck]
+                    ybuf[k] = yno
+                    if yno != out_no[ck] {
+                        out_no[ck] = yno
+                        out_changed = true
+                    }
+                    k += 1
+                }
+                if out_changed {
+                    let mut se = cfg.succ_head[cur]
+                    while se >= 0 {
+                        let succ = cfg.succ_to[se]
+                        let soff = succ << wshift
+                        let mut pushed = false
+                        k = 0
+                        while k < words {
+                            let sk = soff + k
+                            let add = ybuf[k] & in_o[sk] & (in_no[sk] ^ all)
+                            if add != 0 {
+                                in_no[sk] = in_no[sk] | add
+                                pushed = true
+                            }
+                            k += 1
+                        }
+                        if pushed { verify.rpo_work_push(wl, cfg.rpo_index[succ]) }
+                        se = cfg.succ_next[se]
+                    }
+                }
+            }
+
+            // Check join balance across active join blocks: in_o & in_no != 0 means Owned meets Uninit/Moved!
+            if any_no_seeded {
+                for cur in active {
+                    if pred_reach_count[cur] >= 2 or (cur == cfg.entry_rel and pred_reach_count[cur] > 0) {
+                        let coff = cur << wshift
+                        k = 0
+                        while k < words {
+                            let ck = coff + k
+                            let bad_join = in_o[ck] & in_no[ck] & (reported_join[k] ^ all)
+                            if bad_join != 0 {
+                                reported_join[k] = reported_join[k] | bad_join
+                                let mut bits = bad_join
+                                while bits != 0 {
+                                    let pos = verify.ctz64(bits)
+                                    let cv = candidates[base + (k << 6) + pos]
+                                    let loc_id = cfg.locals_start + cv
+                                    errors.push("RC-BALANCE-JOIN-01: function {body.name} bb{cfg.blocks_start + cur} local {loc_id}: unbalanced ownership at join (owned and non-owned paths meet)")
+                                    bits = bits & (bits - 1)
+                                }
+                            }
+                            k += 1
+                        }
+                    }
+                }
+            }
+
+            // Record exact entry state on every touch node.
+            n = 0
+            while n < batch_count {
+                let cv = candidates[base + n]
+                let w = n >> 6
+                let bit = one << (n & 63)
+                let mut t = bt.var_touch_head[cv]
+                while t >= 0 {
+                    let idx = (bt.touch_block[t] << wshift) + w
+                    let has_o = (in_o[idx] & bit) != 0
+                    let has_no = (in_no[idx] & bit) != 0
+                    if has_o and not has_no { bt.touch_in_state[t] = own.STATE_OWNED }
+                    else if has_o and has_no { bt.touch_in_state[t] = own.STATE_OWNED | own.STATE_MOVED }
+                    else { bt.touch_in_state[t] = own.STATE_UNINIT }
+                    t = bt.touch_next_var[t]
+                }
+                n += 1
+            }
+
+            // Check Return blocks for untouched OwnedHeap leaks and untouched MutPlace uninit!
+            for rb in cfg.return_blocks {
+                let roff = rb << wshift
+                k = 0
+                while k < words {
+                    let rk = roff + k
+                    let untouched = touched[rk] ^ all
+                    let leaked = in_o[rk] & owned_heap_mask[k] & untouched
+                    if leaked != 0 {
+                        let mut bits = leaked
+                        while bits != 0 {
+                            let pos = verify.ctz64(bits)
+                            let loc_id = cfg.locals_start + candidates[base + (k << 6) + pos]
+                            errors.push("RC-LEAK-RETURN-01: function {body.name} bb{cfg.blocks_start + rb} local {loc_id}: owned heap local leaked at return")
+                            bits = bits & (bits - 1)
+                        }
+                    }
+                    let bad_mut = ((in_o[rk] ^ all) | in_no[rk]) & mut_param_mask[k] & untouched
+                    if bad_mut != 0 {
+                        let mut bits = bad_mut
+                        while bits != 0 {
+                            let pos = verify.ctz64(bits)
+                            let loc_id = cfg.locals_start + candidates[base + (k << 6) + pos]
+                            errors.push("RC-MUT-RETURN-01: function {body.name} bb{cfg.blocks_start + rb} local {loc_id}: mut parameter not initialized at return")
+                            bits = bits & (bits - 1)
+                        }
+                    }
+                    k += 1
+                }
+            }
+
+            for cur in active {
+                let coff = cur << wshift
+                k = 0
+                while k < words {
+                    let ck = coff + k
+                    in_o[ck] = 0 out_o[ck] = 0
+                    go[ck] = 0 gm[ck] = 0 gu[ck] = 0 touched[ck] = 0
+                    if any_no_seeded { in_no[ck] = 0 out_no[ck] = 0 }
+                    k += 1
+                }
+            }
+            base += batch_count
+        }
+    }
+
+    // 4. Forward block simulation for exact statement-level RC balance checks.
+    let mut cur_state: [i64] = []
+    v = 0
+    while v < cfg.w { cur_state.push(own.STATE_UNINIT) v += 1 }
+
+    b = 0
+    while b < cfg.bcount {
+        if cfg.reachable[b] {
+            let block_id = cfg.blocks_start + b
+            let block = p.blocks[block_id]
+            let mut touched_vars: [i64] = []
+            let mut tid = bt.block_touch_head[b]
+            while tid >= 0 {
+                let tv = bt.touch_var[tid]
+                touched_vars.push(tv)
+                cur_state[tv] = bt.touch_in_state[tid]
+                tid = bt.touch_next_block[tid]
+            }
+
+            for sid in block.statements {
+                let st = p.statements[sid]
+                if st.kind == mir.StatementKind.Assign {
+                    let rv = p.values[st.value]
+                    for oid in rv.operands {
+                        sim_check_operand(p, body.name, block_id, sid, cfg.locals_start, oid, bt.is_heap_local, bt.local_class, cur_state, errors)
+                    }
+                    sim_check_write(p, body.name, block_id, sid, cfg.locals_start, st.place, bt.is_heap_local, bt.local_class, cur_state, errors)
+                } else if st.kind == mir.StatementKind.Call {
+                    let call = p.calls[st.call]
+                    if call.callee_kind == mir.CalleeKind.Indirect {
+                        sim_check_operand(p, body.name, block_id, sid, cfg.locals_start, call.callee, bt.is_heap_local, bt.local_class, cur_state, errors)
+                    }
+                    for aid in call.args {
+                        let arg = p.call_arguments[aid]
+                        if arg.kind == mir.CallArgumentKind.Value {
+                            sim_check_operand(p, body.name, block_id, sid, cfg.locals_start, arg.id, bt.is_heap_local, bt.local_class, cur_state, errors)
+                        } else {
+                            sim_check_place_read(p, body.name, block_id, sid, cfg.locals_start, arg.id, bt.is_heap_local, bt.local_class, cur_state, errors)
+                        }
+                    }
+                    sim_check_write(p, body.name, block_id, sid, cfg.locals_start, st.place, bt.is_heap_local, bt.local_class, cur_state, errors)
+                } else if st.kind == mir.StatementKind.Dup and st.value >= 0 {
+                    sim_check_place_read(p, body.name, block_id, sid, cfg.locals_start, st.value, bt.is_heap_local, bt.local_class, cur_state, errors)
+                    sim_check_write(p, body.name, block_id, sid, cfg.locals_start, st.place, bt.is_heap_local, bt.local_class, cur_state, errors)
+                } else if st.kind == mir.StatementKind.Drop {
+                    let pl = p.places[st.place]
+                    let pv = pl.local - cfg.locals_start
+                    if pl.projections.is_empty() and bt.is_heap_local[pv] and bt.local_class[pv] != own.LocalOwnClass.BorrowedParam {
+                        let s = cur_state[pv]
+                        if s == own.STATE_OWNED {
+                            cur_state[pv] = own.STATE_MOVED
+                        } else {
+                            errors.push("RC-DOUBLE-DROP-01: function {body.name} bb{block_id} statement {sid} local {pl.local}: invalid Drop (state={own.state_name(s)})")
+                            cur_state[pv] = own.STATE_MOVED
+                        }
+                    }
+                } else if st.kind == mir.StatementKind.StorageLive or st.kind == mir.StatementKind.StorageDead {
+                    let loc_id = p.places[st.place].local
+                    let pv = loc_id - cfg.locals_start
+                    if bt.is_heap_local[pv] {
+                        if own.state_has(cur_state[pv], own.STATE_OWNED) {
+                            errors.push("RC-STORAGE-01: function {body.name} bb{block_id} statement {sid} local {loc_id}: storage boundary on owned heap local without Drop")
+                        }
+                        cur_state[pv] = own.STATE_UNINIT
+                    }
+                } else if st.kind == mir.StatementKind.MakeUnique {
+                    sim_check_place_read(p, body.name, block_id, sid, cfg.locals_start, st.place, bt.is_heap_local, bt.local_class, cur_state, errors)
+                }
+            }
+
+            let term = p.terminators[block.terminator]
+            if term.operand != mir.NO_ID {
+                sim_check_operand(p, body.name, block_id, -1, cfg.locals_start, term.operand, bt.is_heap_local, bt.local_class, cur_state, errors)
+            }
+            if term.kind == mir.TerminatorKind.Return {
+                for tv in touched_vars {
+                    let lc = bt.local_class[tv]
+                    let loc_id = cfg.locals_start + tv
+                    if lc == own.LocalOwnClass.OwnedHeap {
+                        if own.state_has(cur_state[tv], own.STATE_OWNED) {
+                            errors.push("RC-LEAK-RETURN-01: function {body.name} bb{block_id} local {loc_id}: owned heap local leaked at return")
+                        }
+                    } else if lc == own.LocalOwnClass.MutPlace {
+                        if cur_state[tv] != own.STATE_OWNED {
+                            errors.push("RC-MUT-RETURN-01: function {body.name} bb{block_id} local {loc_id}: mut parameter not initialized at return (state={own.state_name(cur_state[tv])})")
+                        }
+                    }
+                }
+            }
+        }
+        b += 1
+    }
+
+    // 5. Verify MakeUnique preconditions at every mutation site using own_alias on the post-RC MIR.
+    let mut mutations: [own_alias.MutationSite] = []
+    own_alias.analyze_body_sharing(p, cfg, mutations)
+    if mutations.is_empty() { return }
+
+    let mut need_nested_pos = false
+    for m in mutations {
+        if m.cow == own_alias.CowRequirement.CheckCowPath {
+            if (m.kind == own_alias.MutationKind.MutBuiltinMethod and m.projection_depth >= 1)
+                or (m.kind != own_alias.MutationKind.MutBuiltinMethod and m.projection_depth >= 2)
+            {
+                need_nested_pos = true
+            }
+        }
+    }
+
+    // Build flat statement-position table only if nested CheckCowPath sites exist.
+    let mut stmt_pos: [i64] = []
+    if need_nested_pos {
+        let mut si_init: i64 = 0
+        while si_init < p.statements.len { stmt_pos.push(-1) si_init += 1 }
+        b = 0
+        while b < cfg.bcount {
+            if cfg.reachable[b] {
+                let stmts = p.blocks[cfg.blocks_start + b].statements
+                let mut si: i64 = 0
+                while si < stmts.len {
+                    stmt_pos[stmts[si]] = si
+                    si += 1
+                }
+            }
+            b += 1
+        }
+    }
+
+    for m in mutations {
+        if m.cow == own_alias.CowRequirement.CheckCowPath {
+            let need_depth = if m.kind == own_alias.MutationKind.MutBuiltinMethod {
+                m.projection_depth
+            } else {
+                m.projection_depth - 1
+            }
+            let mut ok = false
+            if m.kind == own_alias.MutationKind.MutBuiltinMethod and m.projection_depth == 0 {
+                ok = false
+            } else if m.kind != own_alias.MutationKind.MutBuiltinMethod and m.projection_depth <= 1 {
+                ok = false
+            } else if m.statement >= 0 and m.statement < stmt_pos.len {
+                let pos = stmt_pos[m.statement]
+                if pos >= 0 {
+                    let stmts = p.blocks[m.block].statements
+                    let mut k = pos - 1
+                    while k >= 0 and not ok {
+                        let prev = p.statements[stmts[k]]
+                        if prev.kind != mir.StatementKind.MakeUnique {
+                            k = -1
+                        } else {
+                            if place_matches_prefix(p, prev.place, m.place, need_depth) {
+                                ok = true
+                            }
+                            k -= 1
+                        }
+                    }
+                }
+            }
+            if not ok {
+                errors.push("RC-UNIQUE-MISSING-01: function {body.name} bb{m.block} statement {m.statement} local {m.root_local}: mutation of potentially shared path requires MakeUnique")
+            }
+        }
+    }
+}
+
+pub fn verify_rc_program(p: mir.MirProgram) -> [str] {
+    let struct_errs = verify.verify_structural(p)
+    if not struct_errs.is_empty() {
+        let mut out: [str] = []
+        for e in struct_errs { out.push("RC-STRUCT-01: {e}") }
+        return out
+    }
+    let mut errors = verify_instruction_types(p)
+    if not errors.is_empty() { return errors }
+    let mut bid: i64 = 0
+    while bid < p.bodies.len {
+        verify_body_rc(p, bid, errors)
+        bid += 1
+    }
+    if not errors.is_empty() { return errors }
+    let scope_errs = verify.verify_storage_scopes_program(p)
+    for e in scope_errs { errors.push("RC-SCOPE-01: {e}") }
+    return errors
+}
+
+// --- Inline tests ---
+
+fn compile_to_rc(src: str) -> mir.MirProgram {
+    let checked = check.check_source(source.source_new(0, "rc_verify_test.avo", src))
+    assert checked.diagnostics.is_empty()
+    assert checked.verify_errors.is_empty()
+    let mut lowered = lower.lower(checked.hir)
+    assert lowered.diagnostics.is_empty()
+    assert verify.verify_structural(lowered.program).is_empty()
+    let (_, own_errors) = own.analyze_and_check(lowered.program)
+    assert own_errors.is_empty()
+    assert verify.verify_post_own(lowered.program).is_empty()
+    let borrow = own_borrow.analyze_program(lowered.program)
+    assert borrow.diagnostics.is_empty()
+    return own_rc.insert_rc(lowered.program, borrow)
+}
+
+fn has_code(errs: [str], code: str) -> bool {
+    for e in errs {
+        if e.contains(code) { return true }
+    }
+    return false
+}
+
+test "RC instruction types reject scalars, missing Dup source, and borrowed params" {
+    let s = source.span_point(0, 0)
+    let mut p = mir.mir_new(types.type_table_new())
+    let _ = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 1, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "example", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    let param = mir.add_local(p, mir.MirLocal { body: 0, name: "bp", ty: types.TY_STR, origin: mir.LocalOrigin.Param, is_mut: false, span: s })
+    let scalar = mir.add_local(p, mir.MirLocal { body: 0, name: "n", ty: types.TY_I64, origin: mir.LocalOrigin.Binding, is_mut: true, span: s })
+    let heap = mir.add_local(p, mir.MirLocal { body: 0, name: "s", ty: types.TY_STR, origin: mir.LocalOrigin.Binding, is_mut: true, span: s })
+    let bp_place = mir.add_place(p, mir.MirPlace { local: param, projections: [], ty: types.TY_STR, span: s })
+    let scalar_place = mir.add_place(p, mir.MirPlace { local: scalar, projections: [], ty: types.TY_I64, span: s })
+    let heap_place = mir.add_place(p, mir.MirPlace { local: heap, projections: [], ty: types.TY_STR, span: s })
+    let dup = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Dup, place: scalar_place, value: scalar_place, call: -1, span: s })
+    let drop = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Drop, place: scalar_place, value: -1, call: -1, span: s })
+    let unique = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.MakeUnique, place: scalar_place, value: -1, call: -1, span: s })
+    let term = mir.add_terminator(p, mir.MirTerminator { kind: mir.TerminatorKind.Return, operand: -1, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [dup, drop, unique], terminator: term, span: s })
+
+    let bad = verify_instruction_types(p)
+    assert bad.len == 3
+    for e in bad { assert e.contains("RC-TYPE-01") and e.contains("example") and e.contains("bb0") }
+
+    p.statements[dup].place = heap_place
+    p.statements[dup].value = bp_place
+    p.statements[drop].place = heap_place
+    p.statements[unique].place = heap_place
+    assert verify_instruction_types(p).is_empty()
+
+    p.statements[dup].value = -1
+    assert has_code(verify_instruction_types(p), "RC-PLACE-01")
+    p.statements[dup].value = bp_place
+    p.statements[drop].place = bp_place
+    p.statements[unique].place = bp_place
+    let bad_bp = verify_instruction_types(p)
+    assert has_code(bad_bp, "RC-DROP-01") and has_code(bad_bp, "RC-UNIQUE-01")
+}
+
+test "verify_rc_program accepts valid own_rc output across branches, loops, COW, and early returns" {
+    let src = "struct Box \{ xs: [str], tag: str \}\nfn work(b: Box, out: mut [str], c: i64) -> str \{\n    let mut a = Box \{ xs: [b.tag, \"x\"], tag: \"init\" \}\n    let snap = a\n    a.xs[0] = \"mut\"\n    a.tag = \"next\"\n    out.push(a.tag)\n    let mut i = 0\n    while i < 3 \{\n        let tmp = a.xs[0]\n        if c == i \{ return tmp \}\n        a.xs.push(tmp)\n        i += 1\n    \}\n    return snap.xs[0]\n\}\nfn main() \{\n    let mut out: [str] = []\n    let _ = work(Box \{ xs: [\"a\"], tag: \"t\" \}, out, 1)\n\}\n"
+    let rc_prog = compile_to_rc(src)
+    let errs = verify_rc_program(rc_prog)
+    assert errs.is_empty()
+}
+
+test "verify_rc_program diagnoses leaks, double drop, overwrite, storage end, asymmetric joins, unlowered copy, and missing MakeUnique" {
+    let s = source.span_point(0, 0)
+    let mut tt = types.type_table_new()
+    let list_ty = types.type_list(tt, types.TY_I64)
+    let mut p = mir.mir_new(tt)
+    let _ = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 1, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "broken", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    let cond = mir.add_local(p, mir.MirLocal { body: 0, name: "c", ty: types.TY_BOOL, origin: mir.LocalOrigin.Param, is_mut: false, span: s })
+    let x = mir.add_local(p, mir.MirLocal { body: 0, name: "x", ty: types.TY_STR, origin: mir.LocalOrigin.Binding, is_mut: true, span: s })
+    let y = mir.add_local(p, mir.MirLocal { body: 0, name: "y", ty: list_ty, origin: mir.LocalOrigin.Binding, is_mut: true, span: s })
+    let z = mir.add_local(p, mir.MirLocal { body: 0, name: "z", ty: list_ty, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
+
+    let cp = mir.add_place(p, mir.MirPlace { local: cond, projections: [], ty: types.TY_BOOL, span: s })
+    let xp = mir.add_place(p, mir.MirPlace { local: x, projections: [], ty: types.TY_STR, span: s })
+    let yp = mir.add_place(p, mir.MirPlace { local: y, projections: [], ty: list_ty, span: s })
+    let zp = mir.add_place(p, mir.MirPlace { local: z, projections: [], ty: list_ty, span: s })
+
+    let c_str = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.String, reference_id: -1, bool_value: false, ty: types.TY_STR, place: -1, text: "hi", span: s })
+    let c0 = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.Int, reference_id: -1, bool_value: false, ty: types.TY_I64, place: -1, text: "0", span: s })
+    let cond_op = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Copy, constant_kind: mir.ConstantKind.Unit, reference_id: -1, bool_value: false, ty: types.TY_BOOL, place: cp, text: "", span: s })
+    let bad_copy_x = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Copy, constant_kind: mir.ConstantKind.Unit, reference_id: -1, bool_value: false, ty: types.TY_STR, place: xp, text: "", span: s })
+
+    let idx_proj = mir.add_projection(p, mir.MirProjection { kind: mir.ProjectionKind.ListIndex, index: c0, variant: -1, definition: -1, ty: types.TY_I64, span: s })
+    let y0p = mir.add_place(p, mir.MirPlace { local: y, projections: [idx_proj], ty: types.TY_I64, span: s })
+
+    let rv_str = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: types.TY_STR, operands: [c_str], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let rv_bad_copy = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: types.TY_STR, operands: [bad_copy_x], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let rv_list = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.List, ty: list_ty, operands: [c0], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let rv_int = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: types.TY_I64, operands: [c0], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+
+    let st_init_x = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: xp, value: rv_str, call: -1, span: s })
+    let st_drop_x = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Drop, place: xp, value: -1, call: -1, span: s })
+    let st_dead_x = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: xp, value: -1, call: -1, span: s })
+    let st_copy_x = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: xp, value: rv_bad_copy, call: -1, span: s })
+    let st_init_y = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: yp, value: rv_list, call: -1, span: s })
+    let st_dup_z = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Dup, place: zp, value: yp, call: -1, span: s })
+    let st_mut_y0 = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: y0p, value: rv_int, call: -1, span: s })
+    let st_uniq_y = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.MakeUnique, place: yp, value: -1, call: -1, span: s })
+    let st_drop_y = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Drop, place: yp, value: -1, call: -1, span: s })
+    let st_drop_z = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Drop, place: zp, value: -1, call: -1, span: s })
+
+    let t_ret = mir.add_terminator(p, mir.MirTerminator { kind: mir.TerminatorKind.Return, operand: -1, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [st_init_x], terminator: t_ret, span: s })
+
+    // 1. Leak at return
+    assert has_code(verify_rc_program(p), "RC-LEAK-RETURN-01")
+
+    // 2. Double drop
+    p.blocks[0].statements = [st_init_x, st_drop_x, st_drop_x]
+    assert has_code(verify_rc_program(p), "RC-DOUBLE-DROP-01")
+
+    // 3. Overwrite without Drop
+    p.blocks[0].statements = [st_init_x, st_init_x, st_drop_x]
+    assert has_code(verify_rc_program(p), "RC-OVERWRITE-01")
+
+    // 4. StorageDead without Drop
+    p.blocks[0].statements = [st_init_x, st_dead_x]
+    assert has_code(verify_rc_program(p), "RC-STORAGE-01")
+
+    // 5. Unlowered heap Copy
+    p.blocks[0].statements = [st_init_x, st_copy_x, st_drop_x]
+    assert has_code(verify_rc_program(p), "RC-COPY-01")
+
+    // 6. Missing MakeUnique on shared list mutation
+    p.blocks[0].statements = [st_init_y, st_dup_z, st_mut_y0, st_drop_y, st_drop_z]
+    assert has_code(verify_rc_program(p), "RC-UNIQUE-MISSING-01")
+    // Adding MakeUnique makes it completely valid!
+    p.blocks[0].statements = [st_init_y, st_dup_z, st_uniq_y, st_mut_y0, st_drop_y, st_drop_z]
+    assert verify_rc_program(p).is_empty()
+
+    // 7. Asymmetric join (Owned on left branch, Moved on right branch)
+    let t_br = mir.add_terminator(p, mir.MirTerminator { kind: mir.TerminatorKind.Branch, operand: cond_op, target0: 1, target1: 2, text: "", trap_code: "", cases: [], span: s })
+    let t_go = mir.add_terminator(p, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: 3, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    p.blocks[0].statements = [st_init_x]
+    p.blocks[0].terminator = t_br
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [st_drop_x], terminator: t_go, span: s })
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [], terminator: t_go, span: s })
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [], terminator: t_ret, span: s })
+    assert has_code(verify_rc_program(p), "RC-BALANCE-JOIN-01")
+    // Adding Drop on right branch balances both paths!
+    p.blocks[2].statements = [st_drop_x]
+    assert verify_rc_program(p).is_empty()
+
+    // 8. Unbalanced storage scope (StorageLive without StorageDead) -> RC-SCOPE-01
+    let st_live_x = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.StorageLive, place: xp, value: -1, call: -1, span: s })
+    p.blocks[0].statements = [st_live_x, st_init_x]
+    assert has_code(verify_rc_program(p), "RC-SCOPE-01")
+}
+
+test "verify_rc_program detects mut parameter uninitialized at return and shared projected MutCallArg" {
+    let s = source.span_point(0, 0)
+    let mut tt = types.type_table_new()
+    let list_ty = types.type_list(tt, types.TY_I64)
+    let nested_ty = types.type_list(tt, list_ty)
+    let mut p = mir.mir_new(tt)
+
+    // Body 0: helper(m: mut [i64]) — drops m and returns without reinitializing -> RC-MUT-RETURN-01
+    let sig_m_ty = types.type_fn(p.types, [list_ty], types.TY_UNIT)
+    let sig_m = mir.add_signature(p, mir.MirSignature { ty: sig_m_ty, mut_params: [true] })
+    let _ = mir.add_body(p, mir.MirBody { signature: sig_m, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 1, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "helper", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    let mp = mir.add_local(p, mir.MirLocal { body: 0, name: "m", ty: list_ty, origin: mir.LocalOrigin.Param, is_mut: true, span: s })
+    let m_place = mir.add_place(p, mir.MirPlace { local: mp, projections: [], ty: list_ty, span: s })
+    let st_drop_m = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Drop, place: m_place, value: -1, call: -1, span: s })
+    let t_ret0 = mir.add_terminator(p, mir.MirTerminator { kind: mir.TerminatorKind.Return, operand: -1, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [st_drop_m], terminator: t_ret0, span: s })
+    assert has_code(verify_rc_program(p), "RC-MUT-RETURN-01")
+
+    // Fix helper so it returns with m initialized.
+    p.blocks[0].statements = []
+    assert verify_rc_program(p).is_empty()
+
+    // Body 1: caller passes shared g[0] as MutCallArg without MakeUnique(g) -> RC-UNIQUE-MISSING-01 & interp failure.
+    let sig_c_ty = types.type_fn(p.types, [], types.TY_UNIT)
+    let sig_c = mir.add_signature(p, mir.MirSignature { ty: sig_c_ty, mut_params: [] })
+    let _ = mir.add_body(p, mir.MirBody { signature: sig_c, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, locals_start: 1, locals_len: 0, blocks_start: 1, blocks_len: 0, name: "caller", ret_ty: types.TY_UNIT, entry: 1, span: s })
+    let inner = mir.add_local(p, mir.MirLocal { body: 1, name: "inner", ty: list_ty, origin: mir.LocalOrigin.Temp, is_mut: false, span: s })
+    let g = mir.add_local(p, mir.MirLocal { body: 1, name: "g", ty: nested_ty, origin: mir.LocalOrigin.Binding, is_mut: true, span: s })
+    let snap = mir.add_local(p, mir.MirLocal { body: 1, name: "snap", ty: nested_ty, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
+    let u = mir.add_local(p, mir.MirLocal { body: 1, name: "u", ty: types.TY_UNIT, origin: mir.LocalOrigin.Temp, is_mut: false, span: s })
+    let inner_p = mir.add_place(p, mir.MirPlace { local: inner, projections: [], ty: list_ty, span: s })
+    let g_p = mir.add_place(p, mir.MirPlace { local: g, projections: [], ty: nested_ty, span: s })
+    let snap_p = mir.add_place(p, mir.MirPlace { local: snap, projections: [], ty: nested_ty, span: s })
+    let u_p = mir.add_place(p, mir.MirPlace { local: u, projections: [], ty: types.TY_UNIT, span: s })
+    let c0 = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.Int, reference_id: -1, bool_value: false, ty: types.TY_I64, place: -1, text: "0", span: s })
+    let mv_inner = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Move, constant_kind: mir.ConstantKind.Unit, reference_id: -1, bool_value: false, ty: list_ty, place: inner_p, text: "", span: s })
+    let idx0 = mir.add_projection(p, mir.MirProjection { kind: mir.ProjectionKind.ListIndex, index: c0, variant: -1, definition: -1, ty: list_ty, span: s })
+    let g0_p = mir.add_place(p, mir.MirPlace { local: g, projections: [idx0], ty: list_ty, span: s })
+    let rv_in = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.List, ty: list_ty, operands: [c0], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let rv_g = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.List, ty: nested_ty, operands: [mv_inner], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let arg_g0 = mir.add_call_argument(p, mir.MirCallArgument { kind: mir.CallArgumentKind.MutPlace, id: g0_p, span: s })
+    let call_h = mir.add_call(p, mir.MirCall { signature: sig_m, callee_kind: mir.CalleeKind.DirectBody, callee: 0, args: [arg_g0], span: s })
+    let st_in = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: inner_p, value: rv_in, call: -1, span: s })
+    let st_g = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: g_p, value: rv_g, call: -1, span: s })
+    let st_dup = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Dup, place: snap_p, value: g_p, call: -1, span: s })
+    let st_uniq = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.MakeUnique, place: g_p, value: -1, call: -1, span: s })
+    let st_call = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Call, place: u_p, value: -1, call: call_h, span: s })
+    let st_dg = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Drop, place: g_p, value: -1, call: -1, span: s })
+    let st_ds = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Drop, place: snap_p, value: -1, call: -1, span: s })
+    let t_ret1 = mir.add_terminator(p, mir.MirTerminator { kind: mir.TerminatorKind.Return, operand: -1, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    let _ = mir.add_block(p, mir.MirBlock { body: 1, statements: [st_in, st_g, st_dup, st_call, st_dg, st_ds], terminator: t_ret1, span: s })
+
+    assert has_code(verify_rc_program(p), "RC-UNIQUE-MISSING-01")
+    let r_bad = interp.run_body(p, 1, interp.rc_checked_options())
+    assert r_bad.status == interp.InterpStatus.InternalError and r_bad.trap_msg.contains("shared heap object")
+
+    p.blocks[1].statements = [st_in, st_g, st_dup, st_uniq, st_call, st_dg, st_ds]
+    assert verify_rc_program(p).is_empty()
+    let r_good = interp.run_body(p, 1, interp.rc_checked_options())
+    assert r_good.status == interp.InterpStatus.Ok and r_good.list_cow_copies == 1
+}
+
+test "rc-checked interp keeps loop mutations in-place (0 COW copies) and snapshots copy once" {
+    let src_loop = "fn main() \{\n    let mut xs = [0, 1, 2, 3]\n    let mut i = 0\n    while i < 500 \{\n        let idx = i % xs.len\n        xs[idx] = xs[idx] + 1\n        i += 1\n    \}\n    println(\"\{xs[0]\}|\{xs[3]\}\")\n\}\n"
+    let p_loop = compile_to_rc(src_loop)
+    assert verify_rc_program(p_loop).is_empty()
+    let r_loop = interp.run_body(p_loop, interp.find_main_body(p_loop), interp.rc_checked_options())
+    assert r_loop.status == interp.InterpStatus.Ok and r_loop.stdout == "125|128\n" and r_loop.list_cow_copies == 0
+
+    let src_push = "fn main() \{\n    let mut xs: [i64] = []\n    let mut i = 0\n    while i < 500 \{\n        xs.push(i)\n        i += 1\n    \}\n    println(xs.len)\n\}\n"
+    let p_push = compile_to_rc(src_push)
+    assert verify_rc_program(p_push).is_empty()
+    let r_push = interp.run_body(p_push, interp.find_main_body(p_push), interp.rc_checked_options())
+    assert r_push.status == interp.InterpStatus.Ok and r_push.stdout == "500\n" and r_push.list_cow_copies == 0
+
+    let src_for = "fn main() \{\n    let mut xs = [10, 20, 30, 40]\n    let mut sum = 0\n    for x in xs \{\n        sum += x\n        xs[0] = 999\n        xs[1] = 888\n    \}\n    println(\"\{sum\}|\{xs[0]\}\")\n\}\n"
+    let p_for = compile_to_rc(src_for)
+    assert verify_rc_program(p_for).is_empty()
+    let r_for = interp.run_body(p_for, interp.find_main_body(p_for), interp.rc_checked_options())
+    assert r_for.status == interp.InterpStatus.Ok and r_for.stdout == "100|999\n" and r_for.list_cow_copies == 1
+}

@@ -1,0 +1,13 @@
+struct Pair { a: [i64], b: [i64] }
+fn swap(a: mut [i64], b: mut [i64]) {
+    let tmp = a
+    a = b
+    b = tmp
+}
+fn main() {
+    let mut p = Pair { a: [1], b: [2, 3] }
+    let saved = p
+    swap(p.a, p.b)
+    p.a.push(4)
+    println("{saved.a[0]}:{saved.b.len}|{p.a[0]}:{p.a.len}:{p.b[0]}")
+}

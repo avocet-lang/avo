@@ -171,11 +171,11 @@ async function main() {
   if (runFiles.length === 0) errors.push("tests/run suite is empty");
   if (passTestFiles.length === 0) errors.push("pinned tests/ui/pass inline test suite is empty");
 
-  // Batch 1: run tests/run/*.avo on BOTH avo interp and pinned avocet run,
-  // AND run tests/ui/pass inline test files on avo interp --test.
+  // Batch 1: run tests/run/*.avo on BOTH avo interp --rc (RC-checked mode) and pinned avocet run,
+  // AND run tests/ui/pass inline test files on avo interp --rc --test.
   const runAvoSpecs = runFiles.map((file) => ({
     bin: ctx.targetAvo,
-    args: ["interp", toTargetPath(ctx, file)],
+    args: ["interp", "--rc", toTargetPath(ctx, file)],
     captureStdout: true,
     timeoutMs: 30000,
   }));
@@ -187,7 +187,7 @@ async function main() {
   }));
   const passAvoSpecs = passTestFiles.map((file) => ({
     bin: ctx.targetAvo,
-    args: ["interp", "--test", toTargetPath(ctx, file)],
+    args: ["interp", "--rc", "--test", toTargetPath(ctx, file)],
     captureStdout: true,
     timeoutMs: 30000,
   }));

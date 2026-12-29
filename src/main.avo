@@ -17,6 +17,8 @@ use lower
 use own
 use own_alias
 use own_borrow
+use own_rc
+use own_rc_verify
 use own_test
 use interp
 use check
@@ -230,22 +232,7 @@ pub fn run_own_file(path: str) -> i32 {
     return 0
 }
 
-fn render_interp_failure(sources: [source.SourceFile], r: interp.InterpResult) -> i32 {
-    if r.status == interp.InterpStatus.Trap {
-        let d = diag.diag_error(r.trap_code, r.trap_msg, r.trap_span, "runtime trap")
-        io.eprintln(diag.diag_render_all_files(sources, [d]))
-        return 101
-    }
-    if r.status == interp.InterpStatus.StepLimit or r.status == interp.InterpStatus.CallDepthLimit {
-        let d = diag.diag_error("E3099", r.trap_msg, r.trap_span, "interpreter limit exceeded")
-        io.eprintln(diag.diag_render_all_files(sources, [d]))
-        return 101
-    }
-    io.eprintln("internal compiler error: MIR interpreter: {r.trap_msg}")
-    return 1
-}
-
-pub fn run_interp_file(path: str, run_tests: bool, run_own: bool) -> i32 {
+pub fn run_rc_file(path: str) -> i32 {
     let res = match check.check_file(path) {
         Ok(r) => r
         Err(err) => { io.eprintln("error: failed to read '{path}': {err}") return 2 }
@@ -265,52 +252,127 @@ pub fn run_interp_file(path: str, run_tests: bool, run_own: bool) -> i32 {
         io.eprintln(diag.diag_render_all_files(res.hir.sources, lowered.diagnostics))
         return 1
     }
-    if run_own {
-        let pre_errors = verify.verify_structural(lowered.program)
+    let errors = verify.verify_structural(lowered.program)
+    if not errors.is_empty() {
+        for error in errors { io.eprintln("internal compiler error: MIR verification: {error}") }
+        return 1
+    }
+    let (_, own_errors) = own.analyze_and_check(lowered.program)
+    if not own_errors.is_empty() {
+        for oe in own_errors { io.eprintln("internal compiler error: MIR ownership: {own.format_error(oe)}") }
+        return 1
+    }
+    let post_errors = verify.verify_post_own(lowered.program)
+    if not post_errors.is_empty() {
+        for error in post_errors { io.eprintln("internal compiler error: MIR verification (post-own): {error}") }
+        return 1
+    }
+    let borrow = own_borrow.analyze_program(lowered.program)
+    if not borrow.diagnostics.is_empty() {
+        io.eprintln(diag.diag_render_all_files(res.hir.sources, diag.diag_sort_by_files(res.hir.sources, borrow.diagnostics)))
+        return 1
+    }
+    let rc_prog = own_rc.insert_rc(lowered.program, borrow)
+    let rc_errors = own_rc_verify.verify_rc_program(rc_prog)
+    if not rc_errors.is_empty() {
+        for err in rc_errors { io.eprintln("internal compiler error: MIR RC verification: {err}") }
+        return 1
+    }
+    println(mir.mir_dump(rc_prog))
+    return 0
+}
+
+fn render_interp_failure(sources: [source.SourceFile], r: interp.InterpResult) -> i32 {
+    if r.status == interp.InterpStatus.Trap {
+        let d = diag.diag_error(r.trap_code, r.trap_msg, r.trap_span, "runtime trap")
+        io.eprintln(diag.diag_render_all_files(sources, [d]))
+        return 101
+    }
+    if r.status == interp.InterpStatus.StepLimit or r.status == interp.InterpStatus.CallDepthLimit {
+        let d = diag.diag_error("E3099", r.trap_msg, r.trap_span, "interpreter limit exceeded")
+        io.eprintln(diag.diag_render_all_files(sources, [d]))
+        return 101
+    }
+    io.eprintln("internal compiler error: MIR interpreter: {r.trap_msg}")
+    return 1
+}
+
+pub fn run_interp_file(path: str, run_tests: bool, run_own: bool, run_rc: bool) -> i32 {
+    let res = match check.check_file(path) {
+        Ok(r) => r
+        Err(err) => { io.eprintln("error: failed to read '{path}': {err}") return 2 }
+    }
+    if not res.diagnostics.is_empty() {
+        io.eprintln(diag.diag_render_all_files(res.hir.sources, res.diagnostics))
+    }
+    if diag.diag_has_errors(res.diagnostics) {
+        return 1
+    }
+    if not res.verify_errors.is_empty() {
+        for ve in res.verify_errors { io.eprintln("internal compiler error: HIR verification: {ve}") }
+        return 1
+    }
+    let mut lowered = lower.lower(res.hir)
+    if not lowered.diagnostics.is_empty() {
+        io.eprintln(diag.diag_render_all_files(res.hir.sources, lowered.diagnostics))
+        return 1
+    }
+    let mut exec_prog = lowered.program
+    if run_own or run_rc {
+        let pre_errors = verify.verify_structural(exec_prog)
         if not pre_errors.is_empty() {
             for error in pre_errors { io.eprintln("internal compiler error: MIR verification: {error}") }
             return 1
         }
-        let (_, own_errors) = own.analyze_and_check(lowered.program)
+        let (_, own_errors) = own.analyze_and_check(exec_prog)
         if not own_errors.is_empty() {
             for oe in own_errors { io.eprintln("internal compiler error: MIR ownership: {own.format_error(oe)}") }
             return 1
         }
-        let post_errors = verify.verify_post_own(lowered.program)
+        let post_errors = verify.verify_post_own(exec_prog)
         if not post_errors.is_empty() {
             for error in post_errors { io.eprintln("internal compiler error: MIR verification (post-own): {error}") }
             return 1
         }
-        let borrow = own_borrow.analyze_program(lowered.program)
+        let borrow = own_borrow.analyze_program(exec_prog)
         if not borrow.diagnostics.is_empty() {
             io.eprintln(diag.diag_render_all_files(res.hir.sources, diag.diag_sort_by_files(res.hir.sources, borrow.diagnostics)))
             return 1
         }
+        if run_rc {
+            let rc_prog = own_rc.insert_rc(exec_prog, borrow)
+            let rc_errors = own_rc_verify.verify_rc_program(rc_prog)
+            if not rc_errors.is_empty() {
+                for err in rc_errors { io.eprintln("internal compiler error: MIR RC verification: {err}") }
+                return 1
+            }
+            exec_prog = rc_prog
+        }
     } else {
-        let errors = verify.verify(lowered.program)
+        let errors = verify.verify(exec_prog)
         if not errors.is_empty() {
             for error in errors { io.eprintln("internal compiler error: MIR verification: {error}") }
             return 1
         }
     }
-    let interp_unsupported = interp.check_supported(lowered.program, res.hir.sources)
+    let interp_unsupported = interp.check_supported(exec_prog, res.hir.sources)
     if not interp_unsupported.is_empty() {
         io.eprintln(diag.diag_render_all_files(res.hir.sources, interp_unsupported))
         return 1
     }
-    let opts = interp.default_options()
+    let opts = if run_rc { interp.rc_checked_options() } else { interp.default_options() }
     if not run_tests {
-        let main_id = interp.find_main_body(lowered.program)
+        let main_id = interp.find_main_body(exec_prog)
         if main_id < 0 {
             io.eprintln("error: no 'fn main()' entry point found")
             return 2
         }
-        let main_body = lowered.program.bodies[main_id]
+        let main_body = exec_prog.bodies[main_id]
         if main_body.param_count != 0 {
             io.eprintln("error: 'fn main()' cannot take parameters")
             return 1
         }
-        let r = interp.run_body(lowered.program, main_id, opts)
+        let r = interp.run_body(exec_prog, main_id, opts)
         if not r.stdout.is_empty() {
             print(r.stdout)
         }
@@ -323,14 +385,14 @@ pub fn run_interp_file(path: str, run_tests: bool, run_own: bool) -> i32 {
         return render_interp_failure(res.hir.sources, r)
     }
 
-    let tests = interp.find_entry_test_bodies(lowered.program)
+    let tests = interp.find_entry_test_bodies(exec_prog)
     let mut passed: i64 = 0
     let mut failed: i64 = 0
     let mut fail_diags: [diag.Diagnostic] = []
     let mut internal_errors: [str] = []
     for tid in tests {
-        let tb = lowered.program.bodies[tid]
-        let r = interp.run_body(lowered.program, tid, opts)
+        let tb = exec_prog.bodies[tid]
+        let r = interp.run_body(exec_prog, tid, opts)
         if not r.stdout.is_empty() {
             print(r.stdout)
         }
@@ -362,7 +424,7 @@ pub fn run_interp_file(path: str, run_tests: bool, run_own: bool) -> i32 {
 }
 
 fn print_usage() {
-    io.eprintln("usage: avo <lex|parse|check|hir|mir|own|interp [--own] [--test]> <file>")
+    io.eprintln("usage: avo <lex|parse|check|hir|mir|own|rc|interp [--own|--rc] [--test]> <file>")
 }
 
 pub fn main() -> i32 {
@@ -408,9 +470,14 @@ pub fn main() -> i32 {
         if args.len != 3 { io.eprintln("usage: avo own <file>") return 2 }
         return run_own_file(args[2])
     }
+    if cmd == "rc" {
+        if args.len != 3 { io.eprintln("usage: avo rc <file>") return 2 }
+        return run_rc_file(args[2])
+    }
     if cmd == "interp" {
         let mut run_tests = false
         let mut run_own = false
+        let mut run_rc = false
         let mut file_arg = ""
         let mut i: i64 = 2
         while i < args.len {
@@ -419,19 +486,21 @@ pub fn main() -> i32 {
                 run_tests = true
             } else if a == "--own" {
                 run_own = true
+            } else if a == "--rc" {
+                run_rc = true
             } else if file_arg.is_empty() {
                 file_arg = a
             } else {
-                io.eprintln("usage: avo interp [--own] [--test] <file>")
+                io.eprintln("usage: avo interp [--own|--rc] [--test] <file>")
                 return 2
             }
             i += 1
         }
         if file_arg.is_empty() {
-            io.eprintln("usage: avo interp [--own] [--test] <file>")
+            io.eprintln("usage: avo interp [--own|--rc] [--test] <file>")
             return 2
         }
-        return run_interp_file(file_arg, run_tests, run_own)
+        return run_interp_file(file_arg, run_tests, run_own, run_rc)
     }
     io.eprintln("error: unknown command '{cmd}'")
     print_usage()

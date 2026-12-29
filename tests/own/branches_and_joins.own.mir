@@ -6,15 +6,16 @@ body #0 branches -> str entry=bb0
   local _4 : str (temp)
   local _5 : bool (temp)
   local _6 : str (temp)
-  local _7 : () (temp)
-  local _8 : str (temp)
-  local _9 : bool (temp)
-  local _10 : str (temp)
-  local _11 : () (temp)
-  local _12 : str (temp)
-  local _13 : () (temp)
+  local _7 : str (temp)
+  local _8 : () (temp)
+  local _9 : str (temp)
+  local _10 : bool (temp)
+  local _11 : str (temp)
+  local _12 : () (temp)
+  local _13 : str (temp)
   local _14 : () (temp)
-  local _15 : str (temp)
+  local _15 : () (temp)
+  local _16 : str (temp)
   bb0:
     assign _4 = use[;](str("val"))
     storage_live _2
@@ -22,42 +23,49 @@ body #0 branches -> str entry=bb0
     assign _5 = use[;](copy(_1))
     branch operand=copy(_5) targets=1,2 cases=[] code="" message=""
   bb1:
-    assign _6 = use[;](move(_2))
-    storage_dead _2
-    return operand=move(_6) targets=-1,-1 cases=[] code="" message=""
+    assign _6 = use[;](copy(_2))
+    assign _7 = use[;](move(_6))
+    goto operand=- targets=4,-1 cases=[] code="" message=""
   bb2:
-    assign _7 = use[;](unit)
-    assign _8 = use[;](str(""))
+    assign _8 = use[;](unit)
+    assign _9 = use[;](str(""))
     storage_live _3
-    assign _3 = use[;](move(_8))
-    assign _9 = use[;](copy(_0))
-    branch operand=copy(_9) targets=3,4 cases=[] code="" message=""
+    assign _3 = use[;](move(_9))
+    assign _10 = use[;](copy(_0))
+    branch operand=copy(_10) targets=5,6 cases=[] code="" message=""
   bb3:
-    assign _10 = use[;](copy(_2))
-    assign _3 = use[;](move(_10))
-    assign _11 = use[;](unit)
-    goto operand=- targets=5,-1 cases=[] code="" message=""
+    return operand=move(_7) targets=-1,-1 cases=[] code="" message=""
   bb4:
-    assign _12 = use[;](str("alt"))
-    assign _3 = use[;](move(_12))
-    assign _13 = use[;](unit)
-    goto operand=- targets=5,-1 cases=[] code="" message=""
-  bb5:
-    assign _14 = use[;](unit)
-    assign _15 = use[;](move(_3))
-    storage_dead _3
     storage_dead _2
-    return operand=move(_15) targets=-1,-1 cases=[] code="" message=""
-body #1 main -> () entry=bb6
-  local _16 : bool (temp)
-  local _17 : bool (temp)
-  local _18 : str (temp)
-  local _19 : () (temp)
+    goto operand=- targets=3,-1 cases=[] code="" message=""
+  bb5:
+    assign _11 = use[;](copy(_2))
+    assign _3 = use[;](move(_11))
+    assign _12 = use[;](unit)
+    goto operand=- targets=7,-1 cases=[] code="" message=""
   bb6:
-    assign _16 = use[;](bool(true))
-    assign _17 = use[;](bool(false))
-    call _18 = body#0(copy(_16), copy(_17))
-    assign _19 = use[;](unit)
+    assign _13 = use[;](str("alt"))
+    assign _3 = use[;](move(_13))
+    assign _14 = use[;](unit)
+    goto operand=- targets=7,-1 cases=[] code="" message=""
+  bb7:
+    assign _15 = use[;](unit)
+    assign _16 = use[;](move(_3))
+    assign _7 = use[;](move(_16))
+    goto operand=- targets=8,-1 cases=[] code="" message=""
+  bb8:
+    storage_dead _3
+    goto operand=- targets=4,-1 cases=[] code="" message=""
+body #1 main -> () entry=bb9
+  local _17 : bool (temp)
+  local _18 : bool (temp)
+  local _19 : str (temp)
+  local _20 : () (temp)
+  bb9:
+    assign _17 = use[;](bool(true))
+    assign _18 = use[;](bool(false))
+    call _19 = body#0(copy(_17), copy(_18))
+    assign _20 = use[;](unit)
     return operand=- targets=-1,-1 cases=[] code="" message=""
-release-edge body#0 bb5->return [return] [_2]
-release-edge body#1 bb6->return [return] [_18]
+release-edge body#0 bb4->bb3 [scope-exit] [_2]
+release-edge body#1 bb9->return [return] [_19]

@@ -1,6 +1,6 @@
 # SC-03 소유권 모델 설계: 분류, 값 이전과 제어 흐름 합류 상태
 
-- **상태**: 채택 (L6 소유권 분류·이동 표시·상태 검증 계약; [빌림과 생명주기](borrow-and-lifetime.md)·[별칭과 공유](aliasing-and-sharing.md)로 확장 완료, `Dup`/`Drop`/`MakeUnique` 삽입은 Week 14 예정)
+- **상태**: 채택 (L6 소유권 분류·이동 표시·상태 검증 계약; [빌림과 생명주기](borrow-and-lifetime.md)·[별칭과 공유](aliasing-and-sharing.md)로 확장 완료, `Dup`/`Drop`/`MakeUnique` 삽입은 미구현)
 - **작성일**: 2026-12-29
 - **관련 문서**: [RFC-0001](../rfcs/0001-compiler-architecture.md), [언어 명세 §3·§5](../spec.md), [타입 모델](type-model.md), [값 의미론 설계](value-semantics.md), [MIR 설계](mir.md), [Week 11 계획](../weekplan/weekplan-11.md)
 - **구현 모듈**: `src/types.avo`, `src/mir.avo`, `src/own.avo`, `src/own_test.avo`, `src/interp.avo`, `src/main.avo`
@@ -232,6 +232,6 @@ Week 14에서 `Drop` 삽입이 추가되면 `else` 분기 끝에 `Drop(x)`가 �
 | **Week 11 (본 문서)** | 소유권 분류, `Copy`/`Move`/`Borrow` 표시, 4비트 합류 상태 격자 및 이동 불변식 검사 | `src/own.avo`의 `classify_type`, `classify_local`, `mark_program`, `check_program` |
 | **Week 12 (구현 완료)** | `StorageLive`/`StorageDead` 스코프 마커(M-06), 빌림 영역(`BorrowRegion`), 종료 간선별 해제 계획(`ReleasePlan`) ([빌림과 생명주기](borrow-and-lifetime.md)) | `LocalOwnClass.BorrowedParam`, `TypeOwnClass.ScopeBound`, `OperandKind.Borrow` 활용 |
 | **Week 13 (구현 완료)** | HIR·MIR 배타적 가변 접근 분석(`E2041`), 공유·유일성 분석(`ShareState`) 및 변경 지점 COW 분류(`MutationSite`) ([별칭과 공유](aliasing-and-sharing.md)) | `LocalOwnClass.MutPlace`·`MirPlace` 경로 겹침 및 `src/own_alias.avo` 연결 |
-| **Week 14 (예정)** | `Dup`·`Drop`·`MakeUnique` 삽입, 비대칭 분기 `Drop` 보충, RC/COW 변환 전후 불변식 검증 | `Copy`→`Dup`, `Move`→무복사 이전, `Borrow`→RC 무증감, 죽는 `Owned`→`Drop` |
+| **Week 14 (미완료)** | `Dup`·`Drop`·`MakeUnique` 삽입, 비대칭 분기 `Drop` 보충, RC/COW 변환 전후 불변식 검증 | 명령 타입 검사는 `own_rc_verify.avo`에 있으나 변환, 전체 균형 검증과 CLI 연결은 미구현 |
 
 조기 반환 정리의 출력 크기와 Week 14 공유 정리 블록 과제는 [빌림과 생명주기](borrow-and-lifetime.md)의 해제 계획에 기록한다. 소유권 표시·검사 내부에서는 CFG를 공유하지만 검증 및 빌림 분석과는 아직 별도 CFG를 생성한다.

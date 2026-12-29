@@ -1,0 +1,16 @@
+fn snapshot(flag: bool) -> [i64]? {
+    let mut xs = [2, 3]
+    let saved = Some(xs)
+    if flag {
+        xs.push(4)
+        return saved
+    }
+    xs[0] = 9
+    return Some(xs)
+}
+
+fn main() {
+    let x = snapshot(true) ?? []
+    let y = snapshot(false) ?? []
+    println("{x.len}:{x[0]}|{y.len}:{y[0]}")
+}

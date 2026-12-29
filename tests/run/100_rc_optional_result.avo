@@ -1,0 +1,11 @@
+fn main() {
+    let mut xs = [1, 2]
+    let opt: [i64]? = Some(xs)
+    let ok: Result<[i64], str> = Ok(xs)
+    let err: Result<[i64], str> = Err("bad")
+    xs.push(3)
+    let a = opt ?? []
+    let b = ok.unwrap_or([])
+    let c = err.unwrap_or([7])
+    println("{a.len}:{b.len}:{c[0]}:{xs.len}")
+}

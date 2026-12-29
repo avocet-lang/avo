@@ -119,6 +119,9 @@ pub enum OwnErrorKind {
     MoveOfBorrowedParam
     DropOfBorrowedParam
     AssignToBorrowedParam
+    MakeUniqueOfBorrowedParam
+    OverwriteOwnedWithoutDrop
+    StorageEndOwnedWithoutDrop
     UninitMutParamAtReturn
     UseOfUninitialized
     MoveOfProjectedPlace
@@ -152,6 +155,9 @@ pub fn error_kind_name(k: OwnErrorKind) -> str {
         OwnErrorKind.MoveOfBorrowedParam => "move_of_borrowed_param"
         OwnErrorKind.DropOfBorrowedParam => "drop_of_borrowed_param"
         OwnErrorKind.AssignToBorrowedParam => "assign_to_borrowed_param"
+        OwnErrorKind.MakeUniqueOfBorrowedParam => "make_unique_of_borrowed_param"
+        OwnErrorKind.OverwriteOwnedWithoutDrop => "overwrite_owned_without_drop"
+        OwnErrorKind.StorageEndOwnedWithoutDrop => "storage_end_owned_without_drop"
         OwnErrorKind.UninitMutParamAtReturn => "uninit_mut_param_at_return"
         OwnErrorKind.UseOfUninitialized => "use_of_uninitialized"
         OwnErrorKind.MoveOfProjectedPlace => "move_of_projected_place"
@@ -393,8 +399,11 @@ fn build_touch_summary(p: mir.MirProgram, cfg: verify.MirCfg, local_class: [Loca
                 } else if st.kind == mir.StatementKind.StorageLive or st.kind == mir.StatementKind.StorageDead {
                     let place = p.places[st.place]
                     touch_record_storage_reset(ts, place.local - cfg.locals_start)
+                } else if st.kind == mir.StatementKind.Dup and st.value >= 0 {
+                    touch_scan_place_read(p, cfg, ts, st.value)
+                    touch_scan_place_write(p, cfg, ts, st.place)
                 } else {
-                    // Dup or MakeUnique
+                    // Legacy unary Dup or MakeUnique
                     touch_scan_place_read(p, cfg, ts, st.place)
                 }
             }
@@ -1390,8 +1399,11 @@ fn mark_body(p: mut mir.MirProgram, cfg: verify.MirCfg, mc: mut MarkCtx) {
                     // Opening storage does not read or define the local.
                 } else if st.kind == mir.StatementKind.StorageDead {
                     live_record_def(ls, p.places[st.place].local - cfg.locals_start)
+                } else if st.kind == mir.StatementKind.Dup and st.value >= 0 {
+                    live_scan_place(p, cfg, ls, st.value)
+                    live_scan_write(p, cfg, ls, st.place)
                 } else {
-                    // Drop, Dup, MakeUnique all read the local.
+                    // Drop, unary Dup, MakeUnique all read the local.
                     live_scan_place(p, cfg, ls, st.place)
                 }
             }
@@ -1677,8 +1689,20 @@ fn mark_body(p: mut mir.MirProgram, cfg: verify.MirCfg, mc: mut MarkCtx) {
                     let dv = pl.local - cfg.locals_start
                     live_stamp[dv] = 0
                     def_after_stamp[dv] = cur_live_stamp
+                } else if st.kind == mir.StatementKind.Dup and st.value >= 0 {
+                    let dst = p.places[st.place]
+                    let dv = dst.local - cfg.locals_start
+                    if dst.projections.is_empty() {
+                        live_stamp[dv] = 0
+                        def_after_stamp[dv] = cur_live_stamp
+                    }
+                    let src = p.places[st.value]
+                    live_stamp[src.local - cfg.locals_start] = cur_live_stamp
+                    if not src.projections.is_empty() {
+                        mark_place_projections(p, cfg, mc, st.value, b, can_move, ls.multi_block, live_stamp, def_after_stamp, cur_live_stamp)
+                    }
                 } else {
-                    // Drop, Dup, MakeUnique all require the local to be live before this statement.
+                    // Drop, unary Dup, MakeUnique all require the local to be live before this statement.
                     let pl = p.places[st.place]
                     live_stamp[pl.local - cfg.locals_start] = cur_live_stamp
                     if not pl.projections.is_empty() {
@@ -1865,10 +1889,12 @@ fn check_sim_write(
     p: mir.MirProgram,
     cfg: verify.MirCfg,
     b: i64,
+    sid: i64,
     pid: i64,
     local_class: [LocalOwnClass],
     cur_state: mut [i64],
     errors: mut [OwnError],
+    explicit_rc: bool,
 ) {
     let place = p.places[pid]
     let v = place.local - cfg.locals_start
@@ -1879,13 +1905,16 @@ fn check_sim_write(
         return
     }
     if place.projections.is_empty() {
+        if explicit_rc and types.type_is_heap(p.types, place.ty) and state_has(cur_state[v], STATE_OWNED) {
+            emit_err(errors, OwnErrorKind.OverwriteOwnedWithoutDrop, cfg.body_id, cfg.blocks_start + b, loc_id, place.span, "RC-OVERWRITE-01: statement {sid} overwrites owned local '{name}' without Drop")
+        }
         cur_state[v] = STATE_OWNED
     } else {
         check_sim_place_read(p, cfg, b, pid, local_class, cur_state, errors)
     }
 }
 
-fn check_body(p: mir.MirProgram, cfg: verify.MirCfg, errors: mut [OwnError]) {
+fn check_body(p: mir.MirProgram, cfg: verify.MirCfg, errors: mut [OwnError], explicit_rc: bool) {
     if cfg.bcount == 0 or cfg.w == 0 {
         return
     }
@@ -1968,7 +1997,7 @@ fn check_body(p: mir.MirProgram, cfg: verify.MirCfg, errors: mut [OwnError]) {
                     for oid in rv.operands {
                         check_sim_operand(p, cfg, b, oid, local_class, cur_state, errors)
                     }
-                    check_sim_write(p, cfg, b, st.place, local_class, cur_state, errors)
+                    check_sim_write(p, cfg, b, sid, st.place, local_class, cur_state, errors, explicit_rc)
                 } else if st.kind == mir.StatementKind.Call {
                     let call = p.calls[st.call]
                     call_stamp += 1
@@ -2027,7 +2056,7 @@ fn check_body(p: mir.MirProgram, cfg: verify.MirCfg, errors: mut [OwnError]) {
                             }
                         }
                     }
-                    check_sim_write(p, cfg, b, st.place, local_class, cur_state, errors)
+                    check_sim_write(p, cfg, b, sid, st.place, local_class, cur_state, errors, explicit_rc)
                 } else if st.kind == mir.StatementKind.Drop {
                     let place = p.places[st.place]
                     let pv = place.local - cfg.locals_start
@@ -2050,10 +2079,26 @@ fn check_body(p: mir.MirProgram, cfg: verify.MirCfg, errors: mut [OwnError]) {
                         }
                     }
                 } else if st.kind == mir.StatementKind.StorageLive or st.kind == mir.StatementKind.StorageDead {
-                    let pv = p.places[st.place].local - cfg.locals_start
+                    let loc_id = p.places[st.place].local
+                    let pv = loc_id - cfg.locals_start
+                    if explicit_rc and types.type_is_heap(p.types, p.locals[loc_id].ty) and state_has(cur_state[pv], STATE_OWNED) {
+                        let name = p.locals[loc_id].name
+                        emit_err(errors, OwnErrorKind.StorageEndOwnedWithoutDrop, cfg.body_id, cfg.blocks_start + b, loc_id, st.span, "RC-STORAGE-01: statement {sid} resets storage of owned local '{name}' without Drop")
+                    }
                     cur_state[pv] = STATE_UNINIT
+                } else if st.kind == mir.StatementKind.MakeUnique {
+                    let place = p.places[st.place]
+                    let pv = place.local - cfg.locals_start
+                    if local_class[pv] == LocalOwnClass.BorrowedParam {
+                        let name = p.locals[place.local].name
+                        emit_err(errors, OwnErrorKind.MakeUniqueOfBorrowedParam, cfg.body_id, cfg.blocks_start + b, place.local, st.span, "cannot make borrowed parameter '{name}' unique")
+                    }
+                    check_sim_place_read(p, cfg, b, st.place, local_class, cur_state, errors)
+                } else if st.kind == mir.StatementKind.Dup and st.value >= 0 {
+                    check_sim_place_read(p, cfg, b, st.value, local_class, cur_state, errors)
+                    check_sim_write(p, cfg, b, sid, st.place, local_class, cur_state, errors, explicit_rc)
                 } else {
-                    // Dup or MakeUnique
+                    // Unary Dup
                     check_sim_place_read(p, cfg, b, st.place, local_class, cur_state, errors)
                 }
             }
@@ -2087,7 +2132,20 @@ pub fn check_program(p: mir.MirProgram) -> [OwnError] {
     let mut bid: i64 = 0
     while bid < p.bodies.len {
         let cfg = verify.build_mir_cfg(p, bid)
-        check_body(p, cfg, errors)
+        check_body(p, cfg, errors, false)
+        bid += 1
+    }
+    return errors
+}
+
+// Checks explicit RC overwrites and storage markers in addition to ordinary ownership rules.
+// It does not yet establish balanced ownership at exits or validate Dup/uniqueness.
+pub fn check_explicit_lifetimes(p: mir.MirProgram) -> [OwnError] {
+    let mut errors: [OwnError] = []
+    let mut bid: i64 = 0
+    while bid < p.bodies.len {
+        let cfg = verify.build_mir_cfg(p, bid)
+        check_body(p, cfg, errors, true)
         bid += 1
     }
     return errors
@@ -2100,7 +2158,7 @@ pub fn analyze_and_check(p: mut mir.MirProgram) -> (OwnStats, [OwnError]) {
     while bid < p.bodies.len {
         let cfg = verify.build_mir_cfg(p, bid)
         mark_body(p, cfg, mc)
-        check_body(p, cfg, errors)
+        check_body(p, cfg, errors, false)
         bid += 1
     }
     return (mc.stats, errors)
@@ -2955,4 +3013,31 @@ test "call cannot move a parent while borrowing its field" {
     let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [init, stmt], terminator: mk_ret(p, mir.NO_ID), span: test_span() })
     assert verify.verify(p).is_empty()
     assert has_err_kind(check_program(p), OwnErrorKind.MoveWhileBorrowed)
+}
+
+test "make unique rejects shared borrowed parameters but permits mutable parameters" {
+    let tt = types.type_table_new()
+    let mut shared = make_body_program(tt, "shared", types.TY_UNIT, 1)
+    let (_, shared_place) = mk_local(shared, 0, "p", types.TY_STR, mir.LocalOrigin.Param, false)
+    let st_shared = mir.add_statement(shared, mir.MirStatement { kind: mir.StatementKind.MakeUnique, place: shared_place, value: -1, call: -1, span: test_span() })
+    let _ = mir.add_block(shared, mir.MirBlock { body: 0, statements: [st_shared], terminator: mk_ret(shared, mir.NO_ID), span: test_span() })
+    assert has_err_kind(check_program(shared), OwnErrorKind.MakeUniqueOfBorrowedParam)
+
+    let mut exclusive = make_body_program(tt, "exclusive", types.TY_UNIT, 1)
+    let (_, mutable_place) = mk_local(exclusive, 0, "p", types.TY_STR, mir.LocalOrigin.Param, true)
+    let st_mut = mir.add_statement(exclusive, mir.MirStatement { kind: mir.StatementKind.MakeUnique, place: mutable_place, value: -1, call: -1, span: test_span() })
+    let _ = mir.add_block(exclusive, mir.MirBlock { body: 0, statements: [st_mut], terminator: mk_ret(exclusive, mir.NO_ID), span: test_span() })
+    assert check_program(exclusive).is_empty()
+
+    let mut tt2 = types.type_table_new()
+    let box_ty = types.type_struct(tt2, "Box", [])
+    let mut projected = make_body_program(tt2, "projected", types.TY_UNIT, 1)
+    projected.field_types.push(types.TY_STR)
+    let def = mir.add_definition(projected, mir.MirAggregateDef { kind: mir.AggregateKind.Struct, ty: box_ty, fields_start: 0, fields_len: 1, variants_start: 0, variants_len: 0 })
+    let (root, _) = mk_local(projected, 0, "p", box_ty, mir.LocalOrigin.Param, false)
+    let projection = mir.add_projection(projected, mir.MirProjection { kind: mir.ProjectionKind.Field, index: 0, variant: -1, definition: def, ty: types.TY_STR, span: test_span() })
+    let field = mir.add_place(projected, mir.MirPlace { local: root, projections: [projection], ty: types.TY_STR, span: test_span() })
+    let st_field = mir.add_statement(projected, mir.MirStatement { kind: mir.StatementKind.MakeUnique, place: field, value: -1, call: -1, span: test_span() })
+    let _ = mir.add_block(projected, mir.MirBlock { body: 0, statements: [st_field], terminator: mk_ret(projected, mir.NO_ID), span: test_span() })
+    assert has_err_kind(check_program(projected), OwnErrorKind.MakeUniqueOfBorrowedParam)
 }

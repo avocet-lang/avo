@@ -24,23 +24,24 @@ body #0 classify -> i64 entry=bb0
   local _22 : i64 (temp)
   local _23 : i64 (temp)
   local _24 : i64 (temp)
-  local _25 : bool (temp)
+  local _25 : i64 (temp)
   local _26 : bool (temp)
-  local _27 : i64 (temp)
+  local _27 : bool (temp)
   local _28 : i64 (temp)
-  local _29 : bool (temp)
-  local _30 : i64 (temp)
+  local _29 : i64 (temp)
+  local _30 : bool (temp)
   local _31 : i64 (temp)
   local _32 : i64 (temp)
-  local _33 : () (temp)
-  local _34 : i64 (temp)
+  local _33 : i64 (temp)
+  local _34 : () (temp)
   local _35 : i64 (temp)
-  local _36 : bool (temp)
-  local _37 : i64 (temp)
+  local _36 : i64 (temp)
+  local _37 : bool (temp)
   local _38 : i64 (temp)
-  local _39 : bool (temp)
-  local _40 : str (temp)
-  local _41 : i64 (temp)
+  local _39 : i64 (temp)
+  local _40 : bool (temp)
+  local _41 : str (temp)
+  local _42 : i64 (temp)
   bb0:
     assign _6 = use[;](copy(_0))
     branch operand=copy(_6) targets=1,2 cases=[] code="" message=""
@@ -70,7 +71,7 @@ body #0 classify -> i64 entry=bb0
   bb7:
     assign _15 = use[;](const(10))
     assign _14 = use[;](copy(_15))
-    goto operand=- targets=12,-1 cases=[] code="" message=""
+    goto operand=- targets=14,-1 cases=[] code="" message=""
   bb8:
     assign _16 = use[;](copy(_2))
     assign _17 = use[;](const(0))
@@ -78,76 +79,85 @@ body #0 classify -> i64 entry=bb0
     branch operand=copy(_18) targets=9,10 cases=[] code="" message=""
   bb9:
     assign _20 = use[;](const(-1))
-    storage_dead _3
-    return operand=copy(_20) targets=-1,-1 cases=[] code="" message=""
-  bb10:
-    assign _21 = use[;](const(20))
-    assign _19 = use[;](copy(_21))
-    goto operand=- targets=11,-1 cases=[] code="" message=""
-  bb11:
-    assign _14 = use[;](copy(_19))
+    assign _21 = use[;](copy(_20))
     goto operand=- targets=12,-1 cases=[] code="" message=""
+  bb10:
+    assign _22 = use[;](const(20))
+    assign _19 = use[;](copy(_22))
+    goto operand=- targets=13,-1 cases=[] code="" message=""
+  bb11:
+    return operand=copy(_21) targets=-1,-1 cases=[] code="" message=""
   bb12:
+    storage_dead _3
+    goto operand=- targets=11,-1 cases=[] code="" message=""
+  bb13:
+    assign _14 = use[;](copy(_19))
+    goto operand=- targets=14,-1 cases=[] code="" message=""
+  bb14:
     storage_live _4
     assign _4 = use[;](copy(_14))
-    assign _22 = use[;](copy(_4))
+    assign _23 = use[;](copy(_4))
     storage_live _5
-    assign _5 = use[;](copy(_22))
-    goto operand=- targets=13,-1 cases=[] code="" message=""
-  bb13:
-    assign _23 = use[;](copy(_5))
-    assign _24 = use[;](const(0))
-    assign _25 = binary[>;](copy(_23), copy(_24))
-    branch operand=copy(_25) targets=14,15 cases=[] code="" message=""
-  bb14:
-    assign _27 = use[;](copy(_5))
-    assign _28 = use[;](const(5))
-    assign _29 = binary[!=;](copy(_27), copy(_28))
-    assign _26 = use[;](copy(_29))
-    goto operand=- targets=16,-1 cases=[] code="" message=""
+    assign _5 = use[;](copy(_23))
+    goto operand=- targets=15,-1 cases=[] code="" message=""
   bb15:
-    assign _26 = use[;](bool(false))
-    goto operand=- targets=16,-1 cases=[] code="" message=""
+    assign _24 = use[;](copy(_5))
+    assign _25 = use[;](const(0))
+    assign _26 = binary[>;](copy(_24), copy(_25))
+    branch operand=copy(_26) targets=16,17 cases=[] code="" message=""
   bb16:
-    branch operand=copy(_26) targets=17,18 cases=[] code="" message=""
+    assign _28 = use[;](copy(_5))
+    assign _29 = use[;](const(5))
+    assign _30 = binary[!=;](copy(_28), copy(_29))
+    assign _27 = use[;](copy(_30))
+    goto operand=- targets=18,-1 cases=[] code="" message=""
   bb17:
-    assign _30 = use[;](copy(_5))
-    assign _31 = use[;](const(1))
-    assign _32 = binary[-;](copy(_30), copy(_31))
-    assign _5 = use[;](copy(_32))
-    assign _33 = use[;](unit)
-    goto operand=- targets=13,-1 cases=[] code="" message=""
+    assign _27 = use[;](bool(false))
+    goto operand=- targets=18,-1 cases=[] code="" message=""
   bb18:
-    assign _34 = use[;](copy(_5))
-    assign _35 = use[;](const(0))
-    assign _36 = binary[>=;](copy(_34), copy(_35))
-    branch operand=copy(_36) targets=19,20 cases=[] code="" message=""
+    branch operand=copy(_27) targets=19,20 cases=[] code="" message=""
   bb19:
-    assign _37 = use[;](copy(_5))
-    assign _38 = use[;](const(20))
-    assign _39 = binary[<=;](copy(_37), copy(_38))
-    branch operand=copy(_39) targets=21,22 cases=[] code="" message=""
+    assign _31 = use[;](copy(_5))
+    assign _32 = use[;](const(1))
+    assign _33 = binary[-;](copy(_31), copy(_32))
+    assign _5 = use[;](copy(_33))
+    assign _34 = use[;](unit)
+    goto operand=- targets=15,-1 cases=[] code="" message=""
   bb20:
-    trap operand=- targets=-1,-1 cases=[] code="E3099" message="assertion failed"
+    assign _35 = use[;](copy(_5))
+    assign _36 = use[;](const(0))
+    assign _37 = binary[>=;](copy(_35), copy(_36))
+    branch operand=copy(_37) targets=21,22 cases=[] code="" message=""
   bb21:
-    assign _41 = use[;](copy(_5))
-    storage_dead _5
-    storage_dead _4
-    storage_dead _3
-    return operand=copy(_41) targets=-1,-1 cases=[] code="" message=""
+    assign _38 = use[;](copy(_5))
+    assign _39 = use[;](const(20))
+    assign _40 = binary[<=;](copy(_38), copy(_39))
+    branch operand=copy(_40) targets=23,24 cases=[] code="" message=""
   bb22:
-    assign _40 = use[;](str("out of range"))
-    trap operand=copy(_40) targets=-1,-1 cases=[] code="E3099" message="assertion failed"
-body #1 main -> () entry=bb23
-  local _42 : bool (temp)
-  local _43 : bool (temp)
-  local _44 : i64 (temp)
-  local _45 : i64 (temp)
-  local _46 : () (temp)
+    trap operand=- targets=-1,-1 cases=[] code="E3099" message="assertion failed"
   bb23:
-    assign _42 = use[;](bool(true))
-    assign _43 = use[;](bool(false))
-    assign _44 = use[;](const(3))
-    call _45 = body#0(copy(_42), copy(_43), copy(_44))
-    assign _46 = use[;](unit)
+    assign _42 = use[;](copy(_5))
+    assign _21 = use[;](copy(_42))
+    goto operand=- targets=26,-1 cases=[] code="" message=""
+  bb24:
+    assign _41 = use[;](str("out of range"))
+    trap operand=copy(_41) targets=-1,-1 cases=[] code="E3099" message="assertion failed"
+  bb25:
+    storage_dead _4
+    goto operand=- targets=12,-1 cases=[] code="" message=""
+  bb26:
+    storage_dead _5
+    goto operand=- targets=25,-1 cases=[] code="" message=""
+body #1 main -> () entry=bb27
+  local _43 : bool (temp)
+  local _44 : bool (temp)
+  local _45 : i64 (temp)
+  local _46 : i64 (temp)
+  local _47 : () (temp)
+  bb27:
+    assign _43 = use[;](bool(true))
+    assign _44 = use[;](bool(false))
+    assign _45 = use[;](const(3))
+    call _46 = body#0(copy(_43), copy(_44), copy(_45))
+    assign _47 = use[;](unit)
     return operand=- targets=-1,-1 cases=[] code="" message=""

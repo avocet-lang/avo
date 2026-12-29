@@ -1,0 +1,16 @@
+fn edit(m: mut {str: [i64]}, snapshot: {str: [i64]}, flag: bool) -> i64 {
+    if flag {
+        m["a"].push(snapshot["a"][0])
+        return snapshot["a"].len
+    }
+    m["a"] = snapshot["b"]
+    return m["a"].len
+}
+
+fn main() {
+    let mut m: {str: [i64]} = {"a": [1], "b": [2, 3]}
+    let original = m
+    let first = edit(m, m, true)
+    let second = edit(m, original, false)
+    println("{first}:{second}|{original["a"].len}:{m["a"][0]}:{m["a"].len}")
+}

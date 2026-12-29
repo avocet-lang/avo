@@ -32,18 +32,26 @@ body #1 wrap -> Box<i64> entry=bb1
   local _11 : i64 (temp)
   local _12 : [i64] (temp)
   local _13 : Box<i64> (temp)
+  local _14 : Box<i64> (temp)
   bb1:
     assign _11 = use[;](copy(_10))
     assign _12 = list[;0](copy(_11))
     assign _13 = struct[def=7,variant=-1;0](copy(_12))
-    return operand=copy(_13) targets=-1,-1 cases=[] code="" message=""
-body #2 wrap -> Box<str> entry=bb2
-  local _14 v: str (param)
-  local _15 : str (temp)
-  local _16 : [str] (temp)
-  local _17 : Box<str> (temp)
+    assign _14 = use[;](copy(_13))
+    goto operand=- targets=2,-1 cases=[] code="" message=""
   bb2:
-    assign _15 = use[;](copy(_14))
-    assign _16 = list[;0](copy(_15))
-    assign _17 = struct[def=8,variant=-1;0](copy(_16))
-    return operand=copy(_17) targets=-1,-1 cases=[] code="" message=""
+    return operand=copy(_14) targets=-1,-1 cases=[] code="" message=""
+body #2 wrap -> Box<str> entry=bb3
+  local _15 v: str (param)
+  local _16 : str (temp)
+  local _17 : [str] (temp)
+  local _18 : Box<str> (temp)
+  local _19 : Box<str> (temp)
+  bb3:
+    assign _16 = use[;](copy(_15))
+    assign _17 = list[;0](copy(_16))
+    assign _18 = struct[def=8,variant=-1;0](copy(_17))
+    assign _19 = use[;](copy(_18))
+    goto operand=- targets=4,-1 cases=[] code="" message=""
+  bb4:
+    return operand=copy(_19) targets=-1,-1 cases=[] code="" message=""

@@ -1,0 +1,24 @@
+struct Boxed {
+    items: [[i64]]
+}
+
+fn select(flag: bool, input: Boxed) -> Boxed {
+    let original = input
+    let mut changed = input
+    if flag {
+        changed.items[0][0] = 9
+        return changed
+    }
+    changed.items[1].push(7)
+    if changed.items[1].len == 2 {
+        return original
+    }
+    return changed
+}
+
+fn main() {
+    let a = Boxed { items: [[1], [2]] }
+    let b = select(true, a)
+    let c = select(false, a)
+    println("{a.items[0][0]}:{a.items[1].len}|{b.items[0][0]}:{b.items[1].len}|{c.items[0][0]}:{c.items[1].len}")
+}

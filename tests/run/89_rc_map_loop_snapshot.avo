@@ -1,0 +1,18 @@
+fn take(flag: bool, m: mut {str: [i64]}) -> [i64] {
+    let before = m["a"]
+    for i in 0..3 {
+        m["a"].push(i)
+        if flag and i == 1 {
+            return before
+        }
+    }
+    return m["a"]
+}
+
+fn main() {
+    let mut m: {str: [i64]} = {"a": [4], "b": [5]}
+    let saved = m
+    let x = take(true, m)
+    let y = take(false, m)
+    println("{saved["a"].len}:{m["a"].len}:{m["b"][0]}|{x.len}:{x[0]}|{y.len}:{y[3]}")
+}

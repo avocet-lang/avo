@@ -273,6 +273,7 @@ pub struct MirSwitchCase {
 pub struct MirStatement {
     pub kind: StatementKind
     pub place: i64
+    // Assign: MirRvalue ID; Dup: source MirPlace ID (>= 0); others: -1.
     pub value: i64
     pub call: i64
     pub span: source.Span
@@ -600,6 +601,8 @@ pub fn mir_dump(p: MirProgram) -> str {
                     let joined = args.join(", ")
                     let callee = if call.callee_kind == CalleeKind.Builtin or call.callee_kind == CalleeKind.Std { p.callable_defs[call.callee].id } else { call.callee }
                     lines.push("    call {dest} = {callee_name(call.callee_kind)}#{callee}({joined})")
+                } else if st.kind == StatementKind.Dup and st.value >= 0 {
+                    lines.push("    dup {format_place(p, st.place)} = {format_place(p, st.value)}")
                 } else { lines.push("    {stmt_name(st.kind)} {format_place(p, st.place)}") }
             }
             if block.terminator < 0 { lines.push("    <missing terminator>") } else {

@@ -1,310 +1,336 @@
 body #0 id_list -> [i64] entry=bb0
   local _0 xs: [i64] (param)
   local _1 : [i64] (temp)
+  local _2 : [i64] (temp)
   bb0:
     assign _1 = use[;](copy(_0))
-    return operand=move(_1) targets=-1,-1 cases=[] code="" message=""
-body #1 mutate_param -> () entry=bb1
-  local _2 xs: [i64] (param)
-  local _3 : i64 (temp)
-  local _4 : () (temp)
-  local _5 : i64 (temp)
-  local _6 : i64 (temp)
-  local _7 : [i64] (temp)
-  local _8 : i64 (temp)
-  local _9 : i64 (temp)
-  local _10 : () (temp)
+    assign _2 = use[;](move(_1))
+    goto operand=- targets=1,-1 cases=[] code="" message=""
   bb1:
-    assign _3 = use[;](const(99))
-    call _4 = builtin#51(mut _2, copy(_3))
-    assign _5 = use[;](const(1))
-    assign _6 = use[;](const(2))
-    assign _7 = list[;0,1](copy(_5), copy(_6))
-    assign _2 = use[;](move(_7))
-    assign _8 = use[;](const(0))
-    assign _9 = use[;](const(7))
-    assign _2.index(copy(_8)) = use[;](copy(_9))
-    assign _10 = use[;](unit)
+    return operand=move(_2) targets=-1,-1 cases=[] code="" message=""
+body #1 mutate_param -> () entry=bb2
+  local _3 xs: [i64] (param)
+  local _4 : i64 (temp)
+  local _5 : () (temp)
+  local _6 : i64 (temp)
+  local _7 : i64 (temp)
+  local _8 : [i64] (temp)
+  local _9 : i64 (temp)
+  local _10 : i64 (temp)
+  local _11 : () (temp)
+  bb2:
+    assign _4 = use[;](const(99))
+    call _5 = builtin#51(mut _3, copy(_4))
+    assign _6 = use[;](const(1))
+    assign _7 = use[;](const(2))
+    assign _8 = list[;0,1](copy(_6), copy(_7))
+    assign _3 = use[;](move(_8))
+    assign _9 = use[;](const(0))
+    assign _10 = use[;](const(7))
+    assign _3.index(copy(_9)) = use[;](copy(_10))
+    assign _11 = use[;](unit)
     return operand=- targets=-1,-1 cases=[] code="" message=""
-body #2 work -> i64 entry=bb2
-  local _11 cond: bool (param)
-  local _12 a: [i64] (binding)
-  local _13 b: [i64] (binding)
-  local _14 br: [i64] (binding)
-  local _15 snap: [i64] (binding)
-  local _16 ul: [i64] (binding)
-  local _17 sl: [i64] (binding)
-  local _18 i: i64 (binding)
-  local _19 kept: [i64] (binding)
-  local _20 r: Rect (binding)
-  local _21 u: [i64] (binding)
-  local _22 alias_u: [i64] (binding)
-  local _23 : i64 (temp)
+body #2 work -> i64 entry=bb3
+  local _12 cond: bool (param)
+  local _13 a: [i64] (binding)
+  local _14 b: [i64] (binding)
+  local _15 br: [i64] (binding)
+  local _16 snap: [i64] (binding)
+  local _17 ul: [i64] (binding)
+  local _18 sl: [i64] (binding)
+  local _19 i: i64 (binding)
+  local _20 kept: [i64] (binding)
+  local _21 r: Rect (binding)
+  local _22 u: [i64] (binding)
+  local _23 alias_u: [i64] (binding)
   local _24 : i64 (temp)
   local _25 : i64 (temp)
-  local _26 : [i64] (temp)
-  local _27 : i64 (temp)
+  local _26 : i64 (temp)
+  local _27 : [i64] (temp)
   local _28 : i64 (temp)
-  local _29 : [i64] (temp)
-  local _30 : i64 (temp)
+  local _29 : i64 (temp)
+  local _30 : [i64] (temp)
   local _31 : i64 (temp)
   local _32 : i64 (temp)
   local _33 : i64 (temp)
   local _34 : i64 (temp)
   local _35 : i64 (temp)
-  local _36 : [i64] (temp)
-  local _37 : bool (temp)
-  local _38 : [i64] (temp)
+  local _36 : i64 (temp)
+  local _37 : [i64] (temp)
+  local _38 : bool (temp)
   local _39 : [i64] (temp)
-  local _40 : i64 (temp)
-  local _41 : () (temp)
+  local _40 : [i64] (temp)
+  local _41 : i64 (temp)
   local _42 : () (temp)
-  local _43 : i64 (temp)
+  local _43 : () (temp)
   local _44 : i64 (temp)
   local _45 : i64 (temp)
   local _46 : i64 (temp)
-  local _47 : [i64] (temp)
-  local _48 : i64 (temp)
+  local _47 : i64 (temp)
+  local _48 : [i64] (temp)
   local _49 : i64 (temp)
-  local _50 : [i64] (temp)
-  local _51 : i64 (temp)
+  local _50 : i64 (temp)
+  local _51 : [i64] (temp)
   local _52 : i64 (temp)
   local _53 : i64 (temp)
-  local _54 : bool (temp)
-  local _55 : i64 (temp)
+  local _54 : i64 (temp)
+  local _55 : bool (temp)
   local _56 : i64 (temp)
   local _57 : i64 (temp)
   local _58 : i64 (temp)
-  local _59 : [i64] (temp)
+  local _59 : i64 (temp)
   local _60 : [i64] (temp)
-  local _61 : i64 (temp)
+  local _61 : [i64] (temp)
   local _62 : i64 (temp)
   local _63 : i64 (temp)
   local _64 : i64 (temp)
-  local _65 : () (temp)
-  local _66 : i64 (temp)
+  local _65 : i64 (temp)
+  local _66 : () (temp)
   local _67 : i64 (temp)
-  local _68 : Pt (temp)
-  local _69 : i64 (temp)
+  local _68 : i64 (temp)
+  local _69 : Pt (temp)
   local _70 : i64 (temp)
-  local _71 : Pt (temp)
-  local _72 : Rect (temp)
-  local _73 : i64 (temp)
+  local _71 : i64 (temp)
+  local _72 : Pt (temp)
+  local _73 : Rect (temp)
   local _74 : i64 (temp)
   local _75 : i64 (temp)
-  local _76 : [i64] (temp)
-  local _77 : i64 (temp)
-  local _78 : () (temp)
-  local _79 : [i64] (temp)
+  local _76 : i64 (temp)
+  local _77 : [i64] (temp)
+  local _78 : i64 (temp)
+  local _79 : () (temp)
   local _80 : [i64] (temp)
   local _81 : [i64] (temp)
-  local _82 : i64 (temp)
-  local _83 : () (temp)
+  local _82 : [i64] (temp)
+  local _83 : i64 (temp)
   local _84 : () (temp)
-  local _85 : [i64] (temp)
-  local _86 : i64 (temp)
+  local _85 : () (temp)
+  local _86 : [i64] (temp)
   local _87 : i64 (temp)
-  local _88 : [i64] (temp)
-  local _89 : i64 (temp)
+  local _88 : i64 (temp)
+  local _89 : [i64] (temp)
   local _90 : i64 (temp)
   local _91 : i64 (temp)
-  local _92 : [i64] (temp)
-  local _93 : i64 (temp)
+  local _92 : i64 (temp)
+  local _93 : [i64] (temp)
   local _94 : i64 (temp)
   local _95 : i64 (temp)
-  local _96 : [i64] (temp)
-  local _97 : i64 (temp)
+  local _96 : i64 (temp)
+  local _97 : [i64] (temp)
   local _98 : i64 (temp)
   local _99 : i64 (temp)
-  local _100 : [i64] (temp)
-  local _101 : i64 (temp)
+  local _100 : i64 (temp)
+  local _101 : [i64] (temp)
   local _102 : i64 (temp)
   local _103 : i64 (temp)
-  local _104 : Rect (temp)
-  local _105 : Pt (temp)
-  local _106 : i64 (temp)
+  local _104 : i64 (temp)
+  local _105 : Rect (temp)
+  local _106 : Pt (temp)
   local _107 : i64 (temp)
-  local _108 : [i64] (temp)
-  local _109 : i64 (temp)
+  local _108 : i64 (temp)
+  local _109 : [i64] (temp)
   local _110 : i64 (temp)
   local _111 : i64 (temp)
-  bb2:
-    assign _23 = use[;](const(1))
-    assign _24 = use[;](const(2))
-    assign _25 = use[;](const(3))
-    assign _26 = list[;0,1,2](copy(_23), copy(_24), copy(_25))
-    storage_live _12
-    assign _12 = use[;](move(_26))
-    assign _27 = use[;](const(0))
-    assign _28 = use[;](const(10))
-    assign _12.index(copy(_27)) = use[;](copy(_28))
-    assign _29 = use[;](copy(_12))
-    storage_live _13
-    assign _13 = use[;](move(_29))
-    assign _30 = use[;](const(1))
-    assign _31 = use[;](const(20))
-    assign _12.index(copy(_30)) = use[;](copy(_31))
-    assign _32 = use[;](const(2))
-    assign _33 = use[;](const(30))
-    assign _12.index(copy(_32)) = use[;](copy(_33))
-    assign _34 = use[;](const(5))
-    assign _35 = use[;](const(6))
-    assign _36 = list[;0,1](copy(_34), copy(_35))
-    storage_live _14
-    assign _14 = use[;](move(_36))
-    assign _37 = use[;](copy(_11))
-    branch operand=copy(_37) targets=3,4 cases=[] code="" message=""
+  local _112 : i64 (temp)
+  local _113 : i64 (temp)
   bb3:
-    assign _38 = use[;](copy(_14))
+    assign _24 = use[;](const(1))
+    assign _25 = use[;](const(2))
+    assign _26 = use[;](const(3))
+    assign _27 = list[;0,1,2](copy(_24), copy(_25), copy(_26))
+    storage_live _13
+    assign _13 = use[;](move(_27))
+    assign _28 = use[;](const(0))
+    assign _29 = use[;](const(10))
+    assign _13.index(copy(_28)) = use[;](copy(_29))
+    assign _30 = use[;](copy(_13))
+    storage_live _14
+    assign _14 = use[;](move(_30))
+    assign _31 = use[;](const(1))
+    assign _32 = use[;](const(20))
+    assign _13.index(copy(_31)) = use[;](copy(_32))
+    assign _33 = use[;](const(2))
+    assign _34 = use[;](const(30))
+    assign _13.index(copy(_33)) = use[;](copy(_34))
+    assign _35 = use[;](const(5))
+    assign _36 = use[;](const(6))
+    assign _37 = list[;0,1](copy(_35), copy(_36))
     storage_live _15
-    assign _15 = use[;](move(_38))
-    assign _39 = use[;](move(_15))
-    assign _40 = len[;](borrow(_39))
-    assign _41 = use[;](unit)
-    storage_dead _15
-    goto operand=- targets=4,-1 cases=[] code="" message=""
+    assign _15 = use[;](move(_37))
+    assign _38 = use[;](copy(_12))
+    branch operand=copy(_38) targets=4,5 cases=[] code="" message=""
   bb4:
-    assign _42 = use[;](unit)
-    assign _43 = use[;](const(0))
-    assign _44 = use[;](const(7))
-    assign _14.index(copy(_43)) = use[;](copy(_44))
-    assign _45 = use[;](const(1))
-    assign _46 = use[;](const(2))
-    assign _47 = list[;0,1](copy(_45), copy(_46))
+    assign _39 = use[;](copy(_15))
     storage_live _16
-    assign _16 = use[;](move(_47))
-    assign _48 = use[;](const(3))
-    assign _49 = use[;](const(4))
-    assign _50 = list[;0,1](copy(_48), copy(_49))
-    storage_live _17
-    assign _17 = use[;](move(_50))
-    assign _51 = use[;](const(0))
-    storage_live _18
-    assign _18 = use[;](copy(_51))
+    assign _16 = use[;](move(_39))
+    assign _40 = use[;](move(_16))
+    assign _41 = len[;](borrow(_40))
+    assign _42 = use[;](unit)
+    storage_dead _16
     goto operand=- targets=5,-1 cases=[] code="" message=""
   bb5:
-    assign _52 = use[;](copy(_18))
-    assign _53 = use[;](const(2))
-    assign _54 = binary[<;](copy(_52), copy(_53))
-    branch operand=copy(_54) targets=6,7 cases=[] code="" message=""
-  bb6:
-    assign _55 = use[;](const(0))
-    assign _56 = use[;](copy(_18))
-    assign _16.index(copy(_55)) = use[;](copy(_56))
-    assign _57 = use[;](const(0))
-    assign _58 = use[;](copy(_18))
-    assign _17.index(copy(_57)) = use[;](copy(_58))
-    assign _59 = use[;](copy(_17))
+    assign _43 = use[;](unit)
+    assign _44 = use[;](const(0))
+    assign _45 = use[;](const(7))
+    assign _15.index(copy(_44)) = use[;](copy(_45))
+    assign _46 = use[;](const(1))
+    assign _47 = use[;](const(2))
+    assign _48 = list[;0,1](copy(_46), copy(_47))
+    storage_live _17
+    assign _17 = use[;](move(_48))
+    assign _49 = use[;](const(3))
+    assign _50 = use[;](const(4))
+    assign _51 = list[;0,1](copy(_49), copy(_50))
+    storage_live _18
+    assign _18 = use[;](move(_51))
+    assign _52 = use[;](const(0))
     storage_live _19
-    assign _19 = use[;](move(_59))
-    assign _60 = use[;](move(_19))
-    assign _61 = len[;](borrow(_60))
-    assign _62 = use[;](copy(_18))
-    assign _63 = use[;](const(1))
-    assign _64 = binary[+;](copy(_62), copy(_63))
-    assign _18 = use[;](copy(_64))
-    assign _65 = use[;](unit)
-    storage_dead _19
-    goto operand=- targets=5,-1 cases=[] code="" message=""
+    assign _19 = use[;](copy(_52))
+    goto operand=- targets=6,-1 cases=[] code="" message=""
+  bb6:
+    assign _53 = use[;](copy(_19))
+    assign _54 = use[;](const(2))
+    assign _55 = binary[<;](copy(_53), copy(_54))
+    branch operand=copy(_55) targets=7,8 cases=[] code="" message=""
   bb7:
-    assign _66 = use[;](const(1))
-    assign _67 = use[;](const(2))
-    assign _68 = struct[def=7,variant=-1;0,1](copy(_66), copy(_67))
-    assign _69 = use[;](const(3))
-    assign _70 = use[;](const(4))
-    assign _71 = struct[def=7,variant=-1;0,1](copy(_69), copy(_70))
-    assign _72 = struct[def=8,variant=-1;0,1](move(_68), move(_71))
+    assign _56 = use[;](const(0))
+    assign _57 = use[;](copy(_19))
+    assign _17.index(copy(_56)) = use[;](copy(_57))
+    assign _58 = use[;](const(0))
+    assign _59 = use[;](copy(_19))
+    assign _18.index(copy(_58)) = use[;](copy(_59))
+    assign _60 = use[;](copy(_18))
     storage_live _20
-    assign _20 = use[;](move(_72))
-    assign _73 = use[;](const(9))
-    assign _20.field(0,variant=-1,def=8).field(0,variant=-1,def=7) = use[;](copy(_73))
-    assign _74 = use[;](const(1))
-    assign _75 = use[;](const(2))
-    assign _76 = list[;0,1](copy(_74), copy(_75))
-    storage_live _21
-    assign _21 = use[;](move(_76))
-    assign _77 = use[;](const(3))
-    call _78 = builtin#51(mut _21, copy(_77))
-    assign _79 = use[;](copy(_21))
-    call _80 = body#0(borrow(_79))
-    storage_live _22
-    assign _22 = use[;](move(_80))
-    assign _81 = use[;](move(_22))
-    assign _82 = len[;](borrow(_81))
-    call _83 = builtin#51(mut _21, copy(_82))
-    call _84 = body#1(mut _21)
-    assign _85 = use[;](move(_12))
-    assign _86 = use[;](const(0))
-    assign _87 = use[;](copy(_85.index(copy(_86))))
-    assign _88 = use[;](move(_13))
-    assign _89 = use[;](const(0))
-    assign _90 = use[;](copy(_88.index(copy(_89))))
-    assign _91 = binary[+;](copy(_87), copy(_90))
-    assign _92 = use[;](move(_14))
-    assign _93 = use[;](const(0))
-    assign _94 = use[;](copy(_92.index(copy(_93))))
-    assign _95 = binary[+;](copy(_91), copy(_94))
-    assign _96 = use[;](move(_16))
-    assign _97 = use[;](const(0))
-    assign _98 = use[;](copy(_96.index(copy(_97))))
-    assign _99 = binary[+;](copy(_95), copy(_98))
-    assign _100 = use[;](move(_17))
-    assign _101 = use[;](const(0))
-    assign _102 = use[;](copy(_100.index(copy(_101))))
-    assign _103 = binary[+;](copy(_99), copy(_102))
-    assign _104 = use[;](move(_20))
-    assign _105 = use[;](copy(_104.field(0,variant=-1,def=8)))
-    assign _106 = use[;](copy(_105.field(0,variant=-1,def=7)))
-    assign _107 = binary[+;](copy(_103), copy(_106))
-    assign _108 = use[;](move(_21))
-    assign _109 = use[;](const(0))
-    assign _110 = use[;](copy(_108.index(copy(_109))))
-    assign _111 = binary[+;](copy(_107), copy(_110))
-    storage_dead _22
-    storage_dead _21
+    assign _20 = use[;](move(_60))
+    assign _61 = use[;](move(_20))
+    assign _62 = len[;](borrow(_61))
+    assign _63 = use[;](copy(_19))
+    assign _64 = use[;](const(1))
+    assign _65 = binary[+;](copy(_63), copy(_64))
+    assign _19 = use[;](copy(_65))
+    assign _66 = use[;](unit)
     storage_dead _20
-    storage_dead _18
-    storage_dead _17
-    storage_dead _16
-    storage_dead _14
-    storage_dead _13
-    storage_dead _12
-    return operand=copy(_111) targets=-1,-1 cases=[] code="" message=""
-body #3 main -> () entry=bb8
-  local _112 : bool (temp)
-  local _113 : i64 (temp)
-  local _114 : str (temp)
-  local _115 : bool (temp)
-  local _116 : i64 (temp)
-  local _117 : str (temp)
-  local _118 : () (temp)
+    goto operand=- targets=6,-1 cases=[] code="" message=""
   bb8:
-    assign _112 = use[;](bool(true))
-    call _113 = body#2(copy(_112))
-    assign _114 = use[;](str(":"))
-    assign _115 = use[;](bool(false))
-    call _116 = body#2(copy(_115))
-    assign _117 = interpolate[;format(fill="",align=default,sign=false,zero=false,width=-1,precision=-1,kind=default),literal,format(fill="",align=default,sign=false,zero=false,width=-1,precision=-1,kind=default)](copy(_113), borrow(_114), copy(_116))
-    call _118 = builtin#1(borrow(_117))
+    assign _67 = use[;](const(1))
+    assign _68 = use[;](const(2))
+    assign _69 = struct[def=7,variant=-1;0,1](copy(_67), copy(_68))
+    assign _70 = use[;](const(3))
+    assign _71 = use[;](const(4))
+    assign _72 = struct[def=7,variant=-1;0,1](copy(_70), copy(_71))
+    assign _73 = struct[def=8,variant=-1;0,1](move(_69), move(_72))
+    storage_live _21
+    assign _21 = use[;](move(_73))
+    assign _74 = use[;](const(9))
+    assign _21.field(0,variant=-1,def=8).field(0,variant=-1,def=7) = use[;](copy(_74))
+    assign _75 = use[;](const(1))
+    assign _76 = use[;](const(2))
+    assign _77 = list[;0,1](copy(_75), copy(_76))
+    storage_live _22
+    assign _22 = use[;](move(_77))
+    assign _78 = use[;](const(3))
+    call _79 = builtin#51(mut _22, copy(_78))
+    assign _80 = use[;](copy(_22))
+    call _81 = body#0(borrow(_80))
+    storage_live _23
+    assign _23 = use[;](move(_81))
+    assign _82 = use[;](move(_23))
+    assign _83 = len[;](borrow(_82))
+    call _84 = builtin#51(mut _22, copy(_83))
+    call _85 = body#1(mut _22)
+    assign _86 = use[;](move(_13))
+    assign _87 = use[;](const(0))
+    assign _88 = use[;](copy(_86.index(copy(_87))))
+    assign _89 = use[;](move(_14))
+    assign _90 = use[;](const(0))
+    assign _91 = use[;](copy(_89.index(copy(_90))))
+    assign _92 = binary[+;](copy(_88), copy(_91))
+    assign _93 = use[;](move(_15))
+    assign _94 = use[;](const(0))
+    assign _95 = use[;](copy(_93.index(copy(_94))))
+    assign _96 = binary[+;](copy(_92), copy(_95))
+    assign _97 = use[;](move(_17))
+    assign _98 = use[;](const(0))
+    assign _99 = use[;](copy(_97.index(copy(_98))))
+    assign _100 = binary[+;](copy(_96), copy(_99))
+    assign _101 = use[;](move(_18))
+    assign _102 = use[;](const(0))
+    assign _103 = use[;](copy(_101.index(copy(_102))))
+    assign _104 = binary[+;](copy(_100), copy(_103))
+    assign _105 = use[;](move(_21))
+    assign _106 = use[;](copy(_105.field(0,variant=-1,def=8)))
+    assign _107 = use[;](copy(_106.field(0,variant=-1,def=7)))
+    assign _108 = binary[+;](copy(_104), copy(_107))
+    assign _109 = use[;](move(_22))
+    assign _110 = use[;](const(0))
+    assign _111 = use[;](copy(_109.index(copy(_110))))
+    assign _112 = binary[+;](copy(_108), copy(_111))
+    assign _113 = use[;](copy(_112))
+    goto operand=- targets=18,-1 cases=[] code="" message=""
+  bb9:
+    return operand=copy(_113) targets=-1,-1 cases=[] code="" message=""
+  bb10:
+    storage_dead _13
+    goto operand=- targets=9,-1 cases=[] code="" message=""
+  bb11:
+    storage_dead _14
+    goto operand=- targets=10,-1 cases=[] code="" message=""
+  bb12:
+    storage_dead _15
+    goto operand=- targets=11,-1 cases=[] code="" message=""
+  bb13:
+    storage_dead _17
+    goto operand=- targets=12,-1 cases=[] code="" message=""
+  bb14:
+    storage_dead _18
+    goto operand=- targets=13,-1 cases=[] code="" message=""
+  bb15:
+    storage_dead _19
+    goto operand=- targets=14,-1 cases=[] code="" message=""
+  bb16:
+    storage_dead _21
+    goto operand=- targets=15,-1 cases=[] code="" message=""
+  bb17:
+    storage_dead _22
+    goto operand=- targets=16,-1 cases=[] code="" message=""
+  bb18:
+    storage_dead _23
+    goto operand=- targets=17,-1 cases=[] code="" message=""
+body #3 main -> () entry=bb19
+  local _114 : bool (temp)
+  local _115 : i64 (temp)
+  local _116 : str (temp)
+  local _117 : bool (temp)
+  local _118 : i64 (temp)
+  local _119 : str (temp)
+  local _120 : () (temp)
+  bb19:
+    assign _114 = use[;](bool(true))
+    call _115 = body#2(copy(_114))
+    assign _116 = use[;](str(":"))
+    assign _117 = use[;](bool(false))
+    call _118 = body#2(copy(_117))
+    assign _119 = interpolate[;format(fill="",align=default,sign=false,zero=false,width=-1,precision=-1,kind=default),literal,format(fill="",align=default,sign=false,zero=false,width=-1,precision=-1,kind=default)](copy(_115), borrow(_116), copy(_118))
+    call _120 = builtin#1(borrow(_119))
     return operand=- targets=-1,-1 cases=[] code="" message=""
-call-borrow body#1 bb1 stmt#2 arg#0 mut _2
-call-borrow body#2 bb7 stmt#96 arg#0 mut _21
-call-borrow body#2 bb7 stmt#98 arg#0 shared _79
-call-borrow body#2 bb7 stmt#103 arg#0 mut _21
-call-borrow body#2 bb7 stmt#104 arg#0 mut _21
-call-borrow body#3 bb8 stmt#147 arg#0 shared _117
-mutation-site body#1 bb1 stmt#2 mut-builtin depth=0 root=may-share cow=check-cow-path _2
-mutation-site body#1 bb1 stmt#9 projected-assign depth=1 root=unique cow=skip-root-cow _2.index(copy(_8))
-mutation-site body#2 bb2 stmt#19 projected-assign depth=1 root=unique cow=skip-root-cow _12.index(copy(_27))
-mutation-site body#2 bb2 stmt#25 projected-assign depth=1 root=may-share cow=check-cow-path _12.index(copy(_30))
-mutation-site body#2 bb2 stmt#28 projected-assign depth=1 root=unique cow=skip-root-cow _12.index(copy(_32))
-mutation-site body#2 bb4 stmt#45 projected-assign depth=1 root=may-share cow=check-cow-path _14.index(copy(_43))
-mutation-site body#2 bb6 stmt#64 projected-assign depth=1 root=unique cow=skip-root-cow _16.index(copy(_55))
-mutation-site body#2 bb6 stmt#67 projected-assign depth=1 root=may-share cow=check-cow-path _17.index(copy(_57))
-mutation-site body#2 bb7 stmt#89 projected-assign depth=2 root=unique cow=check-cow-path _20.field(0,variant=-1,def=8).field(0,variant=-1,def=7)
-mutation-site body#2 bb7 stmt#96 mut-builtin depth=0 root=unique cow=skip-root-cow _21
-mutation-site body#2 bb7 stmt#103 mut-builtin depth=0 root=may-share cow=check-cow-path _21
-release-edge body#2 bb3->bb4 [branch-exit] [_39]
-release-edge body#2 bb6->bb5 [loop-back] [_60]
-release-edge body#2 bb7->return [return] [_108, _105, _104, _100, _96, _92, _88, _85, _81, _79]
-release-edge body#3 bb8->return [return] [_117, _114]
+call-borrow body#1 bb2 stmt#3 arg#0 mut _3
+call-borrow body#2 bb8 stmt#97 arg#0 mut _22
+call-borrow body#2 bb8 stmt#99 arg#0 shared _80
+call-borrow body#2 bb8 stmt#104 arg#0 mut _22
+call-borrow body#2 bb8 stmt#105 arg#0 mut _22
+call-borrow body#3 bb19 stmt#149 arg#0 shared _119
+mutation-site body#1 bb2 stmt#3 mut-builtin depth=0 root=may-share cow=check-cow-path _3
+mutation-site body#1 bb2 stmt#10 projected-assign depth=1 root=unique cow=skip-root-cow _3.index(copy(_9))
+mutation-site body#2 bb3 stmt#20 projected-assign depth=1 root=unique cow=skip-root-cow _13.index(copy(_28))
+mutation-site body#2 bb3 stmt#26 projected-assign depth=1 root=may-share cow=check-cow-path _13.index(copy(_31))
+mutation-site body#2 bb3 stmt#29 projected-assign depth=1 root=unique cow=skip-root-cow _13.index(copy(_33))
+mutation-site body#2 bb5 stmt#46 projected-assign depth=1 root=may-share cow=check-cow-path _15.index(copy(_44))
+mutation-site body#2 bb7 stmt#65 projected-assign depth=1 root=unique cow=skip-root-cow _17.index(copy(_56))
+mutation-site body#2 bb7 stmt#68 projected-assign depth=1 root=may-share cow=check-cow-path _18.index(copy(_58))
+mutation-site body#2 bb8 stmt#90 projected-assign depth=2 root=unique cow=check-cow-path _21.field(0,variant=-1,def=8).field(0,variant=-1,def=7)
+mutation-site body#2 bb8 stmt#97 mut-builtin depth=0 root=unique cow=skip-root-cow _22
+mutation-site body#2 bb8 stmt#104 mut-builtin depth=0 root=may-share cow=check-cow-path _22
+release-edge body#2 bb4->bb5 [branch-exit] [_40]
+release-edge body#2 bb7->bb6 [loop-back] [_61]
+release-edge body#2 bb8->bb18 [branch-exit] [_109, _106, _105, _101, _97, _93, _89, _86, _82, _80]
+release-edge body#3 bb19->return [return] [_119, _116]

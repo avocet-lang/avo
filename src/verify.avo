@@ -375,6 +375,17 @@ fn verify_statement(p: mir.MirProgram, body: i64, sid: i64, marker_valid_body: m
                 let place = p.places[stmt.place]
                 if not place.projections.is_empty() { errors.push("drop of projected place") }
             }
+            if stmt.kind == mir.StatementKind.Dup and stmt.value >= 0 {
+                place_valid(p, body, stmt.value, errors)
+                if valid(stmt.place, p.places.len) {
+                    let place = p.places[stmt.place]
+                    if not place.projections.is_empty() { errors.push("dup destination cannot be projected") }
+                    if valid(stmt.value, p.places.len) {
+                        let src = p.places[stmt.value]
+                        if place.ty != src.ty { errors.push("dup type mismatch") }
+                    }
+                }
+            }
             if (stmt.kind == mir.StatementKind.Assign or stmt.kind == mir.StatementKind.Call) and valid(stmt.place, p.places.len) {
                 let place = p.places[stmt.place]
                 if not place.projections.is_empty() {
@@ -642,6 +653,9 @@ fn scan_block_init(p: mir.MirProgram, s: mut InitScan, block: mir.MirBlock, erro
         } else if stmt.kind == mir.StatementKind.StorageLive or stmt.kind == mir.StatementKind.StorageDead {
             let place = p.places[stmt.place]
             scan_record_whole(s, place.local - s.body.locals_start, 0)
+        } else if stmt.kind == mir.StatementKind.Dup and stmt.value >= 0 {
+            scan_read_place(p, s, stmt.value, errors, 0)
+            scan_write_place(p, s, stmt.place, errors)
         } else {
             scan_read_place(p, s, stmt.place, errors, 0)
             if stmt.kind == mir.StatementKind.Drop {
@@ -1008,6 +1022,9 @@ fn scope_sim_block(
                     scope_check_place(p, locals_start, arg.id, filter_stamp, cur_filter, d_state, errors, 0)
                 }
             }
+            scope_check_place(p, locals_start, stmt.place, filter_stamp, cur_filter, d_state, errors, 0)
+        } else if stmt.kind == mir.StatementKind.Dup and stmt.value >= 0 {
+            scope_check_place(p, locals_start, stmt.value, filter_stamp, cur_filter, d_state, errors, 0)
             scope_check_place(p, locals_start, stmt.place, filter_stamp, cur_filter, d_state, errors, 0)
         } else {
             scope_check_place(p, locals_start, stmt.place, filter_stamp, cur_filter, d_state, errors, 0)
@@ -1377,6 +1394,9 @@ fn verify_storage_scopes(
                         else { scope_touch_place(p, st, arg.id, 0) }
                     }
                     scope_touch_place(p, st, stmt.place, 0)
+                } else if stmt.kind == mir.StatementKind.Dup and stmt.value >= 0 {
+                    scope_touch_place(p, st, stmt.value, 0)
+                    scope_touch_place(p, st, stmt.place, 0)
                 } else {
                     scope_touch_place(p, st, stmt.place, 0)
                 }
@@ -1711,6 +1731,17 @@ pub fn verify_structural(p: mir.MirProgram) -> [str] {
 
 // Post-own verification: `own.check_body` has already verified 4-bit initialization and move
 // soundness (strictly stronger than M-04), so verify all operand entries and M-06 storage scopes.
+pub fn verify_storage_scopes_program(p: mir.MirProgram) -> [str] {
+    let mut errors: [str] = []
+    let mut i: i64 = 0
+    while i < p.bodies.len {
+        let cfg = build_mir_cfg(p, i)
+        verify_storage_scopes(p, cfg, errors)
+        i += 1
+    }
+    return errors
+}
+
 pub fn verify_post_own(p: mir.MirProgram) -> [str] {
     let mut errors: [str] = []
     let op_len = p.operands.len

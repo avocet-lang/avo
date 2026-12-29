@@ -21,7 +21,7 @@
 
 ## 진행 현황
 
-2026-12-29 기준 Week 04–13을 완료했고 Phase 1과 Phase 2, Phase 3의 소유권 분류·이동 분석(Week 11), 빌림·생명주기·스코프 마커·해제 계획(Week 12), 별칭 충돌(`E2041`)·공유 값 유일성 분석(Week 13)을 마쳤습니다. 근거는 [개발 로그](logs/), [Phase 1 점검 보고서](design/type-phase-report.md), [Phase 2 점검 보고서](design/value-phase-report.md), [빌림과 생명주기](design/borrow-and-lifetime.md), [별칭과 공유](design/aliasing-and-sharing.md)에 있습니다. Week 07부터는 Linux 호스트에서 작업하므로 Windows 결과는 검증하지 못했으며, Windows에서 다시 실행해야 합니다. 이후 기간은 계속 재산정 상태로 둡니다.
+Week 04–14를 완료했고 Phase 1과 Phase 2, Phase 3의 소유권 분류·이동 분석(Week 11), 빌림·생명주기·스코프 마커·해제 계획(Week 12), 별칭 충돌(`E2041`)·공유 값 유일성 분석(Week 13), 명시적 RC(`Dup`/`Drop`)·COW(`MakeUnique`) MIR 삽입 패스·경로별 소유권 균형 검증기·RC 검사 인터프리터 모드(Week 14)를 마쳤습니다. 근거는 [개발 로그](logs/), [RC·COW 변환 계약 및 구현](design/rc-cow.md), [Phase 1 점검 보고서](design/type-phase-report.md), [Phase 2 점검 보고서](design/value-phase-report.md), [빌림과 생명주기](design/borrow-and-lifetime.md), [별칭과 공유](design/aliasing-and-sharing.md)에 있습니다. Week 07부터는 Linux 호스트에서 작업하므로 Windows 결과는 검증하지 못했으며, Windows에서 다시 실행해야 합니다. 이후 기간은 계속 재산정 상태로 둡니다.
 
 ## 부트스트랩 마일스톤
 

@@ -1,0 +1,22 @@
+struct State {
+    rows: [[i64]]
+}
+
+fn choose(flag: bool, state: mut State) -> [i64] {
+    let snapshot = state.rows[0]
+    if flag {
+        let selected = state.rows[1]
+        state.rows[0] = [8, 9]
+        return selected
+    }
+    state.rows[1].push(7)
+    return snapshot
+}
+
+fn main() {
+    let mut a = State { rows: [[1], [2]] }
+    let saved = a
+    let x = choose(true, a)
+    let y = choose(false, a)
+    println("{saved.rows[0][0]}:{saved.rows[1].len}|{a.rows[0][0]}:{a.rows[1].len}|{x[0]}:{y[0]}")
+}

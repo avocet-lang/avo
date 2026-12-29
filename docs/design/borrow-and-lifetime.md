@@ -34,7 +34,7 @@
    - `let`·`for`·인라인 람다 바인딩은 우변 평가가 끝난 뒤 `StorageLive` 직후 대입된다.
    - 블록 정상 종료 시 꼬리 식(또는 unit 결과)을 바깥 임시로 구체화한 뒤 선언의 역순으로 `StorageDead`를 방출한다.
    - `for` 바인딩은 본문 블록 진입 시 스코프를 열고 역간선·종료 분기 전에 `StorageDead`로 닫는다.
-   - `return` 문·식은 반환 값을 임시에 평가한 뒤 모든 활성 스코프를 안쪽에서 바깥쪽, 선언의 역순으로 `StorageDead`로 닫고 `TerminatorKind.Return`을 방출한다.
+   - `return` 문·식은 반환 값을 공통 반환 지역에 저장한 뒤 활성 선언의 역순으로 `StorageDead`를 실행하는 공유 블록 접미사를 거쳐 반환한다.
    - `Trap` 종결자는 정상 종료 간선이 아니므로 스코프 정리를 방출하지 않는다.
 3. **범위 밖 사용 검증기 (`src/verify.avo` M-06):**
    - 구조 검사: `StorageLive`/`StorageDead`가 투영 위치나 매개변수에 붙으면 거부한다.
@@ -67,7 +67,7 @@
    - `mid_block: [MidBlockRelease]`: 단일 기본 블록 중간에서 닫히는 인라인 블록(`{ let mut m = ... }`)의 `StorageDead` 해제 지점을 `(body, block, statement, local)`로 노출한다.
    - 트랩 없는 정상 종료 간선(`Return`, `Goto`, `Branch`, `Switch`)만 계획에 포함하며 `Trap`/`Unreachable`에는 간선을 생성하지 않는다. Avocet 문법에는 `break`가 없고 `?`는 현재 `E4017`이다(향후 `?` lowering이 조기 `Return`으로 내려가면 기존 `Return` 경로가 그대로 처리한다).
    - `avo own`은 `release-mid ...`와 `release-edge ...`로 계획을 결정적으로 출력한다.
-   - **Week 14 미해결:** 각 조기 반환은 활성 지역의 `StorageDead`를 복제하므로 비용과 MIR 출력은 반환 수 × 활성 지역 수에 비례한다. 공유 정리 블록을 이용한 구조적 해결은 `Drop` 삽입을 결정하는 Week 14에서 다룬다. `exit_cleanup_product`는 실패 판정 없이 시간과 MIR 바이트 수를 관측한다.
+   - 조기 반환의 `StorageDead` 접미사는 공유하며 `exit_cleanup_product`는 MIR과 소유권 명령 모두에 7배 증가율 제한을 적용한다. 소유 상태별 명시적 `Drop` 삽입은 아직 미구현이다.
 
 ---
 

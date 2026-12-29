@@ -1,0 +1,20 @@
+fn recur(xs: mut [i64], n: i64) {
+    if n <= 0 { return }
+    xs.push(n)
+    recur(xs, n - 1)
+}
+fn find() -> [i64] {
+    let xs = [1, 2]
+    for i in 0..3 {
+        for j in 0..3 {
+            if i == 1 and j == 1 { return xs }
+        }
+    }
+    return []
+}
+fn main() {
+    let saved = find()
+    let mut work = saved
+    recur(work, 3)
+    println("{saved.len}:{work.len}:{work[4]}")
+}

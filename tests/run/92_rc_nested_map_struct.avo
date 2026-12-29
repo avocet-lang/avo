@@ -1,0 +1,8 @@
+struct Bag { rows: [[i64]] }
+fn main() {
+    let mut m: {str: Bag} = {"a": Bag { rows: [[1, 2], [3]] }}
+    let snapshot = m
+    m["a"].rows[0][1] = 9
+    m["a"].rows[1].push(4)
+    println("{snapshot["a"].rows[0][1]}:{snapshot["a"].rows[1].len}|{m["a"].rows[0][1]}:{m["a"].rows[1].len}")
+}

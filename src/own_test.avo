@@ -281,11 +281,11 @@ test "nested reborrows, loop borrow regions, and release plans on early returns,
         if p.locals[m.local].name == "mid" { saw_mid_release = true }
     }
     assert saw_mid_release
-    // 2. Early return edge releases `outer` and `s` (NOT `local_copy`, which was moved into return!).
+    // 2. Shared cleanup releases `outer`, but not moved `local_copy` or borrowed `xs`.
     let mut saw_early_return_releases_outer = false
     let mut saw_loop_back_release = false
     for e in analysis.release_plan.edges {
-        if e.body == 1 and e.kind == own_borrow.ReleaseEdgeKind.Return {
+        if e.body == 1 and e.kind == own_borrow.ReleaseEdgeKind.ScopeExit {
             let mut has_outer = false
             let mut has_local_copy = false
             let mut has_xs_param = false
