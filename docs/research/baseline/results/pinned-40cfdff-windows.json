@@ -1,0 +1,98 @@
+[
+  {
+    "name": "build-good",
+    "exit": 0,
+    "stdout": "Built [debug] C:\\Users\\doosi\\AppData\\Local\\Temp\\avo-week03-40dc4ce6369f48ea910064b6f49550e9\\good.exe\n  object: 11601 bytes, linked by rustc (native linker + avocet-rt)\n  time:   1560.60 ms (frontend 1.95 ms, native check 0.89 ms, code generation 242.06 ms, link 1315.65 ms)\n",
+    "stderr": null
+  },
+  {
+    "name": "build-precedence",
+    "exit": 0,
+    "stdout": "Built [debug] C:\\Users\\doosi\\AppData\\Local\\Temp\\avo-week03-40dc4ce6369f48ea910064b6f49550e9\\precedence.exe\n  object: 11635 bytes, linked by rustc (native linker + avocet-rt)\n  time:   1537.57 ms (frontend 1.24 ms, native check 0.66 ms, code generation 236.25 ms, link 1299.36 ms)\n",
+    "stderr": null
+  },
+  {
+    "name": "build-trap",
+    "exit": 0,
+    "stdout": "Built [debug] C:\\Users\\doosi\\AppData\\Local\\Temp\\avo-week03-40dc4ce6369f48ea910064b6f49550e9\\trap.exe\n  object: 11642 bytes, linked by rustc (native linker + avocet-rt)\n  time:   1650.83 ms (frontend 1.53 ms, native check 0.71 ms, code generation 245.49 ms, link 1403.05 ms)\n",
+    "stderr": null
+  },
+  {
+    "name": "check-alias-error",
+    "exit": 1,
+    "stdout": "{\n  \"schema_version\": \"1.0\",\n  \"status\": \"error\",\n  \"summary\": {\n    \"errors\": 1,\n    \"warnings\": 0,\n    \"auto_fixable\": 1\n  },\n  \"diagnostics\": [\n    {\n      \"id\": \"diag_01\",\n      \"code\": \"E2041\",\n      \"severity\": \"error\",\n      \"category\": \"aliasing_violation\",\n      \"message\": \"Variable 'value' is passed as 'mut' more than once in the same call.\",\n      \"spans\": [\n        {\n          \"role\": \"primary\",\n          \"file\": \"docs/research/baseline/cases/alias-error.avo\",\n          \"line\": 8,\n          \"col_start\": 19,\n          \"col_end\": 24,\n          \"snippet\": \"update(value, value)\",\n          \"label\": \"second mutable access to 'value'\"\n        },\n        {\n          \"role\": \"conflict\",\n          \"file\": \"docs/research/baseline/cases/alias-error.avo\",\n          \"line\": 8,\n          \"col_start\": 12,\n          \"col_end\": 17,\n          \"label\": \"first mutable access to 'value' occurs here\"\n        }\n      ],\n      \"context_symbols\": [\n        {\n          \"name\": \"update\",\n          \"signature\": \"fn update(a: mut i64, b: mut i64)\"\n        }\n      ],\n      \"patches\": [\n        {\n          \"patch_id\": \"p1\",\n          \"title\": \"Use a distinct target variable or add a self-aliasing guard\",\n          \"strategy\": \"semantic_review\",\n          \"confidence\": 0.45,\n          \"safe_auto_apply\": false,\n          \"hint\": \"Passing 'value' to multiple 'mut' parameters in the same call is likely a logic bug. Check whether the second argument should be a different variable.\"\n        },\n        {\n          \"patch_id\": \"p2\",\n          \"title\": \"Split the second argument into an independent copy with '.clone()'\",\n          \"strategy\": \"clone_value\",\n          \"confidence\": 0.85,\n          \"safe_auto_apply\": false,\n          \"edits\": [\n            {\n              \"file\": \"docs/research/baseline/cases/alias-error.avo\",\n              \"line_start\": 8,\n              \"col_start\": 19,\n              \"line_end\": 8,\n              \"col_end\": 24,\n              \"replacement\": \"value.clone()\"\n            }\n          ]\n        }\n      ]\n    }\n  ]\n}\n",
+    "stderr": null
+  },
+  {
+    "name": "check-good",
+    "exit": 0,
+    "stdout": "ok: 0 errors, 0 warnings\n",
+    "stderr": null
+  },
+  {
+    "name": "check-scoped-error",
+    "exit": 1,
+    "stdout": "{\n  \"schema_version\": \"1.0\",\n  \"status\": \"error\",\n  \"summary\": {\n    \"errors\": 1,\n    \"warnings\": 0,\n    \"auto_fixable\": 0\n  },\n  \"diagnostics\": [\n    {\n      \"id\": \"diag_01\",\n      \"code\": \"E2044\",\n      \"severity\": \"error\",\n      \"category\": \"orphan_task_escape\",\n      \"message\": \"Parameter 'h' cannot have type 'TaskHandle<i64>?': scope-bound 'TaskHandle<i64>' (optional payload) cannot be stored in an optional, Result, tuple, record, enum, or collection.\",\n      \"spans\": [\n        {\n          \"role\": \"primary\",\n          \"file\": \"docs/research/baseline/cases/scoped-error.avo\",\n          \"line\": 1,\n          \"col_start\": 15,\n          \"col_end\": 34,\n          \"snippet\": \"fn use_handle(h: TaskHandle<i64>?) -> i64 {\",\n          \"label\": \"'TaskHandle<i64>?' stores 'TaskHandle<i64>' as optional payload\"\n        }\n      ],\n      \"patches\": [\n        {\n          \"patch_id\": \"p1\",\n          \"title\": \"Keep 'TaskScope' and 'TaskHandle' in plain locals inside 'task.scope(|s| ...)'\",\n          \"strategy\": \"confine_task_to_scope\",\n          \"confidence\": 0.88,\n          \"safe_auto_apply\": false,\n          \"hint\": \"'TaskHandle<T>' and 'TaskScope' are valid only as plain locals or parameters inside 'task.scope'; await each handle there instead of storing it.\"\n        }\n      ]\n    }\n  ]\n}\n",
+    "stderr": null
+  },
+  {
+    "name": "check-syntax-error",
+    "exit": 1,
+    "stdout": "{\n  \"schema_version\": \"1.0\",\n  \"status\": \"error\",\n  \"summary\": {\n    \"errors\": 4,\n    \"warnings\": 0,\n    \"auto_fixable\": 0\n  },\n  \"diagnostics\": [\n    {\n      \"id\": \"diag_01\",\n      \"code\": \"E1021\",\n      \"severity\": \"error\",\n      \"category\": \"syntax_error\",\n      \"message\": \"Expected parameter name, found '{'.\",\n      \"spans\": [\n        {\n          \"role\": \"primary\",\n          \"file\": \"docs/research/baseline/cases/syntax-error.avo\",\n          \"line\": 1,\n          \"col_start\": 14,\n          \"col_end\": 15,\n          \"snippet\": \"pub fn main( {\",\n          \"label\": \"expected parameter name\"\n        }\n      ]\n    },\n    {\n      \"id\": \"diag_02\",\n      \"code\": \"E1020\",\n      \"severity\": \"error\",\n      \"category\": \"syntax_error\",\n      \"message\": \"Expected ',' or ')' in parameter list, found identifier 'println'.\",\n      \"spans\": [\n        {\n          \"role\": \"primary\",\n          \"file\": \"docs/research/baseline/cases/syntax-error.avo\",\n          \"line\": 2,\n          \"col_start\": 5,\n          \"col_end\": 12,\n          \"snippet\": \"println(1)\",\n          \"label\": \"expected ',' or ')'\"\n        }\n      ]\n    },\n    {\n      \"id\": \"diag_03\",\n      \"code\": \"E1024\",\n      \"severity\": \"error\",\n      \"category\": \"syntax_error\",\n      \"message\": \"Expected function body block '{ ... }', found '}'.\",\n      \"spans\": [\n        {\n          \"role\": \"primary\",\n          \"file\": \"docs/research/baseline/cases/syntax-error.avo\",\n          \"line\": 3,\n          \"col_start\": 1,\n          \"col_end\": 2,\n          \"snippet\": \"}\",\n          \"label\": \"expected '{' to start function body\"\n        }\n      ]\n    },\n    {\n      \"id\": \"diag_04\",\n      \"code\": \"E1020\",\n      \"severity\": \"error\",\n      \"category\": \"syntax_error\",\n      \"message\": \"Unexpected '}' at top level; expected 'fn', 'pub', 'const', 'use', or 'test'.\",\n      \"spans\": [\n        {\n          \"role\": \"primary\",\n          \"file\": \"docs/research/baseline/cases/syntax-error.avo\",\n          \"line\": 3,\n          \"col_start\": 1,\n          \"col_end\": 2,\n          \"snippet\": \"}\",\n          \"label\": \"unexpected top-level token\"\n        }\n      ]\n    }\n  ]\n}\n",
+    "stderr": null
+  },
+  {
+    "name": "check-type-error",
+    "exit": 1,
+    "stdout": "{\n  \"schema_version\": \"1.0\",\n  \"status\": \"error\",\n  \"summary\": {\n    \"errors\": 1,\n    \"warnings\": 0,\n    \"auto_fixable\": 0\n  },\n  \"diagnostics\": [\n    {\n      \"id\": \"diag_01\",\n      \"code\": \"E4001\",\n      \"severity\": \"error\",\n      \"category\": \"type_mismatch\",\n      \"message\": \"Type mismatch in variable initializer: expected 'i64', found 'str'.\",\n      \"spans\": [\n        {\n          \"role\": \"primary\",\n          \"file\": \"docs/research/baseline/cases/type-error.avo\",\n          \"line\": 2,\n          \"col_start\": 18,\n          \"col_end\": 34,\n          \"snippet\": \"let x: i64 = \\\"not an integer\\\"\",\n          \"label\": \"expected 'i64', found 'str'\"\n        }\n      ]\n    }\n  ]\n}\n",
+    "stderr": null
+  },
+  {
+    "name": "release-fallback",
+    "exit": 0,
+    "stdout": "Built [release] C:\\Users\\doosi\\AppData\\Local\\Temp\\avo-week03-40dc4ce6369f48ea910064b6f49550e9\\fallback.exe\n  object:     11601 bytes, linked by rustc (native linker + avocet-rt)\n  time:       1578.07 ms (frontend 1.71 ms, native check 0.77 ms, code generation 242.68 ms, link 1332.88 ms)\n  MLIR->LLVM: noalias=0, bce=0/0, assumes=0, inline=1, folded=0\n  backend:    Cranelift fallback\n",
+    "stderr": "warning: LLVM Release unavailable: LLVM compiler unavailable (clang or llc); falling back to Cranelift\r\n"
+  },
+  {
+    "name": "release-missing-llvm",
+    "exit": 2,
+    "stdout": null,
+    "stderr": "error: AOT build failed: LLVM compiler unavailable (searched `AVOCET_LLVM_CLANG`, `clang` / `llc` on `PATH`, and default LLVM install directories)\r\n  = help: install LLVM/Clang (e.g. `clang`) or set `AVOCET_LLVM_CLANG=/path/to/clang`\r\n  = help: pass `--allow-cranelift-fallback` to compile with Cranelift, or omit `--release` for a Debug build\r\n"
+  },
+  {
+    "name": "run-good",
+    "exit": 0,
+    "stdout": "10\n",
+    "stderr": null
+  },
+  {
+    "name": "run-precedence",
+    "exit": 0,
+    "stdout": "24\n",
+    "stderr": null
+  },
+  {
+    "name": "run-trap",
+    "exit": 101,
+    "stdout": null,
+    "stderr": "avocet runtime error: E3020: integer division by zero (trap_id=1, call_site=0)\r\n"
+  },
+  {
+    "name": "test-existing",
+    "exit": 0,
+    "stdout": "test \"while loop triangular sum\" ... ok (0.00 ms)\ntest result: ok. 1 passed; 0 failed (jit compile 7.50 ms, total 7.70 ms)\n",
+    "stderr": null
+  },
+  {
+    "name": "test-good",
+    "exit": 0,
+    "stdout": "test \"total\" ... ok (0.00 ms)\ntest result: ok. 1 passed; 0 failed (jit compile 9.28 ms, total 9.55 ms)\n",
+    "stderr": null
+  },
+  {
+    "name": "version",
+    "exit": 0,
+    "stdout": "avocet 0.1.7\n",
+    "stderr": null
+  }
+]

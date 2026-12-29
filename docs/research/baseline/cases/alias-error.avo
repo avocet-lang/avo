@@ -1,0 +1,9 @@
+fn update(a: mut i64, b: mut i64) {
+    a += 1
+    b += 1
+}
+
+pub fn main() {
+    let mut value = 0
+    update(value, value)
+}

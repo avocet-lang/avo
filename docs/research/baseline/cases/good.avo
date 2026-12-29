@@ -1,0 +1,17 @@
+fn total(n: i64) -> i64 {
+    let mut i = 0
+    let mut result = 0
+    while i < n {
+        result += i
+        i += 1
+    }
+    return result
+}
+
+pub fn main() {
+    println(total(5))
+}
+
+test "total" {
+    assert total(5) == 10
+}

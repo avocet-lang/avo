@@ -1,0 +1,7 @@
+fn use_handle(h: TaskHandle<i64>?) -> i64 {
+    return 0
+}
+
+pub fn main() {
+    println(0)
+}

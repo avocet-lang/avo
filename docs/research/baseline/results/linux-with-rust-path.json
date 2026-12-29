@@ -1,0 +1,44 @@
+[
+  {
+    "name": "build-good",
+    "exit": 2,
+    "stdout": null,
+    "stderr": "error: AOT build failed: linker driver failed:\nerror[E0461]: couldn't find crate `avocet_rt` with expected target triple x86_64-unknown-linux-gnu\n --> /tmp/avocet_entry_24490_2.rs:6:5\n  |\n6 |     avocet_rt::f...\n  |     ^^^^^^^^^\n  |\n  = note: the following crate versions were found:\n          crate `avocet_rt`, target triple x86_64-pc-windows-msvc: /mnt/c/avocet/avocet/target/debug/build/avocet-rt/cba23d0c528809aa/out/libavocet_rt-cba23d0c528809aa.rlib\n\nerror: aborting due to 1 previous error\n\nFor more information about this error, try `rustc --explain E0461`.\n\n"
+  },
+  {
+    "name": "build-trap",
+    "exit": 2,
+    "stdout": null,
+    "stderr": "error: AOT build failed: linker driver failed:\nerror[E0461]: couldn't find crate `avocet_rt` with expected target triple x86_64-unknown-linux-gnu\n --> /tmp/avocet_entry_24503_2.rs:6:5\n  |\n6 |     avocet_rt::f...\n  |     ^^^^^^^^^\n  |\n  = note: the following crate versions were found:\n          crate `avocet_rt`, target triple x86_64-pc-windows-msvc: /mnt/c/avocet/avocet/target/debug/build/avocet-rt/cba23d0c528809aa/out/libavocet_rt-cba23d0c528809aa.rlib\n\nerror: aborting due to 1 previous error\n\nFor more information about this error, try `rustc --explain E0461`.\n\n"
+  },
+  {
+    "name": "check-alias-error",
+    "exit": 1,
+    "stdout": "{\n  \"schema_version\": \"1.0\",\n  \"status\": \"error\",\n  \"summary\": {\n    \"errors\": 1,\n    \"warnings\": 0,\n    \"auto_fixable\": 1\n  },\n  \"diagnostics\": [\n    {\n      \"id\": \"diag_01\",\n      \"code\": \"E2041\",\n      \"severity\": \"error\",\n      \"category\": \"aliasing_violation\",\n      \"message\": \"Variable 'value' is passed as 'mut' more than once in the same call.\",\n      \"spans\": [\n        {\n          \"role\": \"primary\",\n          \"file\": \"docs/research/baseline/cases/alias-error.avo\",\n          \"line\": 8,\n          \"col_start\": 19,\n          \"col_end\": 24,\n          \"snippet\": \"update(value, value)\",\n          \"label\": \"second mutable access to 'value'\"\n        },\n        {\n          \"role\": \"conflict\",\n          \"file\": \"docs/research/baseline/cases/alias-error.avo\",\n          \"line\": 8,\n          \"col_start\": 12,\n          \"col_end\": 17,\n          \"label\": \"first mutable access to 'value' occurs here\"\n        }\n      ],\n      \"context_symbols\": [\n        {\n          \"name\": \"update\",\n          \"signature\": \"fn update(a: mut i64, b: mut i64)\"\n        }\n      ],\n      \"patches\": [\n        {\n          \"patch_id\": \"p1\",\n          \"title\": \"Use a distinct target variable or add a self-aliasing guard\",\n          \"strategy\": \"semantic_review\",\n          \"confidence\": 0.45,\n          \"safe_auto_apply\": false,\n          \"hint\": \"Passing 'value' to multiple 'mut' parameters in the same call is likely a logic bug. Check whether the second argument should be a different variable.\"\n        },\n        {\n          \"patch_id\": \"p2\",\n          \"title\": \"Split the second argument into an independent copy with '.clone()'\",\n          \"strategy\": \"clone_value\",\n          \"confidence\": 0.85,\n          \"safe_auto_apply\": false,\n          \"edits\": [\n            {\n              \"file\": \"docs/research/baseline/cases/alias-error.avo\",\n              \"line_start\": 8,\n              \"col_start\": 19,\n              \"line_end\": 8,\n              \"col_end\": 24,\n              \"replacement\": \"value.clone()\"\n            }\n          ]\n        }\n      ]\n    }\n  ]\n}\n",
+    "stderr": null
+  },
+  {
+    "name": "check-good",
+    "exit": 0,
+    "stdout": "ok: 0 errors, 0 warnings\n",
+    "stderr": null
+  },
+  {
+    "name": "check-type-error",
+    "exit": 1,
+    "stdout": "{\n  \"schema_version\": \"1.0\",\n  \"status\": \"error\",\n  \"summary\": {\n    \"errors\": 1,\n    \"warnings\": 0,\n    \"auto_fixable\": 0\n  },\n  \"diagnostics\": [\n    {\n      \"id\": \"diag_01\",\n      \"code\": \"E4001\",\n      \"severity\": \"error\",\n      \"category\": \"type_mismatch\",\n      \"message\": \"Type mismatch in variable initializer: expected 'i64', found 'str'.\",\n      \"spans\": [\n        {\n          \"role\": \"primary\",\n          \"file\": \"docs/research/baseline/cases/type-error.avo\",\n          \"line\": 2,\n          \"col_start\": 18,\n          \"col_end\": 34,\n          \"snippet\": \"let x: i64 = \\\"not an integer\\\"\",\n          \"label\": \"expected 'i64', found 'str'\"\n        }\n      ]\n    }\n  ]\n}\n",
+    "stderr": null
+  },
+  {
+    "name": "test-good",
+    "exit": 0,
+    "stdout": "test \"total\" ... ok (0.00 ms)\ntest result: ok. 1 passed; 0 failed (jit compile 61.02 ms, total 68.79 ms)\n",
+    "stderr": null
+  },
+  {
+    "name": "version",
+    "exit": 0,
+    "stdout": "avocet 0.1.7\n",
+    "stderr": null
+  }
+]

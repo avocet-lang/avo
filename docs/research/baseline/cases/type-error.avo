@@ -1,0 +1,4 @@
+pub fn main() {
+    let x: i64 = "not an integer"
+    println(x)
+}

@@ -7,7 +7,8 @@
 | [언어 명세](spec.md) | 구현과 검증의 언어 규칙 기준 |
 | [개발 계획](development-plan.md) | 지원 범위, 레이어, 공통 의미 모델과 단계별 목표 |
 | [개발 일정](schedule.md) | 단계 간 의존성, 예상 기간과 완료 기준 |
-| [기존 문서 목록](research/source-inventory.md) · [의미 규칙 추적표](research/semantic-trace.md) · [구현·테스트 대응표](research/implementation-map.md) · [2주차 조사](research/week02-analysis.md) | Phase 0 조사 기준, 규칙별 근거와 미확인 사항 |
+| [기준 커밋 문서 목록](research/source-inventory-40cfdff.md) · [의미 규칙 추적표](research/semantic-trace.md) · [기준 커밋 경로 확인](research/commit-40cfdff-map.md) | Phase 0 조사 기준, 규칙별 근거와 미확인 사항. 기존 조사 자료는 이력으로 보존 |
+| [3주차 고정 커밋 기준선](research/baseline/pinned-40cfdff.md) · [독립 구현 범위](research/week03-scope.md) | 양 운영체제 실행 결과, 재현 절차와 초기 구현·ABI 제안 |
 | `logs/` | 주차별 개발 로그 · [템플릿](logs/template.md) |
 | `rfcs/` | 주요 변경 제안과 결정 이력 · [템플릿](rfcs/template.md) |
 | `hotfix/` | 긴급 수정 내역 · [템플릿](hotfix/template.md) |
