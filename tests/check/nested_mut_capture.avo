@@ -1,0 +1,7 @@
+struct Leaf { f: fn() -> i64 }
+struct Inner { leaf: Leaf }
+struct Outer { inner: Inner }
+fn make(x: mut i64) -> Outer {
+    return Outer { inner: Inner { leaf: Leaf { f: || x } } }
+}
+fn main() {}

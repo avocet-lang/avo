@@ -361,7 +361,33 @@ fn check_binary_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64)
 
 // --- Lambda checking ---
 
+fn check_task_lambda(c: mut check_env.Checker, ast_id: i64, hint: i64, is_scope: bool) -> i64 {
+    let saved = c.implicit_task_await
+    c.implicit_task_await = c.cur_ast.exprs[ast_id].node0
+    let result = check_lambda_expr_mode(c, ast_id, hint, false, is_scope)
+    c.implicit_task_await = saved
+    return result
+}
+
+fn check_await_operand(c: mut check_env.Checker, ast_id: i64, hint: i64) -> i64 {
+    let saved = c.awaited_call
+    c.awaited_call = ast_id
+    let result = check_expr(c, ast_id, hint)
+    c.awaited_call = saved
+    return result
+}
+
 fn check_lambda_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) -> i64 {
+    return check_lambda_expr_mode(c, ast_expr_id, expect_ty, false, false)
+}
+
+fn check_lambda_expr_mode(
+    c: mut check_env.Checker,
+    ast_expr_id: i64,
+    expect_ty: i64,
+    is_inline_adapter: bool,
+    is_task_scope_cb: bool,
+) -> i64 {
     let e = c.cur_ast.exprs[ast_expr_id]
     let mut exp_params: [i64] = []
     let mut exp_ret: i64 = -1
@@ -419,11 +445,60 @@ fn check_lambda_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64)
         i += 1
     }
 
-    let body_hint = if exp_ret >= 0 and exp_ret != types.TY_ERROR { exp_ret } else { -1 }
+    let saved_in_inline = c.in_inline_closure
+    let saved_esc = c.inline_closure_escaped
+    let saved_ret_ty = c.current_ret_ty
+    let saved_infer = c.in_closure_ret_infer
+    let saved_inferred = c.closure_inferred_ret
+    if not is_inline_adapter {
+        c.in_inline_closure = 0
+        c.inline_closure_escaped = false
+        if is_task_scope_cb {
+            c.in_closure_ret_infer = false
+            c.closure_inferred_ret = -1
+        } else if exp_ret >= 0 and exp_ret != types.TY_ERROR {
+            c.current_ret_ty = exp_ret
+            c.in_closure_ret_infer = false
+            c.closure_inferred_ret = -1
+        } else {
+            c.current_ret_ty = types.TY_ERROR
+            c.in_closure_ret_infer = true
+            c.closure_inferred_ret = -1
+        }
+    }
+
+    let body_hint = if is_task_scope_cb { -1 } else if exp_ret >= 0 and exp_ret != types.TY_ERROR { exp_ret } else { -1 }
     let body_hir = check_expr(c, e.node0, body_hint)
     let mut body_final = body_hir
     let mut ret_ty = c.hir.exprs[body_hir].ty
-    if exp_ret >= 0 and exp_ret != types.TY_ERROR {
+    if is_task_scope_cb and ret_ty == types.TY_NEVER and exp_ret >= 0 and exp_ret != types.TY_ERROR {
+        ret_ty = exp_ret
+    }
+    if not is_inline_adapter and c.in_closure_ret_infer and c.closure_inferred_ret >= 0 {
+        if ret_ty == types.TY_NEVER {
+            ret_ty = c.closure_inferred_ret
+        } else if ret_ty != types.TY_ERROR and ret_ty != types.TY_UNIT {
+            if not types.type_is_compatible(c.hir.types, c.closure_inferred_ret, ret_ty) {
+                let es = types.type_display(c.hir.types, c.closure_inferred_ret)
+                let as_s = types.type_display(c.hir.types, ret_ty)
+                check_env.emit_error(
+                    c,
+                    "E4001",
+                    "Lambda body return type mismatch: expected '{es}', found '{as_s}'.",
+                    c.cur_ast.exprs[e.node0].span,
+                    "expected '{es}', found '{as_s}'",
+                )
+            }
+        }
+    }
+    if not is_inline_adapter {
+        c.in_inline_closure = saved_in_inline
+        c.inline_closure_escaped = saved_esc
+        c.current_ret_ty = saved_ret_ty
+        c.in_closure_ret_infer = saved_infer
+        c.closure_inferred_ret = saved_inferred
+    }
+    if not is_task_scope_cb and exp_ret >= 0 and exp_ret != types.TY_ERROR {
         let (_, coerced) = check_env.expect_compatible(c, exp_ret, body_hir, c.cur_ast.exprs[e.node0].span, "lambda body")
         body_final = coerced
         ret_ty = exp_ret
@@ -436,6 +511,10 @@ fn check_lambda_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64)
     he.node0 = body_final
     he.list0_start = ls
     he.list0_len = ll
+    he.flag = is_inline_adapter
+    if is_task_scope_cb {
+        he.extra_id = 1
+    }
     return hir.hir_add_expr(c.hir, he)
 }
 
@@ -867,21 +946,27 @@ fn check_inline_closure_arg(
     ret_hint: i64,
 ) -> (i64, i64) {
     let fn_hint = types.type_fn(c.hir.types, param_tys, ret_hint)
-    let saved_esc = c.inline_closure_escaped
-    c.inline_closure_escaped = false
-    c.in_inline_closure += 1
-    let fn_hir = check_expr(c, arg_ast, fn_hint)
-    c.in_inline_closure -= 1
-    let did_escape = c.inline_closure_escaped
-    c.inline_closure_escaped = saved_esc
-    if did_escape {
-        check_env.emit_error(
-            c,
-            "E4015",
-            "'return' and '?' cannot be used inside a closure passed to a collection method; the closure body is inlined into the enclosing function.",
-            c.cur_ast.exprs[arg_ast].span,
-            "cannot escape inline closure",
-        )
+    let is_lit_lambda = c.cur_ast.exprs[arg_ast].kind == ast.ExprKind.Lambda
+    let fn_hir = if is_lit_lambda {
+        let saved_esc = c.inline_closure_escaped
+        c.inline_closure_escaped = false
+        c.in_inline_closure += 1
+        let h = check_lambda_expr_mode(c, arg_ast, fn_hint, true, false)
+        c.in_inline_closure -= 1
+        let did_escape = c.inline_closure_escaped
+        c.inline_closure_escaped = saved_esc
+        if did_escape {
+            check_env.emit_error(
+                c,
+                "E4015",
+                "'return' and '?' cannot be used inside a closure passed to a collection method; the closure body is inlined into the enclosing function.",
+                c.cur_ast.exprs[arg_ast].span,
+                "cannot escape inline closure",
+            )
+        }
+        h
+    } else {
+        check_expr(c, arg_ast, fn_hint)
     }
     let fty = c.hir.exprs[fn_hir].ty
     if fty == types.TY_ERROR {
@@ -1131,6 +1216,43 @@ fn check_method_call(
                 }
                 none => {}
             }
+        }
+    }
+
+    // Built-in TaskScope methods: check arguments for static escape analysis (E2044) while rejecting execution (E4017).
+    let recv_entry = c.hir.types.entries[recv_ty]
+    if recv_entry.tag == types.TypeTag.Struct and recv_entry.name == "TaskScope" {
+        if method_name == "spawn" {
+            if args_len != 1 {
+                check_env.emit_error(c, "E4003", "'TaskScope.spawn' expects 1 closure argument, found {args_len}.", call_span, "expected 1 closure argument")
+            }
+            check_env.emit_unsupported(c, "'TaskScope.spawn'", call_span)
+            let mut arg_hirs: [i64] = []
+            let mut out_inner = types.TY_UNIT
+            if args_len == 1 {
+                let cb_ast = c.cur_ast.id_pool[args_start]
+                let cb_hint = types.type_fn(c.hir.types, [], types.TY_ERROR)
+                let cb_hir = if c.cur_ast.exprs[cb_ast].kind == ast.ExprKind.Lambda {
+                    check_task_lambda(c, cb_ast, cb_hint, false)
+                } else {
+                    check_expr(c, cb_ast, cb_hint)
+                }
+                let cb_ty = c.hir.exprs[cb_hir].ty
+                if types.type_is_fn(c.hir.types, cb_ty) {
+                    out_inner = c.hir.types.entries[cb_ty].arg0
+                }
+                arg_hirs.push(cb_hir)
+            } else {
+                check_discarded_args(c, args_start, args_len)
+            }
+            let handle_ty = types.type_struct(c.hir.types, "TaskHandle", [out_inner])
+            let (ls, ll) = hir.hir_push_ids(c.hir, arg_hirs)
+            let mut he = hir.hir_make_expr(hir.HirExprKind.CallMethod, handle_ty, call_span)
+            he.node0 = recv_hir
+            he.text = "spawn"
+            he.list0_start = ls
+            he.list0_len = ll
+            return hir.hir_add_expr(c.hir, he)
         }
     }
 
@@ -1819,11 +1941,124 @@ fn check_range_enumerate(c: mut check_env.Checker, e: ast.ExprNode, callee: ast.
     return hir.hir_add_expr(c.hir, he)
 }
 
+fn check_task_namespace_call(c: mut check_env.Checker, ast_id: i64, e: ast.ExprNode, callee: ast.ExprNode, expect_ty: i64) -> i64 {
+    if callee.text != "scope" and callee.text != "timeout" and callee.text != "sleep_ms" and callee.text != "is_cancelled" {
+        let base = c.cur_ast.exprs[callee.node0]
+        check_env.emit_error(c, "E4002", "Undefined symbol 'task'.", base.span, "not found in this scope")
+        check_discarded_args(c, e.list1_start, e.list1_len)
+        return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
+    }
+    if callee.text == "scope" and e.list1_len != 1 {
+        check_env.emit_error(c, "E4003", "'task.scope' expects 1 closure argument, found {e.list1_len}.", e.span, "expected 1 closure argument")
+    }
+    if callee.text == "timeout" and e.list1_len != 2 {
+        check_env.emit_error(c, "E4003", "'task.timeout' expects 2 arguments, found {e.list1_len}.", e.span, "expected duration and closure")
+    }
+    if (callee.text == "scope" or callee.text == "timeout") and ast_id != c.awaited_call and ast_id != c.implicit_task_await {
+        check_env.emit_error(c, "E4029", "Async function 'task.{callee.text}' is called without 'await'.", e.span, "add 'await'")
+    }
+    check_env.emit_unsupported(c, "'task.{callee.text}'", e.span)
+    if callee.text == "scope" {
+        let scope_ty = types.type_struct(c.hir.types, "TaskScope", [])
+        let ret_hint = if expect_ty >= 0 and expect_ty != types.TY_ERROR { expect_ty } else { types.TY_ERROR }
+        let cb_hint = types.type_fn(c.hir.types, [scope_ty], ret_hint)
+        let mut arg_hirs: [i64] = []
+        let mut out_ty = if expect_ty >= 0 and expect_ty != types.TY_ERROR { expect_ty } else { types.TY_UNIT }
+        if e.list1_len == 1 {
+            let cb_ast = c.cur_ast.id_pool[e.list1_start]
+            let cb_hir = if c.cur_ast.exprs[cb_ast].kind == ast.ExprKind.Lambda {
+                check_task_lambda(c, cb_ast, cb_hint, true)
+            } else {
+                check_expr(c, cb_ast, cb_hint)
+            }
+            let cb_ty = c.hir.exprs[cb_hir].ty
+            if types.type_is_fn(c.hir.types, cb_ty) {
+                let r = c.hir.types.entries[cb_ty].arg0
+                if r != types.TY_ERROR {
+                    out_ty = r
+                }
+            }
+            arg_hirs.push(cb_hir)
+        } else {
+            check_discarded_args(c, e.list1_start, e.list1_len)
+        }
+        let (ls, ll) = hir.hir_push_ids(c.hir, arg_hirs)
+        let mut he = hir.hir_make_expr(hir.HirExprKind.CallStd, out_ty, e.span)
+        he.text = "task.scope"
+        he.list0_start = ls
+        he.list0_len = ll
+        return hir.hir_add_expr(c.hir, he)
+    }
+    if callee.text == "timeout" {
+        let mut arg_hirs: [i64] = []
+        let mut out_ty = if expect_ty >= 0 and expect_ty != types.TY_ERROR { expect_ty } else { types.TY_UNIT }
+        if e.list1_len == 2 {
+            let ms_ast = c.cur_ast.id_pool[e.list1_start]
+            let ms_hir = check_expr(c, ms_ast, types.TY_I64)
+            let (_, ms_checked) = check_env.expect_compatible(c, types.TY_I64, ms_hir, c.cur_ast.exprs[ms_ast].span, "timeout duration")
+            arg_hirs.push(ms_checked)
+            let cb_ast = c.cur_ast.id_pool[e.list1_start + 1]
+            let ret_hint = if expect_ty >= 0 and expect_ty != types.TY_ERROR { expect_ty } else { types.TY_ERROR }
+            let cb_hint = types.type_fn(c.hir.types, [], ret_hint)
+            let cb_hir = if c.cur_ast.exprs[cb_ast].kind == ast.ExprKind.Lambda {
+                check_task_lambda(c, cb_ast, cb_hint, false)
+            } else {
+                check_expr(c, cb_ast, cb_hint)
+            }
+            let cb_ty = c.hir.exprs[cb_hir].ty
+            if types.type_is_fn(c.hir.types, cb_ty) {
+                let r = c.hir.types.entries[cb_ty].arg0
+                if r != types.TY_ERROR {
+                    out_ty = r
+                }
+            }
+            arg_hirs.push(cb_hir)
+        } else {
+            check_discarded_args(c, e.list1_start, e.list1_len)
+        }
+        let (ls, ll) = hir.hir_push_ids(c.hir, arg_hirs)
+        let mut he = hir.hir_make_expr(hir.HirExprKind.CallStd, out_ty, e.span)
+        he.text = "task.timeout"
+        he.list0_start = ls
+        he.list0_len = ll
+        return hir.hir_add_expr(c.hir, he)
+    }
+    if callee.text == "sleep_ms" {
+        let mut args: [i64] = []
+        if e.list1_len > 0 {
+            let ms_ast = c.cur_ast.id_pool[e.list1_start]
+            let ms_hir = check_expr(c, ms_ast, types.TY_I64)
+            let (_, ms_checked) = check_env.expect_compatible(c, types.TY_I64, ms_hir, c.cur_ast.exprs[ms_ast].span, "sleep duration")
+            args.push(ms_checked)
+            check_discarded_args(c, e.list1_start + 1, e.list1_len - 1)
+        }
+        let (ls, ll) = hir.hir_push_ids(c.hir, args)
+        let mut he = hir.hir_make_expr(hir.HirExprKind.CallStd, types.TY_UNIT, e.span)
+        he.text = "task.sleep_ms"
+        he.list0_start = ls
+        he.list0_len = ll
+        return hir.hir_add_expr(c.hir, he)
+    }
+    if callee.text == "is_cancelled" {
+        check_discarded_args(c, e.list1_start, e.list1_len)
+        let mut he = hir.hir_make_expr(hir.HirExprKind.CallStd, types.TY_BOOL, e.span)
+        he.text = "task.is_cancelled"
+        return hir.hir_add_expr(c.hir, he)
+    }
+    check_discarded_args(c, e.list1_start, e.list1_len)
+    let mut he = hir.hir_make_expr(hir.HirExprKind.CallStd, types.TY_UNIT, e.span)
+    he.text = "task." + callee.text
+    return hir.hir_add_expr(c.hir, he)
+}
+
 // Call through a dotted callee: the base is a namespace, a type, a range or a receiver value.
-fn check_member_call(c: mut check_env.Checker, e: ast.ExprNode, callee: ast.ExprNode, expect_ty: i64) -> i64 {
+fn check_member_call(c: mut check_env.Checker, ast_id: i64, e: ast.ExprNode, callee: ast.ExprNode, expect_ty: i64) -> i64 {
     let base_node = c.cur_ast.exprs[callee.node0]
     if base_node.kind == ast.ExprKind.Ident and check_env.lookup_local_only(c, base_node.text) < 0 {
-        if base_node.text == "task" or base_node.text == "ffi" or base_node.text == "py" {
+        if base_node.text == "task" {
+            return check_task_namespace_call(c, ast_id, e, callee, expect_ty)
+        }
+        if base_node.text == "ffi" or base_node.text == "py" {
             check_env.emit_unsupported(c, "'{base_node.text}.{callee.text}'", e.span)
             return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
         }
@@ -2025,7 +2260,7 @@ fn check_call_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) -
     let e = c.cur_ast.exprs[ast_expr_id]
     let callee = c.cur_ast.exprs[e.node0]
     if callee.kind == ast.ExprKind.Field {
-        return check_member_call(c, e, callee, expect_ty)
+        return check_member_call(c, ast_expr_id, e, callee, expect_ty)
     }
     if callee.kind == ast.ExprKind.Ident {
         return check_named_call(c, e, callee, expect_ty)
@@ -3380,8 +3615,49 @@ pub fn check_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) ->
                     return hir.hir_add_expr(c.hir, he)
                 }
             }
+            if not c.in_async {
+                check_env.emit_error(c, "E4018", "'await' is only allowed inside async code or a test block.", e.span, "await outside async code")
+            }
             check_env.emit_unsupported(c, "'await' expression", e.span)
-            hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
+            // `await t?` parses as `Await(Try(t))`: unwrap TaskHandle<T> before applying `?`.
+            if inner.kind == ast.ExprKind.Try {
+                let inner_h = check_await_operand(c, inner.node0, -1)
+                let mut awaited_ty = c.hir.exprs[inner_h].ty
+                if awaited_ty >= 0 and awaited_ty < c.hir.types.entries.len {
+                    let oe = c.hir.types.entries[awaited_ty]
+                    if oe.tag == types.TypeTag.Struct and oe.name == "TaskHandle" and oe.args_len == 1 {
+                        awaited_ty = c.hir.types.type_args[oe.args_start]
+                    }
+                }
+                let mut aw_e = hir.hir_make_expr(hir.HirExprKind.Unary, awaited_ty, e.span)
+                aw_e.uop = ast.UnaryOp.Await
+                aw_e.node0 = inner_h
+                let aw_id = hir.hir_add_expr(c.hir, aw_e)
+                let mut out_ty = awaited_ty
+                if awaited_ty >= 0 and awaited_ty < c.hir.types.entries.len {
+                    if types.type_is_option(c.hir.types, awaited_ty) {
+                        out_ty = types.type_unwrap_option(c.hir.types, awaited_ty) ?? types.TY_ERROR
+                    } else if types.type_is_result(c.hir.types, awaited_ty) {
+                        let (ok_t, _) = types.type_unwrap_result(c.hir.types, awaited_ty) ?? (types.TY_ERROR, types.TY_ERROR)
+                        out_ty = ok_t
+                    }
+                }
+                let mut te = hir.hir_make_expr(hir.HirExprKind.Try, out_ty, inner.span)
+                te.node0 = aw_id
+                return hir.hir_add_expr(c.hir, te)
+            }
+            let oh = check_await_operand(c, e.node0, expect_ty)
+            let mut out_ty = c.hir.exprs[oh].ty
+            if out_ty >= 0 and out_ty < c.hir.types.entries.len {
+                let oe = c.hir.types.entries[out_ty]
+                if oe.tag == types.TypeTag.Struct and oe.name == "TaskHandle" and oe.args_len == 1 {
+                    out_ty = c.hir.types.type_args[oe.args_start]
+                }
+            }
+            let mut he = hir.hir_make_expr(hir.HirExprKind.Unary, out_ty, e.span)
+            he.uop = ast.UnaryOp.Await
+            he.node0 = oh
+            hir.hir_add_expr(c.hir, he)
         }
         ast.ExprKind.Binary => check_binary_expr(c, ast_expr_id, expect_ty)
         ast.ExprKind.Call => check_call_expr(c, ast_expr_id, expect_ty)
@@ -3425,7 +3701,17 @@ pub fn check_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) ->
         }
         ast.ExprKind.AsyncBlock => {
             check_env.emit_unsupported(c, "'async' block", e.span)
-            hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
+            let saved_async = c.in_async
+            c.in_async = true
+            let bid = check_block(c, e.node0, expect_ty)
+            c.in_async = saved_async
+            let mut bty = c.hir.blocks[bid].ty
+            if bty == types.TY_NEVER and expect_ty >= 0 and expect_ty != types.TY_ERROR {
+                bty = expect_ty
+            }
+            let mut he = hir.hir_make_expr(hir.HirExprKind.Block, bty, e.span)
+            he.node0 = bid
+            hir.hir_add_expr(c.hir, he)
         }
         ast.ExprKind.FfiBlock => {
             check_env.emit_unsupported(c, "'ffi' block", e.span)
@@ -3437,6 +3723,29 @@ pub fn check_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) ->
 // --- Statements and Blocks ---
 
 fn check_return_value(c: mut check_env.Checker, val_ast: i64, ret_span: source.Span) -> i64 {
+    if c.in_closure_ret_infer {
+        if val_ast >= 0 {
+            let hint = if c.closure_inferred_ret >= 0 { c.closure_inferred_ret } else { -1 }
+            let vh = check_expr(c, val_ast, hint)
+            let vty = c.hir.exprs[vh].ty
+            if c.closure_inferred_ret < 0 and vty != types.TY_ERROR and vty != types.TY_NEVER {
+                c.closure_inferred_ret = vty
+                return vh
+            }
+            if c.closure_inferred_ret >= 0 {
+                let (_, coerced) = check_env.expect_compatible(c, c.closure_inferred_ret, vh, c.cur_ast.exprs[val_ast].span, "return statement")
+                return coerced
+            }
+            return vh
+        }
+        if c.closure_inferred_ret < 0 {
+            c.closure_inferred_ret = types.TY_UNIT
+        } else if c.closure_inferred_ret != types.TY_UNIT and c.closure_inferred_ret != types.TY_ERROR {
+            let rs = types.type_display(c.hir.types, c.closure_inferred_ret)
+            check_env.emit_error(c, "E4001", "Bare 'return' in closure returning '{rs}'.", ret_span, "expected return value of type '{rs}'")
+        }
+        return hir.NO_ID
+    }
     if val_ast >= 0 {
         let vh = check_expr(c, val_ast, c.current_ret_ty)
         let (_, coerced) = check_env.expect_compatible(c, c.current_ret_ty, vh, c.cur_ast.exprs[val_ast].span, "return statement")

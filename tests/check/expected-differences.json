@@ -159,8 +159,16 @@
     "fail_mir/err_immut_mut_arg.avo": {
       "cause": "Week 15 contracts: matches E2042@11:21, plus E4017 on requires contract clause at line 1"
     },
+    "fail_hir/err_await_outside_async.avo": {
+      "cause": "Avo rejects the unsupported async function declaration while matching the reference await diagnostics.",
+      "expected_avo": ["err_await_outside_async.avo:E4017@1:1", "err_await_outside_async.avo:E4018@6:13", "err_await_outside_async.avo:E4017@6:13"],
+      "expected_ref": ["err_await_outside_async.avo:E4018@6:13", "err_await_outside_async.avo:E4017@6:13"]
+    },
     "fail_mir/err_orphan_task_escape.avo": {
-      "cause": "Phase 8 concurrency: matches E2044@2:5, E2044@5:8, E2044@17:5; remaining lines use unsupported async fn / task.scope (E4017)"
+      "cause": "Phase 8 concurrency: matches E2044@2:5, E2044@5:8, E2044@12:9, E2044@17:5, E2044@20:9 (plus E2044@20:24 on Some(h)); remaining lines use unsupported async fn / await / task.scope / spawn / async block (E4017)"
+    },
+    "fail_mir/err_second_class_ref_escape.avo": {
+      "cause": "Spec §3 Rule 1 removes storable View/MutRef types (E4017 on lines 2, 6, 17, 21); escaping mut-param closure captures match pinned exactly (E4017@26:12, E2043@26:15, E4017@30:37, E2043@30:40)"
     }
   }
 }

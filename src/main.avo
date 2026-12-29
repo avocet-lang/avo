@@ -19,6 +19,7 @@ use own_alias
 use own_borrow
 use own_rc
 use own_rc_verify
+use own_escape
 use own_test
 use interp
 use check
@@ -272,13 +273,65 @@ pub fn run_rc_file(path: str) -> i32 {
         io.eprintln(diag.diag_render_all_files(res.hir.sources, diag.diag_sort_by_files(res.hir.sources, borrow.diagnostics)))
         return 1
     }
-    let rc_prog = own_rc.insert_rc(lowered.program, borrow)
+    let mut rc_prog = own_rc.insert_rc(lowered.program, borrow)
     let rc_errors = own_rc_verify.verify_rc_program(rc_prog)
     if not rc_errors.is_empty() {
         for err in rc_errors { io.eprintln("internal compiler error: MIR RC verification: {err}") }
         return 1
     }
+    own_escape.classify_program(rc_prog)
     println(mir.mir_dump(rc_prog))
+    return 0
+}
+
+pub fn run_escape_file(path: str) -> i32 {
+    let res = match check.check_file(path) {
+        Ok(r) => r
+        Err(err) => { io.eprintln("error: failed to read '{path}': {err}") return 2 }
+    }
+    if not res.diagnostics.is_empty() {
+        io.eprintln(diag.diag_render_all_files(res.hir.sources, res.diagnostics))
+    }
+    if diag.diag_has_errors(res.diagnostics) {
+        return 1
+    }
+    if not res.verify_errors.is_empty() {
+        for ve in res.verify_errors { io.eprintln("internal compiler error: HIR verification: {ve}") }
+        return 1
+    }
+    let mut lowered = lower.lower(res.hir)
+    if not lowered.diagnostics.is_empty() {
+        io.eprintln(diag.diag_render_all_files(res.hir.sources, lowered.diagnostics))
+        return 1
+    }
+    let errors = verify.verify_structural(lowered.program)
+    if not errors.is_empty() {
+        for error in errors { io.eprintln("internal compiler error: MIR verification: {error}") }
+        return 1
+    }
+    let (_, own_errors) = own.analyze_and_check(lowered.program)
+    if not own_errors.is_empty() {
+        for oe in own_errors { io.eprintln("internal compiler error: MIR ownership: {own.format_error(oe)}") }
+        return 1
+    }
+    let post_errors = verify.verify_post_own(lowered.program)
+    if not post_errors.is_empty() {
+        for error in post_errors { io.eprintln("internal compiler error: MIR verification (post-own): {error}") }
+        return 1
+    }
+    let borrow = own_borrow.analyze_program(lowered.program)
+    if not borrow.diagnostics.is_empty() {
+        io.eprintln(diag.diag_render_all_files(res.hir.sources, diag.diag_sort_by_files(res.hir.sources, borrow.diagnostics)))
+        return 1
+    }
+    let mut rc_prog = own_rc.insert_rc(lowered.program, borrow)
+    let rc_errors = own_rc_verify.verify_rc_program(rc_prog)
+    if not rc_errors.is_empty() {
+        for err in rc_errors { io.eprintln("internal compiler error: MIR RC verification: {err}") }
+        return 1
+    }
+    own_escape.classify_program(rc_prog)
+    println(own_escape.dump_escapes(rc_prog))
     return 0
 }
 
@@ -340,12 +393,13 @@ pub fn run_interp_file(path: str, run_tests: bool, run_own: bool, run_rc: bool) 
             return 1
         }
         if run_rc {
-            let rc_prog = own_rc.insert_rc(exec_prog, borrow)
+            let mut rc_prog = own_rc.insert_rc(exec_prog, borrow)
             let rc_errors = own_rc_verify.verify_rc_program(rc_prog)
             if not rc_errors.is_empty() {
                 for err in rc_errors { io.eprintln("internal compiler error: MIR RC verification: {err}") }
                 return 1
             }
+            own_escape.classify_program(rc_prog)
             exec_prog = rc_prog
         }
     } else {
@@ -424,7 +478,7 @@ pub fn run_interp_file(path: str, run_tests: bool, run_own: bool, run_rc: bool) 
 }
 
 fn print_usage() {
-    io.eprintln("usage: avo <lex|parse|check|hir|mir|own|rc|interp [--own|--rc] [--test]> <file>")
+    io.eprintln("usage: avo <lex|parse|check|hir|mir|own|rc|escape|interp [--own|--rc] [--test]> <file>")
 }
 
 pub fn main() -> i32 {
@@ -473,6 +527,10 @@ pub fn main() -> i32 {
     if cmd == "rc" {
         if args.len != 3 { io.eprintln("usage: avo rc <file>") return 2 }
         return run_rc_file(args[2])
+    }
+    if cmd == "escape" {
+        if args.len != 3 { io.eprintln("usage: avo escape <file>") return 2 }
+        return run_escape_file(args[2])
     }
     if cmd == "interp" {
         let mut run_tests = false

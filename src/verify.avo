@@ -257,6 +257,39 @@ fn check_value(p: mir.MirProgram, body: i64, id: i64, errors: mut [str]) {
                 if (t.tag != types.TypeTag.Enum and t.tag != types.TypeTag.Option and t.tag != types.TypeTag.Result) or not types.type_is_int(value.ty) { errors.push("discriminant type mismatch") }
             }
         }
+    } else if value.kind == mir.RvalueKind.Closure {
+        if entry.tag != types.TypeTag.Fn { errors.push("closure result type mismatch") } else if not valid(value.definition, p.bodies.len) {
+            errors.push("closure target body out of range")
+        } else {
+            let target = p.bodies[value.definition]
+            if target.capture_count < 0 or target.capture_count > target.param_count {
+                errors.push("closure target capture count invalid")
+            } else if value.operands.len != target.capture_count {
+                errors.push("closure capture arity mismatch")
+            } else if not valid(target.signature, p.signatures.len) {
+                errors.push("closure target signature invalid")
+            } else {
+                let tsig = p.signatures[target.signature]
+                if tsig.ty != value.ty { errors.push("closure signature type mismatch") }
+                for is_m in tsig.mut_params {
+                    if is_m { errors.push("closure target cannot have mut parameter") }
+                }
+                let user_params = target.param_count - target.capture_count
+                let mut ci: i64 = 0
+                while ci < target.capture_count {
+                    let op = p.operands[value.operands[ci]]
+                    let cap_idx = target.locals_start + user_params + ci
+                    if not valid(cap_idx, p.locals.len) {
+                        errors.push("closure capture local out of range")
+                    } else {
+                        let cap_loc = p.locals[cap_idx]
+                        if op.ty != cap_loc.ty { errors.push("closure capture type mismatch") }
+                        if cap_loc.is_mut { errors.push("closure capture cannot be mutable") }
+                    }
+                    ci += 1
+                }
+            }
+        }
     } else {
         errors.push("rvalue verification not implemented")
     }
@@ -497,6 +530,7 @@ fn structural(p: mir.MirProgram) -> [str] {
         if not valid_range(body.locals_start, body.locals_len, p.locals.len) { errors.push("body local range invalid") }
         if not valid_range(body.blocks_start, body.blocks_len, p.blocks.len) { errors.push("body block range invalid") }
         if body.param_count < 0 or body.param_count > body.locals_len { errors.push("body parameter count invalid") }
+        if body.capture_count < 0 or body.capture_count > body.param_count { errors.push("body capture count invalid") }
         if valid_range(body.locals_start, body.locals_len, p.locals.len) and body.param_count >= 0 and body.param_count <= body.locals_len {
             let mut j: i64 = 0
             while j < body.locals_len {
@@ -504,18 +538,24 @@ fn structural(p: mir.MirProgram) -> [str] {
                 if (j < body.param_count) != (local.origin == mir.LocalOrigin.Param) { errors.push("body parameter layout invalid") }
                 j += 1
             }
-            if body.signature >= 0 {
+            if body.signature >= 0 and body.capture_count >= 0 and body.capture_count <= body.param_count {
+                let user_params = body.param_count - body.capture_count
                 if not valid(body.signature, p.signatures.len) { errors.push("body signature out of range") } else {
                     let sig = p.signatures[body.signature]
                     if not complete_type(p, sig.ty) { errors.push("body signature type invalid") } else {
                         let ty = p.types.entries[sig.ty]
-                        if ty.tag != types.TypeTag.Fn or ty.args_len != body.param_count or sig.mut_params.len != body.param_count or ty.arg0 != body.ret_ty {
+                        if ty.tag != types.TypeTag.Fn or ty.args_len != user_params or sig.mut_params.len != user_params or ty.arg0 != body.ret_ty {
                             errors.push("body signature mismatch")
                         } else {
                             j = 0
-                            while j < body.param_count {
+                            while j < user_params {
                                 let param = p.locals[body.locals_start + j]
                                 if param.ty != p.types.type_args[ty.args_start + j] or param.is_mut != sig.mut_params[j] { errors.push("body parameter type or mode mismatch") }
+                                j += 1
+                            }
+                            while j < body.param_count {
+                                let cap = p.locals[body.locals_start + j]
+                                if cap.is_mut { errors.push("body capture parameter cannot be mutable") }
                                 j += 1
                             }
                         }
@@ -1782,7 +1822,7 @@ pub fn verify(p: mir.MirProgram) -> [str] {
 fn test_program() -> mir.MirProgram {
     let s = source.span_point(0, 0)
     let mut p = mir.mir_new(types.type_table_new())
-    mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "test", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "test", ret_ty: types.TY_UNIT, entry: 0, span: s })
     mir.add_local(p, mir.MirLocal { body: 0, name: "x", ty: types.TY_I64, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
     mir.add_place(p, mir.MirPlace { local: 0, projections: [], ty: types.TY_I64, span: s })
     mir.add_operand(p, mir.MirOperand { constant_kind: mir.ConstantKind.Int, reference_id: -1, bool_value: false, kind: mir.OperandKind.Constant, ty: types.TY_I64, place: -1, text: "1", span: s })
@@ -2004,7 +2044,7 @@ test "MIR verifier checks struct construction and field projection" {
 test "MIR verifier uses each body's own ranges" {
     let s = source.span_point(0, 0)
     let mut p = test_program()
-    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: 1, module_id: 0, file_id: 0, param_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "other", ret_ty: types.TY_UNIT, entry: 1, span: s })
+    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: 1, module_id: 0, file_id: 0, param_count: 0, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "other", ret_ty: types.TY_UNIT, entry: 1, span: s })
     let local = mir.add_local(p, mir.MirLocal { body: body, name: "y", ty: types.TY_I64, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
     let place = mir.add_place(p, mir.MirPlace { local: local, projections: [], ty: types.TY_I64, span: s })
     let stmt = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: place, value: 0, call: -1, span: s })
@@ -2050,7 +2090,7 @@ test "MIR verifier checks call signature and mut argument initialization" {
     let mut entry = p.blocks[0]
     entry.statements = [0, stmt]
     p.blocks[0] = entry
-    let body = mir.add_body(p, mir.MirBody { signature: sig, kind: mir.BodyKind.Function, instance_id: 1, module_id: 0, file_id: 0, param_count: 1, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "callee", ret_ty: types.TY_I64, entry: 1, span: s })
+    let body = mir.add_body(p, mir.MirBody { signature: sig, kind: mir.BodyKind.Function, instance_id: 1, module_id: 0, file_id: 0, param_count: 1, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "callee", ret_ty: types.TY_I64, entry: 1, span: s })
     let param = mir.add_local(p, mir.MirLocal { body: body, name: "p", ty: types.TY_I64, origin: mir.LocalOrigin.Param, is_mut: true, span: s })
     let param_place = mir.add_place(p, mir.MirPlace { local: param, projections: [], ty: types.TY_I64, span: s })
     let op = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Copy, constant_kind: mir.ConstantKind.Int, reference_id: -1, bool_value: false, ty: types.TY_I64, place: param_place, text: "", span: s })
@@ -2309,7 +2349,7 @@ test "M-01 and M-02 trap unreachable and mutability checks" {
 test "M-04 sparse verifier catches param killed on loop back-edge" {
     let s = source.span_point(0, 0)
     let mut p = mir.mir_new(types.type_table_new())
-    mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 1, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "loop_kill", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 1, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "loop_kill", ret_ty: types.TY_UNIT, entry: 0, span: s })
     let param = mir.add_local(p, mir.MirLocal { body: 0, name: "a", ty: types.TY_I64, origin: mir.LocalOrigin.Param, is_mut: true, span: s })
     let tmp = mir.add_local(p, mir.MirLocal { body: 0, name: "t", ty: types.TY_I64, origin: mir.LocalOrigin.Temp, is_mut: false, span: s })
     let p_place = mir.add_place(p, mir.MirPlace { local: param, projections: [], ty: types.TY_I64, span: s })

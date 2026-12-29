@@ -1,0 +1,16 @@
+fn bad(x: mut i64) -> fn() -> i64 {
+    return || x
+}
+
+fn local_capture() {
+    let mut x = 1
+    let f = || x
+    let _ = f()
+}
+
+fn adapter_escape(xs: [i64]) {
+    let mut x = 0
+    let _ = xs.map(|n| { x += n return x })
+}
+
+fn main() {}

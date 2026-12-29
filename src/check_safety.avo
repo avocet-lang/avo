@@ -36,10 +36,11 @@ fn prepend_path(step: str, rest: str) -> str {
 // is allowed (and TaskHandle<T>'s own T is its result, not storage).
 // Struct and enum declarations check their own fields, so a named type is searched only through its
 // type arguments and the walk is limited to the type term.
-pub fn find_stored_scope_bound(
+fn find_stored_scope_bound_mode(
     c: mut check_env.Checker,
     ty: i64,
     inside_container: bool,
+    follow_functions: bool,
 ) -> ScopeBoundHit {
     if not types.type_contains_scope_bound(c.hir.types, ty) {
         return no_scope_hit()
@@ -60,36 +61,36 @@ pub fn find_stored_scope_bound(
     let e = c.hir.types.entries[ty]
     return match e.tag {
         types.TypeTag.Option => {
-            let h = find_stored_scope_bound(c, e.arg0, true)
+            let h = find_stored_scope_bound_mode(c, e.arg0, true, follow_functions)
             if h.kind != 0 {
                 return ScopeBoundHit { kind: h.kind, bad_type: h.bad_type, path: prepend_path("optional payload", h.path) }
             }
             return no_scope_hit()
         }
         types.TypeTag.List => {
-            let h = find_stored_scope_bound(c, e.arg0, true)
+            let h = find_stored_scope_bound_mode(c, e.arg0, true, follow_functions)
             if h.kind != 0 {
                 return ScopeBoundHit { kind: h.kind, bad_type: h.bad_type, path: prepend_path("list element", h.path) }
             }
             return no_scope_hit()
         }
         types.TypeTag.Map => {
-            let hk = find_stored_scope_bound(c, e.arg0, true)
+            let hk = find_stored_scope_bound_mode(c, e.arg0, true, follow_functions)
             if hk.kind != 0 {
                 return ScopeBoundHit { kind: hk.kind, bad_type: hk.bad_type, path: prepend_path("map key", hk.path) }
             }
-            let hv = find_stored_scope_bound(c, e.arg1, true)
+            let hv = find_stored_scope_bound_mode(c, e.arg1, true, follow_functions)
             if hv.kind != 0 {
                 return ScopeBoundHit { kind: hv.kind, bad_type: hv.bad_type, path: prepend_path("map value", hv.path) }
             }
             return no_scope_hit()
         }
         types.TypeTag.Result => {
-            let ho = find_stored_scope_bound(c, e.arg0, true)
+            let ho = find_stored_scope_bound_mode(c, e.arg0, true, follow_functions)
             if ho.kind != 0 {
                 return ScopeBoundHit { kind: ho.kind, bad_type: ho.bad_type, path: prepend_path("Result ok value", ho.path) }
             }
-            let he = find_stored_scope_bound(c, e.arg1, true)
+            let he = find_stored_scope_bound_mode(c, e.arg1, true, follow_functions)
             if he.kind != 0 {
                 return ScopeBoundHit { kind: he.kind, bad_type: he.bad_type, path: prepend_path("Result error value", he.path) }
             }
@@ -99,13 +100,25 @@ pub fn find_stored_scope_bound(
             let args = types.type_args_of(c.hir.types, ty)
             let mut i: i64 = 0
             while i < args.len {
-                let h = find_stored_scope_bound(c, args[i], true)
+                let h = find_stored_scope_bound_mode(c, args[i], true, follow_functions)
                 if h.kind != 0 {
                     return ScopeBoundHit { kind: h.kind, bad_type: h.bad_type, path: prepend_path("tuple element {i}", h.path) }
                 }
                 i += 1
             }
             return no_scope_hit()
+        }
+        types.TypeTag.Fn => {
+            if not follow_functions { return no_scope_hit() }
+            let args = types.type_args_of(c.hir.types, ty)
+            let mut i: i64 = 0
+            while i < args.len {
+                let h = find_stored_scope_bound_mode(c, args[i], true, true)
+                if h.kind != 0 { return h }
+                i += 1
+            }
+            let h = find_stored_scope_bound_mode(c, e.arg0, true, true)
+            return h
         }
         types.TypeTag.Struct => {
             let args = types.type_args_of(c.hir.types, ty)
@@ -115,7 +128,7 @@ pub fn find_stored_scope_bound(
             }
             let mut ai: i64 = 0
             while ai < args.len {
-                let h = find_stored_scope_bound(c, args[ai], true)
+                let h = find_stored_scope_bound_mode(c, args[ai], true, follow_functions)
                 if h.kind != 0 {
                     return ScopeBoundHit {
                         kind: h.kind,
@@ -135,7 +148,7 @@ pub fn find_stored_scope_bound(
             }
             let mut ai: i64 = 0
             while ai < args.len {
-                let h = find_stored_scope_bound(c, args[ai], true)
+                let h = find_stored_scope_bound_mode(c, args[ai], true, follow_functions)
                 if h.kind != 0 {
                     return ScopeBoundHit {
                         kind: h.kind,
@@ -149,6 +162,11 @@ pub fn find_stored_scope_bound(
         }
         _ => no_scope_hit()
     }
+}
+
+
+pub fn find_stored_scope_bound(c: mut check_env.Checker, ty: i64, inside_container: bool) -> ScopeBoundHit {
+    return find_stored_scope_bound_mode(c, ty, inside_container, false)
 }
 
 fn emit_scope_bound_hit(
@@ -171,7 +189,7 @@ fn emit_scope_bound_hit(
 }
 
 pub fn check_scope_bound_field(c: mut check_env.Checker, ty: i64, context: str, span: source.Span) {
-    let hit = find_stored_scope_bound(c, ty, true)
+    let hit = find_stored_scope_bound_mode(c, ty, true, true)
     if hit.kind != 0 {
         emit_scope_bound_hit(c, hit, context, ty, span)
     }
@@ -217,7 +235,7 @@ pub fn check_scope_bound_return(c: mut check_env.Checker, ty: i64, fn_name: str,
             return
         }
     }
-    let hit = find_stored_scope_bound(c, ty, false)
+    let hit = find_stored_scope_bound_mode(c, ty, false, true)
     if hit.kind != 0 {
         emit_scope_bound_hit(c, hit, "Return type of '{fn_name}'", ty, span)
     }
@@ -247,6 +265,7 @@ struct MonoCollector {
     seen_structs: {str: bool}
     seen_enums: {str: bool}
     seen_sb_diags: {str: bool}
+    scope_report_spans: {str: source.Span}
     seen_eq_diags: {str: bool}
     queue: [MonoWorkItem]
 }
@@ -463,16 +482,12 @@ fn check_mono_scope_bound_once(
     ty: i64,
     context: str,
     span: source.Span,
+    follow_functions: bool,
 ) -> bool {
-    let hit = find_stored_scope_bound(c, ty, false)
+    let hit = find_stored_scope_bound_mode(c, ty, false, follow_functions)
     if hit.kind != 0 {
         let code = if hit.kind == 1 { "E2044" } else { "E6010" }
-        let line_key = if span.file_id >= 0 and span.file_id < c.hir.sources.len {
-            source.source_line_col(c.hir.sources[span.file_id], span.start).line.to_str()
-        } else {
-            span.start.to_str()
-        }
-        let dkey = span.file_id.to_str() + ":" + line_key + ":" + code + ":" + hit.bad_type
+        let dkey = span.file_id.to_str() + ":" + span.start.to_str() + ":" + code + ":" + hit.bad_type
         if not mc.seen_sb_diags.contains(dkey) {
             mc.seen_sb_diags[dkey] = true
             emit_scope_bound_hit(c, hit, context, ty, span)
@@ -484,10 +499,23 @@ fn check_mono_scope_bound_once(
 }
 
 // Finds the inner argument span of a container construction that introduces a scope-bound value.
-fn scope_bound_report_span(c: mut check_env.Checker, e: hir.HirExpr, subst: [i64]) -> source.Span {
+fn scope_bound_report_span(c: mut check_env.Checker, mc: mut MonoCollector, expr_id: i64, subst: [i64]) -> source.Span {
+    let e = c.hir.exprs[expr_id]
+    let ty = if subst.is_empty() { e.ty } else { types.type_substitute(c.hir.types, e.ty, subst) }
+    let key = expr_id.to_str() + ":" + ty.to_str()
+    match mc.scope_report_spans.get(key) {
+        Some(span) => { return span }
+        none => {}
+    }
+    let span = scope_bound_report_span_inner(c, mc, e, subst)
+    mc.scope_report_spans[key] = span
+    return span
+}
+
+fn scope_bound_report_span_inner(c: mut check_env.Checker, mc: mut MonoCollector, e: hir.HirExpr, subst: [i64]) -> source.Span {
     if e.kind == hir.HirExprKind.Some or e.kind == hir.HirExprKind.Ok or e.kind == hir.HirExprKind.Err or e.kind == hir.HirExprKind.CoerceSome {
         if e.node0 >= 0 and e.node0 < c.hir.exprs.len {
-            return c.hir.exprs[e.node0].span
+            return scope_bound_report_span(c, mc, e.node0, subst)
         }
     }
     if e.kind == hir.HirExprKind.ListLit or e.kind == hir.HirExprKind.TupleLit or e.kind == hir.HirExprKind.EnumTuple {
@@ -496,7 +524,19 @@ fn scope_bound_report_span(c: mut check_env.Checker, e: hir.HirExpr, subst: [i64
             let cid = c.hir.id_pool[e.list0_start + i]
             let ct = if subst.is_empty() { c.hir.exprs[cid].ty } else { types.type_substitute(c.hir.types, c.hir.exprs[cid].ty, subst) }
             if types.type_scope_bound_kind(c.hir.types, ct) != 0 or find_stored_scope_bound(c, ct, false).kind != 0 {
-                return c.hir.exprs[cid].span
+                return scope_bound_report_span(c, mc, cid, subst)
+            }
+            i += 1
+        }
+    }
+    if e.kind == hir.HirExprKind.StructLit {
+        let mut i: i64 = 0
+        while i < e.list0_len {
+            let fi = c.hir.struct_inits[e.list0_start + i]
+            let raw = c.hir.exprs[fi.val_expr].ty
+            let ty = if subst.is_empty() { raw } else { types.type_substitute(c.hir.types, raw, subst) }
+            if find_stored_scope_bound_mode(c, ty, true, true).kind != 0 {
+                return c.hir.exprs[fi.val_expr].span
             }
             i += 1
         }
@@ -507,7 +547,7 @@ fn scope_bound_report_span(c: mut check_env.Checker, e: hir.HirExpr, subst: [i64
             let ent = c.hir.map_entries[e.list0_start + i]
             let vt = if subst.is_empty() { c.hir.exprs[ent.val_expr].ty } else { types.type_substitute(c.hir.types, c.hir.exprs[ent.val_expr].ty, subst) }
             if types.type_scope_bound_kind(c.hir.types, vt) != 0 or find_stored_scope_bound(c, vt, false).kind != 0 {
-                return c.hir.exprs[ent.val_expr].span
+                return scope_bound_report_span(c, mc, ent.val_expr, subst)
             }
             i += 1
         }
@@ -518,7 +558,7 @@ fn scope_bound_report_span(c: mut check_env.Checker, e: hir.HirExpr, subst: [i64
             let cid = c.hir.id_pool[e.list0_start + i]
             let ct = if subst.is_empty() { c.hir.exprs[cid].ty } else { types.type_substitute(c.hir.types, c.hir.exprs[cid].ty, subst) }
             if types.type_scope_bound_kind(c.hir.types, ct) != 0 or find_stored_scope_bound(c, ct, false).kind != 0 {
-                return c.hir.exprs[cid].span
+                return scope_bound_report_span(c, mc, cid, subst)
             }
             i += 1
         }
@@ -558,8 +598,8 @@ fn walk_hir_expr_mono(
             // Skip empty list/map literals here so explicit `let mut empty: [T] = []` reports on the `let` span.
             let is_empty_lit = (e.kind == hir.HirExprKind.ListLit or e.kind == hir.HirExprKind.MapLit) and e.list0_len == 0
             if not is_empty_lit {
-                let rep_sp = scope_bound_report_span(c, e, subst)
-                let _ = check_mono_scope_bound_once(c, mc, concrete_ty, "Value", rep_sp)
+                let rep_sp = scope_bound_report_span(c, mc, expr_id, subst)
+                let _ = check_mono_scope_bound_once(c, mc, concrete_ty, "Value", rep_sp, false)
             }
         }
     }
@@ -583,7 +623,10 @@ fn walk_hir_expr_mono(
             }
         }
         hir.HirExprKind.FnRef => {
-            if e.extra_id >= 0 and e.targs_len > 0 {
+            if e.flag and e.node0 >= 0 and e.targs_len > 0 {
+                let conc_ty = if subst.is_empty() { e.ty } else { types.type_substitute(c.hir.types, e.ty, subst) }
+                record_concrete_type_instances(c, mc, conc_ty, e.span, 0)
+            } else if e.extra_id >= 0 and e.targs_len > 0 {
                 let mut targs: [i64] = []
                 let mut i: i64 = 0
                 while i < e.targs_len {
@@ -693,6 +736,12 @@ fn walk_hir_expr_mono(
             let mut i: i64 = 0
             while i < e.list0_len {
                 let fi = c.hir.struct_inits[e.list0_start + i]
+                let raw_ty = c.hir.exprs[fi.val_expr].ty
+                let field_ty = if subst.is_empty() { raw_ty } else { types.type_substitute(c.hir.types, raw_ty, subst) }
+                let ordinary = find_stored_scope_bound(c, field_ty, true)
+                if ordinary.kind == 0 and find_stored_scope_bound_mode(c, field_ty, true, true).kind != 0 {
+                    let _ = check_mono_scope_bound_once(c, mc, field_ty, "Struct field", c.hir.exprs[fi.val_expr].span, true)
+                }
                 walk_hir_expr_mono(c, mc, fi.val_expr, subst, depth, in_generic_inst)
                 i += 1
             }
@@ -779,7 +828,16 @@ fn walk_hir_stmt_mono(
                 let raw_pty = c.hir.pats[s.node0].ty
                 let pty = if subst.is_empty() { raw_pty } else { types.type_substitute(c.hir.types, raw_pty, subst) }
                 if not types.type_contains_param(c.hir.types, pty) {
-                    let _ = check_mono_scope_bound_once(c, mc, pty, "Binding", s.span)
+                    let init = c.hir.exprs[s.node1]
+                    let checked_construction = init.kind == hir.HirExprKind.Some or init.kind == hir.HirExprKind.Ok
+                        or init.kind == hir.HirExprKind.Err or init.kind == hir.HirExprKind.CoerceSome
+                        or init.kind == hir.HirExprKind.TupleLit or init.kind == hir.HirExprKind.StructLit
+                        or init.kind == hir.HirExprKind.EnumTuple or init.kind == hir.HirExprKind.EnumStruct
+                        or init.kind == hir.HirExprKind.CallFn or init.kind == hir.HirExprKind.CallMethod
+                        or ((init.kind == hir.HirExprKind.ListLit or init.kind == hir.HirExprKind.MapLit) and init.list0_len > 0)
+                    if not checked_construction {
+                        let _ = check_mono_scope_bound_once(c, mc, pty, "Binding", s.span, false)
+                    }
                 }
             }
         }
@@ -856,6 +914,7 @@ pub fn collect_monomorphization_instances(c: mut check_env.Checker) {
         seen_structs: {:},
         seen_enums: {:},
         seen_sb_diags: {:},
+        scope_report_spans: {:},
         seen_eq_diags: {:},
         queue: [],
     }
@@ -1255,5 +1314,740 @@ pub fn check_hir_call_mut_borrows(c: mut check_env.Checker, mut_exprs: [i64], mu
             root_head[pj.root_local] = nid
         }
         j += 1
+    }
+}
+
+// --- Closure capture analysis, escaping mut-param checks (E2043), and task scope escape checks (E2044) ---
+
+struct CaptureState {
+    decl_depth: {i64: i64}
+    mut_params: {i64: bool}
+    // Maps lambda expr_id -> first capture span per captured local (key = "{lambda_id}:{local_id}").
+    cap_spans: {str: source.Span}
+    escape_summary: {i64: i64}
+    escape_left: [i64]
+    escape_right: [i64]
+    escape_lambda: [i64]
+    escape_local: [i64]
+    // Task scope tracking: task_depth[local_id] = nesting depth of task.scope where local was declared.
+    task_depth: {i64: i64}
+    cur_task_depth: i64
+    active_scope_spans: [source.Span]
+}
+
+fn capture_state_new() -> CaptureState {
+    return CaptureState {
+        decl_depth: {:},
+        mut_params: {:},
+        cap_spans: {:},
+        escape_summary: {:},
+        escape_left: [],
+        escape_right: [],
+        escape_lambda: [],
+        escape_local: [],
+        task_depth: {:},
+        cur_task_depth: 0,
+        active_scope_spans: [],
+    }
+}
+
+fn mark_pat_locals(c: check_env.Checker, st: mut CaptureState, pat_id: i64, lam_depth: i64) {
+    if pat_id < 0 or pat_id >= c.hir.pats.len {
+        return
+    }
+    let p = c.hir.pats[pat_id]
+    if p.local_id >= 0 {
+        st.decl_depth[p.local_id] = lam_depth
+        st.task_depth[p.local_id] = st.cur_task_depth
+    }
+    if p.kind == hir.HirPatKind.Tuple or p.kind == hir.HirPatKind.EnumTuple {
+        let mut i: i64 = 0
+        while i < p.list_len {
+            mark_pat_locals(c, st, c.hir.id_pool[p.list_start + i], lam_depth)
+            i += 1
+        }
+    } else if p.kind == hir.HirPatKind.Some or p.kind == hir.HirPatKind.Ok or p.kind == hir.HirPatKind.Err {
+        mark_pat_locals(c, st, p.node0, lam_depth)
+    } else if p.kind == hir.HirPatKind.EnumStruct {
+        let mut i: i64 = 0
+        while i < p.list_len {
+            let fp = c.hir.field_pats[p.list_start + i]
+            mark_pat_locals(c, st, fp.pat_id, lam_depth)
+            i += 1
+        }
+    }
+}
+
+fn note_local_ref(
+    st: mut CaptureState,
+    lid: i64,
+    ref_span: source.Span,
+    lam_depth: i64,
+    active_lam_id: i64,
+    caps: mut [i64],
+    cap_seen: mut {i64: bool},
+) {
+    if active_lam_id < 0 or lid < 0 {
+        return
+    }
+    let ld = match st.decl_depth.get(lid) {
+        Some(d) => d
+        none => -1
+    }
+    if ld >= 0 and ld < lam_depth {
+        if not cap_seen.contains(lid) {
+            cap_seen[lid] = true
+            caps.push(lid)
+            let k = active_lam_id.to_str() + ":" + lid.to_str()
+            st.cap_spans[k] = ref_span
+        }
+    }
+}
+
+fn root_local_of_hir_expr(h: hir.HirProgram, expr_id: i64) -> i64 {
+    let mut cur = expr_id
+    while cur >= 0 and cur < h.exprs.len {
+        let e = h.exprs[cur]
+        if e.kind == hir.HirExprKind.Local {
+            return e.sym_id
+        }
+        if e.kind == hir.HirExprKind.Field or e.kind == hir.HirExprKind.TupleIndex or e.kind == hir.HirExprKind.Index {
+            cur = e.node0
+        } else {
+            return -1
+        }
+    }
+    return -1
+}
+
+fn task_capability_name(c: mut check_env.Checker, ty: i64) -> str {
+    if ty < 0 or ty >= c.hir.types.entries.len or ty == types.TY_ERROR or ty == types.TY_NEVER {
+        return ""
+    }
+    if not types.type_contains_scope_bound(c.hir.types, ty) {
+        return ""
+    }
+    if types.type_scope_bound_kind(c.hir.types, ty) == 1 {
+        let e = c.hir.types.entries[ty]
+        return e.name
+    }
+    let hit = find_stored_scope_bound(c, ty, false)
+    if hit.kind == 1 {
+        return hit.bad_type
+    }
+    return ""
+}
+
+// A binary summary shares unary paths, so visiting it costs O(number of captures reported).
+fn escape_join(st: mut CaptureState, left: i64, right: i64) -> i64 {
+    if left < 0 { return right }
+    if right < 0 { return left }
+    let id = st.escape_left.len
+    st.escape_left.push(left)
+    st.escape_right.push(right)
+    st.escape_lambda.push(-1)
+    st.escape_local.push(-1)
+    return id
+}
+
+fn escape_capture_summary(c: mut check_env.Checker, st: mut CaptureState, expr_id: i64) -> i64 {
+    if expr_id < 0 or expr_id >= c.hir.exprs.len { return -1 }
+    match st.escape_summary.get(expr_id) {
+        Some(id) => { return id }
+        none => {}
+    }
+    let e = c.hir.exprs[expr_id]
+    let mut out: i64 = -1
+    match e.kind {
+        hir.HirExprKind.Lambda => {
+            if not e.flag and e.extra_id != 1 {
+                let mut i: i64 = 0
+                while i < e.captures_len {
+                    let cid = c.hir.id_pool[e.captures_start + i]
+                    if st.mut_params.contains(cid) {
+                        let leaf = st.escape_left.len
+                        st.escape_left.push(-1)
+                        st.escape_right.push(-1)
+                        st.escape_lambda.push(expr_id)
+                        st.escape_local.push(cid)
+                        out = escape_join(st, out, leaf)
+                    }
+                    i += 1
+                }
+            }
+        }
+        hir.HirExprKind.TupleLit => {
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                let child = escape_capture_summary(c, st, c.hir.id_pool[e.list0_start + i])
+                out = escape_join(st, out, child)
+                i += 1
+            }
+        }
+        hir.HirExprKind.ListLit => {
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                let child = escape_capture_summary(c, st, c.hir.id_pool[e.list0_start + i])
+                out = escape_join(st, out, child)
+                i += 1
+            }
+        }
+        hir.HirExprKind.EnumTuple => {
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                let child = escape_capture_summary(c, st, c.hir.id_pool[e.list0_start + i])
+                out = escape_join(st, out, child)
+                i += 1
+            }
+        }
+        hir.HirExprKind.MapLit => {
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                let ent = c.hir.map_entries[e.list0_start + i]
+                let k = escape_capture_summary(c, st, ent.key_expr)
+                let v = escape_capture_summary(c, st, ent.val_expr)
+                out = escape_join(st, out, k)
+                out = escape_join(st, out, v)
+                i += 1
+            }
+        }
+        hir.HirExprKind.StructLit => {
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                let fi = c.hir.struct_inits[e.list0_start + i]
+                let child = escape_capture_summary(c, st, fi.val_expr)
+                out = escape_join(st, out, child)
+                i += 1
+            }
+        }
+        hir.HirExprKind.EnumStruct => {
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                let fi = c.hir.struct_inits[e.list0_start + i]
+                let child = escape_capture_summary(c, st, fi.val_expr)
+                out = escape_join(st, out, child)
+                i += 1
+            }
+        }
+        hir.HirExprKind.Some => { out = escape_capture_summary(c, st, e.node0) }
+        hir.HirExprKind.Ok => { out = escape_capture_summary(c, st, e.node0) }
+        hir.HirExprKind.Err => { out = escape_capture_summary(c, st, e.node0) }
+        hir.HirExprKind.CoerceSome => { out = escape_capture_summary(c, st, e.node0) }
+        hir.HirExprKind.Block => {
+            if e.node0 >= 0 and e.node0 < c.hir.blocks.len {
+                let b = c.hir.blocks[e.node0]
+                out = escape_capture_summary(c, st, b.tail_expr)
+            }
+        }
+        hir.HirExprKind.If => {
+            if e.node1 >= 0 and e.node1 < c.hir.blocks.len {
+                let b = c.hir.blocks[e.node1]
+                out = escape_capture_summary(c, st, b.tail_expr)
+            }
+            let other = escape_capture_summary(c, st, e.node2)
+            out = escape_join(st, out, other)
+        }
+        hir.HirExprKind.Match => {
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                let arm = c.hir.match_arms[e.list0_start + i]
+                let child = escape_capture_summary(c, st, arm.body_expr)
+                out = escape_join(st, out, child)
+                i += 1
+            }
+        }
+        _ => {}
+    }
+    st.escape_summary[expr_id] = out
+    return out
+}
+
+fn report_escaping_mut_param_captures(c: mut check_env.Checker, st: mut CaptureState, expr_id: i64, context: str) {
+    let root = escape_capture_summary(c, st, expr_id)
+    let mut work: [i64] = []
+    if root >= 0 { work.push(root) }
+    while not work.is_empty() {
+        let id = work.pop() ?? -1
+        if id >= 0 {
+            let lid = st.escape_local[id]
+            if lid >= 0 {
+                let lam = st.escape_lambda[id]
+                let key = lam.to_str() + ":" + lid.to_str()
+                let span = match st.cap_spans.get(key) {
+                    Some(sp) => sp
+                    none => c.hir.exprs[lam].span
+                }
+                let name = c.hir.locals[lid].name
+                check_env.emit_error(c, "E2043", "Escaping closure cannot capture 'mut' parameter '{name}' {context}.", span, "'mut' parameter cannot escape")
+            } else {
+                work.push(st.escape_right[id])
+                work.push(st.escape_left[id])
+            }
+        }
+    }
+}
+
+fn analyze_captures_block(
+    c: mut check_env.Checker,
+    st: mut CaptureState,
+    block_id: i64,
+    lam_depth: i64,
+    active_lam_id: i64,
+    caps: mut [i64],
+    cap_seen: mut {i64: bool},
+    check_task_ret: bool,
+) {
+    if block_id < 0 or block_id >= c.hir.blocks.len {
+        return
+    }
+    let b = c.hir.blocks[block_id]
+    let mut i: i64 = 0
+    while i < b.stmts_len {
+        let sid = c.hir.id_pool[b.stmts_start + i]
+        let s = c.hir.stmts[sid]
+        match s.kind {
+            hir.HirStmtKind.Let => {
+                analyze_captures_expr(c, st, s.node1, lam_depth, active_lam_id, caps, cap_seen)
+                mark_pat_locals(c, st, s.node0, lam_depth)
+            }
+            hir.HirStmtKind.Assign => {
+                analyze_captures_expr(c, st, s.node0, lam_depth, active_lam_id, caps, cap_seen)
+                analyze_captures_expr(c, st, s.node1, lam_depth, active_lam_id, caps, cap_seen)
+                if st.cur_task_depth > 0 and s.node1 >= 0 and s.node1 < c.hir.exprs.len {
+                    let cap_name = task_capability_name(c, c.hir.exprs[s.node1].ty)
+                    if not cap_name.is_empty() {
+                        let root_lid = root_local_of_hir_expr(c.hir, s.node0)
+                        if root_lid >= 0 {
+                            let rdepth = match st.task_depth.get(root_lid) {
+                                Some(d) => d
+                                none => 0
+                            }
+                            if rdepth < st.cur_task_depth {
+                                let vname = c.hir.locals[root_lid].name
+                                check_env.emit_error(
+                                    c,
+                                    "E2044",
+                                    "Cannot assign '{cap_name}' to outer variable '{vname}'; tasks cannot escape 'task.scope'.",
+                                    s.span,
+                                    "'{cap_name}' escapes enclosing 'task.scope' via '{vname}'",
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            hir.HirStmtKind.Return => {
+                if s.node0 >= 0 {
+                    analyze_captures_expr(c, st, s.node0, lam_depth, active_lam_id, caps, cap_seen)
+                    report_escaping_mut_param_captures(c, st, s.node0, "across a function return")
+                    if check_task_ret and s.node0 < c.hir.exprs.len {
+                        let cap_name = task_capability_name(c, c.hir.exprs[s.node0].ty)
+                        if not cap_name.is_empty() {
+                            check_env.emit_error(
+                                c,
+                                "E2044",
+                                "Cannot return '{cap_name}' out of 'task.scope'; await spawned tasks before scope exit.",
+                                c.hir.exprs[s.node0].span,
+                                "'{cap_name}' escapes 'task.scope' via return",
+                            )
+                        }
+                    }
+                }
+            }
+            hir.HirStmtKind.Expr => analyze_captures_expr(c, st, s.node0, lam_depth, active_lam_id, caps, cap_seen)
+            hir.HirStmtKind.Assert => {
+                analyze_captures_expr(c, st, s.node0, lam_depth, active_lam_id, caps, cap_seen)
+                if s.node1 >= 0 {
+                    analyze_captures_expr(c, st, s.node1, lam_depth, active_lam_id, caps, cap_seen)
+                }
+            }
+            hir.HirStmtKind.While => {
+                analyze_captures_expr(c, st, s.node0, lam_depth, active_lam_id, caps, cap_seen)
+                analyze_captures_block(c, st, s.node1, lam_depth, active_lam_id, caps, cap_seen, check_task_ret)
+            }
+            hir.HirStmtKind.ForRange => {
+                analyze_captures_expr(c, st, s.node1, lam_depth, active_lam_id, caps, cap_seen)
+                analyze_captures_expr(c, st, s.node2, lam_depth, active_lam_id, caps, cap_seen)
+                if s.node3 >= 0 {
+                    analyze_captures_expr(c, st, s.node3, lam_depth, active_lam_id, caps, cap_seen)
+                }
+                mark_pat_locals(c, st, s.node0, lam_depth)
+                analyze_captures_block(c, st, s.extra_id, lam_depth, active_lam_id, caps, cap_seen, check_task_ret)
+            }
+            hir.HirStmtKind.ForList => {
+                analyze_captures_expr(c, st, s.node1, lam_depth, active_lam_id, caps, cap_seen)
+                mark_pat_locals(c, st, s.node0, lam_depth)
+                analyze_captures_block(c, st, s.extra_id, lam_depth, active_lam_id, caps, cap_seen, check_task_ret)
+            }
+            hir.HirStmtKind.ForMap => {
+                analyze_captures_expr(c, st, s.node1, lam_depth, active_lam_id, caps, cap_seen)
+                mark_pat_locals(c, st, s.node0, lam_depth)
+                analyze_captures_block(c, st, s.extra_id, lam_depth, active_lam_id, caps, cap_seen, check_task_ret)
+            }
+            hir.HirStmtKind.ForStr => {
+                analyze_captures_expr(c, st, s.node1, lam_depth, active_lam_id, caps, cap_seen)
+                mark_pat_locals(c, st, s.node0, lam_depth)
+                analyze_captures_block(c, st, s.extra_id, lam_depth, active_lam_id, caps, cap_seen, check_task_ret)
+            }
+            hir.HirStmtKind.Const => {}
+        }
+        i += 1
+    }
+    if b.tail_expr >= 0 {
+        analyze_captures_expr(c, st, b.tail_expr, lam_depth, active_lam_id, caps, cap_seen)
+        if check_task_ret and b.tail_expr < c.hir.exprs.len {
+            let cap_name = task_capability_name(c, c.hir.exprs[b.tail_expr].ty)
+            if not cap_name.is_empty() {
+                check_env.emit_error(
+                    c,
+                    "E2044",
+                    "Cannot return '{cap_name}' from 'task.scope'; await spawned tasks before scope exit.",
+                    c.hir.exprs[b.tail_expr].span,
+                    "'{cap_name}' escapes 'task.scope'",
+                )
+            }
+        }
+    }
+}
+
+fn analyze_captures_expr(
+    c: mut check_env.Checker,
+    st: mut CaptureState,
+    expr_id: i64,
+    lam_depth: i64,
+    active_lam_id: i64,
+    caps: mut [i64],
+    cap_seen: mut {i64: bool},
+) {
+    if expr_id < 0 or expr_id >= c.hir.exprs.len {
+        return
+    }
+    let e = c.hir.exprs[expr_id]
+    match e.kind {
+        hir.HirExprKind.Local => {
+            note_local_ref(st, e.sym_id, e.span, lam_depth, active_lam_id, caps, cap_seen)
+        }
+        hir.HirExprKind.Lambda => {
+            // Inline adapter lambda (flag == true) or task.scope callback (extra_id == 1):
+            // runs inline within the enclosing scope, does not create a capturing closure object.
+            if e.flag or e.extra_id == 1 {
+                let mut i: i64 = 0
+                while i < e.list0_len {
+                    let pid = c.hir.id_pool[e.list0_start + i]
+                    st.decl_depth[pid] = lam_depth
+                    st.task_depth[pid] = st.cur_task_depth
+                    i += 1
+                }
+                analyze_captures_expr(c, st, e.node0, lam_depth, active_lam_id, caps, cap_seen)
+                return
+            }
+            // First-class closure: compute free captures bottom-up.
+            let inner_depth = lam_depth + 1
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                let pid = c.hir.id_pool[e.list0_start + i]
+                st.decl_depth[pid] = inner_depth
+                st.task_depth[pid] = st.cur_task_depth
+                i += 1
+            }
+            let mut inner_caps: [i64] = []
+            let mut inner_seen: {i64: bool} = {:}
+            analyze_captures_expr(c, st, e.node0, inner_depth, expr_id, inner_caps, inner_seen)
+
+            // Store captures on HirExpr.
+            let (cs, cl) = hir.hir_push_ids(c.hir, inner_caps)
+            let mut updated = c.hir.exprs[expr_id]
+            updated.captures_start = cs
+            updated.captures_len = cl
+            c.hir.exprs[expr_id] = updated
+
+            // Validate captures: reject mut bindings and scope-bound capabilities (E4017).
+            let mut has_bad_cap = false
+            for cid in inner_caps {
+                let loc = c.hir.locals[cid]
+                if loc.is_mut or types.type_contains_scope_bound(c.hir.types, loc.ty) {
+                    has_bad_cap = true
+                }
+                // Propagate outer captures to enclosing closure if still free outside inner_depth.
+                let k = expr_id.to_str() + ":" + cid.to_str()
+                let ref_sp = match st.cap_spans.get(k) {
+                    Some(sp) => sp
+                    none => e.span
+                }
+                note_local_ref(st, cid, ref_sp, lam_depth, active_lam_id, caps, cap_seen)
+            }
+            if has_bad_cap {
+                check_env.emit_error(
+                    c,
+                    "E4017",
+                    "Closures with mutable or scope-bound captures are not supported; capture immutable values instead.",
+                    e.span,
+                    "capture immutable values",
+                )
+            }
+        }
+        hir.HirExprKind.CallStd => {
+            if e.text == "task.scope" and e.list0_len == 1 {
+                let cb_id = c.hir.id_pool[e.list0_start]
+                let cb = c.hir.exprs[cb_id]
+                if cb.kind == hir.HirExprKind.Lambda {
+                    st.cur_task_depth += 1
+                    st.active_scope_spans.push(e.span)
+                    let inner_depth = lam_depth + 1
+                    let mut pi: i64 = 0
+                    while pi < cb.list0_len {
+                        let pid = c.hir.id_pool[cb.list0_start + pi]
+                        st.decl_depth[pid] = inner_depth
+                        st.task_depth[pid] = st.cur_task_depth
+                        pi += 1
+                    }
+                    let mut inner_caps: [i64] = []
+                    let mut inner_seen: {i64: bool} = {:}
+                    let body_e = c.hir.exprs[cb.node0]
+                    if body_e.kind == hir.HirExprKind.Block {
+                        analyze_captures_block(c, st, body_e.node0, inner_depth, cb_id, inner_caps, inner_seen, true)
+                    } else {
+                        analyze_captures_expr(c, st, cb.node0, inner_depth, cb_id, inner_caps, inner_seen)
+                        let cap_name = task_capability_name(c, body_e.ty)
+                        if not cap_name.is_empty() {
+                            check_env.emit_error(
+                                c,
+                                "E2044",
+                                "Cannot return '{cap_name}' from 'task.scope'; await spawned tasks before scope exit.",
+                                body_e.span,
+                                "'{cap_name}' escapes 'task.scope'",
+                            )
+                        }
+                    }
+                    let (cs, cl) = hir.hir_push_ids(c.hir, inner_caps)
+                    let mut updated = c.hir.exprs[cb_id]
+                    updated.captures_start = cs
+                    updated.captures_len = cl
+                    c.hir.exprs[cb_id] = updated
+                    let mut has_bad_cap = false
+                    for cid in inner_caps {
+                        let loc = c.hir.locals[cid]
+                        if loc.is_mut or types.type_contains_scope_bound(c.hir.types, loc.ty) {
+                            has_bad_cap = true
+                        }
+                        let key = cb_id.to_str() + ":" + cid.to_str()
+                        let ref_sp = match st.cap_spans.get(key) {
+                            Some(sp) => sp
+                            none => cb.span
+                        }
+                        note_local_ref(st, cid, ref_sp, lam_depth, active_lam_id, caps, cap_seen)
+                    }
+                    if has_bad_cap {
+                        check_env.emit_error(c, "E4017", "Closures with mutable or scope-bound captures are not supported; capture immutable values instead.", cb.span, "capture immutable values")
+                    }
+                    let _ = st.active_scope_spans.pop()
+                    st.cur_task_depth -= 1
+                    return
+                }
+            }
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                analyze_captures_expr(c, st, c.hir.id_pool[e.list0_start + i], lam_depth, active_lam_id, caps, cap_seen)
+                i += 1
+            }
+        }
+        hir.HirExprKind.CallMethod => {
+            analyze_captures_expr(c, st, e.node0, lam_depth, active_lam_id, caps, cap_seen)
+            if e.text == "spawn" and e.node0 >= 0 and e.node0 < c.hir.exprs.len {
+                let rty = c.hir.exprs[e.node0].ty
+                if rty >= 0 and rty < c.hir.types.entries.len {
+                    let re = c.hir.types.entries[rty]
+                    if re.tag == types.TypeTag.Struct and re.name == "TaskScope" and st.cur_task_depth == 0 {
+                        check_env.emit_error(
+                            c,
+                            "E2044",
+                            "Cannot call 'spawn' outside 'task.scope(|s| ...)' (orphan tasks are forbidden).",
+                            e.span,
+                            "orphan task spawn outside 'task.scope'",
+                        )
+                    }
+                }
+            }
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                analyze_captures_expr(c, st, c.hir.id_pool[e.list0_start + i], lam_depth, active_lam_id, caps, cap_seen)
+                i += 1
+            }
+        }
+        hir.HirExprKind.StructLit => {
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                let fi = c.hir.struct_inits[e.list0_start + i]
+                analyze_captures_expr(c, st, fi.val_expr, lam_depth, active_lam_id, caps, cap_seen)
+                report_escaping_mut_param_captures(c, st, fi.val_expr, "into struct field")
+                i += 1
+            }
+        }
+        hir.HirExprKind.EnumTuple => {
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                let ai = c.hir.id_pool[e.list0_start + i]
+                analyze_captures_expr(c, st, ai, lam_depth, active_lam_id, caps, cap_seen)
+                report_escaping_mut_param_captures(c, st, ai, "into enum payload")
+                i += 1
+            }
+        }
+        hir.HirExprKind.EnumStruct => {
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                let fi = c.hir.struct_inits[e.list0_start + i]
+                analyze_captures_expr(c, st, fi.val_expr, lam_depth, active_lam_id, caps, cap_seen)
+                report_escaping_mut_param_captures(c, st, fi.val_expr, "into enum field")
+                i += 1
+            }
+        }
+        hir.HirExprKind.Return => {
+            if e.node0 >= 0 {
+                analyze_captures_expr(c, st, e.node0, lam_depth, active_lam_id, caps, cap_seen)
+                report_escaping_mut_param_captures(c, st, e.node0, "across a function return")
+            }
+        }
+        hir.HirExprKind.Block => {
+            analyze_captures_block(c, st, e.node0, lam_depth, active_lam_id, caps, cap_seen, false)
+        }
+        hir.HirExprKind.If => {
+            analyze_captures_expr(c, st, e.node0, lam_depth, active_lam_id, caps, cap_seen)
+            analyze_captures_block(c, st, e.node1, lam_depth, active_lam_id, caps, cap_seen, false)
+            if e.node2 >= 0 {
+                analyze_captures_expr(c, st, e.node2, lam_depth, active_lam_id, caps, cap_seen)
+            }
+        }
+        hir.HirExprKind.Match => {
+            analyze_captures_expr(c, st, e.node0, lam_depth, active_lam_id, caps, cap_seen)
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                let arm = c.hir.match_arms[e.list0_start + i]
+                mark_pat_locals(c, st, arm.pat_id, lam_depth)
+                if arm.guard_expr >= 0 {
+                    analyze_captures_expr(c, st, arm.guard_expr, lam_depth, active_lam_id, caps, cap_seen)
+                }
+                analyze_captures_expr(c, st, arm.body_expr, lam_depth, active_lam_id, caps, cap_seen)
+                i += 1
+            }
+        }
+        hir.HirExprKind.StringInterp => {
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                let sp = c.hir.string_parts[e.list0_start + i]
+                if sp.is_expr {
+                    analyze_captures_expr(c, st, sp.expr_id, lam_depth, active_lam_id, caps, cap_seen)
+                }
+                i += 1
+            }
+        }
+        hir.HirExprKind.ListLit => {
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                analyze_captures_expr(c, st, c.hir.id_pool[e.list0_start + i], lam_depth, active_lam_id, caps, cap_seen)
+                i += 1
+            }
+        }
+        hir.HirExprKind.TupleLit => {
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                analyze_captures_expr(c, st, c.hir.id_pool[e.list0_start + i], lam_depth, active_lam_id, caps, cap_seen)
+                i += 1
+            }
+        }
+        hir.HirExprKind.MapLit => {
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                let me = c.hir.map_entries[e.list0_start + i]
+                analyze_captures_expr(c, st, me.key_expr, lam_depth, active_lam_id, caps, cap_seen)
+                analyze_captures_expr(c, st, me.val_expr, lam_depth, active_lam_id, caps, cap_seen)
+                i += 1
+            }
+        }
+        hir.HirExprKind.CallFn => {
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                analyze_captures_expr(c, st, c.hir.id_pool[e.list0_start + i], lam_depth, active_lam_id, caps, cap_seen)
+                i += 1
+            }
+        }
+        hir.HirExprKind.CallTrait => {
+            analyze_captures_expr(c, st, e.node0, lam_depth, active_lam_id, caps, cap_seen)
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                analyze_captures_expr(c, st, c.hir.id_pool[e.list0_start + i], lam_depth, active_lam_id, caps, cap_seen)
+                i += 1
+            }
+        }
+        hir.HirExprKind.CallIndirect => {
+            analyze_captures_expr(c, st, e.node0, lam_depth, active_lam_id, caps, cap_seen)
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                analyze_captures_expr(c, st, c.hir.id_pool[e.list0_start + i], lam_depth, active_lam_id, caps, cap_seen)
+                i += 1
+            }
+        }
+        hir.HirExprKind.CallPrint => analyze_captures_expr(c, st, e.node0, lam_depth, active_lam_id, caps, cap_seen)
+        hir.HirExprKind.Some => analyze_captures_expr(c, st, e.node0, lam_depth, active_lam_id, caps, cap_seen)
+        hir.HirExprKind.Ok => analyze_captures_expr(c, st, e.node0, lam_depth, active_lam_id, caps, cap_seen)
+        hir.HirExprKind.Err => analyze_captures_expr(c, st, e.node0, lam_depth, active_lam_id, caps, cap_seen)
+        hir.HirExprKind.CoerceSome => analyze_captures_expr(c, st, e.node0, lam_depth, active_lam_id, caps, cap_seen)
+        hir.HirExprKind.Cast => analyze_captures_expr(c, st, e.node0, lam_depth, active_lam_id, caps, cap_seen)
+        hir.HirExprKind.Unary => analyze_captures_expr(c, st, e.node0, lam_depth, active_lam_id, caps, cap_seen)
+        hir.HirExprKind.Try => analyze_captures_expr(c, st, e.node0, lam_depth, active_lam_id, caps, cap_seen)
+        hir.HirExprKind.Field => analyze_captures_expr(c, st, e.node0, lam_depth, active_lam_id, caps, cap_seen)
+        hir.HirExprKind.TupleIndex => analyze_captures_expr(c, st, e.node0, lam_depth, active_lam_id, caps, cap_seen)
+        hir.HirExprKind.Len => analyze_captures_expr(c, st, e.node0, lam_depth, active_lam_id, caps, cap_seen)
+        hir.HirExprKind.Binary => {
+            analyze_captures_expr(c, st, e.node0, lam_depth, active_lam_id, caps, cap_seen)
+            analyze_captures_expr(c, st, e.node1, lam_depth, active_lam_id, caps, cap_seen)
+        }
+        hir.HirExprKind.Coalesce => {
+            analyze_captures_expr(c, st, e.node0, lam_depth, active_lam_id, caps, cap_seen)
+            analyze_captures_expr(c, st, e.node1, lam_depth, active_lam_id, caps, cap_seen)
+        }
+        hir.HirExprKind.Index => {
+            analyze_captures_expr(c, st, e.node0, lam_depth, active_lam_id, caps, cap_seen)
+            analyze_captures_expr(c, st, e.node1, lam_depth, active_lam_id, caps, cap_seen)
+        }
+        _ => {}
+    }
+}
+
+pub fn analyze_program_captures_and_escapes(c: mut check_env.Checker) {
+    let mut fi: i64 = 0
+    while fi < c.hir.fns.len {
+        let f = c.hir.fns[fi]
+        if f.body_block >= 0 {
+            let mut st = capture_state_new()
+            let mut pi: i64 = 0
+            while pi < f.params_len {
+                let p = c.hir.fn_params[f.params_start + pi]
+                st.decl_depth[p.local_id] = 0
+                st.task_depth[p.local_id] = 0
+                if p.is_mut {
+                    st.mut_params[p.local_id] = true
+                }
+                pi += 1
+            }
+            let mut empty_caps: [i64] = []
+            let mut empty_seen: {i64: bool} = {:}
+            analyze_captures_block(c, st, f.body_block, 0, -1, empty_caps, empty_seen, false)
+            let b = c.hir.blocks[f.body_block]
+            if b.tail_expr >= 0 {
+                report_escaping_mut_param_captures(c, st, b.tail_expr, "across a function return")
+            }
+        }
+        fi += 1
+    }
+    let mut ti: i64 = 0
+    while ti < c.hir.tests.len {
+        let t = c.hir.tests[ti]
+        if t.body_block >= 0 {
+            let mut st = capture_state_new()
+            let mut empty_caps: [i64] = []
+            let mut empty_seen: {i64: bool} = {:}
+            analyze_captures_block(c, st, t.body_block, 0, -1, empty_caps, empty_seen, false)
+        }
+        ti += 1
     }
 }

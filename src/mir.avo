@@ -67,8 +67,50 @@ pub const BUILTIN_MAP_REMOVE: i64 = 82
 pub const BUILTIN_MAP_KEYS: i64 = 83
 pub const BUILTIN_MAP_ENUMERATE: i64 = 84
 
-pub enum BodyKind { Function Test ConstInitializer }
+pub enum BodyKind { Function Test ConstInitializer Closure }
 pub enum AggregateKind { Struct Enum }
+
+pub enum EscapeClass {
+    NoEscape
+    ArgEscape
+    ClosureEscape
+    ReturnOrStoreEscape
+    ThreadEscape
+}
+
+pub fn escape_class_rank(e: EscapeClass) -> i64 {
+    return match e {
+        EscapeClass.NoEscape => 0
+        EscapeClass.ArgEscape => 1
+        EscapeClass.ClosureEscape => 2
+        EscapeClass.ReturnOrStoreEscape => 3
+        EscapeClass.ThreadEscape => 4
+    }
+}
+
+pub fn escape_class_from_rank(r: i64) -> EscapeClass {
+    if r <= 0 { return EscapeClass.NoEscape }
+    if r == 1 { return EscapeClass.ArgEscape }
+    if r == 2 { return EscapeClass.ClosureEscape }
+    if r == 3 { return EscapeClass.ReturnOrStoreEscape }
+    return EscapeClass.ThreadEscape
+}
+
+pub fn escape_class_join(a: EscapeClass, b: EscapeClass) -> EscapeClass {
+    let ra = escape_class_rank(a)
+    let rb = escape_class_rank(b)
+    return if ra >= rb { a } else { b }
+}
+
+pub fn escape_class_name(e: EscapeClass) -> str {
+    return match e {
+        EscapeClass.NoEscape => "no_escape"
+        EscapeClass.ArgEscape => "arg_escape"
+        EscapeClass.ClosureEscape => "closure_escape"
+        EscapeClass.ReturnOrStoreEscape => "return_or_store_escape"
+        EscapeClass.ThreadEscape => "thread_escape"
+    }
+}
 
 pub struct MirAggregateDef {
     pub kind: AggregateKind
@@ -130,6 +172,7 @@ pub enum RvalueKind {
     Discriminant
     Len
     Cast
+    Closure
 }
 
 pub enum StatementKind {
@@ -170,6 +213,7 @@ pub struct MirBody {
     pub module_id: i64
     pub file_id: i64
     pub param_count: i64
+    pub capture_count: i64
     pub locals_start: i64
     pub locals_len: i64
     pub blocks_start: i64
@@ -312,10 +356,11 @@ pub struct MirProgram {
     pub calls: [MirCall]
     pub call_arguments: [MirCallArgument]
     pub switch_cases: [MirSwitchCase]
+    pub local_escapes: [EscapeClass]
 }
 
 pub fn mir_new(tt: types.TypeTable) -> MirProgram {
-    return MirProgram { types: tt, definitions: [], variants: [], field_types: [], bodies: [], locals: [], blocks: [], projections: [], places: [], operands: [], values: [], formats: [], format_digits: [], statements: [], terminators: [], signatures: [], callable_defs: [], instance_bodies: [], calls: [], call_arguments: [], switch_cases: [] }
+    return MirProgram { types: tt, definitions: [], variants: [], field_types: [], bodies: [], locals: [], blocks: [], projections: [], places: [], operands: [], values: [], formats: [], format_digits: [], statements: [], terminators: [], signatures: [], callable_defs: [], instance_bodies: [], calls: [], call_arguments: [], switch_cases: [], local_escapes: [] }
 }
 
 pub fn add_definition(p: mut MirProgram, x: MirAggregateDef) -> i64 { let id = p.definitions.len p.definitions.push(x) return id }
@@ -429,7 +474,7 @@ fn value_name(k: RvalueKind) -> str {
         RvalueKind.Use => return "use" RvalueKind.Tuple => return "tuple" RvalueKind.List => return "list" RvalueKind.Map => return "map"
         RvalueKind.Struct => return "struct" RvalueKind.Enum => return "enum" RvalueKind.Some => return "some" RvalueKind.None => return "none"
         RvalueKind.Ok => return "ok" RvalueKind.Err => return "err" RvalueKind.Unary => return "unary" RvalueKind.Binary => return "binary"
-        RvalueKind.Interpolate => return "interpolate" RvalueKind.Discriminant => return "discriminant" RvalueKind.Len => return "len" RvalueKind.Cast => return "cast"
+        RvalueKind.Interpolate => return "interpolate" RvalueKind.Discriminant => return "discriminant" RvalueKind.Len => return "len" RvalueKind.Cast => return "cast" RvalueKind.Closure => return "closure"
     }
 }
 fn stmt_name(k: StatementKind) -> str {
@@ -588,6 +633,7 @@ pub fn mir_dump(p: MirProgram) -> str {
                     if v.kind == RvalueKind.Binary { detail = ast.binary_op_str(v.binary_op) }
                     if v.kind == RvalueKind.Cast { detail = "checked={v.checked}" }
                     if v.kind == RvalueKind.Struct or v.kind == RvalueKind.Enum { detail = "def={v.definition},variant={v.variant}" }
+                    if v.kind == RvalueKind.Closure { detail = "body={v.definition}" }
                     lines.push("    {stmt_name(st.kind)} {dest} = {value_name(v.kind)}[{detail};{indexes}]({joined})")
                 } else if st.kind == StatementKind.Call {
                     let dest = format_place(p, st.place)
@@ -626,7 +672,7 @@ pub fn mir_dump(p: MirProgram) -> str {
 test "MIR dump is deterministic and preserves statement order" {
     let s = source.span_point(0, 0)
     let mut p = mir_new(types.type_table_new())
-    let body = add_body(p, MirBody { signature: -1, kind: BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "f", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    let body = add_body(p, MirBody { signature: -1, kind: BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "f", ret_ty: types.TY_UNIT, entry: 0, span: s })
     let local = add_local(p, MirLocal { body: body, name: "x", ty: types.TY_I64, origin: LocalOrigin.Binding, is_mut: false, span: s })
     let place = add_place(p, MirPlace { local: local, projections: [], ty: types.TY_I64, span: s })
     let op = add_operand(p, MirOperand { constant_kind: ConstantKind.Int, reference_id: -1, bool_value: false, kind: OperandKind.Constant, ty: types.TY_I64, place: NO_ID, text: "1", span: s })

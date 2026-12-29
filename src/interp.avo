@@ -1252,6 +1252,18 @@ fn eval_rvalue(rt: mut Interp, base: i64, locals_start: i64, rv_id: i64) -> inte
         }
         return interp_val.arena_new_enum(rt.arena, rv.ty, rv.variant, fields)
     }
+    if rv.kind == mir.RvalueKind.Closure {
+        let mut caps: [interp_val.Val] = []
+        for oid in rv.operands {
+            let v = eval_consuming_operand(rt, base, locals_start, oid)
+            if rt.status != InterpStatus.Ok {
+                for cv in caps { if cv.ref_id >= 0 { interp_val.val_release(rt.arena, cv) } }
+                return interp_val.val_uninit()
+            }
+            caps.push(v)
+        }
+        return interp_val.arena_new_closure(rt.arena, rv.ty, rv.definition, caps)
+    }
     if rv.kind == mir.RvalueKind.Interpolate {
         let mut parts: [str] = []
         let mut i: i64 = 0
@@ -1546,17 +1558,39 @@ fn exec_call(rt: mut Interp, f_idx: i64, sid: i64, stmt: mir.MirStatement) {
         return
     }
 
+    let owned_arg_start = rt.owned_borrow_args.len
     let mut target_body: i64 = -1
+    let mut closure_ref_id: i64 = -1
     if call.callee_kind == mir.CalleeKind.DirectBody {
         target_body = call.callee
     } else if call.callee_kind == mir.CalleeKind.DirectInstance {
         target_body = rt.p.instance_bodies[call.callee]
+    } else if call.callee_kind == mir.CalleeKind.Indirect {
+        let callee_val = eval_operand(rt, base, locals_start, call.callee)
+        if rt.status != InterpStatus.Ok { return }
+        if callee_val.kind != interp_val.ValKind.Closure or callee_val.ref_id < 0 {
+            if operand_is_owned_eval(rt, call.callee) and callee_val.ref_id >= 0 {
+                interp_val.val_release(rt.arena, callee_val)
+            }
+            fail_internal(rt, "indirect call target is not a closure", call.span)
+            return
+        }
+        if operand_is_owned_eval(rt, call.callee) and callee_val.ref_id >= 0 {
+            rt.owned_borrow_args.push(callee_val)
+        }
+        closure_ref_id = callee_val.ref_id
+        target_body = rt.arena.closure_body[closure_ref_id]
     } else {
         fail_internal(rt, "unsupported call kind in interpreter", call.span)
         return
     }
 
     if rt.frames.len >= rt.opts.call_depth_limit {
+        while rt.owned_borrow_args.len > owned_arg_start {
+            let ov = rt.owned_borrow_args[rt.owned_borrow_args.len - 1]
+            let _ = rt.owned_borrow_args.pop()
+            if ov.ref_id >= 0 { interp_val.val_release(rt.arena, ov) }
+        }
         rt.status = InterpStatus.CallDepthLimit
         rt.trap_msg = "Call depth limit ({rt.opts.call_depth_limit}) exceeded."
         rt.trap_span = call.span
@@ -1568,7 +1602,6 @@ fn exec_call(rt: mut Interp, f_idx: i64, sid: i64, stmt: mir.MirStatement) {
     let mut arg_vals: [interp_val.Val] = []
     let mut arg_owned: [bool] = []
     let wb_start = rt.wb_list.len
-    let owned_arg_start = rt.owned_borrow_args.len
     let mut wb_len: i64 = 0
     let mut i: i64 = 0
     while i < call.args.len {
@@ -1580,6 +1613,11 @@ fn exec_call(rt: mut Interp, f_idx: i64, sid: i64, stmt: mir.MirStatement) {
                 while j < arg_vals.len {
                     if arg_owned[j] and arg_vals[j].ref_id >= 0 { interp_val.val_release(rt.arena, arg_vals[j]) }
                     j += 1
+                }
+                while rt.owned_borrow_args.len > owned_arg_start {
+                    let ov = rt.owned_borrow_args[rt.owned_borrow_args.len - 1]
+                    let _ = rt.owned_borrow_args.pop()
+                    if ov.ref_id >= 0 { interp_val.val_release(rt.arena, ov) }
                 }
                 while rt.wb_list.len > wb_start {
                     let wb = rt.wb_list[rt.wb_list.len - 1]
@@ -1673,6 +1711,19 @@ fn exec_call(rt: mut Interp, f_idx: i64, sid: i64, stmt: mir.MirStatement) {
         arg_vals[wb.param_idx] = cur
         arg_owned[wb.param_idx] = true
         i += 1
+    }
+
+    if closure_ref_id >= 0 {
+        let ncaps = rt.arena.closures[closure_ref_id].len
+        let mut ci: i64 = 0
+        while ci < ncaps {
+            let cap_v = rt.arena.closures[closure_ref_id][ci]
+            if not rt.opts.rc_checked and cap_v.ref_id >= 0 {
+                interp_val.val_retain(rt.arena, cap_v)
+            }
+            arg_vals.push(cap_v)
+            ci += 1
+        }
     }
 
     rt.frames[f_idx].stmt_idx += 1
@@ -1942,6 +1993,7 @@ pub fn check_supported(p: mir.MirProgram, sources: [source.SourceFile]) -> [diag
         if call.callee_kind != mir.CalleeKind.DirectBody
             and call.callee_kind != mir.CalleeKind.DirectInstance
             and call.callee_kind != mir.CalleeKind.Builtin
+            and call.callee_kind != mir.CalleeKind.Indirect
         {
             let key = "{call.span.file_id}:{call.span.start}:{call.span.end}:call"
             if not seen.contains(key) {
@@ -2100,7 +2152,7 @@ test "interp handles move, drop, and active enum variant check on hand-built MIR
     mir.add_variant(p, mir.MirVariantDef { fields_start: 0, fields_len: 0 })
     mir.add_variant(p, mir.MirVariantDef { fields_start: 0, fields_len: 1 })
     let def = mir.add_definition(p, mir.MirAggregateDef { kind: mir.AggregateKind.Enum, ty: en_ty, fields_start: 0, fields_len: 0, variants_start: 0, variants_len: 2 })
-    mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "main", ret_ty: types.TY_I64, entry: 0, span: s })
+    mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "main", ret_ty: types.TY_I64, entry: 0, span: s })
     let loc_e = mir.add_local(p, mir.MirLocal { body: 0, name: "e", ty: en_ty, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
     let loc_x = mir.add_local(p, mir.MirLocal { body: 0, name: "x", ty: types.TY_I64, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
     let loc_y = mir.add_local(p, mir.MirLocal { body: 0, name: "y", ty: types.TY_I64, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
@@ -2314,7 +2366,7 @@ test "rc-checked mode detects leaks, double drop, use after free, and shared in-
     let mut tt = types.type_table_new()
     let list_ty = types.type_list(tt, types.TY_I64)
     let mut p = mir.mir_new(tt)
-    let _ = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "main", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    let _ = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "main", ret_ty: types.TY_UNIT, entry: 0, span: s })
     let a = mir.add_local(p, mir.MirLocal { body: 0, name: "a", ty: list_ty, origin: mir.LocalOrigin.Binding, is_mut: true, span: s })
     let b = mir.add_local(p, mir.MirLocal { body: 0, name: "b", ty: list_ty, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
     let u = mir.add_local(p, mir.MirLocal { body: 0, name: "u", ty: types.TY_UNIT, origin: mir.LocalOrigin.Temp, is_mut: false, span: s })

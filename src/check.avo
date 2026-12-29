@@ -1189,6 +1189,8 @@ fn check_module_bodies(c: mut check_env.Checker, mod_id: i64) {
             let d = a.test_decls[item.decl_idx]
             let saved_ret = c.current_ret_ty
             let saved_fn = c.current_fn_id
+            let saved_async = c.in_async
+            c.in_async = true
             c.current_ret_ty = types.TY_UNIT
             c.current_fn_id = -1
             check_env.reset_fn_open_state(c)
@@ -1208,6 +1210,7 @@ fn check_module_bodies(c: mut check_env.Checker, mod_id: i64) {
             })
             c.current_ret_ty = saved_ret
             c.current_fn_id = saved_fn
+            c.in_async = saved_async
         }
         j += 1
     }
@@ -1235,6 +1238,8 @@ fn check_hir_fn_body(c: mut check_env.Checker, fn_id: i64, fn_ast_idx: i64, self
 
     let saved_ret = c.current_ret_ty
     let saved_in_fn = c.in_fn
+    let saved_async = c.in_async
+    c.in_async = d.is_async
     let saved_unreach = c.unreachable_bounds
     c.unreachable_bounds = false
     let saved_self = c.current_self_ty
@@ -1337,6 +1342,7 @@ fn check_hir_fn_body(c: mut check_env.Checker, fn_id: i64, fn_ast_idx: i64, self
     clear_gparams(c)
     c.current_ret_ty = saved_ret
     c.in_fn = saved_in_fn
+    c.in_async = saved_async
     c.unreachable_bounds = saved_unreach
     c.current_self_ty = saved_self
     c.current_fn_id = saved_fn_id
@@ -1349,6 +1355,8 @@ fn check_duplicate_fn_body(c: mut check_env.Checker, fn_ast_idx: i64) {
     let ret_ty = if d.ret_ty >= 0 { check_env.resolve_type_expr(c, d.ret_ty) } else { types.TY_UNIT }
     let saved_ret = c.current_ret_ty
     let saved_in_fn = c.in_fn
+    let saved_async = c.in_async
+    c.in_async = d.is_async
     let saved_unreach = c.unreachable_bounds
     c.unreachable_bounds = false
     c.current_ret_ty = ret_ty
@@ -1391,6 +1399,7 @@ fn check_duplicate_fn_body(c: mut check_env.Checker, fn_ast_idx: i64) {
     clear_gparams(c)
     c.current_ret_ty = saved_ret
     c.in_fn = saved_in_fn
+    c.in_async = saved_async
     c.unreachable_bounds = saved_unreach
 }
 
@@ -1491,6 +1500,9 @@ pub fn check_loaded_program(loaded: loader.LoadedProgram) -> check_env.CheckResu
         c.hir.modules[mi] = hm
         mi += 1
     }
+
+    // Pass 2c: closure capture analysis, escaping mut-param checks (E2043), and task scope escape checks (E2044).
+    check_safety.analyze_program_captures_and_escapes(c)
 
     // Pass 3: monomorphization instance collection, per-instance equality/scope-bound verification, and API status warnings.
     check_safety.collect_monomorphization_instances(c)

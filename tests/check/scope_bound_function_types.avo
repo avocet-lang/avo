@@ -1,0 +1,6 @@
+struct Box<T> { value: T }
+struct A { callback: fn(TaskScope) -> i64 }
+struct B { callback: (fn() -> TaskHandle<i64>)? }
+fn returns(f: fn(TaskScope) -> i64) -> fn(TaskScope) -> i64 { return f }
+fn stores(f: fn(TaskScope) -> i64) { let b = Box { value: f } }
+fn main() {}

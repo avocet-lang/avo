@@ -1,0 +1,26 @@
+fn make(xs: [i64]) -> fn() -> [i64] { return || xs }
+fn first(x: i64) -> i64 { return x + 1 }
+fn second(x: i64) -> i64 { return x + 10 }
+fn change(f: mut fn(i64) -> i64) -> i64 { f = second return 2 }
+
+fn main() {
+    let mut original = [1, 2]
+    let captured = make(original)
+    original[0] = 5
+    let mut returned = captured()
+    returned[1] = 9
+    assert captured() == [1, 2]
+    assert original == [5, 2]
+    assert returned == [1, 9]
+
+    let offset = 5
+    let stable = original
+    let calc = || stable.map(|x| x + offset).sum()
+    assert calc() == 17
+    let mapped = original.map(|x| { let inner = || x + offset inner() })
+    assert mapped == [10, 7]
+
+    let mut callback: fn(i64) -> i64 = first
+    assert callback(change(callback)) == 3
+    assert callback(2) == 12
+}

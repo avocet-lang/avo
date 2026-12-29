@@ -1,0 +1,14 @@
+struct Ops { transforms: {str: fn(i64) -> i64} }
+fn make(base: i64) -> Ops {
+    let adjust = |n: i64| base + n
+    return Ops { transforms: {"add": adjust} }
+}
+fn main() {
+    let ops = make(9)
+    let f = ops.transforms["add"]
+    let fs: (fn(i64) -> i64)? = Some(f)
+    let nums = [4, 2, 3]
+    assert (fs ?? f)(1) == 10
+    assert nums.sort_by(|a, b| a > b) == [4, 3, 2]
+    assert nums.fold(0, |acc, n| acc + f(n)) == 36
+}

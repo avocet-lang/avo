@@ -27,6 +27,7 @@ fn rvalue_is_consuming(k: mir.RvalueKind) -> bool {
         or k == mir.RvalueKind.Some
         or k == mir.RvalueKind.Ok
         or k == mir.RvalueKind.Err
+        or k == mir.RvalueKind.Closure
 }
 
 fn call_arg_is_consuming(p: mir.MirProgram, call: mir.MirCall, arg_idx: i64) -> bool {
@@ -1142,7 +1143,7 @@ fn has_code(errs: [str], code: str) -> bool {
 test "RC instruction types reject scalars, missing Dup source, and borrowed params" {
     let s = source.span_point(0, 0)
     let mut p = mir.mir_new(types.type_table_new())
-    let _ = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 1, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "example", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    let _ = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 1, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "example", ret_ty: types.TY_UNIT, entry: 0, span: s })
     let param = mir.add_local(p, mir.MirLocal { body: 0, name: "bp", ty: types.TY_STR, origin: mir.LocalOrigin.Param, is_mut: false, span: s })
     let scalar = mir.add_local(p, mir.MirLocal { body: 0, name: "n", ty: types.TY_I64, origin: mir.LocalOrigin.Binding, is_mut: true, span: s })
     let heap = mir.add_local(p, mir.MirLocal { body: 0, name: "s", ty: types.TY_STR, origin: mir.LocalOrigin.Binding, is_mut: true, span: s })
@@ -1186,7 +1187,7 @@ test "verify_rc_program diagnoses leaks, double drop, overwrite, storage end, as
     let mut tt = types.type_table_new()
     let list_ty = types.type_list(tt, types.TY_I64)
     let mut p = mir.mir_new(tt)
-    let _ = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 1, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "broken", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    let _ = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 1, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "broken", ret_ty: types.TY_UNIT, entry: 0, span: s })
     let cond = mir.add_local(p, mir.MirLocal { body: 0, name: "c", ty: types.TY_BOOL, origin: mir.LocalOrigin.Param, is_mut: false, span: s })
     let x = mir.add_local(p, mir.MirLocal { body: 0, name: "x", ty: types.TY_STR, origin: mir.LocalOrigin.Binding, is_mut: true, span: s })
     let y = mir.add_local(p, mir.MirLocal { body: 0, name: "y", ty: list_ty, origin: mir.LocalOrigin.Binding, is_mut: true, span: s })
@@ -1279,7 +1280,7 @@ test "verify_rc_program detects mut parameter uninitialized at return and shared
     // Body 0: helper(m: mut [i64]) — drops m and returns without reinitializing -> RC-MUT-RETURN-01
     let sig_m_ty = types.type_fn(p.types, [list_ty], types.TY_UNIT)
     let sig_m = mir.add_signature(p, mir.MirSignature { ty: sig_m_ty, mut_params: [true] })
-    let _ = mir.add_body(p, mir.MirBody { signature: sig_m, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 1, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "helper", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    let _ = mir.add_body(p, mir.MirBody { signature: sig_m, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 1, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "helper", ret_ty: types.TY_UNIT, entry: 0, span: s })
     let mp = mir.add_local(p, mir.MirLocal { body: 0, name: "m", ty: list_ty, origin: mir.LocalOrigin.Param, is_mut: true, span: s })
     let m_place = mir.add_place(p, mir.MirPlace { local: mp, projections: [], ty: list_ty, span: s })
     let st_drop_m = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Drop, place: m_place, value: -1, call: -1, span: s })
@@ -1294,7 +1295,7 @@ test "verify_rc_program detects mut parameter uninitialized at return and shared
     // Body 1: caller passes shared g[0] as MutCallArg without MakeUnique(g) -> RC-UNIQUE-MISSING-01 & interp failure.
     let sig_c_ty = types.type_fn(p.types, [], types.TY_UNIT)
     let sig_c = mir.add_signature(p, mir.MirSignature { ty: sig_c_ty, mut_params: [] })
-    let _ = mir.add_body(p, mir.MirBody { signature: sig_c, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, locals_start: 1, locals_len: 0, blocks_start: 1, blocks_len: 0, name: "caller", ret_ty: types.TY_UNIT, entry: 1, span: s })
+    let _ = mir.add_body(p, mir.MirBody { signature: sig_c, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, capture_count: 0, locals_start: 1, locals_len: 0, blocks_start: 1, blocks_len: 0, name: "caller", ret_ty: types.TY_UNIT, entry: 1, span: s })
     let inner = mir.add_local(p, mir.MirLocal { body: 1, name: "inner", ty: list_ty, origin: mir.LocalOrigin.Temp, is_mut: false, span: s })
     let g = mir.add_local(p, mir.MirLocal { body: 1, name: "g", ty: nested_ty, origin: mir.LocalOrigin.Binding, is_mut: true, span: s })
     let snap = mir.add_local(p, mir.MirLocal { body: 1, name: "snap", ty: nested_ty, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })

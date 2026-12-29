@@ -367,6 +367,8 @@ pub struct HirExpr {
     pub list0_len: i64
     pub targs_start: i64
     pub targs_len: i64
+    pub captures_start: i64
+    pub captures_len: i64
     pub span: source.Span
 }
 
@@ -509,6 +511,8 @@ pub fn hir_make_expr(kind: HirExprKind, ty: i64, span: source.Span) -> HirExpr {
         list0_len: 0,
         targs_start: 0,
         targs_len: 0,
+        captures_start: 0,
+        captures_len: 0,
         span: span,
     }
 }
@@ -968,6 +972,29 @@ pub fn hir_verify(h: HirProgram) -> [str] {
                 }
                 check_targs_slice(h, e.targs_start, e.targs_len, "expr#{xi}.targs", false, errs)
             }
+            HirExprKind.Lambda => {
+                if e.node0 < 0 or e.node0 >= h.exprs.len {
+                    errs.push("H-02: Lambda expr#{xi} invalid body {e.node0}")
+                }
+                check_slice(e.list0_start, e.list0_len, h.id_pool.len, "expr#{xi}.params", errs)
+                let mut pi: i64 = 0
+                while pi < e.list0_len and e.list0_start + pi < h.id_pool.len {
+                    let lid = h.id_pool[e.list0_start + pi]
+                    if lid < 0 or lid >= h.locals.len {
+                        errs.push("H-05: Lambda expr#{xi} invalid param local {lid}")
+                    }
+                    pi += 1
+                }
+                check_slice(e.captures_start, e.captures_len, h.id_pool.len, "expr#{xi}.captures", errs)
+                let mut ci: i64 = 0
+                while ci < e.captures_len and e.captures_start + ci < h.id_pool.len {
+                    let cid = h.id_pool[e.captures_start + ci]
+                    if cid < 0 or cid >= h.locals.len {
+                        errs.push("H-05: Lambda expr#{xi} invalid capture local {cid}")
+                    }
+                    ci += 1
+                }
+            }
             HirExprKind.StructLit => {
                 if e.extra_id < 0 or e.extra_id >= h.structs.len {
                     errs.push("H-07: StructLit expr#{xi} invalid struct_id {e.extra_id}")
@@ -1415,7 +1442,19 @@ fn dump_expr(h: HirProgram, expr_id: i64, depth: i64, out: mut [str]) {
                 i += 1
             }
             let p_str = ps.join(", ")
-            out.push("{ind}Lambda |{p_str}| : {ts} [{sp}]")
+            let mut cap_str = ""
+            if e.captures_len > 0 {
+                let mut cs: [str] = []
+                let mut ci: i64 = 0
+                while ci < e.captures_len {
+                    let cid = h.id_pool[e.captures_start + ci]
+                    let cloc = h.locals[cid]
+                    cs.push("{cloc.name}#L{cid}")
+                    ci += 1
+                }
+                cap_str = " captures=[" + cs.join(", ") + "]"
+            }
+            out.push("{ind}Lambda |{p_str}|{cap_str} : {ts} [{sp}]")
             dump_expr(h, e.node0, depth + 1, out)
         }
         HirExprKind.Return => {

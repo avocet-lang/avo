@@ -358,3 +358,67 @@ test "E2041 covers trait-bound mut methods, immutable dual diagnostics, and hex/
     assert count_diag_code(res.diagnostics, "E2041") == 3
     assert count_diag_code(res.diagnostics, "E2042") == 2
 }
+
+test "task diagnostics distinguish arity duration and direct await context" {
+    let code = "async fn f() \{\n"
+        + " await task.scope(|s| task.timeout(10, || 1))\n"
+        + " await task.scope(|s| async \{ let _ = task.timeout(10, || 1) \})\n"
+        + " let _ = task.timeout(10, || 1)\n"
+        + " task.scope()\n task.timeout(1)\n"
+        + " task.timeout(\"bad\", || 1)\n task.sleep_ms(\"bad\")\n"
+        + " task.not_a_task(1)\n"
+        + "\}\n fn g(s: TaskScope) \{ s.spawn() s.cancel(1) \}\n"
+    let r = check.check_source(source.source_new(0, "task_diagnostics.avo", code))
+    assert count_diag_code(r.diagnostics, "E4029") == 5
+    assert count_diag_code(r.diagnostics, "E4003") == 3
+    assert count_diag_code(r.diagnostics, "E4001") == 2
+    assert count_diag_code(r.diagnostics, "E4002") == 1
+    assert count_diag_code(r.diagnostics, "E4008") == 1
+    assert count_diag_code(r.diagnostics, "E2044") == 1
+}
+
+test "await context follows async functions blocks and tests" {
+    let code = "async fn a() \{ let f = || await task.sleep_ms(1) \}\n"
+        + "fn b() \{ let f = || await task.sleep_ms(1) \}\n"
+        + "test \"inside\" \{ await task.sleep_ms(1) \}\n"
+        + "fn c() \{ async \{ await task.sleep_ms(1) \} \}\n"
+    let r = check.check_source(source.source_new(0, "await_context.avo", code))
+    assert count_diag_code(r.diagnostics, "E4018") == 1
+}
+
+test "task scope callbacks reject mutable and scoped captures but allow immutable snapshots" {
+    let code = "async fn a() \{ let mut x = 0\n"
+        + " await task.scope(|s| async \{ x += 1 \}) \}\n"
+        + "async fn b(outer: TaskScope) \{\n"
+        + " await task.scope(|s| async \{ let h = outer.spawn(|| 1) \}) \}\n"
+        + "async fn c() \{ let x = 1\n"
+        + " await task.scope(|s| async \{ let y = x \}) \}\n"
+    let r = check.check_source(source.source_new(0, "task_captures.avo", code))
+    let mut bad_captures: i64 = 0
+    for d in r.diagnostics {
+        if d.code == "E4017" and d.message.contains("Closures with mutable or scope-bound captures") {
+            bad_captures += 1
+        }
+    }
+    assert bad_captures == 2
+}
+
+test "scope-bound types in function signatures respect storage and return boundaries" {
+    let code = "struct Box<T> \{ value: T \}\n"
+        + "struct A \{ callback: fn(TaskScope) -> i64 \}\n"
+        + "struct B \{ callback: (fn() -> TaskHandle<i64>)? \}\n"
+        + "fn returns(f: fn(TaskScope) -> i64) -> fn(TaskScope) -> i64 \{ return f \}\n"
+        + "fn stores(f: fn(TaskScope) -> i64) \{ let b = Box \{ value: f \} \}\n"
+        + "fn accepts(f: fn(TaskScope) -> i64) \{ let local = [f] \}\n"
+        + "struct Phantom<T> \{ value: i64 \}\n"
+        + "fn phantom() \{ let b: Phantom<fn(TaskScope) -> i64> = Phantom \{ value: 1 \} \}\n"
+    let r = check.check_source(source.source_new(0, "scope_fn_types.avo", code))
+    assert count_diag_code(r.diagnostics, "E2044") == 4
+}
+
+test "same line nested scope stores retain distinct diagnostic locations" {
+    let src = "struct Envelope<T> \{ values: [\{str: T\}] \}\n"
+        + "fn f(h: TaskHandle<i64>) \{ let v = Envelope \{ values: [\{\"job\": h\}] \} \}\n"
+    let checked = check.check_source(source.source_new(0, "scope_nested.avo", src))
+    assert count_diag_code(checked.diagnostics, "E2044") == 2
+}

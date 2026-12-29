@@ -20,6 +20,7 @@ pub enum ValKind {
     Enum
     Option
     Result
+    Closure
 }
 
 // Compact scalar-friendly value handle (no heap fields on Val itself).
@@ -82,6 +83,12 @@ pub struct ValueArena {
     pub box_gen: [i64]
     pub box_free: [i64]
 
+    pub closures: [[Val]]
+    pub closure_body: [i64]
+    pub closure_rc: [i64]
+    pub closure_gen: [i64]
+    pub closure_free: [i64]
+
     pub next_gen: i64
     pub live_objects: i64
 
@@ -121,6 +128,11 @@ pub fn arena_new() -> ValueArena {
         box_rc: [],
         box_gen: [],
         box_free: [],
+        closures: [],
+        closure_body: [],
+        closure_rc: [],
+        closure_gen: [],
+        closure_free: [],
         next_gen: 0,
         live_objects: 0,
         list_cow_copies: 0,
@@ -311,6 +323,29 @@ pub fn arena_new_err(a: mut ValueArena, ty: i64, inner: Val) -> Val {
     return Val { kind: ValKind.Result, ty: ty, i: 1, u: u64(0), ref_id: slot, gen: g }
 }
 
+pub fn arena_new_closure(a: mut ValueArena, ty: i64, body_id: i64, captures: [Val]) -> Val {
+    a.next_gen += 1
+    let g = a.next_gen
+    a.live_objects += 1
+    let id = if not a.closure_free.is_empty() {
+        let slot = a.closure_free[a.closure_free.len - 1]
+        let _ = a.closure_free.pop()
+        a.closures[slot] = captures
+        a.closure_body[slot] = body_id
+        a.closure_rc[slot] = 1
+        a.closure_gen[slot] = g
+        slot
+    } else {
+        let slot = a.closures.len
+        a.closures.push(captures)
+        a.closure_body.push(body_id)
+        a.closure_rc.push(1)
+        a.closure_gen.push(g)
+        slot
+    }
+    return Val { kind: ValKind.Closure, ty: ty, i: body_id, u: u64(0), ref_id: id, gen: g }
+}
+
 pub fn map_key_encode(a: ValueArena, k: Val) -> str {
     if k.kind == ValKind.Str { return "s:" + a.strings[k.ref_id] }
     if k.kind == ValKind.Int { return "i:" + k.i.to_str() }
@@ -406,6 +441,10 @@ pub fn val_rc(a: ValueArena, v: Val) -> i64 {
         if id >= a.box_rc.len or a.box_gen[id] != v.gen { return 0 }
         return a.box_rc[id]
     }
+    if v.kind == ValKind.Closure {
+        if id >= a.closure_rc.len or a.closure_gen[id] != v.gen { return 0 }
+        return a.closure_rc[id]
+    }
     return 1
 }
 
@@ -441,6 +480,7 @@ pub fn val_retain(a: mut ValueArena, v: Val) {
         ValKind.Enum => { a.enum_rc[v.ref_id] += 1 }
         ValKind.Option => { a.box_rc[v.ref_id] += 1 }
         ValKind.Result => { a.box_rc[v.ref_id] += 1 }
+        ValKind.Closure => { a.closure_rc[v.ref_id] += 1 }
         _ => {}
     }
 }
@@ -556,6 +596,23 @@ pub fn val_release(a: mut ValueArena, root: Val) {
                 a.live_objects -= 1
                 a.box_free.push(id)
                 if inner.ref_id >= 0 { work.push(inner) }
+            }
+        } else if v.kind == ValKind.Closure {
+            let id = v.ref_id
+            a.closure_rc[id] -= 1
+            if a.closure_rc[id] == 0 {
+                let mut i: i64 = 0
+                let n = a.closures[id].len
+                while i < n {
+                    let elem = a.closures[id][i]
+                    if elem.ref_id >= 0 { work.push(elem) }
+                    i += 1
+                }
+                a.closures[id] = []
+                a.closure_body[id] = -1
+                a.closure_gen[id] = 0
+                a.live_objects -= 1
+                a.closure_free.push(id)
             }
         }
     }

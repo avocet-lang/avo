@@ -282,6 +282,9 @@ async function main() {
       staleReasons.push(`ui_known_mismatches key '${label}' does not match any tests/ui file`);
     } else if (r.status !== "mismatch") {
       staleReasons.push(`ui_known_mismatches '${label}' is now '${r.status}' (cause was: ${info.cause})`);
+    } else if ((info.expected_avo && JSON.stringify(r.avoKeys) !== JSON.stringify(info.expected_avo)) ||
+               (info.expected_ref && JSON.stringify(r.refKeys) !== JSON.stringify(info.expected_ref))) {
+      staleReasons.push(`ui_known_mismatches '${label}' diagnostics changed (cause was: ${info.cause})`);
     }
   }
 

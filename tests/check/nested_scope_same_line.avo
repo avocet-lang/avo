@@ -1,0 +1,5 @@
+struct Envelope<T> { values: [{str: T}] }
+fn invalid(h: TaskHandle<i64>) {
+    let data = Envelope { values: [{"job": h}] }
+}
+fn main() {}

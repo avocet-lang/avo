@@ -9,7 +9,7 @@ Avo는 Avocet 언어로 작성하는 Avocet 컴파일러 프로젝트입니다. 
 
 ## 현재 상태
 
-Phase 2(Week 08–10)를 완료하고 Phase 3의 Week 11 소유권 분석, Week 12 빌림·생명주기·스코프·해제 계획, Week 13 별칭 충돌(`E2041`)·공유 값 유일성 분석, Week 14 명시적 RC(`Dup`/`Drop`)·COW(`MakeUnique`) MIR 삽입·경로별 소유권 균형 검증·RC 검사 인터프리터까지 마쳤습니다. Week 07부터의 결과는 Linux에서만 검증했습니다. 현재 구현된 범위는 다음과 같습니다.
+Phase 2(Week 08–10)를 완료하고 Phase 3의 Week 11 소유권 분석, Week 12 빌림·생명주기·스코프·해제 계획, Week 13 별칭 충돌(`E2041`)·공유 값 유일성 분석, Week 14 명시적 RC(`Dup`/`Drop`)·COW(`MakeUnique`) MIR 삽입·경로별 소유권 균형 검증·RC 검사 인터프리터까지 마쳤습니다. Week 15에서는 일급 클로저 캡처·간접 호출과 보수적 탈출 분류를 구현하고 태스크 실행은 미지원으로 거부합니다. Week 07부터의 결과는 Linux에서만 검증했습니다. 현재 구현된 범위는 다음과 같습니다.
 
 - `src/source.avo`, `src/diag.avo`: 바이트 오프셋 기반 소스 위치, 줄·열(1-based Unicode scalar) 매핑, 진단 구조와 결정적 텍스트 출력
 - `src/token.avo`, `src/lexer.avo`: Avocet 전체 어휘 문법(식별자·키워드·수치 리터럴·이스케이프·삼중 문자열·보간 중첩·중첩 블록/문서 주석·shebang·연산자·어휘 진단)을 처리하는 선형 시간 렉서
@@ -20,10 +20,10 @@ Phase 2(Week 08–10)를 완료하고 Phase 3의 Week 11 소유권 분석, Week 
 - `src/hir.avo`: 타입이 확정된 HIR과 불변식 검증기
 - `src/mir.avo`, `src/lower.avo`, `src/verify.avo`: 값 생성·초기화, 변수·중첩 place 대입, 복합 대입(명세 §5 순서), 일반/`mut` 인자 직접 호출, 반환, 인덱스 읽기/쓰기, `.len`, `if`/`else`·`while`·범위/리스트 `for`·`and`/`or`·`??`/`unwrap_or`·`assert`, 전체 내장 메서드(`str`/`[T]`/`{K: V}`/수치/`bool`/`Option`/`Result`/`std.math.sqrt`/`range.enumerate`), 인라인 람다/`FnRef` 컬렉션 어댑터, 어휘 스코프 `StorageLive`/`StorageDead` 마커의 HIR → MIR 변환과 희소 데이터 흐름 MIR·스코프 검증기(M-01–M-06)
 - `src/interp_val.avo`, `src/interp_ops.avo`, `src/interp_builtins.avo`, `src/interp.avo`: 세대 번호(`gen`)와 활성 객체 수(`live_objects`)를 추적하는 COW 평탄 아레나, 8종 정수 폭(`u64` 전 범위 포함)과 IEEE 754 `f32`/`f64` 연산·변환·형식화, 구조적 동등성(NaN 비반사성), 전체 내장 메서드, 트랩(`E3020`/`E3021`/`E3023`/`E3024`/`E3025`/`E3099`, 종료 코드 `101`), 단계·호출 깊이 제한(100,000 프레임) 및 명시적 RC 검사 모드(`--rc`: 누수·이중 해제·해제 후 사용·공유 객체 제자리 변경 검출)를 갖춘 MIR 참조 인터프리터
-- `src/own.avo`, `src/own_alias.avo`, `src/own_borrow.avo`, `src/own_rc.avo`, `src/own_rc_verify.avo`, `src/own_test.avo`: 타입별 소유권 분류, 희소 CFG 생존 분석과 MIR `Copy`/`Move`/`Borrow` 표시, 이동 상태 불변식 검사, 공유 CFG(`MirCfg`)·메모화 상수 본문 평가(`ConstBodyCache`) 기반 MIR `E2041` 경로 충돌 분석, 비트 병렬 공유·유일성 분석 및 변경 지점 COW 분류(`MutationSite`), 호출·재빌림·반복 빌림 영역 분석, 해제 계획(`ReleasePlan`), 명시적 `Dup`/`Drop`/`MakeUnique` 삽입 패스(`own_rc.insert_rc`, 공유 종료 정리 및 비대칭 임계 간선 분할), 변환 후 모든 CFG 경로의 소유권 균형·유일성·스코프 검증기(`own_rc_verify.verify_rc_program`)
-- `src/main.avo`: `avo lex|parse|check|hir|mir|own|rc|interp [--own|--rc] [--test] <file>` CLI
+- `src/own.avo`, `src/own_alias.avo`, `src/own_borrow.avo`, `src/own_rc.avo`, `src/own_rc_verify.avo`, `src/own_escape.avo`, `src/own_test.avo`: 타입별 소유권 분류, 희소 CFG 생존 분석과 MIR `Copy`/`Move`/`Borrow` 표시, 이동 상태 불변식 검사, 공유 CFG(`MirCfg`)·메모화 상수 본문 평가(`ConstBodyCache`) 기반 MIR `E2041` 경로 충돌 분석, 비트 병렬 공유·유일성 분석 및 변경 지점 COW 분류(`MutationSite`), 호출·재빌림·반복 빌림 영역 분석, 해제 계획(`ReleasePlan`), 명시적 `Dup`/`Drop`/`MakeUnique` 삽입 패스(`own_rc.insert_rc`, 공유 종료 정리 및 비대칭 임계 간선 분할), 보수적 탈출 분류와 변환 후 모든 CFG 경로의 소유권 균형·유일성·스코프 검증기(`own_rc_verify.verify_rc_program`)
+- `src/main.avo`: `avo lex|parse|check|hir|mir|own|rc|escape|interp [--own|--rc] [--test] <file>` CLI
 
-`match`, `?`, 맵/문자열 `for`, 사용자 `impl` 메서드·트레이트·`std.math.sqrt` 외 표준 라이브러리·간접 클로저 호출, `Pool<T>`/`Id<T>` 런타임, 계약, `defer`, 비동기, FFI는 MIR/인터프리터에서 `E4017`로 거부합니다. 네이티브 실행 파일 빌드와 C11 코드 생성·런타임(Phase 4/6), 셀프 호스팅은 미구현입니다. `Avocet.toml`의 패키지 버전은 컴파일러 기능의 완성을 뜻하지 않습니다.
+`match`, `?`, 맵/문자열 `for`, 사용자 `impl` 메서드·트레이트·`std.math.sqrt` 외 표준 라이브러리, `Pool<T>`/`Id<T>` 런타임, 계약, `defer`, 비동기, FFI는 MIR/인터프리터에서 `E4017`로 거부합니다. 네이티브 실행 파일 빌드와 C11 코드 생성·런타임(Phase 4/6), 셀프 호스팅은 미구현입니다. `Avocet.toml`의 패키지 버전은 컴파일러 기능의 완성을 뜻하지 않습니다.
 
 ## 시작하기
 
@@ -41,6 +41,7 @@ timeout 180 "$AVOCET_BIN" build -o target-linux/debug/avo # avo 실행 파일 �
 ./target-linux/debug/avo mir <file>      # MIR 변환·검증 및 덤프 출력
 ./target-linux/debug/avo own <file>      # 소유권·빌림·별칭·공유·해제 계획 분석 및 MIR 덤프
 ./target-linux/debug/avo rc <file>       # 명시적 RC(Dup/Drop)·COW(MakeUnique) 변환·검증 및 MIR 덤프
+./target-linux/debug/avo escape <file>   # 소유권 변환 후 지역별 탈출 등급 출력
 ./target-linux/debug/avo interp --rc <file>  # 명시적 RC 검사 모드로 main 실행
 ./target-linux/debug/avo interp --own <file> # 소유권·별칭 분석 후 인터프리터 실행
 ./target-linux/debug/avo interp <file>   # MIR 인터프리터로 main 실행
@@ -51,10 +52,10 @@ node scripts/compare-check.mjs --no-build     # 기준 컴파일러와 정적 �
 node scripts/check-own.mjs --no-build         # 소유권·별칭·공유·RC 덤프 및 전후 실행 비교
 node scripts/check-mir.mjs --no-build         # MIR 덤프·검증 회귀 확인
 node scripts/compare-run.mjs --no-build       # 기준 컴파일러와 RC 검사 모드 실행·트랩 대조
-node scripts/check-scale.mjs --no-build       # 컴파일 시간 증가율(81축) 검증
+node scripts/check-scale.mjs --no-build       # 컴파일 시간 증가율(91축) 검증
 ```
 
-이 명령은 부트스트랩용 기존 `avocet`으로 `avo`를 빌드합니다. 현재 `avo`는 `lex`, `parse`, `check`, `hir`, `mir`, `own`, `rc`, `interp [--own|--rc] [--test]` 하위 명령을 제공합니다. C11 백엔드는 후속 작업입니다.
+이 명령은 부트스트랩용 기존 `avocet`으로 `avo`를 빌드합니다. 현재 `avo`는 `lex`, `parse`, `check`, `hir`, `mir`, `own`, `rc`, `escape`, `interp [--own|--rc] [--test]` 하위 명령을 제공합니다. C11 백엔드는 후속 작업입니다.
 
 ## 개발 방향
 
@@ -88,7 +89,7 @@ avo/
 │   ├── check/                   # 타입·가변성(E2042)·별칭(E2041)·초기화·상수·정적 경계 진단 비교 테스트
 │   ├── mir/                     # MIR 기대 덤프와 E4017 위치 테스트
 │   ├── own/                     # 소유권·빌림·공유(mutation-site)·해제 계획 골든 덤프 테스트
-│   └── run/                     # `avo interp` vs 기준 구현 실행·트랩 비교 테스트 (103건)
+│   └── run/                     # `avo interp` vs 기준 구현 실행·트랩 비교 테스트 (107건)
 ├── scripts/                     # 비교·회귀·선형 시간 검증 스크립트 (`compare-*.mjs`, `check-*.mjs`)
 └── docs/                        # 언어 명세, 설계 문서, 개발 계획·일정·로그
 ```

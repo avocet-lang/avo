@@ -18,6 +18,10 @@ struct BodyPlan {
     hir_id: i64
     instance_id: i64
     subst: [i64]
+    is_variant_ctor: bool
+    enum_def_id: i64
+    variant_idx: i64
+    closure_ty: i64
 }
 
 struct Lowerer {
@@ -28,13 +32,17 @@ struct Lowerer {
     plans: [BodyPlan]
     fn_bodies: {str: i64}
     const_bodies: {str: i64}
+    ctor_bodies: {str: i64}
     definitions: {i64: i64}
+    closure_seq: i64
     body: i64
     block: i64
     pending_statements: [i64]
     hir_locals_start: i64
     hir_locals_len: i64
     mir_locals_start: i64
+    use_local_map: bool
+    local_map: {i64: i64}
     subst: [i64]
     ended: bool
     scope_starts: [i64]
@@ -66,7 +74,7 @@ fn unsupported(c: mut Lowerer, what: str, span: source.Span) {
 }
 
 fn body_new(kind: mir.BodyKind, name: str, ret: i64, module: i64, instance: i64, count: i64, signature: i64, span: source.Span) -> mir.MirBody {
-    return mir.MirBody { signature: signature, kind: kind, instance_id: instance, module_id: module, file_id: span.file_id, param_count: count, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: name, ret_ty: ret, entry: -1, span: span }
+    return mir.MirBody { signature: signature, kind: kind, instance_id: instance, module_id: module, file_id: span.file_id, param_count: count, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: name, ret_ty: ret, entry: -1, span: span }
 }
 
 fn plan_function(c: mut Lowerer, id: i64, instance: i64, args: [i64]) {
@@ -84,7 +92,7 @@ fn plan_function(c: mut Lowerer, id: i64, instance: i64, args: [i64]) {
     let sig_ty = types.type_fn(c.p.types, params, ret)
     let sig = mir.add_signature(c.p, mir.MirSignature { ty: sig_ty, mut_params: modes })
     let body = mir.add_body(c.p, body_new(mir.BodyKind.Function, f.name, ret, f.module_id, instance, f.params_len, sig, f.span))
-    c.plans.push(BodyPlan { kind: mir.BodyKind.Function, hir_id: id, instance_id: instance, subst: args })
+    c.plans.push(BodyPlan { kind: mir.BodyKind.Function, hir_id: id, instance_id: instance, subst: args, is_variant_ctor: false, enum_def_id: -1, variant_idx: -1, closure_ty: -1 })
     c.fn_bodies[fn_key(id, args)] = body
     if instance >= 0 { c.p.instance_bodies[instance] = body }
 }
@@ -93,7 +101,7 @@ fn plan_const(c: mut Lowerer, co: hir.HirConst, args: [i64], instance: i64) {
     let ty = types.type_substitute(c.p.types, co.ty, args)
     let body = mir.add_body(c.p, body_new(mir.BodyKind.ConstInitializer, co.name, ty, co.module_id, instance, 0, -1, co.span))
     c.const_bodies[fn_key(co.id, args)] = body
-    c.plans.push(BodyPlan { kind: mir.BodyKind.ConstInitializer, hir_id: co.id, instance_id: instance, subst: args })
+    c.plans.push(BodyPlan { kind: mir.BodyKind.ConstInitializer, hir_id: co.id, instance_id: instance, subst: args, is_variant_ctor: false, enum_def_id: -1, variant_idx: -1, closure_ty: -1 })
 }
 
 fn init_plans(c: mut Lowerer) {
@@ -138,7 +146,7 @@ fn init_plans(c: mut Lowerer) {
     }
     for t in c.h.tests {
         mir.add_body(c.p, body_new(mir.BodyKind.Test, t.name, types.TY_UNIT, t.module_id, -1, 0, -1, t.span))
-        c.plans.push(BodyPlan { kind: mir.BodyKind.Test, hir_id: t.id, instance_id: -1, subst: [] })
+        c.plans.push(BodyPlan { kind: mir.BodyKind.Test, hir_id: t.id, instance_id: -1, subst: [], is_variant_ctor: false, enum_def_id: -1, variant_idx: -1, closure_ty: -1 })
     }
 }
 
@@ -305,6 +313,20 @@ fn shared_return(c: mut Lowerer, op: i64, span: source.Span) {
 }
 
 fn local_place(c: mut Lowerer, hir_id: i64, ty: i64, span: source.Span) -> i64 {
+    if c.use_local_map {
+        match c.local_map.get(hir_id) {
+            Some(mid) => return place_local(c, mid, ty, span)
+            none => {}
+        }
+        if hir_id < 0 or hir_id >= c.h.locals.len {
+            unsupported(c, "local reference outside its body", span)
+            return -1
+        }
+        let hloc = c.h.locals[hir_id]
+        let mid = mir.add_local(c.p, mir.MirLocal { body: c.body, name: hloc.name, ty: ty, origin: mir.LocalOrigin.Binding, is_mut: hloc.is_mut, span: hloc.span })
+        c.local_map[hir_id] = mid
+        return place_local(c, mid, ty, span)
+    }
     if hir_id < c.hir_locals_start or hir_id >= c.hir_locals_start + c.hir_locals_len {
         unsupported(c, "local reference outside its body", span)
         return -1
@@ -615,6 +637,9 @@ fn lower_expr(c: mut Lowerer, id: i64) -> i64 {
 fn lower_composite(c: mut Lowerer, id: i64, e: hir.HirExpr, ty: i64) -> i64 {
     if e.kind == hir.HirExprKind.Block { return lower_block(c, e.node0) }
     if e.kind == hir.HirExprKind.CallFn { return lower_call(c, id, e, ty) }
+    if e.kind == hir.HirExprKind.CallIndirect { return lower_call_indirect(c, e, ty) }
+    if e.kind == hir.HirExprKind.FnRef { return lower_fn_ref(c, e, ty) }
+    if e.kind == hir.HirExprKind.Lambda { return lower_closure_lambda(c, id, e, ty) }
     if e.kind == hir.HirExprKind.CallPrint { return lower_print(c, e) }
     if e.kind == hir.HirExprKind.CallStd and e.text == "std.math.sqrt" { return lower_math_sqrt(c, e, ty) }
     if e.kind == hir.HirExprKind.CallMethod and e.extra_id < 0 { return lower_builtin_method(c, id, e, ty) }
@@ -742,6 +767,194 @@ fn expr_name(k: hir.HirExprKind) -> str {
         hir.HirExprKind.Error => return "error expression"
         _ => return "expression"
     }
+}
+
+fn lower_fn_ref(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
+    let fn_entry = c.p.types.entries[ty]
+    if fn_entry.tag != types.TypeTag.Fn {
+        unsupported(c, "non-function reference", e.span)
+        return -1
+    }
+    if e.flag {
+        // Enum tuple variant constructor (e.g. Msg.Add, Maybe<i64>.Just): wrap in a cached 0-capture closure body.
+        let enum_ty = fn_entry.arg0
+        let edef = def_id(c, enum_ty)
+        if edef < 0 {
+            unsupported(c, "variant constructor without concrete enum definition", e.span)
+            return -1
+        }
+        let key = "{enum_ty}:{e.node1}"
+        let body_id = match c.ctor_bodies.get(key) {
+            Some(bid) => bid
+            none => {
+                let mut modes: [bool] = []
+                let mut i: i64 = 0
+                while i < fn_entry.args_len { modes.push(false) i += 1 }
+                let sig = mir.add_signature(c.p, mir.MirSignature { ty: ty, mut_params: modes })
+                let cur_mod = c.p.bodies[c.body].module_id
+                let b = mir.MirBody {
+                    signature: sig,
+                    kind: mir.BodyKind.Closure,
+                    instance_id: -1,
+                    module_id: cur_mod,
+                    file_id: e.span.file_id,
+                    param_count: fn_entry.args_len,
+                    capture_count: 0,
+                    locals_start: 0,
+                    locals_len: 0,
+                    blocks_start: 0,
+                    blocks_len: 0,
+                    name: "{e.text}$ctor",
+                    ret_ty: enum_ty,
+                    entry: -1,
+                    span: e.span,
+                }
+                let nid = mir.add_body(c.p, b)
+                c.plans.push(BodyPlan {
+                    kind: mir.BodyKind.Closure,
+                    hir_id: -1,
+                    instance_id: -1,
+                    subst: [],
+                    is_variant_ctor: true,
+                    enum_def_id: edef,
+                    variant_idx: e.node1,
+                    closure_ty: ty,
+                })
+                c.ctor_bodies[key] = nid
+                nid
+            }
+        }
+        let mut rv = make_value(mir.RvalueKind.Closure, ty, [], e.span)
+        rv.definition = body_id
+        return materialize(c, rv)
+    }
+
+    let mut targs: [i64] = []
+    let mut i: i64 = 0
+    while i < e.targs_len {
+        targs.push(substituted(c, c.h.id_pool[e.targs_start + i]))
+        i += 1
+    }
+    let body = match c.fn_bodies.get(fn_key(e.extra_id, targs)) { Some(bid) => bid none => -1 }
+    if body < 0 {
+        unsupported(c, "unavailable function reference instance", e.span)
+        return -1
+    }
+    let b = c.p.bodies[body]
+    if b.signature >= 0 {
+        let sig = c.p.signatures[b.signature]
+        for is_m in sig.mut_params {
+            if is_m {
+                unsupported(c, "function reference with mut parameter", e.span)
+                return -1
+            }
+        }
+    }
+    let mut rv = make_value(mir.RvalueKind.Closure, ty, [], e.span)
+    rv.definition = body
+    return materialize(c, rv)
+}
+
+fn lower_closure_lambda(c: mut Lowerer, id: i64, e: hir.HirExpr, fn_ty: i64) -> i64 {
+    if e.extra_id == 1 {
+        unsupported(c, "task scope callback", e.span)
+        return -1
+    }
+    let fn_entry = c.p.types.entries[fn_ty]
+    if fn_entry.tag != types.TypeTag.Fn {
+        unsupported(c, "non-function lambda", e.span)
+        return -1
+    }
+    let user_params = fn_entry.args_len
+    let ret_ty = fn_entry.arg0
+    let mut cap_ops: [i64] = []
+    let mut i: i64 = 0
+    while i < e.captures_len {
+        let cid = c.h.id_pool[e.captures_start + i]
+        let hloc = c.h.locals[cid]
+        let cap_ty = substituted(c, hloc.ty)
+        let pl = local_place(c, cid, cap_ty, e.span)
+        if pl < 0 { return -1 }
+        cap_ops.push(materialize_operand(c, operand_place(c, pl, e.span), e.span))
+        i += 1
+    }
+    let mut modes: [bool] = []
+    i = 0
+    while i < user_params { modes.push(false) i += 1 }
+    let sig = mir.add_signature(c.p, mir.MirSignature { ty: fn_ty, mut_params: modes })
+    let cur_body = c.p.bodies[c.body]
+    let cname = "{cur_body.name}$closure${c.closure_seq}"
+    c.closure_seq += 1
+    let body_id = mir.add_body(c.p, mir.MirBody {
+        signature: sig,
+        kind: mir.BodyKind.Closure,
+        instance_id: -1,
+        module_id: cur_body.module_id,
+        file_id: e.span.file_id,
+        param_count: user_params + e.captures_len,
+        capture_count: e.captures_len,
+        locals_start: 0,
+        locals_len: 0,
+        blocks_start: 0,
+        blocks_len: 0,
+        name: cname,
+        ret_ty: ret_ty,
+        entry: -1,
+        span: e.span,
+    })
+    c.plans.push(BodyPlan {
+        kind: mir.BodyKind.Closure,
+        hir_id: id,
+        instance_id: -1,
+        subst: c.subst,
+        is_variant_ctor: false,
+        enum_def_id: -1,
+        variant_idx: -1,
+        closure_ty: fn_ty,
+    })
+    let mut rv = make_value(mir.RvalueKind.Closure, fn_ty, cap_ops, e.span)
+    rv.definition = body_id
+    return materialize(c, rv)
+}
+
+fn emit_indirect_call(c: mut Lowerer, callee_op: i64, arg_ops: [i64], ret_ty: i64, span: source.Span) -> i64 {
+    let callee_ty = c.p.operands[callee_op].ty
+    let mut modes: [bool] = []
+    let mut call_args: [i64] = []
+    for aop in arg_ops {
+        modes.push(false)
+        call_args.push(mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: aop, span: span }))
+    }
+    let sig = mir.add_signature(c.p, mir.MirSignature { ty: callee_ty, mut_params: modes })
+    let dest = temp(c, ret_ty, span)
+    let call = mir.add_call(c.p, mir.MirCall { signature: sig, callee_kind: mir.CalleeKind.Indirect, callee: callee_op, args: call_args, span: span })
+    emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.Call, place: dest, value: -1, call: call, span: span })
+    return operand_place(c, dest, span)
+}
+
+fn lower_call_indirect(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
+    let callee_op = lower_expr(c, e.node0)
+    if c.ended or callee_op < 0 {
+        let mut rest: i64 = 0
+        while rest < e.list0_len { scan_expr(c, c.h.id_pool[e.list0_start + rest]) rest += 1 }
+        return -1
+    }
+    let mut arg_ops: [i64] = []
+    let mut valid = true
+    let mut i: i64 = 0
+    while i < e.list0_len {
+        let child = c.h.id_pool[e.list0_start + i]
+        let op = lower_expr(c, child)
+        if c.ended {
+            let mut rest = i + 1
+            while rest < e.list0_len { scan_expr(c, c.h.id_pool[e.list0_start + rest]) rest += 1 }
+            return -1
+        }
+        if op < 0 { valid = false } else { arg_ops.push(op) }
+        i += 1
+    }
+    if not valid { return -1 }
+    return emit_indirect_call(c, callee_op, arg_ops, ty, e.span)
 }
 
 fn lower_call(c: mut Lowerer, id: i64, e: hir.HirExpr, ty: i64) -> i64 {
@@ -887,13 +1100,18 @@ fn lower_coalesce(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
     return operand_place(c, res, e.span)
 }
 
-fn is_inlineable_callback(c: Lowerer, cb_expr_id: i64) -> bool {
+fn is_inline_or_direct_fnref(c: Lowerer, cb_expr_id: i64) -> bool {
     let cb = c.h.exprs[cb_expr_id]
-    return cb.kind == hir.HirExprKind.Lambda or cb.kind == hir.HirExprKind.FnRef
+    if cb.kind == hir.HirExprKind.Lambda and cb.flag { return true }
+    if cb.kind == hir.HirExprKind.FnRef and not cb.flag { return true }
+    return false
 }
 
-// Applies an inline Lambda or direct FnRef to already-evaluated operand arguments.
-fn lower_apply_callback(c: mut Lowerer, cb_expr_id: i64, arg_ops: [i64], ret_ty: i64, span: source.Span) -> i64 {
+// Applies an inline Lambda, direct FnRef, or pre-evaluated first-class closure operand to arguments.
+fn lower_apply_callback(c: mut Lowerer, cb_expr_id: i64, cb_op: i64, arg_ops: [i64], ret_ty: i64, span: source.Span) -> i64 {
+    if cb_op >= 0 {
+        return emit_indirect_call(c, cb_op, arg_ops, ret_ty, span)
+    }
     let cb = c.h.exprs[cb_expr_id]
     if cb.kind == hir.HirExprKind.Lambda {
         open_scope(c)
@@ -913,7 +1131,7 @@ fn lower_apply_callback(c: mut Lowerer, cb_expr_id: i64, arg_ops: [i64], ret_ty:
         close_scope(c, cb.span)
         return res
     }
-    if cb.kind == hir.HirExprKind.FnRef {
+    if cb.kind == hir.HirExprKind.FnRef and not cb.flag {
         let mut targs: [i64] = []
         let mut i: i64 = 0
         while i < cb.targs_len {
@@ -1023,17 +1241,17 @@ fn is_supported_builtin_method_hir(c: mut Lowerer, e: hir.HirExpr) -> bool {
     let (bid, _) = lookup_regular_builtin_id(c, recv_ty, e.text)
     if bid >= 0 { return true }
     if types.type_is_option(c.p.types, recv_ty) and e.text == "map" and e.list0_len == 1 {
-        return is_inlineable_callback(c, c.h.id_pool[e.list0_start])
+        return true
     }
     if types.type_is_result(c.p.types, recv_ty) and (e.text == "map" or e.text == "map_err") and e.list0_len == 1 {
-        return is_inlineable_callback(c, c.h.id_pool[e.list0_start])
+        return true
     }
     if types.type_is_list(c.p.types, recv_ty) {
         if (e.text == "map" or e.text == "filter" or e.text == "any" or e.text == "all" or e.text == "count" or e.text == "find" or e.text == "sort_by") and e.list0_len == 1 {
-            return is_inlineable_callback(c, c.h.id_pool[e.list0_start])
+            return true
         }
         if e.text == "fold" and e.list0_len == 2 {
-            return is_inlineable_callback(c, c.h.id_pool[e.list0_start + 1])
+            return true
         }
     }
     return false
@@ -1041,14 +1259,13 @@ fn is_supported_builtin_method_hir(c: mut Lowerer, e: hir.HirExpr) -> bool {
 
 fn lower_option_result_map(c: mut Lowerer, e: hir.HirExpr, recv_ty: i64, out_ty: i64) -> i64 {
     let cb_id = c.h.id_pool[e.list0_start]
-    if not is_inlineable_callback(c, cb_id) {
-        unsupported(c, "indirect closure in method call", c.h.exprs[cb_id].span)
-        scan_expr(c, e.node0)
+    let recv = lower_expr(c, e.node0)
+    if c.ended or recv < 0 {
         scan_expr(c, cb_id)
         return -1
     }
-    let recv = lower_expr(c, e.node0)
-    if c.ended or recv < 0 { return -1 }
+    let cb_op = if is_inline_or_direct_fnref(c, cb_id) { -1 } else { lower_expr(c, cb_id) }
+    if c.ended or (not is_inline_or_direct_fnref(c, cb_id) and cb_op < 0) { return -1 }
     let recv_place = c.p.operands[recv].place
     let discr = materialize(c, make_value(mir.RvalueKind.Discriminant, types.TY_I64, [recv], e.span))
     let res = temp(c, out_ty, e.span)
@@ -1068,7 +1285,7 @@ fn lower_option_result_map(c: mut Lowerer, e: hir.HirExpr, recv_ty: i64, out_ty:
         switch_block(c, some_bb)
         let pay_pl = projection(c, recv_place, mir.ProjectionKind.OptionalPayload, 0, in_inner, -1, -1, e.span)
         let pay_op = materialize_operand(c, operand_place(c, pay_pl, e.span), e.span)
-        let mapped = lower_apply_callback(c, cb_id, [pay_op], out_inner, e.span)
+        let mapped = lower_apply_callback(c, cb_id, cb_op, [pay_op], out_inner, e.span)
         if not c.ended and mapped >= 0 {
             assign(c, res, make_value(mir.RvalueKind.Some, out_ty, [mapped], e.span))
             let _ = terminate_goto(c, join_bb, e.span)
@@ -1102,7 +1319,7 @@ fn lower_option_result_map(c: mut Lowerer, e: hir.HirExpr, recv_ty: i64, out_ty:
         assign(c, res, make_value(mir.RvalueKind.Ok, out_ty, [ok_op], e.span))
         let _ = terminate_goto(c, join_bb, e.span)
     } else {
-        let mapped = lower_apply_callback(c, cb_id, [ok_op], out_ok, e.span)
+        let mapped = lower_apply_callback(c, cb_id, cb_op, [ok_op], out_ok, e.span)
         if not c.ended and mapped >= 0 {
             assign(c, res, make_value(mir.RvalueKind.Ok, out_ty, [mapped], e.span))
             let _ = terminate_goto(c, join_bb, e.span)
@@ -1113,7 +1330,7 @@ fn lower_option_result_map(c: mut Lowerer, e: hir.HirExpr, recv_ty: i64, out_ty:
     let err_pl = projection(c, recv_place, mir.ProjectionKind.ResultErrPayload, 0, in_err, -1, -1, e.span)
     let err_op = materialize_operand(c, operand_place(c, err_pl, e.span), e.span)
     if is_map_err {
-        let mapped = lower_apply_callback(c, cb_id, [err_op], out_err, e.span)
+        let mapped = lower_apply_callback(c, cb_id, cb_op, [err_op], out_err, e.span)
         if not c.ended and mapped >= 0 {
             assign(c, res, make_value(mir.RvalueKind.Err, out_ty, [mapped], e.span))
             let _ = terminate_goto(c, join_bb, e.span)
@@ -1131,16 +1348,10 @@ fn lower_list_adapter(c: mut Lowerer, e: hir.HirExpr, recv_ty: i64, out_ty: i64)
     let elem_ty = types.type_unwrap_list(c.p.types, recv_ty) ?? types.TY_ERROR
     let cb_idx = if e.text == "fold" { 1 } else { 0 }
     let cb_id = c.h.id_pool[e.list0_start + cb_idx]
-    if not is_inlineable_callback(c, cb_id) {
-        unsupported(c, "indirect closure in list method", c.h.exprs[cb_id].span)
-        scan_expr(c, e.node0)
-        if e.text == "fold" { scan_expr(c, c.h.id_pool[e.list0_start]) }
-        scan_expr(c, cb_id)
-        return -1
-    }
     let xs_op = lower_expr(c, e.node0)
     if c.ended or xs_op < 0 {
         if e.text == "fold" { scan_expr(c, c.h.id_pool[e.list0_start]) }
+        scan_expr(c, cb_id)
         return -1
     }
     let xs_place = c.p.operands[xs_op].place
@@ -1149,13 +1360,18 @@ fn lower_list_adapter(c: mut Lowerer, e: hir.HirExpr, recv_ty: i64, out_ty: i64)
     let one_op = constant(c, mir.ConstantKind.Int, types.TY_I64, "1", false, -1, e.span)
 
     if e.text == "sort_by" {
-        return lower_list_sort_by(c, xs_op, len_op, elem_ty, recv_ty, cb_id, e.span)
+        let cb_op = if is_inline_or_direct_fnref(c, cb_id) { -1 } else { lower_expr(c, cb_id) }
+        if c.ended or (not is_inline_or_direct_fnref(c, cb_id) and cb_op < 0) { return -1 }
+        return lower_list_sort_by(c, xs_op, len_op, elem_ty, recv_ty, cb_id, cb_op, e.span)
     }
 
     let acc_place = temp_mut(c, out_ty, e.span)
     if e.text == "fold" {
         let init_op = lower_expr(c, c.h.id_pool[e.list0_start])
-        if c.ended or init_op < 0 { return -1 }
+        if c.ended or init_op < 0 {
+            scan_expr(c, cb_id)
+            return -1
+        }
         assign(c, acc_place, make_value(mir.RvalueKind.Use, out_ty, [init_op], e.span))
     } else if e.text == "map" or e.text == "filter" {
         assign(c, acc_place, make_value(mir.RvalueKind.List, out_ty, [], e.span))
@@ -1168,6 +1384,8 @@ fn lower_list_adapter(c: mut Lowerer, e: hir.HirExpr, recv_ty: i64, out_ty: i64)
     } else if e.text == "find" {
         assign(c, acc_place, make_value(mir.RvalueKind.None, out_ty, [], e.span))
     }
+    let cb_op = if is_inline_or_direct_fnref(c, cb_id) { -1 } else { lower_expr(c, cb_id) }
+    if c.ended or (not is_inline_or_direct_fnref(c, cb_id) and cb_op < 0) { return -1 }
 
     let idx_place = temp_mut(c, types.TY_I64, e.span)
     assign(c, idx_place, make_value(mir.RvalueKind.Use, types.TY_I64, [zero_op], e.span))
@@ -1189,16 +1407,16 @@ fn lower_list_adapter(c: mut Lowerer, e: hir.HirExpr, recv_ty: i64, out_ty: i64)
 
     if e.text == "map" {
         let out_elem = types.type_unwrap_list(c.p.types, out_ty) ?? types.TY_ERROR
-        let mapped = lower_apply_callback(c, cb_id, [el_op], out_elem, e.span)
+        let mapped = lower_apply_callback(c, cb_id, cb_op, [el_op], out_elem, e.span)
         if not c.ended and mapped >= 0 { emit_list_push(c, acc_place, mapped, e.span) }
     } else if e.text == "fold" {
         let cur_acc = materialize_operand(c, operand_place(c, acc_place, e.span), e.span)
-        let next_acc = lower_apply_callback(c, cb_id, [cur_acc, el_op], out_ty, e.span)
+        let next_acc = lower_apply_callback(c, cb_id, cb_op, [cur_acc, el_op], out_ty, e.span)
         if not c.ended and next_acc >= 0 {
             assign(c, acc_place, make_value(mir.RvalueKind.Use, out_ty, [next_acc], e.span))
         }
     } else {
-        let pred = lower_apply_callback(c, cb_id, [el_op], types.TY_BOOL, e.span)
+        let pred = lower_apply_callback(c, cb_id, cb_op, [el_op], types.TY_BOOL, e.span)
         if not c.ended and pred >= 0 {
             let hit_bb = add_block(c, e.span)
             let cont_bb = add_block(c, e.span)
@@ -1246,7 +1464,7 @@ fn lower_list_adapter(c: mut Lowerer, e: hir.HirExpr, recv_ty: i64, out_ty: i64)
 }
 
 // Bottom-up stable iterative merge sort in MIR for `xs.sort_by(cmp)`.
-fn lower_list_sort_by(c: mut Lowerer, xs_op: i64, len_op: i64, elem_ty: i64, list_ty: i64, cb_id: i64, span: source.Span) -> i64 {
+fn lower_list_sort_by(c: mut Lowerer, xs_op: i64, len_op: i64, elem_ty: i64, list_ty: i64, cb_id: i64, cb_op: i64, span: source.Span) -> i64 {
     let zero_op = constant(c, mir.ConstantKind.Int, types.TY_I64, "0", false, -1, span)
     let one_op = constant(c, mir.ConstantKind.Int, types.TY_I64, "1", false, -1, span)
     let two_op = constant(c, mir.ConstantKind.Int, types.TY_I64, "2", false, -1, span)
@@ -1332,7 +1550,7 @@ fn lower_list_sort_by(c: mut Lowerer, xs_op: i64, len_op: i64, elem_ty: i64, lis
     let li_op = materialize_operand(c, operand_place(c, projection(c, cur_place, mir.ProjectionKind.ListIndex, i_snap, elem_ty, -1, -1, span), span), span)
     let rj_op = materialize_operand(c, operand_place(c, projection(c, cur_place, mir.ProjectionKind.ListIndex, j_snap, elem_ty, -1, -1, span), span), span)
     // Stability: take right only if cmp(right, left) is true; otherwise take left!
-    let take_right = lower_apply_callback(c, cb_id, [rj_op, li_op], types.TY_BOOL, span)
+    let take_right = lower_apply_callback(c, cb_id, cb_op, [rj_op, li_op], types.TY_BOOL, span)
     let tr_bb = add_block(c, span)
     let tl_bb = add_block(c, span)
     if not c.ended and take_right >= 0 {
@@ -2003,11 +2221,65 @@ fn lower_plan(c: mut Lowerer, id: i64) {
     c.return_place = -1
     c.hir_locals_start = 0
     c.hir_locals_len = 0
+    c.use_local_map = false
+    c.local_map = {:}
     let mut b = c.p.bodies[id]
     c.block = add_block(c, b.span)
     b = c.p.bodies[id]
     b.entry = c.block
     c.p.bodies[id] = b
+    if plan.kind == mir.BodyKind.Closure {
+        c.mir_locals_start = c.p.locals.len
+        if plan.is_variant_ctor {
+            let fn_entry = c.p.types.entries[plan.closure_ty]
+            let mut args: [i64] = []
+            let mut indices: [i64] = []
+            let mut pi: i64 = 0
+            while pi < fn_entry.args_len {
+                let pty = c.p.types.type_args[fn_entry.args_start + pi]
+                let lid = mir.add_local(c.p, mir.MirLocal { body: id, name: "p{pi}", ty: pty, origin: mir.LocalOrigin.Param, is_mut: false, span: b.span })
+                let pl = place_local(c, lid, pty, b.span)
+                args.push(operand_place(c, pl, b.span))
+                indices.push(pi)
+                pi += 1
+            }
+            let mut rv = make_value(mir.RvalueKind.Enum, b.ret_ty, args, b.span)
+            rv.definition = plan.enum_def_id
+            rv.variant = plan.variant_idx
+            rv.indices = indices
+            let res = materialize(c, rv)
+            terminate(c, mir.TerminatorKind.Return, res, b.span)
+            return
+        }
+        c.use_local_map = true
+        let lam = c.h.exprs[plan.hir_id]
+        let fn_entry = c.p.types.entries[plan.closure_ty]
+        let mut pi: i64 = 0
+        while pi < lam.list0_len {
+            let hlid = c.h.id_pool[lam.list0_start + pi]
+            let hloc = c.h.locals[hlid]
+            let pty = c.p.types.type_args[fn_entry.args_start + pi]
+            let mlid = mir.add_local(c.p, mir.MirLocal { body: id, name: hloc.name, ty: pty, origin: mir.LocalOrigin.Param, is_mut: false, span: hloc.span })
+            c.local_map[hlid] = mlid
+            pi += 1
+        }
+        let mut ci: i64 = 0
+        while ci < lam.captures_len {
+            let hcid = c.h.id_pool[lam.captures_start + ci]
+            let hcap = c.h.locals[hcid]
+            let cty = substituted(c, hcap.ty)
+            let mlid = mir.add_local(c.p, mir.MirLocal { body: id, name: hcap.name, ty: cty, origin: mir.LocalOrigin.Param, is_mut: false, span: hcap.span })
+            c.local_map[hcid] = mlid
+            ci += 1
+        }
+        let op = lower_expr(c, lam.node0)
+        if not c.ended {
+            if b.ret_ty == types.TY_UNIT { terminate(c, mir.TerminatorKind.Return, -1, b.span) }
+            else if op >= 0 and c.p.operands[op].ty == b.ret_ty { terminate(c, mir.TerminatorKind.Return, op, b.span) }
+            else { terminate(c, mir.TerminatorKind.Unreachable, -1, b.span) }
+        }
+        return
+    }
     let mut block_id: i64 = -1
     let mut expr_id: i64 = -1
     if plan.kind == mir.BodyKind.Function {
@@ -2105,7 +2377,7 @@ fn reject_const_cycles(c: mut Lowerer) {
 }
 
 pub fn lower(h: hir.HirProgram) -> LowerResult {
-    let mut c = Lowerer { h: h, p: mir.mir_new(h.types), diagnostics: [], reported: {:}, plans: [], fn_bodies: {:}, const_bodies: {:}, definitions: {:}, body: -1, block: -1, pending_statements: [], hir_locals_start: 0, hir_locals_len: 0, mir_locals_start: 0, subst: [], ended: false, scope_starts: [], scope_places: [], scope_nodes: [], cleanup_places: [], cleanup_parents: [], cleanup_blocks: [], return_block: -1, return_place: -1 }
+    let mut c = Lowerer { h: h, p: mir.mir_new(h.types), diagnostics: [], reported: {:}, plans: [], fn_bodies: {:}, const_bodies: {:}, ctor_bodies: {:}, definitions: {:}, closure_seq: 0, body: -1, block: -1, pending_statements: [], hir_locals_start: 0, hir_locals_len: 0, mir_locals_start: 0, use_local_map: false, local_map: {:}, subst: [], ended: false, scope_starts: [], scope_places: [], scope_nodes: [], cleanup_places: [], cleanup_parents: [], cleanup_blocks: [], return_block: -1, return_place: -1 }
     mir.copy_hir_definitions(c.p, h)
     let mut i: i64 = 0
     for definition in c.p.definitions { c.definitions[definition.ty] = i i += 1 }
@@ -2223,10 +2495,13 @@ fn scan_expr(c: mut Lowerer, id: i64) {
     if id < 0 { return }
     let e = c.h.exprs[id]
     let k = e.kind
-    if k == hir.HirExprKind.FnRef or k == hir.HirExprKind.Try
+    if k == hir.HirExprKind.Try
         or k == hir.HirExprKind.CallTrait
-        or k == hir.HirExprKind.CallIndirect or k == hir.HirExprKind.Match or k == hir.HirExprKind.Lambda or k == hir.HirExprKind.Error {
+        or k == hir.HirExprKind.Match or k == hir.HirExprKind.Error {
         unsupported(c, expr_name(k), e.span)
+    }
+    if k == hir.HirExprKind.Lambda and e.extra_id == 1 {
+        unsupported(c, "task scope callback", e.span)
     }
     if k == hir.HirExprKind.CallStd and e.text != "std.math.sqrt" {
         unsupported(c, expr_name(k), e.span)

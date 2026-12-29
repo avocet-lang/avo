@@ -1,0 +1,22 @@
+struct CallbackBox {
+    callback: fn(i64) -> i64
+}
+
+fn make_adder(base: i64) -> fn(i64) -> i64 {
+    return |value: i64| base + value
+}
+
+fn main() {
+    let values = [10, 20, 30]
+    let snapshot = values
+    let callback = |i: i64| snapshot[i]
+    let box = CallbackBox { callback: callback }
+    let callbacks = [box.callback, make_adder(5)]
+    assert callbacks[0](1) == 20
+    assert callbacks[1](3) == 8
+    assert callback(2) == 30
+    let offset = 4
+    let mapped = values.map(|n| n + offset)
+    assert mapped[0] == 14
+    assert mapped[2] == 34
+}

@@ -1307,7 +1307,7 @@ pub fn dump_release_plan(p: mir.MirProgram, plan: ReleasePlan) -> str {
 test "collect call scoped shared and mutable borrows in argument order" {
     let s = source.span_point(0, 0)
     let mut p = mir.mir_new(types.type_table_new())
-    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 1, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "f", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 1, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "f", ret_ty: types.TY_UNIT, entry: 0, span: s })
     let local = mir.add_local(p, mir.MirLocal { body: body, name: "n", ty: types.TY_I64, origin: mir.LocalOrigin.Param, is_mut: true, span: s })
     let place = mir.add_place(p, mir.MirPlace { local: local, projections: [], ty: types.TY_I64, span: s })
     let dest_local = mir.add_local(p, mir.MirLocal { body: body, name: "", ty: types.TY_UNIT, origin: mir.LocalOrigin.Temp, is_mut: false, span: s })
@@ -1347,7 +1347,7 @@ test "indirect borrowed callee is part of the call interval" {
     let list_ty = types.type_list(tt, types.TY_I64)
     let fn_ty = types.type_fn(tt, [list_ty], types.TY_UNIT)
     let mut p = mir.mir_new(tt)
-    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 2, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "f", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 2, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "f", ret_ty: types.TY_UNIT, entry: 0, span: s })
     let fn_local = mir.add_local(p, mir.MirLocal { body: body, name: "callee", ty: fn_ty, origin: mir.LocalOrigin.Param, is_mut: false, span: s })
     let list_local = mir.add_local(p, mir.MirLocal { body: body, name: "xs", ty: list_ty, origin: mir.LocalOrigin.Param, is_mut: false, span: s })
     let result_local = mir.add_local(p, mir.MirLocal { body: body, name: "", ty: types.TY_UNIT, origin: mir.LocalOrigin.Temp, is_mut: false, span: s })
@@ -1383,7 +1383,7 @@ test "MIR borrow analysis rejects overlapping mutable borrows with E2041 and acc
     p.field_types.push(types.TY_I64)
     let pt_def = mir.add_definition(p, mir.MirAggregateDef { kind: mir.AggregateKind.Struct, ty: pt_ty, fields_start: 0, fields_len: 2, variants_start: 0, variants_len: 0 })
 
-    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 3, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "f", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 3, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "f", ret_ty: types.TY_UNIT, entry: 0, span: s })
     let pt_loc = mir.add_local(p, mir.MirLocal { body: body, name: "pt", ty: pt_ty, origin: mir.LocalOrigin.Param, is_mut: true, span: s })
     let xs_loc = mir.add_local(p, mir.MirLocal { body: body, name: "xs", ty: list_ty, origin: mir.LocalOrigin.Param, is_mut: true, span: s })
     let dyn_loc = mir.add_local(p, mir.MirLocal { body: body, name: "i", ty: types.TY_I64, origin: mir.LocalOrigin.Param, is_mut: false, span: s })
@@ -1471,7 +1471,7 @@ test "MIR borrow analysis rejects overlapping mutable borrows with E2041 and acc
 test "release plan tracks reverse declaration order, moved locals, early returns, and loop back-edges" {
     let s = source.span_point(0, 0)
     let mut p = mir.mir_new(types.type_table_new())
-    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 1, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "rel_demo", ret_ty: types.TY_STR, entry: 0, span: s })
+    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 1, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "rel_demo", ret_ty: types.TY_STR, entry: 0, span: s })
     let flag = mir.add_local(p, mir.MirLocal { body: body, name: "flag", ty: types.TY_BOOL, origin: mir.LocalOrigin.Param, is_mut: false, span: s })
     let a = mir.add_local(p, mir.MirLocal { body: body, name: "a", ty: types.TY_STR, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
     let b_loc = mir.add_local(p, mir.MirLocal { body: body, name: "b", ty: types.TY_STR, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })

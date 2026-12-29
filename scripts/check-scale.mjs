@@ -96,6 +96,16 @@ const AXES = {
   open_bindings: [2000, (n) => `fn g() {\n${rep(n, (i) => ` let mut l${i} = []\n l${i}.push(${i})`)}\n}` + MAIN],
   open_binding_chain: [1500, (n) => `fn g() {\n let v0 = none\n${rep(n, (i) => ` let v${i + 1} = v${i}`)}\n let r: i64? = v${n}\n}` + MAIN],
   api_warnings: [2000, (n) => `@deprecated(since: "0.1.0", note: "use h")\nfn prev(a: i64) -> i64 { return a }\nfn g() {\n${rep(n, (i) => ` let v${i} = prev(${i})`)}\n}` + MAIN],
+  scope_callable_instances: [500, (n) => `struct Box<T> { value: T }\n` + rep(n, (i) => `fn f${i}(v: fn(TaskScope) -> i64) { let b = Box { value: v } }`) + MAIN],
+  nested_capture_reports: [100, (n) => `struct N { children: [N], f: fn() -> i64 }\nfn zero() -> i64 { return 0 }\n` + rep(n, (i) => `fn f${i}(x: mut i64) -> N { return ${"N { children: [".repeat(8)}N { children: [], f: || x }${"], f: zero }".repeat(8)} }`) + MAIN],
+  many_nested_escape_stores: [200, (n) => `struct N { children: [N] }\nfn g() {\n${rep(n, (i) => ` let v${i} = ${"N { children: [".repeat(12)}N { children: [] }${"] }".repeat(12)}`)}\n}` + MAIN],
+  nested_escape_stores: [15, (n) => `struct N { children: [N] }\nfn g() -> N { return ${"N { children: [".repeat(n)}N { children: [] }${"] }".repeat(n)} }` + MAIN],
+  nested_scope_diagnostics: [500, (n) => `fn g(h: TaskHandle<i64>) {\n${rep(n, (i) => ` let v${i} = [[h]]`)}\n}` + MAIN],
+  scope_callable_fields: [500, (n) => rep(n, (i) => `struct S${i} { f: fn(TaskScope) -> i64 }`) + MAIN],
+  task_capture_checks: [400, (n) => `async fn g() {\n let mut x = 0\n${rep(n, (i) => ` let v${i} = await task.scope(|s| x)`)}\n}` + MAIN],
+  task_scope_checks: [400, (n) => `async fn g() {\n${rep(n, (i) => ` let v${i} = await task.scope(|s| 1)`)}\n}` + MAIN],
+  closure_values: [400, (n) => `fn g(xs: [i64]) -> i64 {\n${rep(n, (i) => ` let f${i} = |x: i64| x + xs.len\n let v${i} = f${i}(${i})`)}\n return v0\n}` + MAIN],
+  escape_flow: [400, (n) => `fn g() -> [i64] {\n let v0 = [1]\n${rep(n, (i) => ` let v${i + 1} = v${i}`)}\n return v${n}\n}` + MAIN],
   lambdas: [1000, (n) => `fn g(xs: [i64]) {\n${rep(n, (i) => ` let v${i} = xs.map(|x| x + ${i})`)}\n}` + MAIN],
   strings: [3000, (n) => `fn g(a: i64) {\n${rep(n, (i) => ` println("v {a} ${i} 한글")`)}\n}` + MAIN],
   long_string: [100000, (n) => `fn g() -> str { return "${"가a".repeat(n)}" }` + MAIN],
@@ -113,9 +123,11 @@ const AXES = {
 };
 
 // Axes that must be rejected. The others must pass, or stop only at lowering that is not written yet.
-const REJECTED = { recursive_type: "E4001", type_errors: "E4001", name_errors: "E4002", syntax_errors: "E102" };
-const MUST_SUCCEED = new Set(["exit_cleanup_product", "nested_mut_reborrow", "nested_scopes", "early_returns", "nested_loop_returns", "call_borrow_regions", "many_borrowed_args", "disjoint_mut_borrows", "many_mut_places", "shared_mutations", "cross_block_move_share", "scope_release_edges", "loop_move_reassign", "loop_return_fixed_live", "loop_live_fixed_returns", "branch_chain_moves", "rc_dup_drop_chain", "rc_cow_mutations", "rc_branch_asymmetric_drops", "rc_loop_cow_snapshots"]);
+const REJECTED = { nested_scope_diagnostics: "E2044", nested_capture_reports: "E", scope_callable_instances: "E2044", scope_callable_fields: "E2044", task_capture_checks: "E4017", task_scope_checks: "E4017", recursive_type: "E4001", type_errors: "E4001", name_errors: "E4002", syntax_errors: "E102" };
+const MUST_SUCCEED = new Set(["many_nested_escape_stores", "nested_escape_stores", "closure_values", "escape_flow", "exit_cleanup_product", "nested_mut_reborrow", "nested_scopes", "early_returns", "nested_loop_returns", "call_borrow_regions", "many_borrowed_args", "disjoint_mut_borrows", "many_mut_places", "shared_mutations", "cross_block_move_share", "scope_release_edges", "loop_move_reassign", "loop_return_fixed_live", "loop_live_fixed_returns", "branch_chain_moves", "rc_dup_drop_chain", "rc_cow_mutations", "rc_branch_asymmetric_drops", "rc_loop_cow_snapshots"]);
 const MULTI_COMMANDS = {
+  closure_values: ["rc", "escape"],
+  escape_flow: ["escape"],
   exit_cleanup_product: ["mir", "own", "rc"],
   loop_move_reassign: ["mir", "own", "rc"],
   loop_return_fixed_live: ["mir", "own", "rc"],
@@ -158,6 +170,9 @@ function judge(axis, small, large) {
     if (r.err.includes("internal compiler error")) return `internal compiler error: ${r.err.slice(0, 200)}`;
     if (MUST_SUCCEED.has(axis) && r.code !== 0) return `expected successful lowering (exit=${r.code}): ${r.err.slice(0, 200)}`;
     const codes = [...r.err.matchAll(/^error\[(E\d+)\]/gm)].map((m) => m[1]);
+    if (axis === "nested_capture_reports" && (!codes.includes("E2043") || !codes.includes("E4017") || codes.some((c) => c !== "E2043" && c !== "E4017"))) {
+      return `unexpected capture diagnostics (exit=${r.code}): ${r.err.slice(0, 200)}`;
+    }
     const want = REJECTED[axis] || "E4017";
     if ((r.code === 1 || axis in REJECTED) && (!codes.length || codes.some((c) => !c.startsWith(want)))) {
       return `unexpected result (exit=${r.code}): ${r.err.slice(0, 200)}`;

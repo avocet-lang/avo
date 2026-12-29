@@ -846,6 +846,7 @@ fn rvalue_allocates_fresh_heap(k: mir.RvalueKind) -> bool {
         or k == mir.RvalueKind.Some
         or k == mir.RvalueKind.Ok
         or k == mir.RvalueKind.Err
+        or k == mir.RvalueKind.Closure
         or k == mir.RvalueKind.Interpolate
         or k == mir.RvalueKind.Binary
 }
@@ -2403,7 +2404,7 @@ test "normalize_int_const_key normalizes radix, underscores, and negative zero" 
 test "places_relation distinguishes disjoint fields, const indices, and dynamic indices" {
     let s = source.span_point(0, 0)
     let mut p = mir.mir_new(types.type_table_new())
-    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 1, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "f", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 1, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "f", ret_ty: types.TY_UNIT, entry: 0, span: s })
     let list_ty = types.type_list(p.types, types.TY_I64)
     let xs = mir.add_local(p, mir.MirLocal { body: body, name: "xs", ty: list_ty, origin: mir.LocalOrigin.Param, is_mut: true, span: s })
     let idx = mir.add_local(p, mir.MirLocal { body: body, name: "i", ty: types.TY_I64, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
@@ -2439,7 +2440,7 @@ test "sharing analysis distinguishes unique vs shared mutations and post-COW uni
     let s = source.span_point(0, 0)
     let mut p = mir.mir_new(types.type_table_new())
     let list_ty = types.type_list(p.types, types.TY_I64)
-    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "f", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "f", ret_ty: types.TY_UNIT, entry: 0, span: s })
     let a = mir.add_local(p, mir.MirLocal { body: body, name: "a", ty: list_ty, origin: mir.LocalOrigin.Binding, is_mut: true, span: s })
     let b_loc = mir.add_local(p, mir.MirLocal { body: body, name: "b", ty: list_ty, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
     let pl_a = mir.add_place(p, mir.MirPlace { local: a, projections: [], ty: list_ty, span: s })
@@ -2484,7 +2485,7 @@ test "MIR E2041 keeps user Binding indices dynamic while folding Temp neg-const 
     let s = source.span_point(0, 0)
     let mut p = mir.mir_new(types.type_table_new())
     let map_ty = types.type_map(p.types, types.TY_I64, types.TY_I64)
-    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 1, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "f", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 1, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "f", ret_ty: types.TY_UNIT, entry: 0, span: s })
     let m = mir.add_local(p, mir.MirLocal { body: body, name: "m", ty: map_ty, origin: mir.LocalOrigin.Param, is_mut: true, span: s })
     let user_idx = mir.add_local(p, mir.MirLocal { body: body, name: "idx", ty: types.TY_I64, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
     let tmp_pos = mir.add_local(p, mir.MirLocal { body: body, name: "", ty: types.TY_I64, origin: mir.LocalOrigin.Temp, is_mut: false, span: s })
@@ -2547,7 +2548,7 @@ test "cross-batch move edges propagate MayShare accurately across more than 64 c
     let s = source.span_point(0, 0)
     let mut p = mir.mir_new(types.type_table_new())
     let list_ty = types.type_list(p.types, types.TY_I64)
-    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "cross_batch", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "cross_batch", ret_ty: types.TY_UNIT, entry: 0, span: s })
 
     // Create 70 cross-block locals: v0 (shared), v1 (unique), v2..v67 (fillers), v68 (dst of v0), v69 (dst of v1).
     let mut locs: [i64] = []
@@ -2636,7 +2637,7 @@ test "ConstBodyCache evaluates multi-statement neg/binary const initializers and
     let mut p = mir.mir_new(types.type_table_new())
 
     // Body 0: const C = 1
-    let b0 = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.ConstInitializer, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "C", ret_ty: types.TY_I64, entry: 0, span: s })
+    let b0 = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.ConstInitializer, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "C", ret_ty: types.TY_I64, entry: 0, span: s })
     let l0 = mir.add_local(p, mir.MirLocal { body: b0, name: "", ty: types.TY_I64, origin: mir.LocalOrigin.Temp, is_mut: false, span: s })
     let pl0 = mir.add_place(p, mir.MirPlace { local: l0, projections: [], ty: types.TY_I64, span: s })
     let c1 = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.Int, reference_id: -1, bool_value: false, ty: types.TY_I64, place: -1, text: "1", span: s })
@@ -2647,7 +2648,7 @@ test "ConstBodyCache evaluates multi-statement neg/binary const initializers and
     let _ = mir.add_block(p, mir.MirBlock { body: b0, statements: [st0], terminator: t0, span: s })
 
     // Body 1: const D = -C (2 statements: _1 = const_body(0); _2 = -_1; return _2)
-    let b1 = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.ConstInitializer, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "D", ret_ty: types.TY_I64, entry: 1, span: s })
+    let b1 = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.ConstInitializer, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "D", ret_ty: types.TY_I64, entry: 1, span: s })
     let l1 = mir.add_local(p, mir.MirLocal { body: b1, name: "", ty: types.TY_I64, origin: mir.LocalOrigin.Temp, is_mut: false, span: s })
     let l2 = mir.add_local(p, mir.MirLocal { body: b1, name: "", ty: types.TY_I64, origin: mir.LocalOrigin.Temp, is_mut: false, span: s })
     let pl1 = mir.add_place(p, mir.MirPlace { local: l1, projections: [], ty: types.TY_I64, span: s })
@@ -2663,7 +2664,7 @@ test "ConstBodyCache evaluates multi-statement neg/binary const initializers and
     let _ = mir.add_block(p, mir.MirBlock { body: b1, statements: [st1, st2], terminator: t1, span: s })
 
     // Body 2: self-cyclic const (must terminate cleanly with has=false)
-    let b2 = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.ConstInitializer, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "CYC", ret_ty: types.TY_I64, entry: 2, span: s })
+    let b2 = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.ConstInitializer, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "CYC", ret_ty: types.TY_I64, entry: 2, span: s })
     let ref_self = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.ConstRef, reference_id: b2, bool_value: false, ty: types.TY_I64, place: -1, text: "", span: s })
     let t2 = mir.add_terminator(p, mir.MirTerminator { kind: mir.TerminatorKind.Return, operand: ref_self, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: s })
     let _ = mir.add_block(p, mir.MirBlock { body: b2, statements: [], terminator: t2, span: s })
@@ -2678,7 +2679,7 @@ test "Switch terminator propagates arm-only sharing to join block while keeping 
     let s = source.span_point(0, 0)
     let mut p = mir.mir_new(types.type_table_new())
     let list_ty = types.type_list(p.types, types.TY_I64)
-    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 1, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "sw_share", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 1, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "sw_share", ret_ty: types.TY_UNIT, entry: 0, span: s })
     let tag = mir.add_local(p, mir.MirLocal { body: body, name: "tag", ty: types.TY_I64, origin: mir.LocalOrigin.Param, is_mut: false, span: s })
     let a = mir.add_local(p, mir.MirLocal { body: body, name: "a", ty: list_ty, origin: mir.LocalOrigin.Binding, is_mut: true, span: s })
     let b_loc = mir.add_local(p, mir.MirLocal { body: body, name: "b", ty: list_ty, origin: mir.LocalOrigin.Binding, is_mut: true, span: s })

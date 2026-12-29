@@ -1,0 +1,22 @@
+enum Item { Value(i64) }
+struct Box { f: fn(i64) -> i64 }
+fn id<T>(x: T) -> T { return x }
+fn main() {
+    let x = 7
+    let y = 3
+    let boxed = Box { f: |z: i64| z + x + y }
+    let fs = [boxed.f, id<i64>]
+    assert fs[0](5) == 15
+    assert fs[1](5) == 5
+    let v: i64? = Some(4)
+    assert v.map(boxed.f) == Some(14)
+    let r: Result<i64, i64> = Err(4)
+    assert r.map_err(boxed.f) == Err(14)
+    let make = Item.Value
+    let val = make(5)
+    assert val == Item.Value(5)
+    let callbacks = [1, 2, 3].map(|n| || n)
+    assert callbacks[0]() == 1
+    assert callbacks[1]() == 2
+    assert callbacks[2]() == 3
+}

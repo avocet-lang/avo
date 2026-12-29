@@ -223,6 +223,9 @@ pub fn check_instantiate_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64
                     let fn_ty = types.type_fn(c.hir.types, pts, inst_en_ty)
                     let mut he = hir.hir_make_expr(hir.HirExprKind.FnRef, fn_ty, e.span)
                     he.extra_id = hir.NO_ID
+                    he.flag = true
+                    he.node0 = en_id
+                    he.node1 = vi
                     he.text = en.name + "." + v.name
                     he.targs_start = ts
                     he.targs_len = tl
@@ -404,6 +407,9 @@ pub fn check_variant_value(c: mut check_env.Checker, e: ast.ExprNode, en_id: i64
         }
         let mut he = hir.hir_make_expr(hir.HirExprKind.FnRef, final_fn_ty, e.span)
         he.extra_id = hir.NO_ID
+        he.flag = true
+        he.node0 = en_id
+        he.node1 = vi
         he.text = en.name + "." + v.name
         he.targs_start = ts
         he.targs_len = tl

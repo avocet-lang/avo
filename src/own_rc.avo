@@ -24,6 +24,7 @@ fn rvalue_is_consuming(k: mir.RvalueKind) -> bool {
         or k == mir.RvalueKind.Some
         or k == mir.RvalueKind.Ok
         or k == mir.RvalueKind.Err
+        or k == mir.RvalueKind.Closure
 }
 
 fn call_arg_is_consuming(p: mir.MirProgram, call: mir.MirCall, arg_idx: i64) -> bool {
@@ -473,6 +474,7 @@ fn transform_body(
         module_id: body.module_id,
         file_id: body.file_id,
         param_count: body.param_count,
+        capture_count: body.capture_count,
         locals_start: new_locals_start,
         locals_len: 0,
         blocks_start: new_blocks_start,
@@ -1801,6 +1803,7 @@ pub fn insert_rc(p: mir.MirProgram, borrow: own_borrow.BorrowAnalysis) -> mir.Mi
         calls: [],
         call_arguments: [],
         switch_cases: [],
+        local_escapes: [],
     }
 
     // Index borrow.mutations by statement ID in O(statements + mutations).
