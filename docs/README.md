@@ -7,13 +7,14 @@
 | [언어 명세](spec.md) | 구현과 검증의 언어 규칙 기준 |
 | [개발 계획](development-plan.md) | 지원 범위, 레이어, 공통 의미 모델과 단계별 목표 |
 | [개발 일정](schedule.md) | 단계 간 의존성, 예상 기간과 완료 기준 |
+| [기존 문서 목록](research/source-inventory.md) · [의미 규칙 추적표](research/semantic-trace.md) · [구현·테스트 대응표](research/implementation-map.md) · [2주차 조사](research/week02-analysis.md) | Phase 0 조사 기준, 규칙별 근거와 미확인 사항 |
 | `logs/` | 주차별 개발 로그 · [템플릿](logs/template.md) |
 | `rfcs/` | 주요 변경 제안과 결정 이력 · [템플릿](rfcs/template.md) |
 | `hotfix/` | 긴급 수정 내역 · [템플릿](hotfix/template.md) |
 
 ## 주차별 작업 계획
 
-각 문서의 체크리스트로 작업 완료 여부를 관리합니다. 주차는 잠정 일정이며 완료 근거와 미완 항목을 함께 기록합니다.
+각 문서의 체크리스트로 작업 완료 여부를 관리합니다. 기존 런타임·백엔드 재사용 계획을 폐기함에 따라 기존 주차와 기간은 재산정 대상입니다. 파일명과 식별번호는 추적을 위해 보존하며, 완료 근거와 미완 항목을 함께 기록합니다. 현재 일정 상태는 [개발 일정](schedule.md)을 따릅니다.
 
 | 단계 | 주차 |
 | --- | --- |

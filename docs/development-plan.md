@@ -6,6 +6,10 @@
 
 Avo는 Avocet으로 작성하는 Avocet 컴파일러입니다. 기존 Rust 구현 `avocet`으로 Avo를 빌드하고, Avo로 자신을 빌드하는 셀프 호스팅을 목표로 합니다. 우선 Windows와 Linux를 지원하고, 다른 환경은 기능의 안정성과 효율성을 확보한 후 확장합니다. 안정성과 정확성을 우선하며 성능 최적화는 이후에 고려합니다. 필수적인 정확성 검사와 검증은 최적화 시기와 관계없이 수행합니다.
 
+기존 Rust `avocet`의 구현 모듈은 재사용하지 않습니다. 특히 기존 런타임·백엔드와 그 관련 라이브러리를 Avo의 구현 의존성으로 사용하지 않고, Avo의 런타임과 MIR 이후 코드 생성·대상 코드 출력·링크 경로는 이 프로젝트에서 새로 구현합니다. 기존 언어 명세와 테스트는 재사용하고, 초기 빌드 및 비교 기준으로 기존 `avocet` 도구를 사용합니다. 기존 코드와 설계 조사는 이해와 이력 확인을 위한 것이며 구현 모듈을 가져오는 계획이 아닙니다. 테스트를 새 컴파일러에 맞게 실행할 때 필요한 어댑터와 환경 의존성을 기록합니다.
+
+기존 `avocet`으로 빌드한 첫 Avo 실행 파일 자체는 부트스트랩 도구가 사용한 런타임에 의존할 수 있습니다. 하지만 그 Avo가 생성하는 다음 세대와 프로그램은 기존 `avocet`의 런타임·백엔드 모듈을 필요로 하지 않아야 합니다. 단계별 의존성을 빌드 산출물과 링크 내역으로 검증합니다. 외부 코드 생성 도구, 시스템 라이브러리와 링커의 사용 여부·범위는 미결정이며 선택한 의존성을 기록하고 검증합니다.
+
 현재 패키지는 시작 프로그램과 인라인 테스트만 포함합니다. Phase 0에서는 기존 Rust 구현과 문서의 현황을 조사하되 원칙적으로 기존 동작을 바꾸지 않고 새 언어 기능의 추가를 제한합니다. 기존 동작이 명세와 다르면 차이를 기록하고 해결 방침을 정합니다.
 
 ## 레이어
@@ -44,7 +48,7 @@ MIR 검증은 최적화 결과뿐 아니라 변환 경계에서도 수행합니�
 | 11 | IR Invariants | MIR Verifier |
 | 12 | Backend Equivalence | LLVM, Cranelift, WASM 간 동등성 |
 
-백엔드 목록은 검토 대상이며 각 백엔드나 플랫폼의 지원을 약속하지 않습니다. 기존 저장소의 [RFC-0025](../../avocet/docs/rfcs/0025-unified-value-storage-and-release.md)는 저장과 해제 계약을 조사하는 출발점입니다.
+백엔드 목록은 검토 대상이며 각 백엔드나 플랫폼의 지원을 약속하지 않습니다. 저장·해제 계약은 언어 명세를 기준으로 새로 설계합니다.
 
 ## Semantic Core
 
@@ -73,9 +77,10 @@ Semantic Core는 특정 레이어가 아닌 모든 레이어가 공유하는 의
 | 2 | Ownership, Memory | 메모리 관리 결함 감소 |
 | 3 | Execution, Effect, Error | 실행 의미의 일관성 확보 |
 | 4 | Safety, Compilation | 레이어별 검증 체계 확립 |
-| 5 | Contract, Concurrency | 고급 언어 기능의 안정화 |
+| 5 | Interoperability | 새 백엔드·런타임과 외부 시스템의 경계 확립 |
+| 6 | Contract, Concurrency | 고급 언어 기능의 안정화 |
 
-Safety와 Compilation은 별도 후반 작업에만 미루지 않고 모든 단계에 적용합니다. 재사용에 필요한 최소 ABI도 Phase 0부터 명시하고 검증합니다.
+Safety와 Compilation은 별도 후반 작업에만 미루지 않고 모든 단계에 적용합니다. 새 런타임·백엔드와 플랫폼에 필요한 최소 ABI도 Phase 0부터 정의하고 검증합니다.
 
 ## 단계별 계획
 
@@ -99,7 +104,7 @@ Ownership Classification → Transfer → Borrowing → Lifetime → Aliasing �
 
 ### Phase 4 — Memory Model (SC-04)
 
-Value Layout → Size / Alignment → Allocation / Deallocation → Value Storage → ReleasePlan → ValueDescriptor → Reference Counting Implementation → Deferred Drop → Resource Management → Pool / ID Storage and Identity를 다룹니다. 타입, 소유권, 저장과 해제가 일관된 계약을 따르도록 합니다. RFC-0025의 통합 작업을 기반으로 활용합니다.
+Value Layout → Size / Alignment → Allocation / Deallocation → Value Storage → ReleasePlan → ValueDescriptor → Reference Counting Implementation → Deferred Drop → Resource Management → Pool / ID Storage and Identity를 다룹니다. 타입, 소유권, 저장과 해제가 일관된 계약을 따르도록 새 런타임을 구현합니다. 표현과 자료구조는 언어 계약과 테스트를 바탕으로 결정합니다.
 
 ### Phase 5 — Execution / Effect / Error (SC-05, SC-06, SC-07)
 
@@ -107,7 +112,16 @@ Evaluation Order → Control Flow → Function Invocation → Pattern Matching �
 
 ### Phase 6 — Interoperability (SC-10)
 
-Target Data Layout → Calling Convention → Runtime ABI → Backend Interface → FFI → Foreign Value Representation → Foreign Resource Ownership → External Error Handling을 정립합니다. 백엔드와 런타임의 계약을 명확히 해 독립적 교체와 기존 Rust 백엔드·런타임 재사용을 지원합니다. Phase 0부터 필요한 최소 ABI를 별도로 검증합니다.
+Target Data Layout → Calling Convention → Runtime ABI → Backend Interface → FFI → Foreign Value Representation → Foreign Resource Ownership → External Error Handling을 정립합니다. 새 백엔드와 새 런타임, 외부 시스템 사이의 계약을 명확히 하고 Phase 0부터 필요한 최소 ABI를 별도로 검증합니다.
+
+### 독립 백엔드·런타임 구현 경로
+
+각 단계와 병행해 다음 수직 경로를 점진적으로 확보합니다. 구체적 대상 형식과 외부 도구는 결정 전에 각 운영체제의 지원 및 부트스트랩 가능성을 검증합니다.
+
+1. **기초 계약:** 초기 언어 부분집합, MIR 불변식, 대상 데이터 레이아웃·호출 규약, 진단과 런타임 ABI를 정의합니다.
+2. **기초 런타임:** 생성 코드가 사용하는 할당·해제, RC/COW, 문자열·컬렉션, 트랩·오류 및 자원 정리를 새로 구현하고 정상·실패 경로를 검증합니다. 초기 부분집합에 필요한 기능부터 확장합니다.
+3. **코드 생성·링크:** 제어 흐름, 연산과 함수 호출을 MIR에서 선정한 대상 코드로 낮추고 Windows와 Linux에서 실행 파일을 만들도록 출력·링크 경로를 구현합니다. 선택한 시스템 도구·라이브러리 의존성을 명시합니다.
+4. **호환성과 독립성:** 기존 테스트와 명세를 적용해 진단·동작을 비교합니다. 후속 컴파일러와 생성 프로그램은 기존 Rust 런타임·백엔드의 라이브러리와 모듈에 링크하거나 이를 실행 시 호출하지 않아야 합니다. 빌드 설정·링크 내역과 산출물을 확인하고, 기존 구현을 제거한 별도 환경에서 링크·실행해 정적 포함과 실행 시 의존성을 함께 조사합니다. 외부 시스템 도구와 라이브러리는 목록을 따로 유지합니다.
 
 ### Phase 7 — Contract (SC-08)
 
@@ -122,6 +136,6 @@ Concurrency Memory Model → Thread Safety → Atomic Operations → Synchroniza
 - Phase 0 기준선과 추적표를 바탕으로 렉서부터 의미 분석, IR, 소유권, 백엔드와 링크까지 필요한 수직 경로를 점진적으로 구현합니다. 의미 모델 단계가 선행된 후에야 해당 레이어 작업을 시작해야 한다는 뜻은 아닙니다.
 - 각 경계에서 IR 불변식과 변환의 의미 보존을 검증하고, 진단·실행 결과를 기존 `avocet`과 명세에 대조합니다. 명세와 기존 구현의 차이는 별도로 분류합니다.
 - Windows와 Linux에서 지원 범위별 테스트를 실행하고, 실패·트랩과 자원 해제 경로도 검증합니다. 성능 개선은 정확성을 유지하는 테스트를 확보한 뒤 측정해 진행합니다.
-- Rust `avocet`으로 Avo를 빌드하고, 그 Avo로 다시 Avo를 빌드하는 부트스트랩을 추진합니다. 이어서 후속 세대 빌드를 비교합니다. 초기 RFC는 후속 바이너리의 해시 일치를 제안하지만, 도구·환경을 포함한 재현성 범위와 통과 기준은 별도로 정합니다.
+- Rust `avocet`으로 Avo를 빌드하고, 그 Avo로 다시 Avo를 빌드하는 부트스트랩을 추진합니다. 첫 실행 파일의 부트스트랩 의존성과 이후 산출물의 독립성을 구분해 확인합니다. 이어서 후속 세대의 기능과 바이너리를 비교하며 도구·환경을 포함한 재현성 범위와 통과 기준은 별도로 정합니다.
 
-참고: [언어 명세](spec.md), [초기 셀프 호스팅 RFC-0006](../../avocet/docs/rfcs/0006-self-hosting-compiler.md). 초기 RFC의 주차와 릴리스 범위는 이 프로젝트의 확정 일정이 아닙니다.
+참고: [언어 명세](spec.md), [초기 셀프 호스팅 RFC-0006](../../avocet/docs/rfcs/0006-self-hosting-compiler.md). 초기 RFC는 이전 계획의 이력이며 기존 런타임·백엔드 재사용을 포함한 구현 방안과 일정은 이 프로젝트의 현재 방침이 아닙니다.
