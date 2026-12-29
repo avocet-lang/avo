@@ -1,0 +1,5 @@
+# TASK: docs/weekplan/weekplan-11.md (W11-01 .. W11-04)
+1. docs/design/ownership-model.md (Korean): ownership classes (scalar copy, owned heap, borrowed parameter, mut place), transfer, state lattice at control-flow joins, how surface semantics (assignment shares and never invalidates the source) differ from MIR-internal moves, and which use-after-move situations can be user-visible vs. internal invariant violations. Do not invent user-visible move errors the language does not have.
+2. src/own.avo: ownership classification from types.avo, liveness/last-use analysis over the CFG, marking operands as move/copy/borrow in MIR, a checker reporting use-after-move, double move and inconsistent join states. Lower if/while/for/match/break-like control flow and short-circuit operators as needed to have real CFGs.
+3. Tests: hand-built MIR with use after move, reassignment after move, branch joins, loops; and programs run through the interpreter with unchanged results before/after marking.
+4. docs/design/traceability.md (Korean): a table linking type/value/ownership contracts (rule IDs in docs/research/semantic-trace.md) to implementation and tests in this repo.

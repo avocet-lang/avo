@@ -1,0 +1,5 @@
+# TASK: docs/weekplan/weekplan-15.md (W15-01 .. W15-04)
+1. docs/design/escape-and-threads.md (Korean): conservative escape contract, ownership transfer at function/closure boundaries, constraints for cross-thread transfer and the explicitly unsupported scope.
+2. Closures: capture analysis (snapshot of immutable bindings; mut capture and scope capability capture rejected with the reference's codes; inline adapter closures access locals), HIR/MIR representation of closure values with owned captures, indirect calls, function values stored in records/lists/etc., all collection adapters (map, filter, any, all, count, find, fold, sort_by, Optional/Result map/map_err...) , E4015. Escape classification results stored in MIR.
+3. task/spawn: checker-level rejection rules for scope escape (E2044); execution unsupported => E4017.
+4. Tests: escape, capture, shared state accepted/rejected, RC-checked interpreter runs. docs/design/ownership-phase-report.md (Korean): cross-layer inconsistencies and remaining work.

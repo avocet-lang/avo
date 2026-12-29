@@ -1,0 +1,6 @@
+# TASK: docs/weekplan/weekplan-09.md (W09-01 .. W09-04)
+
+1. docs/design/value-semantics.md (Korean): copy, move, mutation, identity vs equality, and which facts are not observable (sharing, address, storage).
+2. Lower to MIR: assignment to variables and nested places, compound assignment (spec section 5: locate target once, read old value, evaluate RHS, operate, re-check and store), direct function calls with borrowed and `mut` arguments (place semantics of spec section 3 rule 2: receivers, indexes, keys evaluated once in argument order, bounds checked after all arguments), returns.
+3. src/interp.avo: a small MIR interpreter over the lowered subset, as an executable reference semantics independent of the C backend: values with copy semantics, traps with code and span, captured stdout and exit code, step limit. `avo interp <file>` runs main; `avo interp --test <file>` runs its tests. It will grow every week and later serves as an oracle against the C backend.
+4. Tests for observable results of copy/move/mutation and errors (E2042); representation-independence cases for Optional (nested T??, none inside maps, Some of heap values). Compare interpreter output with the pinned compiler in scripts/compare-run.mjs using programs under tests/run/*.avo (create them) with parallel execution; extend this directory each week.
