@@ -1,0 +1,28 @@
+const A: u8 = 300
+const B: i32 = 2147483647 + 1
+const C: u8 = 1 << 8
+fn f(a: i64, b: str) -> i64 {
+    if a > 0 { return a }
+}
+fn g(a: i64) -> i64? { return a }
+fn h() -> u8 {
+    let x = 5
+    x = 6
+    let y: i32 = 3.5
+    let z = f(1)
+    let w = f("a", 2)
+    let q = 1 + "s"
+    let r = undefined_name
+    let s: u8 = u8(300)
+    let t = i8(true)
+    let v = not 3
+    let k = -"a"
+    let m: f32 = f32(x) * 2.0
+    let n = x and true
+    return 7
+}
+fn dup() {}
+fn dup() {}
+pub fn main() { let u = if true { 1 } else { "a" }
+ let d = 1 / 0 
+ h(3) }

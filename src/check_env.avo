@@ -1,0 +1,447 @@
+// Semantic analysis environment: symbols, lexical scopes, check state, and type resolution.
+// Designed for Week 06 HIR output (per-expression TypeId/SymbolId tables) and Week 07 generics.
+
+use source
+use diag
+use types
+use ast
+
+pub const NO_SYM: i64 = -1
+
+pub enum SymbolKind {
+    Fn
+    Const
+    Param
+    Local
+}
+
+pub struct Symbol {
+    pub id: i64
+    pub name: str
+    pub kind: SymbolKind
+    pub ty: i64
+    pub is_mut: bool
+    pub is_pub: bool
+    pub decl_span: source.Span
+    pub decl_node: i64
+}
+
+pub struct FnSigInfo {
+    pub sym_id: i64
+    pub name: str
+    pub params_start: i64
+    pub params_len: i64
+    pub ret_ty: i64
+    pub span: source.Span
+}
+
+pub struct FnParamInfo {
+    pub name: str
+    pub ty: i64
+    pub is_mut: bool
+}
+
+pub struct ConstIntVal {
+    pub valid: bool
+    pub is_neg: bool
+    pub mag: u64
+    pub ty: i64
+}
+
+pub struct Scope {
+    pub bindings: {str: i64}
+}
+
+pub struct CheckResult {
+    pub types: types.TypeTable
+    pub symbols: [Symbol]
+    pub fn_sigs: [FnSigInfo]
+    pub fn_params: [FnParamInfo]
+    pub expr_types: [i64]
+    pub expr_symbols: [i64]
+    pub expr_casts: [i64]
+    pub expr_option_wrap: [bool]
+    pub stmt_symbols: [i64]
+    pub item_symbols: [i64]
+    pub diagnostics: [diag.Diagnostic]
+}
+
+pub struct Checker {
+    pub src: source.SourceFile
+    pub ast: ast.Ast
+    pub types: types.TypeTable
+    pub symbols: [Symbol]
+    pub fn_sigs: [FnSigInfo]
+    pub fn_params: [FnParamInfo]
+    pub fn_by_sym: {i64: i64}
+    pub const_vals: {i64: ConstIntVal}
+    pub scopes: [Scope]
+    pub expr_types: [i64]
+    pub expr_symbols: [i64]
+    pub expr_casts: [i64]
+    pub expr_option_wrap: [bool]
+    pub stmt_symbols: [i64]
+    pub item_symbols: [i64]
+    pub diagnostics: [diag.Diagnostic]
+    pub current_ret_ty: i64
+    pub in_fn: bool
+}
+
+pub fn checker_new(src: source.SourceFile, a: ast.Ast) -> Checker {
+    let mut expr_types: [i64] = []
+    let mut expr_symbols: [i64] = []
+    let mut expr_casts: [i64] = []
+    let mut expr_option_wrap: [bool] = []
+    let mut i: i64 = 0
+    while i < a.exprs.len {
+        expr_types.push(types.TY_ERROR)
+        expr_symbols.push(NO_SYM)
+        expr_casts.push(-1)
+        expr_option_wrap.push(false)
+        i += 1
+    }
+
+    let mut stmt_symbols: [i64] = []
+    let mut si: i64 = 0
+    while si < a.stmts.len {
+        stmt_symbols.push(NO_SYM)
+        si += 1
+    }
+
+    let mut item_symbols: [i64] = []
+    let mut ii: i64 = 0
+    while ii < a.items.len {
+        item_symbols.push(NO_SYM)
+        ii += 1
+    }
+
+    return Checker {
+        src: src,
+        ast: a,
+        types: types.type_table_new(),
+        symbols: [],
+        fn_sigs: [],
+        fn_params: [],
+        fn_by_sym: {:},
+        const_vals: {:},
+        scopes: [Scope { bindings: {:} }],
+        expr_types: expr_types,
+        expr_symbols: expr_symbols,
+        expr_casts: expr_casts,
+        expr_option_wrap: expr_option_wrap,
+        stmt_symbols: stmt_symbols,
+        item_symbols: item_symbols,
+        diagnostics: [],
+        current_ret_ty: types.TY_UNIT,
+        in_fn: false,
+    }
+}
+
+pub fn checker_finish(c: Checker) -> CheckResult {
+    return CheckResult {
+        types: c.types,
+        symbols: c.symbols,
+        fn_sigs: c.fn_sigs,
+        fn_params: c.fn_params,
+        expr_types: c.expr_types,
+        expr_symbols: c.expr_symbols,
+        expr_casts: c.expr_casts,
+        expr_option_wrap: c.expr_option_wrap,
+        stmt_symbols: c.stmt_symbols,
+        item_symbols: c.item_symbols,
+        diagnostics: c.diagnostics,
+    }
+}
+
+pub fn emit_error(c: mut Checker, code: str, message: str, span: source.Span, label: str) {
+    c.diagnostics.push(diag.diag_error(code, message, span, label))
+}
+
+pub fn emit_unsupported(c: mut Checker, feature: str, span: source.Span) {
+    emit_error(
+        c,
+        "E4017",
+        "{feature} is not yet supported in Avo.",
+        span,
+        "unsupported construct",
+    )
+}
+
+pub fn push_scope(c: mut Checker) {
+    c.scopes.push(Scope { bindings: {:} })
+}
+
+pub fn pop_scope(c: mut Checker) {
+    if c.scopes.len > 1 {
+        let _ = c.scopes.pop()
+    }
+}
+
+pub fn define_symbol(
+    c: mut Checker,
+    name: str,
+    kind: SymbolKind,
+    ty: i64,
+    is_mut: bool,
+    is_pub: bool,
+    decl_span: source.Span,
+    decl_node: i64,
+) -> i64 {
+    let id = c.symbols.len
+    c.symbols.push(Symbol {
+        id: id,
+        name: name,
+        kind: kind,
+        ty: ty,
+        is_mut: is_mut,
+        is_pub: is_pub,
+        decl_span: decl_span,
+        decl_node: decl_node,
+    })
+    let top_idx = c.scopes.len - 1
+    let mut top = c.scopes[top_idx]
+    top.bindings[name] = id
+    c.scopes[top_idx] = top
+    return id
+}
+
+pub fn lookup_current_scope(c: Checker, name: str) -> i64 {
+    let top = c.scopes[c.scopes.len - 1]
+    match top.bindings.get(name) {
+        Some(id) => return id
+        none => return NO_SYM
+    }
+}
+
+pub fn lookup_symbol(c: Checker, name: str) -> i64 {
+    let mut idx = c.scopes.len - 1
+    while idx >= 0 {
+        let sc = c.scopes[idx]
+        match sc.bindings.get(name) {
+            Some(id) => return id
+            none => {}
+        }
+        idx -= 1
+    }
+    return NO_SYM
+}
+
+// Resolves a syntactic AST TypeNode to a canonical TypeId in the TypeTable.
+pub fn resolve_type_expr(c: mut Checker, ty_node_id: i64) -> i64 {
+    if ty_node_id < 0 {
+        return types.TY_UNIT
+    }
+    let tn = c.ast.types[ty_node_id]
+    return match tn.kind {
+        ast.TypeKind.Error => types.TY_ERROR
+        ast.TypeKind.Named => {
+            let pnode = c.ast.paths[tn.path_id]
+            if pnode.segs_len == 1 {
+                let seg = c.ast.ident_pool[pnode.segs_start]
+                if tn.list_len == 0 {
+                    match types.type_from_primitive_name(seg.name) {
+                        Some(prim_id) => return prim_id
+                        none => {
+                            emit_error(
+                                c,
+                                "E4002",
+                                "Undefined type '{seg.name}'.",
+                                tn.span,
+                                "unknown type name",
+                            )
+                            return types.TY_ERROR
+                        }
+                    }
+                }
+                if seg.name == "Option" and tn.list_len == 1 {
+                    let arg0 = c.ast.type_id_pool[tn.list_start]
+                    let inner = resolve_type_expr(c, arg0)
+                    return types.type_option(c.types, inner)
+                }
+                emit_unsupported(c, "Generic or composite type '{seg.name}'", tn.span)
+                return types.TY_ERROR
+            }
+            let full = ast.ast_path_string(c.ast, tn.path_id)
+            emit_unsupported(c, "Qualified type '{full}'", tn.span)
+            return types.TY_ERROR
+        }
+        ast.TypeKind.Tuple => {
+            if tn.list_len == 0 {
+                return types.TY_UNIT
+            }
+            emit_unsupported(c, "Tuple type", tn.span)
+            return types.TY_ERROR
+        }
+        ast.TypeKind.Optional => {
+            let inner = resolve_type_expr(c, tn.child0)
+            return types.type_option(c.types, inner)
+        }
+        ast.TypeKind.List => {
+            emit_unsupported(c, "List type", tn.span)
+            return types.TY_ERROR
+        }
+        ast.TypeKind.Map => {
+            emit_unsupported(c, "Map type", tn.span)
+            return types.TY_ERROR
+        }
+        ast.TypeKind.Fn => {
+            emit_unsupported(c, "Function type", tn.span)
+            return types.TY_ERROR
+        }
+        ast.TypeKind.SelfType => {
+            emit_unsupported(c, "'Self' type", tn.span)
+            return types.TY_ERROR
+        }
+    }
+}
+
+pub fn expect_compatible(
+    c: mut Checker,
+    expected: i64,
+    actual: i64,
+    expr_id: i64,
+    span: source.Span,
+    context: str,
+) -> bool {
+    if types.type_is_compatible(c.types, expected, actual) {
+        if expr_id >= 0 and types.type_needs_option_wrap(c.types, expected, actual) {
+            c.expr_option_wrap[expr_id] = true
+        }
+        return true
+    }
+    let exp_s = types.type_display(c.types, expected)
+    let act_s = types.type_display(c.types, actual)
+    emit_error(
+        c,
+        "E4001",
+        "Type mismatch in {context}: expected '{exp_s}', found '{act_s}'.",
+        span,
+        "expected '{exp_s}', found '{act_s}'",
+    )
+    return false
+}
+
+pub fn effective_numeric_hint(c: Checker, expect_ty: i64) -> i64 {
+    if expect_ty < 0 {
+        return -1
+    }
+    if types.type_is_numeric(expect_ty) {
+        return expect_ty
+    }
+    match types.type_unwrap_option(c.types, expect_ty) {
+        Some(inner) => {
+            if types.type_is_numeric(inner) {
+                return inner
+            }
+            return -1
+        }
+        none => return -1
+    }
+}
+
+pub fn is_printable_scalar(id: i64) -> bool {
+    return id == types.TY_STR or id == types.TY_BOOL or types.type_is_numeric(id)
+}
+
+// --- Static constant integer parsing and checked evaluation for `const` ---
+
+fn digit_val(ch: str, base: i64) -> i64 {
+    let v = match ch {
+        "0" => 0
+        "1" => 1
+        "2" => 2
+        "3" => 3
+        "4" => 4
+        "5" => 5
+        "6" => 6
+        "7" => 7
+        "8" => 8
+        "9" => 9
+        "a" => 10
+        "b" => 11
+        "c" => 12
+        "d" => 13
+        "e" => 14
+        "f" => 15
+        "A" => 10
+        "B" => 11
+        "C" => 12
+        "D" => 13
+        "E" => 14
+        "F" => 15
+        _ => -1
+    }
+    if v >= 0 and v < base {
+        return v
+    }
+    return -1
+}
+
+pub fn const_int_invalid() -> ConstIntVal {
+    return ConstIntVal { valid: false, is_neg: false, mag: u64(0), ty: types.TY_ERROR }
+}
+
+pub fn parse_const_int(raw: str, ty: i64) -> ConstIntVal {
+    if not types.type_is_int(ty) {
+        return const_int_invalid()
+    }
+    let mut s = raw.replace("_", "")
+    let mut is_neg = false
+    if s.starts_with("-") {
+        is_neg = true
+        s = s.slice(1, s.len)
+    }
+    let mut base: i64 = 10
+    if s.starts_with("0x") or s.starts_with("0X") {
+        base = 16
+        s = s.slice(2, s.len)
+    } else if s.starts_with("0b") or s.starts_with("0B") {
+        base = 2
+        s = s.slice(2, s.len)
+    } else if s.starts_with("0o") or s.starts_with("0O") {
+        base = 8
+        s = s.slice(2, s.len)
+    }
+    if s.is_empty() {
+        return const_int_invalid()
+    }
+    let umax: u64 = 18446744073709551615
+    let ubase = u64(base)
+    let mut acc: u64 = u64(0)
+    for ch in s.chars() {
+        let d = digit_val(ch, base)
+        if d < 0 {
+            return const_int_invalid()
+        }
+        let ud = u64(d)
+        if acc > (umax - ud) / ubase {
+            return const_int_invalid()
+        }
+        acc = (acc * ubase) + ud
+    }
+    if acc == u64(0) {
+        is_neg = false
+    }
+    return ConstIntVal { valid: true, is_neg: is_neg, mag: acc, ty: ty }
+}
+
+pub fn const_int_fits_ty(v: ConstIntVal, ty: i64) -> bool {
+    if not v.valid {
+        return false
+    }
+    let range = match types.type_int_range(ty) {
+        Some(r) => r
+        none => return false
+    }
+    if range.signed {
+        if v.is_neg {
+            let max_neg_mag = u64(range.max_signed) + u64(1)
+            return v.mag <= max_neg_mag
+        }
+        return v.mag <= u64(range.max_signed)
+    }
+    if v.is_neg and v.mag > u64(0) {
+        return false
+    }
+    return v.mag <= range.max_unsigned
+}

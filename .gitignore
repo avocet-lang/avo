@@ -2,3 +2,4 @@ Avocet.lock
 PROMPTS.md
 .avocet/
 target/
+target-linux/

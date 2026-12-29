@@ -78,9 +78,38 @@ pub fn diag_render(src: source.SourceFile, d: Diagnostic) -> str {
     return lines.join("\n")
 }
 
-pub fn diag_render_all(src: source.SourceFile, diags: [Diagnostic]) -> str {
-    let mut parts: [str] = []
+pub fn diag_sort(diags: [Diagnostic]) -> [Diagnostic] {
+    // Stable insertion sort by (file_id, span.start) to match reference source-order reporting.
+    let mut out: [Diagnostic] = []
     for d in diags {
+        out.push(d)
+    }
+    let mut i: i64 = 1
+    while i < out.len {
+        let key = out[i]
+        let mut j = i - 1
+        let mut shifting = true
+        while shifting and j >= 0 {
+            let cur = out[j]
+            let after = cur.span.file_id > key.span.file_id
+                or (cur.span.file_id == key.span.file_id and cur.span.start > key.span.start)
+            if after {
+                out[j + 1] = cur
+                j -= 1
+            } else {
+                shifting = false
+            }
+        }
+        out[j + 1] = key
+        i += 1
+    }
+    return out
+}
+
+pub fn diag_render_all(src: source.SourceFile, diags: [Diagnostic]) -> str {
+    let sorted = diag_sort(diags)
+    let mut parts: [str] = []
+    for d in sorted {
         parts.push(diag_render(src, d))
     }
     return parts.join("\n")

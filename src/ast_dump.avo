@@ -1,0 +1,704 @@
+// Deterministic textual AST dumper for `avo parse <file>` and testing.
+
+use source
+use ast
+
+fn indent_str(depth: i64) -> str {
+    return "  ".repeat(depth)
+}
+
+fn fmt_span(src: source.SourceFile, sp: source.Span) -> str {
+    let s = source.source_line_col(src, sp.start)
+    let e = source.source_line_col(src, sp.end)
+    return "{s.line}:{s.col}-{e.line}:{e.col}"
+}
+
+fn escape_str(s: str) -> str {
+    let mut parts: [str] = []
+    for ch in s.chars() {
+        if ch == "\\" {
+            parts.push("\\\\")
+        } else if ch == "\"" {
+            parts.push("\\\"")
+        } else if ch == "\n" {
+            parts.push("\\n")
+        } else if ch == "\r" {
+            parts.push("\\r")
+        } else if ch == "\t" {
+            parts.push("\\t")
+        } else if ch == "\0" {
+            parts.push("\\0")
+        } else {
+            parts.push(ch)
+        }
+    }
+    return parts.join("")
+}
+
+fn dump_attrs(src: source.SourceFile, a: ast.Ast, start: i64, count: i64, depth: i64, out: mut [str]) {
+    let mut i: i64 = 0
+    while i < count {
+        let attr = a.attrs[start + i]
+        let sp = fmt_span(src, attr.span)
+        let mut arg_parts: [str] = []
+        let mut j: i64 = 0
+        while j < attr.args_len {
+            let arg = a.attr_args[attr.args_start + j]
+            let val_s = match arg.value_kind {
+                ast.AttrValueKind.Str => "\"" + escape_str(arg.value_str) + "\""
+                ast.AttrValueKind.Interpolated => "<interpolated>"
+                ast.AttrValueKind.Invalid => "<invalid>"
+            }
+            arg_parts.push(arg.key.name + ": " + val_s)
+            j += 1
+        }
+        let suffix = if attr.has_parens { "(" + arg_parts.join(", ") + ")" } else { "" }
+        out.push("{indent_str(depth)}Attr @{attr.name.name}{suffix} [{sp}]")
+        i += 1
+    }
+}
+
+fn fmt_generics(a: ast.Ast, gp_start: i64, gp_len: i64, gb_start: i64, gb_len: i64) -> str {
+    if gp_len == 0 {
+        return ""
+    }
+    let mut parts: [str] = []
+    let mut i: i64 = 0
+    while i < gp_len {
+        let gp = a.ident_pool[gp_start + i]
+        let mut b_strs: [str] = []
+        let mut j: i64 = 0
+        while j < gb_len {
+            let gb = a.generic_bounds[gb_start + j]
+            if gb.param.name == gp.name {
+                let mut k: i64 = 0
+                while k < gb.traits_len {
+                    let pid = a.id_pool[gb.traits_start + k]
+                    b_strs.push(ast.ast_path_string(a, pid))
+                    k += 1
+                }
+            }
+            j += 1
+        }
+        if b_strs.is_empty() {
+            parts.push(gp.name)
+        } else {
+            parts.push(gp.name + ": " + b_strs.join(" + "))
+        }
+        i += 1
+    }
+    return "<" + parts.join(", ") + ">"
+}
+
+pub fn fmt_type(a: ast.Ast, ty_id: i64) -> str {
+    if ty_id < 0 {
+        return "<none>"
+    }
+    let t = a.types[ty_id]
+    return match t.kind {
+        ast.TypeKind.Named => {
+            let base = ast.ast_path_string(a, t.path_id)
+            if t.list_len == 0 {
+                return base
+            }
+            let mut args: [str] = []
+            let mut i: i64 = 0
+            while i < t.list_len {
+                args.push(fmt_type(a, a.type_id_pool[t.list_start + i]))
+                i += 1
+            }
+            return base + "<" + args.join(", ") + ">"
+        }
+        ast.TypeKind.List => "[" + fmt_type(a, t.child0) + "]"
+        ast.TypeKind.Map => "\{" + fmt_type(a, t.child0) + ": " + fmt_type(a, t.child1) + "\}"
+        ast.TypeKind.Tuple => {
+            if t.list_len == 0 {
+                return "()"
+            }
+            let mut elems: [str] = []
+            let mut i: i64 = 0
+            while i < t.list_len {
+                elems.push(fmt_type(a, a.type_id_pool[t.list_start + i]))
+                i += 1
+            }
+            if t.list_len == 1 {
+                return "(" + elems[0] + ",)"
+            }
+            return "(" + elems.join(", ") + ")"
+        }
+        ast.TypeKind.Optional => {
+            let inner = a.types[t.child0]
+            let s = fmt_type(a, t.child0)
+            if inner.kind == ast.TypeKind.Fn {
+                return "(" + s + ")?"
+            }
+            return s + "?"
+        }
+        ast.TypeKind.Fn => {
+            let mut ps: [str] = []
+            let mut i: i64 = 0
+            while i < t.list_len {
+                ps.push(fmt_type(a, a.type_id_pool[t.list_start + i]))
+                i += 1
+            }
+            let head = "fn(" + ps.join(", ") + ")"
+            if t.child0 >= 0 {
+                return head + " -> " + fmt_type(a, t.child0)
+            }
+            return head
+        }
+        ast.TypeKind.SelfType => "Self"
+        ast.TypeKind.Error => "<error>"
+    }
+}
+
+fn dump_pat(src: source.SourceFile, a: ast.Ast, pat_id: i64, depth: i64, out: mut [str]) {
+    if pat_id < 0 {
+        return
+    }
+    let p = a.pats[pat_id]
+    let sp = fmt_span(src, p.span)
+    let ind = indent_str(depth)
+    match p.kind {
+        ast.PatKind.Wildcard => out.push("{ind}PatWildcard [{sp}]")
+        ast.PatKind.IntLit => out.push("{ind}PatInt {p.text} [{sp}]")
+        ast.PatKind.FloatLit => out.push("{ind}PatFloat {p.text} [{sp}]")
+        ast.PatKind.StringLit => out.push("{ind}PatStr \"{escape_str(p.text)}\" [{sp}]")
+        ast.PatKind.BoolLit => {
+            let b = if p.flag { "true" } else { "false" }
+            out.push("{ind}PatBool {b} [{sp}]")
+        }
+        ast.PatKind.NoneLit => out.push("{ind}PatNone [{sp}]")
+        ast.PatKind.Ident => out.push("{ind}PatIdent {p.text} [{sp}]")
+        ast.PatKind.Tuple => {
+            out.push("{ind}PatTuple [{sp}]")
+            let mut i: i64 = 0
+            while i < p.list_len {
+                dump_pat(src, a, a.id_pool[p.list_start + i], depth + 1, out)
+                i += 1
+            }
+        }
+        ast.PatKind.Variant => {
+            let pname = ast.ast_path_string(a, p.path_id)
+            out.push("{ind}PatVariant {pname} [{sp}]")
+            let mut i: i64 = 0
+            while i < p.list_len {
+                dump_pat(src, a, a.id_pool[p.list_start + i], depth + 1, out)
+                i += 1
+            }
+        }
+        ast.PatKind.Struct => {
+            let pname = ast.ast_path_string(a, p.path_id)
+            out.push("{ind}PatStruct {pname} [{sp}]")
+            let mut i: i64 = 0
+            while i < p.list_len {
+                let fp = a.field_pats[p.list_start + i]
+                let fsp = fmt_span(src, fp.span)
+                out.push("{indent_str(depth + 1)}FieldPat {fp.name.name} [{fsp}]")
+                if fp.pat >= 0 {
+                    dump_pat(src, a, fp.pat, depth + 2, out)
+                }
+                i += 1
+            }
+        }
+        ast.PatKind.Error => out.push("{ind}PatError [{sp}]")
+    }
+}
+
+fn dump_block(src: source.SourceFile, a: ast.Ast, block_id: i64, depth: i64, out: mut [str]) {
+    if block_id < 0 {
+        return
+    }
+    let blk = a.blocks[block_id]
+    let sp = fmt_span(src, blk.span)
+    out.push("{indent_str(depth)}Block [{sp}]")
+    let mut i: i64 = 0
+    while i < blk.stmts_len {
+        dump_stmt(src, a, a.id_pool[blk.stmts_start + i], depth + 1, out)
+        i += 1
+    }
+    if blk.tail_expr >= 0 {
+        out.push("{indent_str(depth + 1)}Tail")
+        dump_expr(src, a, blk.tail_expr, depth + 2, out)
+    }
+}
+
+fn dump_const_decl(src: source.SourceFile, a: ast.Ast, idx: i64, depth: i64, out: mut [str]) {
+    let d = a.const_decls[idx]
+    dump_attrs(src, a, d.attrs_start, d.attrs_len, depth, out)
+    let pub_s = if d.is_pub { "pub " } else { "" }
+    let ty_s = fmt_type(a, d.ty)
+    let sp = fmt_span(src, d.span)
+    out.push("{indent_str(depth)}Const {pub_s}{d.name.name}: {ty_s} [{sp}]")
+    dump_expr(src, a, d.value_expr, depth + 1, out)
+}
+
+fn dump_stmt(src: source.SourceFile, a: ast.Ast, stmt_id: i64, depth: i64, out: mut [str]) {
+    let s = a.stmts[stmt_id]
+    let sp = fmt_span(src, s.span)
+    let ind = indent_str(depth)
+    match s.kind {
+        ast.StmtKind.Let => {
+            let mut_s = if s.flag { "mut " } else { "" }
+            let ty_s = if s.node1 >= 0 { ": " + fmt_type(a, s.node1) } else { "" }
+            if s.node0 >= 0 {
+                out.push("{ind}Let {mut_s}<pattern>{ty_s} [{sp}]")
+                dump_pat(src, a, s.node0, depth + 1, out)
+            } else {
+                out.push("{ind}Let {mut_s}{s.name.name}{ty_s} [{sp}]")
+            }
+            dump_expr(src, a, s.node2, depth + 1, out)
+        }
+        ast.StmtKind.Const => {
+            dump_const_decl(src, a, s.node0, depth, out)
+        }
+        ast.StmtKind.Return => {
+            out.push("{ind}Return [{sp}]")
+            if s.node0 >= 0 {
+                dump_expr(src, a, s.node0, depth + 1, out)
+            }
+        }
+        ast.StmtKind.Assert => {
+            out.push("{ind}Assert [{sp}]")
+            dump_expr(src, a, s.node0, depth + 1, out)
+            if s.node1 >= 0 {
+                dump_expr(src, a, s.node1, depth + 1, out)
+            }
+        }
+        ast.StmtKind.While => {
+            out.push("{ind}While [{sp}]")
+            dump_expr(src, a, s.node0, depth + 1, out)
+            dump_block(src, a, s.node1, depth + 1, out)
+        }
+        ast.StmtKind.For => {
+            out.push("{ind}For [{sp}]")
+            dump_pat(src, a, s.node0, depth + 1, out)
+            dump_expr(src, a, s.node1, depth + 1, out)
+            dump_block(src, a, s.node2, depth + 1, out)
+        }
+        ast.StmtKind.Defer => {
+            out.push("{ind}Defer [{sp}]")
+            dump_expr(src, a, s.node0, depth + 1, out)
+        }
+        ast.StmtKind.Assign => {
+            let op_s = ast.assign_op_str(s.op)
+            out.push("{ind}Assign {op_s} [{sp}]")
+            dump_expr(src, a, s.node0, depth + 1, out)
+            dump_expr(src, a, s.node1, depth + 1, out)
+        }
+        ast.StmtKind.Expr => {
+            out.push("{ind}ExprStmt [{sp}]")
+            dump_expr(src, a, s.node0, depth + 1, out)
+        }
+    }
+}
+
+fn dump_expr(src: source.SourceFile, a: ast.Ast, expr_id: i64, depth: i64, out: mut [str]) {
+    if expr_id < 0 {
+        return
+    }
+    let e = a.exprs[expr_id]
+    let sp = fmt_span(src, e.span)
+    let ind = indent_str(depth)
+    match e.kind {
+        ast.ExprKind.IntLit => out.push("{ind}Int {e.text} [{sp}]")
+        ast.ExprKind.FloatLit => out.push("{ind}Float {e.text} [{sp}]")
+        ast.ExprKind.StringLit => out.push("{ind}Str \"{escape_str(e.text)}\" [{sp}]")
+        ast.ExprKind.StringInterp => {
+            out.push("{ind}StringInterp [{sp}]")
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                let part = a.string_parts[e.list0_start + i]
+                if part.is_expr {
+                    let fmt_s = if part.has_format { " fmt=\"{escape_str(part.format_spec)}\"" } else { "" }
+                    out.push("{indent_str(depth + 1)}InterpExpr{fmt_s} [{fmt_span(src, part.span)}]")
+                    dump_expr(src, a, part.expr, depth + 2, out)
+                } else {
+                    out.push("{indent_str(depth + 1)}InterpLit \"{escape_str(part.text)}\"")
+                }
+                i += 1
+            }
+        }
+        ast.ExprKind.BoolLit => {
+            let b = if e.flag { "true" } else { "false" }
+            out.push("{ind}Bool {b} [{sp}]")
+        }
+        ast.ExprKind.NoneLit => out.push("{ind}None [{sp}]")
+        ast.ExprKind.Ident => out.push("{ind}Ident {e.text} [{sp}]")
+        ast.ExprKind.ListLit => {
+            out.push("{ind}List [{sp}]")
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                dump_expr(src, a, a.id_pool[e.list0_start + i], depth + 1, out)
+                i += 1
+            }
+        }
+        ast.ExprKind.MapLit => {
+            out.push("{ind}Map [{sp}]")
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                let entry = a.map_entries[e.list0_start + i]
+                out.push("{indent_str(depth + 1)}Entry [{fmt_span(src, entry.span)}]")
+                dump_expr(src, a, entry.key_expr, depth + 2, out)
+                dump_expr(src, a, entry.value_expr, depth + 2, out)
+                i += 1
+            }
+        }
+        ast.ExprKind.TupleLit => {
+            out.push("{ind}Tuple [{sp}]")
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                dump_expr(src, a, a.id_pool[e.list0_start + i], depth + 1, out)
+                i += 1
+            }
+        }
+        ast.ExprKind.StructLit => {
+            let pname = ast.ast_path_string(a, e.node0)
+            let mut ga_parts: [str] = []
+            let mut gi: i64 = 0
+            while gi < e.list0_len {
+                ga_parts.push(fmt_type(a, a.type_id_pool[e.list0_start + gi]))
+                gi += 1
+            }
+            let ga_s = if ga_parts.is_empty() { "" } else { "<" + ga_parts.join(", ") + ">" }
+            out.push("{ind}StructLit {pname}{ga_s} [{sp}]")
+            let mut i: i64 = 0
+            while i < e.list1_len {
+                let f = a.struct_lit_fields[e.list1_start + i]
+                out.push("{indent_str(depth + 1)}FieldInit {f.name.name} [{fmt_span(src, f.span)}]")
+                dump_expr(src, a, f.value_expr, depth + 2, out)
+                i += 1
+            }
+        }
+        ast.ExprKind.Lambda => {
+            let mut ps: [str] = []
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                let lp = a.lambda_params[e.list0_start + i]
+                let m = if lp.is_mut { "mut " } else { "" }
+                let t = if lp.ty >= 0 { ": " + m + fmt_type(a, lp.ty) } else { "" }
+                ps.push(lp.name.name + t)
+                i += 1
+            }
+            let p_str = ps.join(", ")
+            out.push("{ind}Lambda |{p_str}| [{sp}]")
+            dump_expr(src, a, e.node0, depth + 1, out)
+        }
+        ast.ExprKind.Match => {
+            out.push("{ind}Match [{sp}]")
+            dump_expr(src, a, e.node0, depth + 1, out)
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                let arm = a.match_arms[e.list0_start + i]
+                out.push("{indent_str(depth + 1)}Arm [{fmt_span(src, arm.span)}]")
+                dump_pat(src, a, arm.pat, depth + 2, out)
+                if arm.guard_expr >= 0 {
+                    out.push("{indent_str(depth + 2)}Guard")
+                    dump_expr(src, a, arm.guard_expr, depth + 3, out)
+                }
+                dump_expr(src, a, arm.body_expr, depth + 2, out)
+                i += 1
+            }
+        }
+        ast.ExprKind.Unary => {
+            out.push("{ind}Unary {ast.unary_op_str(e.uop)} [{sp}]")
+            dump_expr(src, a, e.node0, depth + 1, out)
+        }
+        ast.ExprKind.Binary => {
+            out.push("{ind}Binary {ast.binary_op_str(e.bop)} [{sp}]")
+            dump_expr(src, a, e.node0, depth + 1, out)
+            dump_expr(src, a, e.node1, depth + 1, out)
+        }
+        ast.ExprKind.Range => {
+            out.push("{ind}Range [{sp}]")
+            dump_expr(src, a, e.node0, depth + 1, out)
+            dump_expr(src, a, e.node1, depth + 1, out)
+            if e.node2 >= 0 {
+                out.push("{indent_str(depth + 1)}By")
+                dump_expr(src, a, e.node2, depth + 2, out)
+            }
+        }
+        ast.ExprKind.Call => {
+            let mut ga_parts: [str] = []
+            let mut gi: i64 = 0
+            while gi < e.list0_len {
+                ga_parts.push(fmt_type(a, a.type_id_pool[e.list0_start + gi]))
+                gi += 1
+            }
+            let ga_s = if ga_parts.is_empty() { "" } else { "<" + ga_parts.join(", ") + ">" }
+            out.push("{ind}Call{ga_s} [{sp}]")
+            dump_expr(src, a, e.node0, depth + 1, out)
+            let mut i: i64 = 0
+            while i < e.list1_len {
+                dump_expr(src, a, a.id_pool[e.list1_start + i], depth + 1, out)
+                i += 1
+            }
+        }
+        ast.ExprKind.NamedArg => {
+            out.push("{ind}NamedArg {e.text} [{sp}]")
+            dump_expr(src, a, e.node0, depth + 1, out)
+        }
+        ast.ExprKind.Instantiate => {
+            let mut ga_parts: [str] = []
+            let mut gi: i64 = 0
+            while gi < e.list0_len {
+                ga_parts.push(fmt_type(a, a.type_id_pool[e.list0_start + gi]))
+                gi += 1
+            }
+            let ga_s = ga_parts.join(", ")
+            out.push("{ind}Instantiate<{ga_s}> [{sp}]")
+            dump_expr(src, a, e.node0, depth + 1, out)
+        }
+        ast.ExprKind.Field => {
+            out.push("{ind}Field .{e.text} [{sp}]")
+            dump_expr(src, a, e.node0, depth + 1, out)
+        }
+        ast.ExprKind.Index => {
+            out.push("{ind}Index [{sp}]")
+            dump_expr(src, a, e.node0, depth + 1, out)
+            dump_expr(src, a, e.node1, depth + 1, out)
+        }
+        ast.ExprKind.Try => {
+            out.push("{ind}Try [{sp}]")
+            dump_expr(src, a, e.node0, depth + 1, out)
+        }
+        ast.ExprKind.Old => {
+            out.push("{ind}Old [{sp}]")
+            dump_expr(src, a, e.node0, depth + 1, out)
+        }
+        ast.ExprKind.If => {
+            out.push("{ind}If [{sp}]")
+            dump_expr(src, a, e.node0, depth + 1, out)
+            dump_block(src, a, e.node1, depth + 1, out)
+            if e.node2 >= 0 {
+                out.push("{indent_str(depth + 1)}Else")
+                if e.flag {
+                    dump_expr(src, a, e.node2, depth + 2, out)
+                } else {
+                    dump_block(src, a, e.node2, depth + 2, out)
+                }
+            }
+        }
+        ast.ExprKind.Block => {
+            dump_block(src, a, e.node0, depth, out)
+        }
+        ast.ExprKind.AsyncBlock => {
+            out.push("{ind}AsyncBlock [{sp}]")
+            dump_block(src, a, e.node0, depth + 1, out)
+        }
+        ast.ExprKind.FfiBlock => {
+            out.push("{ind}FfiBlock [{sp}]")
+            dump_block(src, a, e.node0, depth + 1, out)
+        }
+        ast.ExprKind.Return => {
+            out.push("{ind}ReturnExpr [{sp}]")
+            if e.node0 >= 0 {
+                dump_expr(src, a, e.node0, depth + 1, out)
+            }
+        }
+        ast.ExprKind.Error => out.push("{ind}Error [{sp}]")
+    }
+}
+
+fn dump_params(src: source.SourceFile, a: ast.Ast, start: i64, count: i64, depth: i64, out: mut [str]) {
+    let mut i: i64 = 0
+    while i < count {
+        let p = a.params[start + i]
+        let mut_s = if p.is_mut { "mut " } else { "" }
+        let sp = fmt_span(src, p.span)
+        if p.is_self and p.ty >= 0 and a.types[p.ty].kind == ast.TypeKind.SelfType {
+            out.push("{indent_str(depth)}Param {mut_s}self [{sp}]")
+        } else {
+            let ty_s = fmt_type(a, p.ty)
+            out.push("{indent_str(depth)}Param {p.name.name}: {mut_s}{ty_s} [{sp}]")
+        }
+        if p.default_expr >= 0 {
+            out.push("{indent_str(depth + 1)}Default")
+            dump_expr(src, a, p.default_expr, depth + 2, out)
+        }
+        i += 1
+    }
+}
+
+fn dump_contracts(src: source.SourceFile, a: ast.Ast, start: i64, count: i64, depth: i64, out: mut [str]) {
+    let mut i: i64 = 0
+    while i < count {
+        let c = a.contracts[start + i]
+        let kw = match c.kind {
+            ast.ContractKind.Requires => "Requires"
+            ast.ContractKind.Ensures => "Ensures"
+        }
+        out.push("{indent_str(depth)}{kw} [{fmt_span(src, c.span)}]")
+        dump_expr(src, a, c.cond_expr, depth + 1, out)
+        i += 1
+    }
+}
+
+fn dump_fn_decl(src: source.SourceFile, a: ast.Ast, idx: i64, depth: i64, out: mut [str]) {
+    let d = a.fn_decls[idx]
+    dump_attrs(src, a, d.attrs_start, d.attrs_len, depth, out)
+    let pub_s = if d.is_pub { "pub " } else { "" }
+    let async_s = if d.is_async { "async " } else { "" }
+    let gen_s = fmt_generics(a, d.gparams_start, d.gparams_len, d.gbounds_start, d.gbounds_len)
+    let ret_s = if d.ret_ty >= 0 { " -> " + fmt_type(a, d.ret_ty) } else { "" }
+    out.push("{indent_str(depth)}Fn {pub_s}{async_s}{d.name.name}{gen_s}{ret_s} [{fmt_span(src, d.span)}]")
+    dump_params(src, a, d.params_start, d.params_len, depth + 1, out)
+    dump_contracts(src, a, d.contracts_start, d.contracts_len, depth + 1, out)
+    dump_block(src, a, d.body_block, depth + 1, out)
+}
+
+fn dump_fn_sig(src: source.SourceFile, a: ast.Ast, idx: i64, prefix: str, depth: i64, out: mut [str]) {
+    let s = a.fn_sigs[idx]
+    dump_attrs(src, a, s.attrs_start, s.attrs_len, depth, out)
+    let async_s = if s.is_async { "async " } else { "" }
+    let gen_s = fmt_generics(a, s.gparams_start, s.gparams_len, s.gbounds_start, s.gbounds_len)
+    let ret_s = if s.ret_ty >= 0 { " -> " + fmt_type(a, s.ret_ty) } else { "" }
+    out.push("{indent_str(depth)}{prefix}{async_s}{s.name.name}{gen_s}{ret_s} [{fmt_span(src, s.span)}]")
+    dump_params(src, a, s.params_start, s.params_len, depth + 1, out)
+    dump_contracts(src, a, s.contracts_start, s.contracts_len, depth + 1, out)
+}
+
+fn dump_struct_fields(src: source.SourceFile, a: ast.Ast, start: i64, count: i64, depth: i64, out: mut [str]) {
+    let mut i: i64 = 0
+    while i < count {
+        let f = a.struct_fields[start + i]
+        dump_attrs(src, a, f.attrs_start, f.attrs_len, depth, out)
+        let pub_s = if f.is_pub { "pub " } else { "" }
+        let ty_s = fmt_type(a, f.ty)
+        out.push("{indent_str(depth)}Field {pub_s}{f.name.name}: {ty_s} [{fmt_span(src, f.span)}]")
+        if f.default_expr >= 0 {
+            out.push("{indent_str(depth + 1)}Default")
+            dump_expr(src, a, f.default_expr, depth + 2, out)
+        }
+        i += 1
+    }
+}
+
+fn dump_item(src: source.SourceFile, a: ast.Ast, item: ast.ItemNode, depth: i64, out: mut [str]) {
+    let ind = indent_str(depth)
+    match item.kind {
+        ast.ItemKind.Use => {
+            let d = a.use_decls[item.decl_idx]
+            dump_attrs(src, a, d.attrs_start, d.attrs_len, depth, out)
+            let alias_s = if d.has_alias { " as " + d.alias.name } else { "" }
+            let target = match d.foreign_lang {
+                ast.ForeignLang.NoneLang => ast.ast_path_string(a, d.path_id)
+                ast.ForeignLang.C => "c \"" + escape_str(d.foreign_source) + "\""
+                ast.ForeignLang.Py => "py \"" + escape_str(d.foreign_source) + "\""
+            }
+            out.push("{ind}Use {target}{alias_s} [{fmt_span(src, d.span)}]")
+        }
+        ast.ItemKind.Const => {
+            dump_const_decl(src, a, item.decl_idx, depth, out)
+        }
+        ast.ItemKind.Struct => {
+            let d = a.struct_decls[item.decl_idx]
+            dump_attrs(src, a, d.attrs_start, d.attrs_len, depth, out)
+            let pub_s = if d.is_pub { "pub " } else { "" }
+            let gen_s = fmt_generics(a, d.gparams_start, d.gparams_len, d.gbounds_start, d.gbounds_len)
+            out.push("{ind}Struct {pub_s}{d.name.name}{gen_s} [{fmt_span(src, d.span)}]")
+            dump_struct_fields(src, a, d.fields_start, d.fields_len, depth + 1, out)
+            let mut i: i64 = 0
+            while i < d.invs_len {
+                let inv = a.invariants[d.invs_start + i]
+                out.push("{indent_str(depth + 1)}Invariant [{fmt_span(src, inv.span)}]")
+                dump_expr(src, a, inv.cond_expr, depth + 2, out)
+                i += 1
+            }
+        }
+        ast.ItemKind.Enum => {
+            let d = a.enum_decls[item.decl_idx]
+            dump_attrs(src, a, d.attrs_start, d.attrs_len, depth, out)
+            let pub_s = if d.is_pub { "pub " } else { "" }
+            let gen_s = fmt_generics(a, d.gparams_start, d.gparams_len, d.gbounds_start, d.gbounds_len)
+            out.push("{ind}Enum {pub_s}{d.name.name}{gen_s} [{fmt_span(src, d.span)}]")
+            let mut i: i64 = 0
+            while i < d.variants_len {
+                let v = a.enum_variants[d.variants_start + i]
+                dump_attrs(src, a, v.attrs_start, v.attrs_len, depth + 1, out)
+                let vsp = fmt_span(src, v.span)
+                match v.kind {
+                    ast.EnumVariantKind.Unit => {
+                        out.push("{indent_str(depth + 1)}Variant {v.name.name} [{vsp}]")
+                    }
+                    ast.EnumVariantKind.Tuple => {
+                        let mut ts: [str] = []
+                        let mut j: i64 = 0
+                        while j < v.tuple_len {
+                            ts.push(fmt_type(a, a.type_id_pool[v.tuple_start + j]))
+                            j += 1
+                        }
+                        let ts_s = ts.join(", ")
+                        out.push("{indent_str(depth + 1)}Variant {v.name.name}({ts_s}) [{vsp}]")
+                    }
+                    ast.EnumVariantKind.Struct => {
+                        out.push("{indent_str(depth + 1)}Variant {v.name.name} {{...}} [{vsp}]")
+                        dump_struct_fields(src, a, v.fields_start, v.fields_len, depth + 2, out)
+                    }
+                }
+                i += 1
+            }
+        }
+        ast.ItemKind.Trait => {
+            let d = a.trait_decls[item.decl_idx]
+            dump_attrs(src, a, d.attrs_start, d.attrs_len, depth, out)
+            let pub_s = if d.is_pub { "pub " } else { "" }
+            let gen_s = fmt_generics(a, d.gparams_start, d.gparams_len, d.gbounds_start, d.gbounds_len)
+            out.push("{ind}Trait {pub_s}{d.name.name}{gen_s} [{fmt_span(src, d.span)}]")
+            let mut i: i64 = 0
+            while i < d.methods_len {
+                let sig_id = a.id_pool[d.methods_start + i]
+                dump_fn_sig(src, a, sig_id, "FnSig ", depth + 1, out)
+                i += 1
+            }
+        }
+        ast.ItemKind.Impl => {
+            let d = a.impl_decls[item.decl_idx]
+            dump_attrs(src, a, d.attrs_start, d.attrs_len, depth, out)
+            let gen_s = fmt_generics(a, d.gparams_start, d.gparams_len, d.gbounds_start, d.gbounds_len)
+            let target_s = fmt_type(a, d.target_ty)
+            let trait_s = if d.trait_path >= 0 {
+                let mut tga: [str] = []
+                let mut gi: i64 = 0
+                while gi < d.trait_gargs_len {
+                    tga.push(fmt_type(a, a.type_id_pool[d.trait_gargs_start + gi]))
+                    gi += 1
+                }
+                let tga_s = if tga.is_empty() { "" } else { "<" + tga.join(", ") + ">" }
+                ast.ast_path_string(a, d.trait_path) + tga_s + " for "
+            } else {
+                ""
+            }
+            out.push("{ind}Impl{gen_s} {trait_s}{target_s} [{fmt_span(src, d.span)}]")
+            let mut i: i64 = 0
+            while i < d.methods_len {
+                let fn_id = a.id_pool[d.methods_start + i]
+                dump_fn_decl(src, a, fn_id, depth + 1, out)
+                i += 1
+            }
+        }
+        ast.ItemKind.Fn => {
+            dump_fn_decl(src, a, item.decl_idx, depth, out)
+        }
+        ast.ItemKind.ExternFn => {
+            let d = a.extern_fn_decls[item.decl_idx]
+            let pub_s = if d.is_pub { "pub " } else { "" }
+            dump_fn_sig(src, a, d.sig_id, "ExternFn " + pub_s, depth, out)
+        }
+        ast.ItemKind.Test => {
+            let d = a.test_decls[item.decl_idx]
+            dump_attrs(src, a, d.attrs_start, d.attrs_len, depth, out)
+            out.push("{ind}Test \"{escape_str(d.name)}\" [{fmt_span(src, d.span)}]")
+            dump_block(src, a, d.body_block, depth + 1, out)
+        }
+    }
+}
+
+pub fn dump_program(src: source.SourceFile, a: ast.Ast) -> str {
+    let mut out: [str] = []
+    out.push("Program [{fmt_span(src, a.program_span)}]")
+    for item in a.items {
+        dump_item(src, a, item, 1, out)
+    }
+    return out.join("\n")
+}

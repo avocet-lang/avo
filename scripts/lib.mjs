@@ -1,0 +1,440 @@
+// Shared execution, WSL/Linux mode, batching, and diagnostic helpers for scripts/*.mjs.
+
+import { execFile, spawn } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const repoRoot = path.resolve(__dirname, "..");
+
+export function toWslPath(p) {
+  const abs = path.resolve(p).replace(/\\/g, "/");
+  const m = /^([A-Za-z]):\/(.*)$/.exec(abs);
+  if (m) {
+    return `/mnt/${m[1].toLowerCase()}/${m[2]}`;
+  }
+  return abs;
+}
+
+export function parseCommonArgs(argv) {
+  const opts = {
+    linux: false,
+    avo: process.env.AVO_BIN || "",
+    avocet: process.env.AVOCET_BIN || "",
+    testsRoot: "",
+    noBuild: false,
+    jobs: 0,
+  };
+  for (let i = 2; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--linux") {
+      opts.linux = true;
+    } else if (a === "--no-build") {
+      opts.noBuild = true;
+    } else if (a === "--avo" && i + 1 < argv.length) {
+      opts.avo = argv[++i];
+    } else if (a === "--avocet" && i + 1 < argv.length) {
+      opts.avocet = argv[++i];
+    } else if (a === "--tests-root" && i + 1 < argv.length) {
+      opts.testsRoot = argv[++i];
+    } else if (a === "--jobs" && i + 1 < argv.length) {
+      opts.jobs = Math.max(1, Number.parseInt(argv[++i], 10) || 4);
+    }
+  }
+  const useWsl = opts.linux && process.platform === "win32";
+  const targetLinux = opts.linux || process.platform === "linux";
+  if (opts.jobs <= 0) {
+    const cpuCount = os.cpus().length || 4;
+    opts.jobs = useWsl ? Math.min(6, Math.max(2, cpuCount)) : Math.max(2, Math.min(8, cpuCount));
+  } else if (useWsl) {
+    opts.jobs = Math.min(6, opts.jobs);
+  }
+  return { ...opts, useWsl, targetLinux };
+}
+
+export function resolveFirstExisting(candidates) {
+  for (const p of candidates) {
+    if (p && existsSync(p)) {
+      return p;
+    }
+  }
+  return "";
+}
+
+export function collectAvoFiles(dir) {
+  if (!existsSync(dir)) {
+    return [];
+  }
+  const out = [];
+  function walk(cur) {
+    const entries = readdirSync(cur, { withFileTypes: true });
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const ent of entries) {
+      const full = path.join(cur, ent.name);
+      if (ent.isDirectory()) {
+        walk(full);
+      } else if (ent.isFile() && ent.name.endsWith(".avo")) {
+        out.push(full);
+      }
+    }
+  }
+  walk(dir);
+  return out;
+}
+
+export function toTargetPath(ctx, hostPath) {
+  if (ctx.useWsl) {
+    return toWslPath(hostPath);
+  }
+  return hostPath;
+}
+
+function newestSourceMtimeMs() {
+  let latest = 0;
+  const manifest = path.join(repoRoot, "Avocet.toml");
+  if (existsSync(manifest)) {
+    latest = Math.max(latest, statSync(manifest).mtimeMs);
+  }
+  for (const f of collectAvoFiles(path.join(repoRoot, "src"))) {
+    latest = Math.max(latest, statSync(f).mtimeMs);
+  }
+  return latest;
+}
+
+export function runNativeExec(bin, args, env, cwd) {
+  return new Promise((resolve) => {
+    execFile(
+      bin,
+      args,
+      { env, cwd, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        const code = err ? (typeof err.code === "number" ? err.code : 1) : 0;
+        resolve({ code, stdout: stdout || "", stderr: stderr || "", err });
+      },
+    );
+  });
+}
+
+export function runWslSingle(cmdArgs, wslRtDir, wslCwd) {
+  const script = [
+    'export PATH="$HOME/.cargo/bin:$PATH"',
+    'export AVOCET_RT_DIR="$1"',
+    'cd "$2"',
+    'shift 2',
+    '"$@"',
+  ].join("\n");
+  return runNativeExec(
+    "wsl.exe",
+    ["-e", "bash", "-c", script, "_", wslRtDir, wslCwd, ...cmdArgs],
+    process.env,
+    repoRoot,
+  );
+}
+
+export async function runPool(items, concurrency, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  async function worker() {
+    while (true) {
+      const idx = next++;
+      if (idx >= items.length) {
+        return;
+      }
+      results[idx] = await fn(items[idx], idx);
+    }
+  }
+  const workers = [];
+  for (let i = 0; i < Math.min(concurrency, items.length); i++) {
+    workers.push(worker());
+  }
+  await Promise.all(workers);
+  return results;
+}
+
+function runWslChunk(chunkSpecs, wslRtDir, wslCwd) {
+  // Runs a batch of commands inside a single wsl.exe bash process.
+  // Stdin lines: idx \t captureStdout(0|1) \t bin \t arg1 \t arg2 ...
+  const script = [
+    'export PATH="$HOME/.cargo/bin:$PATH"',
+    'export AVOCET_RT_DIR="$1"',
+    'cd "$2"',
+    'outf=$(mktemp)',
+    'errf=$(mktemp)',
+    'trap \'rm -f "$outf" "$errf"\' EXIT',
+    'while IFS=$\'\\t\' read -r -a parts; do',
+    '  [ "${#parts[@]}" -lt 3 ] && continue',
+    '  idx="${parts[0]}"',
+    '  cap="${parts[1]}"',
+    '  cmd=("${parts[@]:2}")',
+    '  if [ "$cap" = "1" ]; then',
+    '    "${cmd[@]}" >"$outf" 2>"$errf"',
+    '    rc=$?',
+    '    out_b64=$(base64 < "$outf" | tr -d \'\\r\\n\')',
+    '  else',
+    '    "${cmd[@]}" >/dev/null 2>"$errf"',
+    '    rc=$?',
+    '    out_b64=""',
+    '  fi',
+    '  err_b64=$(base64 < "$errf" | tr -d \'\\r\\n\')',
+    '  printf \'REC\\t%s\\t%s\\t%s\\t%s\\n\' "$idx" "$rc" "$out_b64" "$err_b64"',
+    'done',
+  ].join("\n");
+
+  return new Promise((resolve, reject) => {
+    const child = spawn("wsl.exe", ["-e", "bash", "-c", script, "_", wslRtDir, wslCwd], {
+      cwd: repoRoot,
+      env: process.env,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const outChunks = [];
+    const errChunks = [];
+    child.stdout.on("data", (d) => outChunks.push(d));
+    child.stderr.on("data", (d) => errChunks.push(d));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      const stdout = Buffer.concat(outChunks).toString("utf8");
+      const stderr = Buffer.concat(errChunks).toString("utf8");
+      const parsed = new Map();
+      for (const line of stdout.split(/\r?\n/)) {
+        if (!line.startsWith("REC\t")) {
+          continue;
+        }
+        const fields = line.split("\t");
+        if (fields.length < 5) {
+          continue;
+        }
+        const idx = Number.parseInt(fields[1], 10);
+        const rc = Number.parseInt(fields[2], 10);
+        const outStr = fields[3] ? Buffer.from(fields[3], "base64").toString("utf8") : "";
+        const errStr = fields[4] ? Buffer.from(fields[4], "base64").toString("utf8") : "";
+        parsed.set(idx, { code: rc, stdout: outStr, stderr: errStr });
+      }
+      if (parsed.size !== chunkSpecs.length) {
+        reject(
+          new Error(
+            `WSL batch failed (exit=${code}, got ${parsed.size}/${chunkSpecs.length} results): ${stderr.trim()}`,
+          ),
+        );
+        return;
+      }
+      resolve(parsed);
+    });
+
+    const lines = chunkSpecs.map((spec) => {
+      const cap = spec.captureStdout === false ? "0" : "1";
+      return [String(spec.idx), cap, spec.bin, ...spec.args].join("\t");
+    });
+    child.stdin.write(lines.join("\n") + "\n");
+    child.stdin.end();
+  });
+}
+
+// Runs many commands in parallel. Under `--linux` on Windows, batches commands into at most
+// `min(6, ctx.jobs)` parallel `wsl.exe` invocations.
+export async function runBatch(ctx, specs) {
+  if (specs.length === 0) {
+    return [];
+  }
+  if (!ctx.useWsl) {
+    return runPool(specs, ctx.jobs, async (spec) => {
+      const res = await runNativeExec(spec.bin, spec.args, ctx.env, repoRoot);
+      if (spec.captureStdout === false) {
+        return { code: res.code, stdout: "", stderr: res.stderr };
+      }
+      return { code: res.code, stdout: res.stdout, stderr: res.stderr };
+    });
+  }
+
+  const workerCount = Math.min(6, Math.max(1, ctx.jobs), specs.length);
+  const chunks = Array.from({ length: workerCount }, () => []);
+  for (let i = 0; i < specs.length; i++) {
+    chunks[i % workerCount].push({ ...specs[i], idx: i });
+  }
+  const maps = await Promise.all(
+    chunks.map((chunk) => runWslChunk(chunk, ctx.targetRtDir, ctx.targetRepoRoot)),
+  );
+  const results = new Array(specs.length);
+  for (const m of maps) {
+    for (const [idx, val] of m.entries()) {
+      results[idx] = val;
+    }
+  }
+  return results;
+}
+
+export async function createContext(opts) {
+  const isTargetLinux = opts.targetLinux;
+  const exe = isTargetLinux ? "" : ".exe";
+
+  const avocetHost =
+    opts.avocet ||
+    resolveFirstExisting([
+      path.join(
+        repoRoot,
+        ".avocet",
+        "week03-pinned-40cfdff",
+        isTargetLinux ? "target-linux" : "target-windows",
+        "debug",
+        `avocet${exe}`,
+      ),
+    ]);
+  if (!avocetHost || !existsSync(avocetHost)) {
+    throw new Error(
+      `could not find pinned avocet binary for ${isTargetLinux ? "linux" : "windows"}. Pass --avocet <path>.`,
+    );
+  }
+
+  const rtDirHost = path.dirname(avocetHost);
+  const targetRepoRoot = opts.useWsl ? toWslPath(repoRoot) : repoRoot;
+  const targetAvocet = opts.useWsl ? toWslPath(avocetHost) : avocetHost;
+  const targetRtDir = opts.useWsl ? toWslPath(rtDirHost) : rtDirHost;
+
+  let avoHost = opts.avo;
+  if (!avoHost) {
+    // Keep Linux build outputs separate from Windows ones.
+    const defaultAvoHost = isTargetLinux
+      ? path.join(repoRoot, "target-linux", "debug", "avo")
+      : path.join(repoRoot, "target", "debug", "avo.exe");
+    const needBuild =
+      !opts.noBuild &&
+      (!existsSync(defaultAvoHost) || statSync(defaultAvoHost).mtimeMs < newestSourceMtimeMs());
+
+    if (needBuild) {
+      mkdirSync(path.dirname(defaultAvoHost), { recursive: true });
+      const tmpOutHost = `${defaultAvoHost}.${process.pid}.tmp`;
+      const targetTmpOut = opts.useWsl ? toWslPath(tmpOutHost) : tmpOutHost;
+      const targetOut = opts.useWsl ? toWslPath(defaultAvoHost) : defaultAvoHost;
+      const buildRes = opts.useWsl
+        ? await runWslSingle(
+            ["bash", "-c", '"$1" build -o "$2" && mv -f "$2" "$3"', "_", targetAvocet, targetTmpOut, targetOut],
+            targetRtDir,
+            targetRepoRoot,
+          )
+        : await runNativeExec(
+            avocetHost,
+            ["build", "-o", defaultAvoHost],
+            { ...process.env, AVOCET_RT_DIR: rtDirHost },
+            repoRoot,
+          );
+      if (buildRes.code !== 0) {
+        throw new Error(
+          `failed to build avo binary (${defaultAvoHost}):\n${buildRes.stderr || buildRes.stdout}`,
+        );
+      }
+    }
+    avoHost = resolveFirstExisting([
+      defaultAvoHost,
+      path.join(repoRoot, "target", "debug", `avo${exe}`),
+      path.join(repoRoot, "target", "release", `avo${exe}`),
+    ]);
+  }
+  if (!avoHost || !existsSync(avoHost)) {
+    throw new Error("could not find built `avo` binary. Run `avocet build` first or pass --avo.");
+  }
+
+  const targetAvo = opts.useWsl ? toWslPath(avoHost) : avoHost;
+  const testsRoot =
+    opts.testsRoot ||
+    path.join(repoRoot, ".avocet", "week03-pinned-40cfdff", "source", "tests", "ui");
+
+  const env = {
+    ...process.env,
+    AVOCET_RT_DIR: process.env.AVOCET_RT_DIR || rtDirHost,
+  };
+  if (isTargetLinux && !opts.useWsl && process.env.HOME) {
+    const cargoBin = path.join(process.env.HOME, ".cargo", "bin");
+    if (!(env.PATH || "").split(":").includes(cargoBin)) {
+      env.PATH = `${cargoBin}:${env.PATH || ""}`;
+    }
+  }
+
+  return {
+    ...opts,
+    repoRoot,
+    testsRoot,
+    avoHost,
+    avocetHost,
+    rtDirHost,
+    targetRepoRoot,
+    targetAvo,
+    targetAvocet,
+    targetRtDir,
+    env,
+  };
+}
+
+// --- Diagnostic parsing and comparison helpers ---
+
+export function parseAvoDiagnostics(stderr) {
+  const diags = [];
+  const re =
+    /^(error|warning)\[(E\d+|W\d+)\]:[^\r\n]*\r?\n\s*-->\s*.*?:(\d+):(\d+)-(\d+)/gm;
+  let m;
+  while ((m = re.exec(stderr)) !== null) {
+    diags.push({
+      severity: m[1],
+      code: m[2],
+      line: Number.parseInt(m[3], 10),
+      col_start: Number.parseInt(m[4], 10),
+      col_end: Number.parseInt(m[5], 10),
+    });
+  }
+  return diags;
+}
+
+export function isPinnedLexerDiagnostic(d) {
+  if (
+    d.code === "E1001" ||
+    d.code === "E1002" ||
+    d.code === "E1003" ||
+    d.code === "E1004" ||
+    d.code === "E1005" ||
+    d.code === "E1010" ||
+    d.code === "E1011" ||
+    d.code === "E1016"
+  ) {
+    return true;
+  }
+  if (d.code === "E1012") {
+    return !String(d.message || "").includes("'||'");
+  }
+  return false;
+}
+
+export function isPinnedSyntaxDiagnostic(d) {
+  return String(d.code || "").startsWith("E10") || d.code === "E4022";
+}
+
+export function parsePinnedDiagnostics(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return [];
+  }
+  const json = JSON.parse(trimmed);
+  return (json.diagnostics || []).map((d) => {
+    const sp = (d.spans && d.spans[0]) || { line: 0, col_start: 0, col_end: 0 };
+    return {
+      severity: d.severity,
+      code: d.code,
+      category: d.category,
+      message: d.message,
+      line: sp.line,
+      col_start: sp.col_start,
+      col_end: sp.col_end,
+    };
+  });
+}
+
+export function fmtDiag(d) {
+  return `${d.code}@${d.line}:${d.col_start}-${d.col_end}`;
+}
+
+export function diagKey(d) {
+  return `${d.code}@${d.line}:${d.col_start}-${d.col_end}`;
+}
+
+export function diagLineColKey(d) {
+  return `${d.code}@${d.line}:${d.col_start}`;
+}

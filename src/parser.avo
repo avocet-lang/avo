@@ -1,0 +1,1431 @@
+// Top-level declarations and public parser entry point for the full Avocet grammar.
+
+use source
+use diag
+use token
+use lexer
+use ast
+use ast_dump
+use parser_core
+use parser_expr
+
+pub struct ParseResult {
+    pub ast: ast.Ast
+    pub diagnostics: [diag.Diagnostic]
+}
+
+fn parse_use_decl(p: mut parser_core.ParserState) -> i64 {
+    let use_tok = match parser_core.expect(p, token.TokenKind.Use, "E1020") {
+        Some(t) => t
+        none => return ast.NO_NODE
+    }
+
+    let cur = parser_core.current(p)
+    let next1 = parser_core.peek_offset(p, 1)
+    if cur.kind == token.TokenKind.Ident
+        and (cur.text == "c" or cur.text == "py")
+        and next1.kind == token.TokenKind.StringLit
+    {
+        let lang_tok = parser_core.bump(p)
+        let src_tok = parser_core.bump(p)
+        let lang = if lang_tok.text == "c" { ast.ForeignLang.C } else { ast.ForeignLang.Py }
+        let mut has_alias = false
+        let mut alias = ast.empty_ident(src_tok.span)
+        match parser_core.eat(p, token.TokenKind.As) {
+            Some(_) => {
+                match parser_core.parse_ident(p, "alias identifier after 'as'") {
+                    Some(a) => {
+                        has_alias = true
+                        alias = a
+                    }
+                    none => return ast.NO_NODE
+                }
+            }
+            none => {}
+        }
+        let default_alias = parser_core.foreign_default_alias(lang, src_tok.text)
+        let path_id = ast.ast_add_path(
+            p.ast,
+            [
+                ast.Ident { name: lang_tok.text, span: lang_tok.span },
+                ast.Ident { name: default_alias, span: src_tok.span },
+            ],
+            source.span_merge(lang_tok.span, src_tok.span),
+        )
+        let end = if has_alias { alias.span } else { src_tok.span }
+        let id = p.ast.use_decls.len
+        p.ast.use_decls.push(ast.UseDecl {
+            path_id: path_id,
+            has_alias: has_alias,
+            alias: alias,
+            foreign_lang: lang,
+            foreign_source: src_tok.text,
+            foreign_span: src_tok.span,
+            attrs_start: 0,
+            attrs_len: 0,
+            span: source.span_merge(use_tok.span, end),
+        })
+        return id
+    }
+
+    let path_id = parser_core.parse_path(p)
+    if path_id < 0 {
+        return ast.NO_NODE
+    }
+    let path_sp = p.ast.paths[path_id].span
+    let mut has_alias = false
+    let mut alias = ast.empty_ident(path_sp)
+    match parser_core.eat(p, token.TokenKind.As) {
+        Some(_) => {
+            match parser_core.parse_ident(p, "alias identifier after 'as'") {
+                Some(a) => {
+                    has_alias = true
+                    alias = a
+                }
+                none => return ast.NO_NODE
+            }
+        }
+        none => {}
+    }
+    let end = if has_alias { alias.span } else { path_sp }
+    let id = p.ast.use_decls.len
+    p.ast.use_decls.push(ast.UseDecl {
+        path_id: path_id,
+        has_alias: has_alias,
+        alias: alias,
+        foreign_lang: ast.ForeignLang.NoneLang,
+        foreign_source: "",
+        foreign_span: path_sp,
+        attrs_start: 0,
+        attrs_len: 0,
+        span: source.span_merge(use_tok.span, end),
+    })
+    return id
+}
+
+fn parse_struct_field(p: mut parser_core.ParserState) -> ast.StructField? {
+    let field_start = parser_core.current(p).span
+    let is_pub = match parser_core.eat(p, token.TokenKind.Pub) {
+        Some(_) => true
+        none => false
+    }
+    let name = match parser_core.parse_ident(p, "struct field name") {
+        Some(id) => id
+        none => return none
+    }
+    match parser_core.eat(p, token.TokenKind.Colon) {
+        Some(_) => {}
+        none => {
+            let found = parser_core.current(p)
+            parser_core.emit_error(
+                p,
+                "E1022",
+                "Struct field '{name.name}' requires an explicit type annotation (': Type').",
+                found.span,
+                "expected ':' followed by field type",
+            )
+            let err_ty = ast.ast_add_type(p.ast, ast.TypeNode {
+                kind: ast.TypeKind.Error,
+                path_id: ast.NO_NODE,
+                child0: ast.NO_NODE,
+                child1: ast.NO_NODE,
+                list_start: 0,
+                list_len: 0,
+                span: found.span,
+            })
+            return Some(ast.StructField {
+                is_pub: is_pub,
+                name: name,
+                ty: err_ty,
+                default_expr: ast.NO_NODE,
+                attrs_start: 0,
+                attrs_len: 0,
+                span: source.span_merge(field_start, name.span),
+            })
+        }
+    }
+    let ty_id = parser_core.parse_type(p)
+    let mut def_id = ast.NO_NODE
+    let mut end = p.ast.types[ty_id].span
+    if not parser_core.current(p).leading_newline {
+        match parser_core.eat(p, token.TokenKind.Eq) {
+            Some(_) => {
+                def_id = parser_expr.parse_expr(p)
+                end = p.ast.exprs[def_id].span
+            }
+            none => {}
+        }
+    }
+    return Some(ast.StructField {
+        is_pub: is_pub,
+        name: name,
+        ty: ty_id,
+        default_expr: def_id,
+        attrs_start: 0,
+        attrs_len: 0,
+        span: source.span_merge(field_start, end),
+    })
+}
+
+fn parse_struct_decl(p: mut parser_core.ParserState, is_pub: bool, start: source.Span) -> i64 {
+    match parser_core.expect(p, token.TokenKind.Struct, "E1020") {
+        Some(_) => {}
+        none => return ast.NO_NODE
+    }
+    let name = match parser_core.parse_ident(p, "struct name") {
+        Some(id) => id
+        none => return ast.NO_NODE
+    }
+    let gp = if parser_core.check(p, token.TokenKind.Lt) {
+        parser_core.parse_generic_params(p)
+    } else {
+        parser_core.empty_generic_params()
+    }
+    let open = match parser_core.expect(p, token.TokenKind.LBrace, "E1024") {
+        Some(t) => t
+        none => {
+            let id = p.ast.struct_decls.len
+            p.ast.struct_decls.push(ast.StructDecl {
+                is_pub: is_pub,
+                name: name,
+                gparams_start: gp.gparams_start,
+                gparams_len: gp.gparams_len,
+                gbounds_start: gp.gbounds_start,
+                gbounds_len: gp.gbounds_len,
+                fields_start: 0,
+                fields_len: 0,
+                invs_start: 0,
+                invs_len: 0,
+                attrs_start: 0,
+                attrs_len: 0,
+                span: source.span_merge(start, name.span),
+            })
+            return id
+        }
+    }
+
+    let mut fields: [ast.StructField] = []
+    let mut invs: [ast.InvariantClause] = []
+
+    while not parser_core.is_eof(p) and not parser_core.check(p, token.TokenKind.RBrace) {
+        let before = p.pos
+        let attrs = parser_expr.parse_attributes(p)
+        if parser_core.check(p, token.TokenKind.Invariant) {
+            parser_expr.report_unsupported_attributes(p, attrs, "an 'invariant' clause")
+            let inv_tok = parser_core.bump(p)
+            if parser_core.check(p, token.TokenKind.RBrace) or parser_core.is_eof(p) {
+                let sp = parser_core.current(p).span
+                parser_core.emit_error(
+                    p,
+                    "E1026",
+                    "Expected boolean condition expression in 'invariant' clause.",
+                    sp,
+                    "missing invariant condition",
+                )
+            } else {
+                let cond_id = parser_expr.parse_expr(p)
+                let csp = source.span_merge(inv_tok.span, p.ast.exprs[cond_id].span)
+                invs.push(ast.InvariantClause {
+                    cond_expr: cond_id,
+                    raw_text: source.source_span_text(p.src, csp).trim(),
+                    span: csp,
+                })
+            }
+        } else {
+            match parse_struct_field(p) {
+                Some(field) => {
+                    let (as_s, as_l) = ast.ast_push_attrs(p.ast, attrs)
+                    let mut f = field
+                    f.attrs_start = as_s
+                    f.attrs_len = as_l
+                    fields.push(f)
+                    let _ = parser_core.eat(p, token.TokenKind.Comma)
+                }
+                none => {}
+            }
+        }
+        if p.pos == before {
+            let found = parser_core.current(p)
+            let found_desc = token.token_kind_describe(found.kind)
+            parser_core.emit_error(
+                p,
+                "E1020",
+                "Unexpected {found_desc} inside struct '{name.name}'; expected field declaration or 'invariant'.",
+                found.span,
+                "unexpected token in struct body",
+            )
+            let _ = parser_core.bump(p)
+        }
+    }
+
+    let close = parser_core.expect_closing(p, token.TokenKind.RBrace, open.span, "'{{'")
+    let (fs, fl) = ast.ast_push_struct_fields(p.ast, fields)
+    let (is_s, is_l) = ast.ast_push_invariants(p.ast, invs)
+    let id = p.ast.struct_decls.len
+    p.ast.struct_decls.push(ast.StructDecl {
+        is_pub: is_pub,
+        name: name,
+        gparams_start: gp.gparams_start,
+        gparams_len: gp.gparams_len,
+        gbounds_start: gp.gbounds_start,
+        gbounds_len: gp.gbounds_len,
+        fields_start: fs,
+        fields_len: fl,
+        invs_start: is_s,
+        invs_len: is_l,
+        attrs_start: 0,
+        attrs_len: 0,
+        span: source.span_merge(start, close),
+    })
+    return id
+}
+
+fn parse_enum_variant(p: mut parser_core.ParserState) -> ast.EnumVariant? {
+    let name = match parser_core.parse_ident(p, "enum variant name") {
+        Some(id) => id
+        none => return none
+    }
+    let mut end = name.span
+    let cur = parser_core.current(p)
+    if not cur.leading_newline and cur.kind == token.TokenKind.LParen {
+        let open = parser_core.bump(p)
+        let mut tys: [i64] = []
+        let mut done = false
+        while not done and not parser_core.is_eof(p) and not parser_core.check(p, token.TokenKind.RParen) {
+            tys.push(parser_core.parse_type(p))
+            match parser_core.eat(p, token.TokenKind.Comma) {
+                Some(_) => {}
+                none => { done = true }
+            }
+        }
+        end = parser_core.expect_closing(p, token.TokenKind.RParen, open.span, "'('")
+        let (ts, tl) = ast.ast_push_type_ids(p.ast, tys)
+        return Some(ast.EnumVariant {
+            name: name,
+            kind: ast.EnumVariantKind.Tuple,
+            tuple_start: ts,
+            tuple_len: tl,
+            fields_start: 0,
+            fields_len: 0,
+            attrs_start: 0,
+            attrs_len: 0,
+            span: source.span_merge(name.span, end),
+        })
+    }
+    if not cur.leading_newline and cur.kind == token.TokenKind.LBrace {
+        let open = parser_core.bump(p)
+        let mut fields: [ast.StructField] = []
+        while not parser_core.is_eof(p) and not parser_core.check(p, token.TokenKind.RBrace) {
+            let before = p.pos
+            match parse_struct_field(p) {
+                Some(f) => {
+                    fields.push(f)
+                    let _ = parser_core.eat(p, token.TokenKind.Comma)
+                }
+                none => {}
+            }
+            if p.pos == before {
+                let _ = parser_core.bump(p)
+            }
+        }
+        end = parser_core.expect_closing(p, token.TokenKind.RBrace, open.span, "'{{'")
+        let (fs, fl) = ast.ast_push_struct_fields(p.ast, fields)
+        return Some(ast.EnumVariant {
+            name: name,
+            kind: ast.EnumVariantKind.Struct,
+            tuple_start: 0,
+            tuple_len: 0,
+            fields_start: fs,
+            fields_len: fl,
+            attrs_start: 0,
+            attrs_len: 0,
+            span: source.span_merge(name.span, end),
+        })
+    }
+    return Some(ast.EnumVariant {
+        name: name,
+        kind: ast.EnumVariantKind.Unit,
+        tuple_start: 0,
+        tuple_len: 0,
+        fields_start: 0,
+        fields_len: 0,
+        attrs_start: 0,
+        attrs_len: 0,
+        span: source.span_merge(name.span, end),
+    })
+}
+
+fn parse_enum_decl(p: mut parser_core.ParserState, is_pub: bool, start: source.Span) -> i64 {
+    match parser_core.expect(p, token.TokenKind.Enum, "E1020") {
+        Some(_) => {}
+        none => return ast.NO_NODE
+    }
+    let name = match parser_core.parse_ident(p, "enum name") {
+        Some(id) => id
+        none => return ast.NO_NODE
+    }
+    let gp = if parser_core.check(p, token.TokenKind.Lt) {
+        parser_core.parse_generic_params(p)
+    } else {
+        parser_core.empty_generic_params()
+    }
+    let open = match parser_core.expect(p, token.TokenKind.LBrace, "E1024") {
+        Some(t) => t
+        none => {
+            let id = p.ast.enum_decls.len
+            p.ast.enum_decls.push(ast.EnumDecl {
+                is_pub: is_pub,
+                name: name,
+                gparams_start: gp.gparams_start,
+                gparams_len: gp.gparams_len,
+                gbounds_start: gp.gbounds_start,
+                gbounds_len: gp.gbounds_len,
+                variants_start: 0,
+                variants_len: 0,
+                attrs_start: 0,
+                attrs_len: 0,
+                span: source.span_merge(start, name.span),
+            })
+            return id
+        }
+    }
+
+    let mut variants: [ast.EnumVariant] = []
+    while not parser_core.is_eof(p) and not parser_core.check(p, token.TokenKind.RBrace) {
+        let before = p.pos
+        let attrs = parser_expr.parse_attributes(p)
+        match parse_enum_variant(p) {
+            Some(variant) => {
+                let (as_s, as_l) = ast.ast_push_attrs(p.ast, attrs)
+                let mut v = variant
+                v.attrs_start = as_s
+                v.attrs_len = as_l
+                variants.push(v)
+                let _ = parser_core.eat(p, token.TokenKind.Comma)
+            }
+            none => {}
+        }
+        if p.pos == before {
+            let found = parser_core.current(p)
+            let found_desc = token.token_kind_describe(found.kind)
+            parser_core.emit_error(
+                p,
+                "E1020",
+                "Unexpected {found_desc} inside enum '{name.name}'; expected variant name.",
+                found.span,
+                "unexpected token in enum body",
+            )
+            let _ = parser_core.bump(p)
+        }
+    }
+
+    let close = parser_core.expect_closing(p, token.TokenKind.RBrace, open.span, "'{{'")
+    let (vs, vl) = ast.ast_push_enum_variants(p.ast, variants)
+    let id = p.ast.enum_decls.len
+    p.ast.enum_decls.push(ast.EnumDecl {
+        is_pub: is_pub,
+        name: name,
+        gparams_start: gp.gparams_start,
+        gparams_len: gp.gparams_len,
+        gbounds_start: gp.gbounds_start,
+        gbounds_len: gp.gbounds_len,
+        variants_start: vs,
+        variants_len: vl,
+        attrs_start: 0,
+        attrs_len: 0,
+        span: source.span_merge(start, close),
+    })
+    return id
+}
+
+fn parse_param(p: mut parser_core.ParserState) -> ast.Param? {
+    if parser_core.starts_attribute(p) {
+        parser_expr.reject_attributes(p, "a parameter")
+    }
+    let cur = parser_core.current(p)
+    let next1 = parser_core.peek_offset(p, 1)
+    if cur.kind == token.TokenKind.Mut and next1.kind == token.TokenKind.Ident and next1.text == "self" {
+        let mut_tok = parser_core.bump(p)
+        let self_tok = parser_core.bump(p)
+        let self_ty = ast.ast_add_type(p.ast, ast.TypeNode {
+            kind: ast.TypeKind.SelfType,
+            path_id: ast.NO_NODE,
+            child0: ast.NO_NODE,
+            child1: ast.NO_NODE,
+            list_start: 0,
+            list_len: 0,
+            span: self_tok.span,
+        })
+        return Some(ast.Param {
+            name: ast.Ident { name: "self", span: self_tok.span },
+            is_mut: true,
+            is_self: true,
+            ty: self_ty,
+            default_expr: ast.NO_NODE,
+            span: source.span_merge(mut_tok.span, self_tok.span),
+        })
+    }
+    if cur.kind == token.TokenKind.Ident and cur.text == "self" and next1.kind != token.TokenKind.Colon {
+        let self_tok = parser_core.bump(p)
+        let self_ty = ast.ast_add_type(p.ast, ast.TypeNode {
+            kind: ast.TypeKind.SelfType,
+            path_id: ast.NO_NODE,
+            child0: ast.NO_NODE,
+            child1: ast.NO_NODE,
+            list_start: 0,
+            list_len: 0,
+            span: self_tok.span,
+        })
+        return Some(ast.Param {
+            name: ast.Ident { name: "self", span: self_tok.span },
+            is_mut: false,
+            is_self: true,
+            ty: self_ty,
+            default_expr: ast.NO_NODE,
+            span: self_tok.span,
+        })
+    }
+
+    let name = match parser_core.parse_ident(p, "parameter name") {
+        Some(id) => id
+        none => return none
+    }
+    let is_self = name.name == "self"
+    match parser_core.eat(p, token.TokenKind.Colon) {
+        Some(_) => {}
+        none => {
+            let found = parser_core.current(p)
+            parser_core.emit_error(
+                p,
+                "E1022",
+                "Function parameter '{name.name}' requires an explicit type annotation (': Type').",
+                found.span,
+                "expected ':' followed by parameter type",
+            )
+            let err_ty = ast.ast_add_type(p.ast, ast.TypeNode {
+                kind: ast.TypeKind.Error,
+                path_id: ast.NO_NODE,
+                child0: ast.NO_NODE,
+                child1: ast.NO_NODE,
+                list_start: 0,
+                list_len: 0,
+                span: found.span,
+            })
+            return Some(ast.Param {
+                name: name,
+                is_mut: false,
+                is_self: is_self,
+                ty: err_ty,
+                default_expr: ast.NO_NODE,
+                span: name.span,
+            })
+        }
+    }
+    let is_mut = match parser_core.eat(p, token.TokenKind.Mut) {
+        Some(_) => true
+        none => false
+    }
+    let ty_id = parser_core.parse_type(p)
+    let mut def_id = ast.NO_NODE
+    let mut end = p.ast.types[ty_id].span
+    match parser_core.eat(p, token.TokenKind.Eq) {
+        Some(_) => {
+            def_id = parser_expr.parse_expr(p)
+            end = p.ast.exprs[def_id].span
+        }
+        none => {}
+    }
+    return Some(ast.Param {
+        name: name,
+        is_mut: is_mut,
+        is_self: is_self,
+        ty: ty_id,
+        default_expr: def_id,
+        span: source.span_merge(name.span, end),
+    })
+}
+
+fn parse_param_list(p: mut parser_core.ParserState) -> (i64, i64) {
+    let mut params: [ast.Param] = []
+    match parser_core.expect(p, token.TokenKind.LParen, "E1020") {
+        Some(lparen) => {
+            let mut done = false
+            while not done and not parser_core.is_eof(p) and not parser_core.check(p, token.TokenKind.RParen) {
+                let before = p.pos
+                match parse_param(p) {
+                    Some(param) => params.push(param)
+                    none => {
+                        if p.pos == before {
+                            let _ = parser_core.bump(p)
+                        }
+                    }
+                }
+                match parser_core.eat(p, token.TokenKind.Comma) {
+                    Some(_) => {}
+                    none => {
+                        if not parser_core.check(p, token.TokenKind.RParen)
+                            and not parser_core.check(p, token.TokenKind.LBrace)
+                            and not parser_core.check(p, token.TokenKind.Arrow)
+                        {
+                            let found = parser_core.current(p)
+                            let found_desc = token.token_kind_describe(found.kind)
+                            parser_core.emit_error(
+                                p,
+                                "E1020",
+                                "Expected ',' or ')' in parameter list, found {found_desc}.",
+                                found.span,
+                                "expected ',' or ')'",
+                            )
+                            while not parser_core.is_eof(p)
+                                and not parser_core.check(p, token.TokenKind.Comma)
+                                and not parser_core.check(p, token.TokenKind.RParen)
+                                and not parser_core.check(p, token.TokenKind.LBrace)
+                                and not parser_core.check(p, token.TokenKind.Arrow)
+                            {
+                                let _ = parser_core.bump(p)
+                            }
+                            let _ = parser_core.eat(p, token.TokenKind.Comma)
+                        } else {
+                            done = true
+                        }
+                    }
+                }
+            }
+            let _ = parser_core.expect_closing(p, token.TokenKind.RParen, lparen.span, "'('")
+        }
+        none => {}
+    }
+    return ast.ast_push_params(p.ast, params)
+}
+
+fn parse_contract_clauses(p: mut parser_core.ParserState) -> (i64, i64) {
+    let mut contracts: [ast.ContractClause] = []
+    while parser_core.check(p, token.TokenKind.Requires) or parser_core.check(p, token.TokenKind.Ensures) {
+        let tok = parser_core.bump(p)
+        let kind = if tok.kind == token.TokenKind.Requires {
+            ast.ContractKind.Requires
+        } else {
+            ast.ContractKind.Ensures
+        }
+        if parser_core.check(p, token.TokenKind.LBrace)
+            or parser_core.check(p, token.TokenKind.Requires)
+            or parser_core.check(p, token.TokenKind.Ensures)
+            or parser_core.is_eof(p)
+        {
+            let sp = parser_core.current(p).span
+            parser_core.emit_error(
+                p,
+                "E1026",
+                "Expected boolean condition expression in contract clause.",
+                sp,
+                "missing contract condition",
+            )
+            let err_expr = ast.ast_add_expr(p.ast, ast.ast_make_expr(ast.ExprKind.Error, sp))
+            contracts.push(ast.ContractClause {
+                kind: kind,
+                cond_expr: err_expr,
+                raw_text: source.source_span_text(p.src, tok.span).trim(),
+                span: tok.span,
+            })
+        } else {
+            let cond_id = parser_expr.parse_expr_no_struct_lit(p)
+            let csp = source.span_merge(tok.span, p.ast.exprs[cond_id].span)
+            contracts.push(ast.ContractClause {
+                kind: kind,
+                cond_expr: cond_id,
+                raw_text: source.source_span_text(p.src, csp).trim(),
+                span: csp,
+            })
+        }
+    }
+    return ast.ast_push_contracts(p.ast, contracts)
+}
+
+fn parse_fn_signature(p: mut parser_core.ParserState) -> i64 {
+    let start = parser_core.current(p).span
+    let is_async = match parser_core.eat(p, token.TokenKind.Async) {
+        Some(_) => true
+        none => false
+    }
+    match parser_core.expect(p, token.TokenKind.Fn, "E1020") {
+        Some(_) => {}
+        none => return ast.NO_NODE
+    }
+    let name = match parser_core.parse_ident(p, "method name") {
+        Some(id) => id
+        none => ast.Ident { name: "<missing>", span: parser_core.current(p).span }
+    }
+    let gp = if parser_core.check(p, token.TokenKind.Lt) {
+        parser_core.parse_generic_params(p)
+    } else {
+        parser_core.empty_generic_params()
+    }
+    let (ps, pl) = parse_param_list(p)
+    let mut ret_ty = ast.NO_NODE
+    match parser_core.eat(p, token.TokenKind.Arrow) {
+        Some(_) => { ret_ty = parser_core.parse_type(p) }
+        none => {}
+    }
+    let (cs, cl) = parse_contract_clauses(p)
+    let end = p.prev_span
+    let id = p.ast.fn_sigs.len
+    p.ast.fn_sigs.push(ast.FnSig {
+        is_async: is_async,
+        name: name,
+        gparams_start: gp.gparams_start,
+        gparams_len: gp.gparams_len,
+        gbounds_start: gp.gbounds_start,
+        gbounds_len: gp.gbounds_len,
+        params_start: ps,
+        params_len: pl,
+        ret_ty: ret_ty,
+        contracts_start: cs,
+        contracts_len: cl,
+        attrs_start: 0,
+        attrs_len: 0,
+        span: source.span_merge(start, end),
+    })
+    return id
+}
+
+fn parse_trait_decl(p: mut parser_core.ParserState, is_pub: bool, start: source.Span) -> i64 {
+    match parser_core.expect(p, token.TokenKind.Trait, "E1020") {
+        Some(_) => {}
+        none => return ast.NO_NODE
+    }
+    let name = match parser_core.parse_ident(p, "trait name") {
+        Some(id) => id
+        none => return ast.NO_NODE
+    }
+    let gp = if parser_core.check(p, token.TokenKind.Lt) {
+        parser_core.parse_generic_params(p)
+    } else {
+        parser_core.empty_generic_params()
+    }
+    let open = match parser_core.expect(p, token.TokenKind.LBrace, "E1024") {
+        Some(t) => t
+        none => {
+            let id = p.ast.trait_decls.len
+            p.ast.trait_decls.push(ast.TraitDecl {
+                is_pub: is_pub,
+                name: name,
+                gparams_start: gp.gparams_start,
+                gparams_len: gp.gparams_len,
+                gbounds_start: gp.gbounds_start,
+                gbounds_len: gp.gbounds_len,
+                methods_start: 0,
+                methods_len: 0,
+                attrs_start: 0,
+                attrs_len: 0,
+                span: source.span_merge(start, name.span),
+            })
+            return id
+        }
+    }
+
+    let mut methods: [i64] = []
+    while not parser_core.is_eof(p) and not parser_core.check(p, token.TokenKind.RBrace) {
+        let before = p.pos
+        let attrs = parser_expr.parse_attributes(p)
+        let k = parser_core.peek_kind(p)
+        if k == token.TokenKind.Fn or k == token.TokenKind.Async {
+            let sig_id = parse_fn_signature(p)
+            if sig_id >= 0 {
+                let (as_s, as_l) = ast.ast_push_attrs(p.ast, attrs)
+                let mut sig = p.ast.fn_sigs[sig_id]
+                sig.attrs_start = as_s
+                sig.attrs_len = as_l
+                p.ast.fn_sigs[sig_id] = sig
+                methods.push(sig_id)
+            }
+        } else {
+            let found = parser_core.current(p)
+            let found_desc = token.token_kind_describe(found.kind)
+            parser_core.emit_error(
+                p,
+                "E1020",
+                "Expected method signature ('fn') inside trait '{name.name}', found {found_desc}.",
+                found.span,
+                "expected 'fn' method signature",
+            )
+            let _ = parser_core.bump(p)
+        }
+        if p.pos == before {
+            let _ = parser_core.bump(p)
+        }
+    }
+
+    let close = parser_core.expect_closing(p, token.TokenKind.RBrace, open.span, "'{{'")
+    let (ms, ml) = ast.ast_push_ids(p.ast, methods)
+    let id = p.ast.trait_decls.len
+    p.ast.trait_decls.push(ast.TraitDecl {
+        is_pub: is_pub,
+        name: name,
+        gparams_start: gp.gparams_start,
+        gparams_len: gp.gparams_len,
+        gbounds_start: gp.gbounds_start,
+        gbounds_len: gp.gbounds_len,
+        methods_start: ms,
+        methods_len: ml,
+        attrs_start: 0,
+        attrs_len: 0,
+        span: source.span_merge(start, close),
+    })
+    return id
+}
+
+fn parse_fn_decl(p: mut parser_core.ParserState, is_pub: bool, start: source.Span) -> i64 {
+    let is_async = match parser_core.eat(p, token.TokenKind.Async) {
+        Some(_) => true
+        none => false
+    }
+    match parser_core.expect(p, token.TokenKind.Fn, "E1020") {
+        Some(_) => {}
+        none => return ast.NO_NODE
+    }
+    let name = match parser_core.parse_ident(p, "function name") {
+        Some(id) => id
+        none => ast.Ident { name: "<missing>", span: parser_core.current(p).span }
+    }
+    let gp = if parser_core.check(p, token.TokenKind.Lt) {
+        parser_core.parse_generic_params(p)
+    } else {
+        parser_core.empty_generic_params()
+    }
+    let (ps, pl) = parse_param_list(p)
+    let mut ret_ty = ast.NO_NODE
+    match parser_core.eat(p, token.TokenKind.Arrow) {
+        Some(_) => { ret_ty = parser_core.parse_type(p) }
+        none => {}
+    }
+    let (cs, cl) = parse_contract_clauses(p)
+    let body_block = if parser_core.check(p, token.TokenKind.LBrace) {
+        parser_expr.parse_block(p)
+    } else {
+        let found = parser_core.current(p)
+        let found_desc = token.token_kind_describe(found.kind)
+        parser_core.emit_error(
+            p,
+            "E1024",
+            "Expected function body block '{{ ... }}', found {found_desc}.",
+            found.span,
+            "expected '{{' to start function body",
+        )
+        ast.ast_add_block(p.ast, [], ast.NO_NODE, found.span)
+    }
+    let bsp = p.ast.blocks[body_block].span
+    let id = p.ast.fn_decls.len
+    p.ast.fn_decls.push(ast.FnDecl {
+        is_pub: is_pub,
+        is_async: is_async,
+        name: name,
+        gparams_start: gp.gparams_start,
+        gparams_len: gp.gparams_len,
+        gbounds_start: gp.gbounds_start,
+        gbounds_len: gp.gbounds_len,
+        params_start: ps,
+        params_len: pl,
+        ret_ty: ret_ty,
+        contracts_start: cs,
+        contracts_len: cl,
+        body_block: body_block,
+        attrs_start: 0,
+        attrs_len: 0,
+        span: source.span_merge(start, bsp),
+    })
+    return id
+}
+
+fn parse_extern_fn_decl(p: mut parser_core.ParserState, is_pub: bool, start: source.Span) -> i64 {
+    match parser_core.expect(p, token.TokenKind.Extern, "E1020") {
+        Some(_) => {}
+        none => return ast.NO_NODE
+    }
+    let is_async = match parser_core.eat(p, token.TokenKind.Async) {
+        Some(_) => true
+        none => false
+    }
+    match parser_core.expect(p, token.TokenKind.Fn, "E1020") {
+        Some(_) => {}
+        none => return ast.NO_NODE
+    }
+    let name = match parser_core.parse_ident(p, "external function name") {
+        Some(id) => id
+        none => return ast.NO_NODE
+    }
+    let gp = if parser_core.check(p, token.TokenKind.Lt) {
+        parser_core.parse_generic_params(p)
+    } else {
+        parser_core.empty_generic_params()
+    }
+    let (ps, pl) = parse_param_list(p)
+    let mut ret_ty = ast.NO_NODE
+    match parser_core.eat(p, token.TokenKind.Arrow) {
+        Some(_) => { ret_ty = parser_core.parse_type(p) }
+        none => {}
+    }
+    let (cs, cl) = parse_contract_clauses(p)
+    let end = p.prev_span
+    let sig_id = p.ast.fn_sigs.len
+    p.ast.fn_sigs.push(ast.FnSig {
+        is_async: is_async,
+        name: name,
+        gparams_start: gp.gparams_start,
+        gparams_len: gp.gparams_len,
+        gbounds_start: gp.gbounds_start,
+        gbounds_len: gp.gbounds_len,
+        params_start: ps,
+        params_len: pl,
+        ret_ty: ret_ty,
+        contracts_start: cs,
+        contracts_len: cl,
+        attrs_start: 0,
+        attrs_len: 0,
+        span: source.span_merge(start, end),
+    })
+    let id = p.ast.extern_fn_decls.len
+    p.ast.extern_fn_decls.push(ast.ExternFnDecl {
+        is_pub: is_pub,
+        sig_id: sig_id,
+        span: source.span_merge(start, end),
+    })
+    return id
+}
+
+fn parse_impl_decl(p: mut parser_core.ParserState, start: source.Span) -> i64 {
+    match parser_core.expect(p, token.TokenKind.Impl, "E1020") {
+        Some(_) => {}
+        none => return ast.NO_NODE
+    }
+    let gp = if parser_core.check(p, token.TokenKind.Lt) {
+        parser_core.parse_generic_params(p)
+    } else {
+        parser_core.empty_generic_params()
+    }
+    let first_ty = parser_core.parse_type(p)
+    let mut trait_path = ast.NO_NODE
+    let mut trait_ga_s: i64 = 0
+    let mut trait_ga_l: i64 = 0
+    let mut target_ty = first_ty
+
+    match parser_core.eat(p, token.TokenKind.For) {
+        Some(_) => {
+            let fnode = p.ast.types[first_ty]
+            if fnode.kind == ast.TypeKind.Named {
+                trait_path = fnode.path_id
+                trait_ga_s = fnode.list_start
+                trait_ga_l = fnode.list_len
+            } else {
+                parser_core.emit_error(
+                    p,
+                    "E1022",
+                    "Expected a trait path before 'for' in 'impl' declaration.",
+                    fnode.span,
+                    "expected trait path here",
+                )
+            }
+            target_ty = parser_core.parse_type(p)
+        }
+        none => {}
+    }
+
+    let open = match parser_core.expect(p, token.TokenKind.LBrace, "E1024") {
+        Some(t) => t
+        none => {
+            let tsp = p.ast.types[target_ty].span
+            let id = p.ast.impl_decls.len
+            p.ast.impl_decls.push(ast.ImplDecl {
+                gparams_start: gp.gparams_start,
+                gparams_len: gp.gparams_len,
+                gbounds_start: gp.gbounds_start,
+                gbounds_len: gp.gbounds_len,
+                trait_path: trait_path,
+                trait_gargs_start: trait_ga_s,
+                trait_gargs_len: trait_ga_l,
+                target_ty: target_ty,
+                methods_start: 0,
+                methods_len: 0,
+                attrs_start: 0,
+                attrs_len: 0,
+                span: source.span_merge(start, tsp),
+            })
+            return id
+        }
+    }
+
+    let mut methods: [i64] = []
+    while not parser_core.is_eof(p) and not parser_core.check(p, token.TokenKind.RBrace) {
+        let before = p.pos
+        let attrs = parser_expr.parse_attributes(p)
+        let mstart = parser_core.current(p).span
+        let k = parser_core.peek_kind(p)
+        if k == token.TokenKind.Pub {
+            let _ = parser_core.bump(p)
+            let nk = parser_core.peek_kind(p)
+            if nk == token.TokenKind.Fn or nk == token.TokenKind.Async {
+                let fid = parse_fn_decl(p, true, mstart)
+                if fid >= 0 {
+                    let (as_s, as_l) = ast.ast_push_attrs(p.ast, attrs)
+                    let mut fn_d = p.ast.fn_decls[fid]
+                    fn_d.attrs_start = as_s
+                    fn_d.attrs_len = as_l
+                    p.ast.fn_decls[fid] = fn_d
+                    methods.push(fid)
+                }
+            } else {
+                let found = parser_core.current(p)
+                let found_desc = token.token_kind_describe(found.kind)
+                parser_core.emit_error(
+                    p,
+                    "E1020",
+                    "Expected 'fn' after 'pub' inside 'impl', found {found_desc}.",
+                    found.span,
+                    "expected 'fn' method declaration",
+                )
+                let _ = parser_core.bump(p)
+            }
+        } else if k == token.TokenKind.Fn or k == token.TokenKind.Async {
+            let fid = parse_fn_decl(p, false, mstart)
+            if fid >= 0 {
+                let (as_s, as_l) = ast.ast_push_attrs(p.ast, attrs)
+                let mut fn_d = p.ast.fn_decls[fid]
+                fn_d.attrs_start = as_s
+                fn_d.attrs_len = as_l
+                p.ast.fn_decls[fid] = fn_d
+                methods.push(fid)
+            }
+        } else {
+            let found = parser_core.current(p)
+            let found_desc = token.token_kind_describe(found.kind)
+            parser_core.emit_error(
+                p,
+                "E1020",
+                "Expected method declaration ('fn') inside 'impl', found {found_desc}.",
+                found.span,
+                "expected 'fn' method declaration",
+            )
+            let _ = parser_core.bump(p)
+        }
+        if p.pos == before {
+            let _ = parser_core.bump(p)
+        }
+    }
+
+    let close = parser_core.expect_closing(p, token.TokenKind.RBrace, open.span, "'{{'")
+    let (ms, ml) = ast.ast_push_ids(p.ast, methods)
+    let id = p.ast.impl_decls.len
+    p.ast.impl_decls.push(ast.ImplDecl {
+        gparams_start: gp.gparams_start,
+        gparams_len: gp.gparams_len,
+        gbounds_start: gp.gbounds_start,
+        gbounds_len: gp.gbounds_len,
+        trait_path: trait_path,
+        trait_gargs_start: trait_ga_s,
+        trait_gargs_len: trait_ga_l,
+        target_ty: target_ty,
+        methods_start: ms,
+        methods_len: ml,
+        attrs_start: 0,
+        attrs_len: 0,
+        span: source.span_merge(start, close),
+    })
+    return id
+}
+
+fn parse_test_decl(p: mut parser_core.ParserState) -> i64 {
+    let test_tok = match parser_core.expect(p, token.TokenKind.Test, "E1028") {
+        Some(t) => t
+        none => return ast.NO_NODE
+    }
+    let cur = parser_core.current(p)
+    let mut tname = "<unnamed>"
+    let mut name_span = cur.span
+    if cur.kind == token.TokenKind.StringLit {
+        let tok = parser_core.bump(p)
+        tname = tok.text
+        name_span = tok.span
+    } else {
+        let found_desc = token.token_kind_describe(cur.kind)
+        parser_core.emit_error(
+            p,
+            "E1028",
+            "Expected string literal test name after 'test', found {found_desc}.",
+            cur.span,
+            "expected test name string literal, e.g. test \"my test\" {{ ... }}",
+        )
+        if cur.kind != token.TokenKind.LBrace and cur.kind != token.TokenKind.Eof {
+            let _ = parser_core.bump(p)
+        }
+    }
+
+    let body_block = if parser_core.check(p, token.TokenKind.LBrace) {
+        parser_expr.parse_block(p)
+    } else {
+        let found = parser_core.current(p)
+        let found_desc = token.token_kind_describe(found.kind)
+        parser_core.emit_error(
+            p,
+            "E1024",
+            "Expected test block '{{ ... }}', found {found_desc}.",
+            found.span,
+            "expected '{{' to start test body",
+        )
+        ast.ast_add_block(p.ast, [], ast.NO_NODE, found.span)
+    }
+    let bsp = p.ast.blocks[body_block].span
+    let id = p.ast.test_decls.len
+    p.ast.test_decls.push(ast.TestDecl {
+        name: tname,
+        name_span: name_span,
+        body_block: body_block,
+        attrs_start: 0,
+        attrs_len: 0,
+        span: source.span_merge(test_tok.span, bsp),
+    })
+    return id
+}
+
+fn attach_item_attrs(p: mut parser_core.ParserState, item: ast.ItemNode, attrs: [ast.Attribute]) {
+    if attrs.is_empty() {
+        return
+    }
+    let (as_s, as_l) = ast.ast_push_attrs(p.ast, attrs)
+    match item.kind {
+        ast.ItemKind.Use => {
+            let mut d = p.ast.use_decls[item.decl_idx]
+            d.attrs_start = as_s
+            d.attrs_len = as_l
+            p.ast.use_decls[item.decl_idx] = d
+        }
+        ast.ItemKind.Const => {
+            let mut d = p.ast.const_decls[item.decl_idx]
+            d.attrs_start = as_s
+            d.attrs_len = as_l
+            p.ast.const_decls[item.decl_idx] = d
+        }
+        ast.ItemKind.Struct => {
+            let mut d = p.ast.struct_decls[item.decl_idx]
+            d.attrs_start = as_s
+            d.attrs_len = as_l
+            p.ast.struct_decls[item.decl_idx] = d
+        }
+        ast.ItemKind.Enum => {
+            let mut d = p.ast.enum_decls[item.decl_idx]
+            d.attrs_start = as_s
+            d.attrs_len = as_l
+            p.ast.enum_decls[item.decl_idx] = d
+        }
+        ast.ItemKind.Trait => {
+            let mut d = p.ast.trait_decls[item.decl_idx]
+            d.attrs_start = as_s
+            d.attrs_len = as_l
+            p.ast.trait_decls[item.decl_idx] = d
+        }
+        ast.ItemKind.Impl => {
+            let mut d = p.ast.impl_decls[item.decl_idx]
+            d.attrs_start = as_s
+            d.attrs_len = as_l
+            p.ast.impl_decls[item.decl_idx] = d
+        }
+        ast.ItemKind.Fn => {
+            let mut d = p.ast.fn_decls[item.decl_idx]
+            d.attrs_start = as_s
+            d.attrs_len = as_l
+            p.ast.fn_decls[item.decl_idx] = d
+        }
+        ast.ItemKind.ExternFn => {
+            let ed = p.ast.extern_fn_decls[item.decl_idx]
+            let mut sig = p.ast.fn_sigs[ed.sig_id]
+            sig.attrs_start = as_s
+            sig.attrs_len = as_l
+            p.ast.fn_sigs[ed.sig_id] = sig
+        }
+        ast.ItemKind.Test => {
+            let mut d = p.ast.test_decls[item.decl_idx]
+            d.attrs_start = as_s
+            d.attrs_len = as_l
+            p.ast.test_decls[item.decl_idx] = d
+        }
+    }
+}
+
+fn parse_item_without_attrs(p: mut parser_core.ParserState) -> ast.ItemNode? {
+    let cur = parser_core.current(p)
+    let start = cur.span
+    if cur.kind == token.TokenKind.Use {
+        let idx = parse_use_decl(p)
+        if idx >= 0 {
+            let d = p.ast.use_decls[idx]
+            return Some(ast.ItemNode { kind: ast.ItemKind.Use, decl_idx: idx, span: d.span })
+        }
+        return none
+    }
+    if cur.kind == token.TokenKind.Test {
+        let idx = parse_test_decl(p)
+        if idx >= 0 {
+            let d = p.ast.test_decls[idx]
+            return Some(ast.ItemNode { kind: ast.ItemKind.Test, decl_idx: idx, span: d.span })
+        }
+        return none
+    }
+    if cur.kind == token.TokenKind.Const {
+        let idx = parser_expr.parse_const_decl(p, false, start)
+        if idx >= 0 {
+            let d = p.ast.const_decls[idx]
+            return Some(ast.ItemNode { kind: ast.ItemKind.Const, decl_idx: idx, span: d.span })
+        }
+        return none
+    }
+    if cur.kind == token.TokenKind.Struct {
+        let idx = parse_struct_decl(p, false, start)
+        if idx >= 0 {
+            let d = p.ast.struct_decls[idx]
+            return Some(ast.ItemNode { kind: ast.ItemKind.Struct, decl_idx: idx, span: d.span })
+        }
+        return none
+    }
+    if cur.kind == token.TokenKind.Enum {
+        let idx = parse_enum_decl(p, false, start)
+        if idx >= 0 {
+            let d = p.ast.enum_decls[idx]
+            return Some(ast.ItemNode { kind: ast.ItemKind.Enum, decl_idx: idx, span: d.span })
+        }
+        return none
+    }
+    if cur.kind == token.TokenKind.Trait {
+        let idx = parse_trait_decl(p, false, start)
+        if idx >= 0 {
+            let d = p.ast.trait_decls[idx]
+            return Some(ast.ItemNode { kind: ast.ItemKind.Trait, decl_idx: idx, span: d.span })
+        }
+        return none
+    }
+    if cur.kind == token.TokenKind.Impl {
+        let idx = parse_impl_decl(p, start)
+        if idx >= 0 {
+            let d = p.ast.impl_decls[idx]
+            return Some(ast.ItemNode { kind: ast.ItemKind.Impl, decl_idx: idx, span: d.span })
+        }
+        return none
+    }
+    if cur.kind == token.TokenKind.Extern {
+        let idx = parse_extern_fn_decl(p, false, start)
+        if idx >= 0 {
+            let d = p.ast.extern_fn_decls[idx]
+            return Some(ast.ItemNode { kind: ast.ItemKind.ExternFn, decl_idx: idx, span: d.span })
+        }
+        return none
+    }
+    if cur.kind == token.TokenKind.Fn or cur.kind == token.TokenKind.Async {
+        let idx = parse_fn_decl(p, false, start)
+        if idx >= 0 {
+            let d = p.ast.fn_decls[idx]
+            return Some(ast.ItemNode { kind: ast.ItemKind.Fn, decl_idx: idx, span: d.span })
+        }
+        return none
+    }
+    if cur.kind == token.TokenKind.Pub {
+        let _ = parser_core.bump(p)
+        let nk = parser_core.peek_kind(p)
+        if nk == token.TokenKind.Fn or nk == token.TokenKind.Async {
+            let idx = parse_fn_decl(p, true, start)
+            if idx >= 0 {
+                let d = p.ast.fn_decls[idx]
+                return Some(ast.ItemNode { kind: ast.ItemKind.Fn, decl_idx: idx, span: d.span })
+            }
+            return none
+        }
+        if nk == token.TokenKind.Extern {
+            let idx = parse_extern_fn_decl(p, true, start)
+            if idx >= 0 {
+                let d = p.ast.extern_fn_decls[idx]
+                return Some(ast.ItemNode { kind: ast.ItemKind.ExternFn, decl_idx: idx, span: d.span })
+            }
+            return none
+        }
+        if nk == token.TokenKind.Const {
+            let idx = parser_expr.parse_const_decl(p, true, start)
+            if idx >= 0 {
+                let d = p.ast.const_decls[idx]
+                return Some(ast.ItemNode { kind: ast.ItemKind.Const, decl_idx: idx, span: d.span })
+            }
+            return none
+        }
+        if nk == token.TokenKind.Struct {
+            let idx = parse_struct_decl(p, true, start)
+            if idx >= 0 {
+                let d = p.ast.struct_decls[idx]
+                return Some(ast.ItemNode { kind: ast.ItemKind.Struct, decl_idx: idx, span: d.span })
+            }
+            return none
+        }
+        if nk == token.TokenKind.Enum {
+            let idx = parse_enum_decl(p, true, start)
+            if idx >= 0 {
+                let d = p.ast.enum_decls[idx]
+                return Some(ast.ItemNode { kind: ast.ItemKind.Enum, decl_idx: idx, span: d.span })
+            }
+            return none
+        }
+        if nk == token.TokenKind.Trait {
+            let idx = parse_trait_decl(p, true, start)
+            if idx >= 0 {
+                let d = p.ast.trait_decls[idx]
+                return Some(ast.ItemNode { kind: ast.ItemKind.Trait, decl_idx: idx, span: d.span })
+            }
+            return none
+        }
+        let found = parser_core.current(p)
+        let found_desc = token.token_kind_describe(found.kind)
+        parser_core.emit_error(
+            p,
+            "E1020",
+            "Expected 'fn', 'const', 'struct', 'enum', or 'trait' after 'pub', found {found_desc}.",
+            found.span,
+            "expected declaration after 'pub'",
+        )
+        return none
+    }
+    if cur.kind == token.TokenKind.Ident and cur.text == "class" {
+        let tok = parser_core.bump(p)
+        parser_core.emit_error(
+            p,
+            "E1015",
+            "Keyword 'class' does not exist in Avocet; use 'struct', 'trait', and 'impl' instead.",
+            tok.span,
+            "replace 'class' with 'struct' + 'impl'",
+        )
+        return none
+    }
+    let found_desc = token.token_kind_describe(cur.kind)
+    parser_core.emit_error(
+        p,
+        "E1020",
+        "Unexpected {found_desc} at top level; expected 'fn', 'pub', 'const', 'use', or 'test'.",
+        cur.span,
+        "unexpected top-level token",
+    )
+    return none
+}
+
+pub fn parse_tokens(
+    src: source.SourceFile,
+    tokens: [token.Token],
+    lex_diags: [diag.Diagnostic],
+) -> ParseResult {
+    let mut p = parser_core.parser_state_new(src, tokens, lex_diags)
+    let start = parser_core.current(p).span
+    while not parser_core.is_eof(p) {
+        let before = p.pos
+        let attrs = parser_expr.parse_attributes(p)
+        match parse_item_without_attrs(p) {
+            Some(item) => {
+                attach_item_attrs(p, item, attrs)
+                p.ast.items.push(item)
+            }
+            none => {
+                if p.pos == before {
+                    let _ = parser_core.bump(p)
+                }
+                parser_core.synchronize_top_level(p)
+            }
+        }
+    }
+    p.ast.program_span = source.span_merge(start, p.prev_span)
+    return ParseResult {
+        ast: p.ast,
+        diagnostics: diag.diag_sort(p.diagnostics),
+    }
+}
+
+pub fn parse(src: source.SourceFile) -> ParseResult {
+    let lex_res = lexer.lex(src)
+    return parse_tokens(src, lex_res.tokens, lex_res.diagnostics)
+}
+
+// --- Inline tests: precedence, full grammar, syntax errors, and deep nesting ---
+
+test "newline sensitivity, no-struct-literal headers, and >> splitting" {
+    let code = "fn f(a: bool, b: i64) -> i64 \{\n    if a \{\n        return\n    \}\n    while b > 0 \{\n        return -1\n    \}\n    let x: Box<Box<i64>>= Box<Box<i64>> \{ val: Box<i64> \{ val: 1 \} \}\n    let y = b\n    -1\n    return y\n\}\n"
+    let src = source.source_new(0, "nl.avo", code)
+    let res = parse(src)
+    assert res.diagnostics.is_empty()
+    let fn_d = res.ast.fn_decls[0]
+    let blk = res.ast.blocks[fn_d.body_block]
+    // `let y = b` followed on next line by `-1` must stay two statements, not `b - 1`
+    assert blk.stmts_len == 6
+    let let_y = res.ast.stmts[res.ast.id_pool[blk.stmts_start + 3]]
+    let y_val = res.ast.exprs[let_y.node2]
+    assert y_val.kind == ast.ExprKind.Ident and y_val.text == "b"
+}
+
+test "operator precedence matches RFC-0001 including shift vs add" {
+    let src = source.source_new(0, "prec.avo", "fn f() -> i64 \{\n    let a = 1 + 2 << 3\n    let b = 1 + 2 * 3\n    let c = x ?? y or z and w\n    return a\n\}\n")
+    let res = parse(src)
+    assert res.diagnostics.is_empty()
+    let dump = ast_dump.dump_program(src, res.ast)
+    // 1 + 2 << 3 parses as (1 + 2) << 3
+    let fn_d = res.ast.fn_decls[0]
+    let blk = res.ast.blocks[fn_d.body_block]
+    let let_a = res.ast.stmts[res.ast.id_pool[blk.stmts_start]]
+    let e_shl = res.ast.exprs[let_a.node2]
+    assert e_shl.kind == ast.ExprKind.Binary and e_shl.bop == ast.BinaryOp.Shl
+    let e_add = res.ast.exprs[e_shl.node0]
+    assert e_add.kind == ast.ExprKind.Binary and e_add.bop == ast.BinaryOp.Add
+    // 1 + 2 * 3 parses as 1 + (2 * 3)
+    let let_b = res.ast.stmts[res.ast.id_pool[blk.stmts_start + 1]]
+    let e_plus = res.ast.exprs[let_b.node2]
+    assert e_plus.kind == ast.ExprKind.Binary and e_plus.bop == ast.BinaryOp.Add
+    let e_mul = res.ast.exprs[e_plus.node1]
+    assert e_mul.kind == ast.ExprKind.Binary and e_mul.bop == ast.BinaryOp.Mul
+    // x ?? y or z and w parses as x ?? (y or (z and w))
+    let let_c = res.ast.stmts[res.ast.id_pool[blk.stmts_start + 2]]
+    let e_coal = res.ast.exprs[let_c.node2]
+    assert e_coal.kind == ast.ExprKind.Binary and e_coal.bop == ast.BinaryOp.Coalesce
+    assert dump.contains("Binary <<")
+}
+
+test "parses generics >> splitting, struct literals, no-struct-lit headers, lambdas, and interpolation" {
+    let code = "use std.io as io\n@inline\npub struct Box<T> \{\n    pub val: T\n    invariant true\n\}\nfn demo(x: Box<Box<i64>>, y: (fn(i64) -> i64)?) -> str \{\n    let b = Box<Box<i64>> \{ val: Box<i64> \{ val: 1 \} \}\n    if x == b \{\n        let f = |a: i64| a + 1\n        return \"v=\{f(1):04x\}\"\n    \}\n    return \"ok\"\n\}\n"
+    let src = source.source_new(0, "full.avo", code)
+    let res = parse(src)
+    assert res.diagnostics.is_empty()
+    assert res.ast.items.len == 3
+    let dump = ast_dump.dump_program(src, res.ast)
+    assert dump.contains("Attr @inline")
+    assert dump.contains("Box<Box<i64>>")
+    assert dump.contains("(fn(i64) -> i64)?")
+    assert dump.contains("StructLit Box<Box<i64>>")
+    assert dump.contains("Lambda |a: i64|")
+    assert dump.contains("InterpExpr fmt=\"04x\"")
+}
+
+test "reports syntax errors E1012..E1030 and recovers cleanly" {
+    let code = "class Foo \{\}\nfn bad(x) \{\n    let a = null\n    let b = true || false\n    1 = 2\n    let s = \"bad \{\}\"\n\}\n"
+    let src = source.source_new(0, "errs.avo", code)
+    let res = parse(src)
+    let mut codes: [str] = []
+    for d in res.diagnostics {
+        codes.push(d.code)
+    }
+    assert codes.contains("E1015")
+    assert codes.contains("E1022")
+    assert codes.contains("E1013")
+    assert codes.contains("E1012")
+    assert codes.contains("E1029")
+    assert codes.contains("E1030")
+}
+
+test "deep nesting yields diagnostic instead of stack overflow" {
+    let open_p = "(".repeat(250)
+    let close_p = ")".repeat(250)
+    let src1 = source.source_new(0, "deep_expr.avo", "fn f() -> i64 \{ return " + open_p + "1" + close_p + " \}\n")
+    let r1 = parse(src1)
+    assert diag.diag_has_errors(r1.diagnostics)
+
+    let open_b = "[".repeat(250)
+    let close_b = "]".repeat(250)
+    let src2 = source.source_new(0, "deep_type.avo", "fn f(x: " + open_b + "i64" + close_b + ") \{\}\n")
+    let r2 = parse(src2)
+    assert diag.diag_has_errors(r2.diagnostics)
+}

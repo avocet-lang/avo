@@ -510,6 +510,177 @@ pub fn type_is_valid_map_key(id: i64) -> bool {
     return id == TY_I64 or id == TY_BOOL or id == TY_STR
 }
 
+// --- Compatibility and explicit numeric conversion rules (SC-01 / W05-01) ---
+
+pub fn type_unwrap_option(t: TypeTable, id: i64) -> i64? {
+    let e = t.entries[id]
+    if e.tag == TypeTag.Option {
+        return Some(e.arg0)
+    }
+    return none
+}
+
+pub fn type_is_option(t: TypeTable, id: i64) -> bool {
+    let e = t.entries[id]
+    return e.tag == TypeTag.Option
+}
+
+// Strict directional assignability: no implicit numeric casts, T -> T? injection allowed,
+// Never assignable to anything, Error suppresses cascades, [T] -> [T?] rejected.
+pub fn type_is_compatible(t: TypeTable, expected: i64, actual: i64) -> bool {
+    if expected == TY_ERROR or actual == TY_ERROR {
+        return true
+    }
+    if actual == TY_NEVER {
+        return true
+    }
+    if expected == actual {
+        return true
+    }
+    let exp = t.entries[expected]
+    let act = t.entries[actual]
+    if exp.tag == TypeTag.Option {
+        if act.tag == TypeTag.Option {
+            return type_is_compatible(t, exp.arg0, act.arg0)
+        }
+        return type_is_compatible(t, exp.arg0, actual)
+    }
+    if exp.tag == TypeTag.List and act.tag == TypeTag.List {
+        // Lists cannot implicitly box plain T elements into T? without rebuilding.
+        let exp_elem = t.entries[exp.arg0]
+        let act_elem = t.entries[act.arg0]
+        if exp_elem.tag == TypeTag.Option
+            and act_elem.tag != TypeTag.Option
+            and act.arg0 != TY_ERROR
+            and act.arg0 != TY_NEVER
+        {
+            return false
+        }
+        return type_is_compatible(t, exp.arg0, act.arg0)
+    }
+    if exp.tag == TypeTag.Map and act.tag == TypeTag.Map {
+        return type_is_compatible(t, exp.arg0, act.arg0)
+            and type_is_compatible(t, exp.arg1, act.arg1)
+    }
+    if exp.tag == TypeTag.Result and act.tag == TypeTag.Result {
+        return type_is_compatible(t, exp.arg0, act.arg0)
+            and type_is_compatible(t, exp.arg1, act.arg1)
+    }
+    if exp.tag == TypeTag.Tuple and act.tag == TypeTag.Tuple {
+        if exp.args_len != act.args_len {
+            return false
+        }
+        let mut i: i64 = 0
+        while i < exp.args_len {
+            let e_i = t.type_args[exp.args_start + i]
+            let a_i = t.type_args[act.args_start + i]
+            if not type_is_compatible(t, e_i, a_i) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    if exp.tag == TypeTag.Fn and act.tag == TypeTag.Fn {
+        if exp.args_len != act.args_len {
+            return false
+        }
+        let mut i: i64 = 0
+        while i < exp.args_len {
+            let e_i = t.type_args[exp.args_start + i]
+            let a_i = t.type_args[act.args_start + i]
+            if not type_is_compatible(t, e_i, a_i) {
+                return false
+            }
+            i += 1
+        }
+        return type_is_compatible(t, exp.arg0, act.arg0)
+    }
+    if (exp.tag == TypeTag.Struct and act.tag == TypeTag.Struct)
+        or (exp.tag == TypeTag.Enum and act.tag == TypeTag.Enum)
+    {
+        if exp.name != act.name or exp.args_len != act.args_len {
+            return false
+        }
+        let mut i: i64 = 0
+        while i < exp.args_len {
+            let e_i = t.type_args[exp.args_start + i]
+            let a_i = t.type_args[act.args_start + i]
+            if not type_is_compatible(t, e_i, a_i) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    return false
+}
+
+// True when assigning `actual` to `expected` performs an implicit T -> T? injection.
+pub fn type_needs_option_wrap(t: TypeTable, expected: i64, actual: i64) -> bool {
+    if expected == TY_ERROR or actual == TY_ERROR or actual == TY_NEVER {
+        return false
+    }
+    let exp = t.entries[expected]
+    let act = t.entries[actual]
+    if exp.tag == TypeTag.Option and act.tag != TypeTag.Option {
+        return type_is_compatible(t, exp.arg0, actual)
+    }
+    return false
+}
+
+// Equality requires bidirectional compatibility (disallows implicit T -> T? wrapping).
+pub fn type_is_eq_compatible(t: TypeTable, a: i64, b: i64) -> bool {
+    return type_is_compatible(t, a, b) and type_is_compatible(t, b, a)
+}
+
+// Returns Some(TypeId) for the 10 numeric conversion constructors (i8..u64, f32, f64).
+pub fn type_numeric_cast_target(name: str) -> i64? {
+    match type_from_primitive_name(name) {
+        Some(id) => {
+            if type_is_numeric(id) {
+                return Some(id)
+            }
+            return none
+        }
+        none => return none
+    }
+}
+
+// True when explicit conversion `target(src)` is statically permitted.
+pub fn type_check_numeric_cast(target: i64, src: i64) -> bool {
+    if not type_is_numeric(target) {
+        return false
+    }
+    if src == TY_ERROR or src == TY_NEVER {
+        return true
+    }
+    return type_is_numeric(src)
+}
+
+// Computes the joined type of two control-flow branches (e.g. if/else), or none if incompatible.
+pub fn type_unify_branches(t: TypeTable, a: i64, b: i64) -> i64? {
+    if a == TY_ERROR or b == TY_ERROR {
+        return Some(TY_ERROR)
+    }
+    if a == TY_NEVER {
+        return Some(b)
+    }
+    if b == TY_NEVER {
+        return Some(a)
+    }
+    if a == b {
+        return Some(a)
+    }
+    if type_is_compatible(t, a, b) {
+        return Some(a)
+    }
+    if type_is_compatible(t, b, a) {
+        return Some(b)
+    }
+    return none
+}
+
 // --- Integer ranges (including u64) ---
 
 pub fn type_int_range(id: i64) -> IntRange? {
@@ -897,4 +1068,68 @@ test "comparable and orderable on named and compound types" {
     assert not type_is_comparable(t, box_fn) and not type_is_comparable(t, tup_fn)
     assert not type_is_comparable(t, scope)
     assert not type_is_comparable(t, TY_ERROR) and not type_is_comparable(t, TY_NEVER)
+}
+
+test "type compatibility, option injection, never, error, and conversions" {
+    let mut t = type_table_new()
+    let opt_i64 = type_option(t, TY_I64)
+    let opt_opt_i64 = type_option(t, opt_i64)
+    let opt_err = type_option(t, TY_ERROR)
+    let list_i64 = type_list(t, TY_I64)
+    let list_opt_i64 = type_list(t, opt_i64)
+
+    // Strict identity vs compatibility (no implicit numeric casting)
+    assert type_is_compatible(t, TY_I64, TY_I64)
+    assert not type_is_compatible(t, TY_I64, TY_I32)
+    assert not type_is_compatible(t, TY_F64, TY_I64)
+    assert not type_is_compatible(t, TY_I64, TY_U64)
+    assert not type_is_compatible(t, TY_F64, TY_F32)
+
+    // T -> T? injection is directional
+    assert type_is_compatible(t, opt_i64, TY_I64)
+    assert type_needs_option_wrap(t, opt_i64, TY_I64)
+    assert not type_needs_option_wrap(t, opt_i64, opt_i64)
+    assert not type_is_compatible(t, TY_I64, opt_i64)
+    assert type_is_compatible(t, opt_opt_i64, TY_I64)
+    assert not type_is_compatible(t, opt_i64, opt_opt_i64)
+
+    // Open none (Option<Error>) is compatible with any Option<T> both ways
+    assert type_is_compatible(t, opt_i64, opt_err)
+    assert type_is_eq_compatible(t, opt_i64, opt_err)
+
+    // Equality rejects implicit T -> T?
+    assert not type_is_eq_compatible(t, opt_i64, TY_I64)
+    assert type_is_eq_compatible(t, opt_i64, opt_i64)
+
+    // [T] is not assignable to [T?]
+    assert not type_is_compatible(t, list_opt_i64, list_i64)
+    assert type_is_compatible(t, list_opt_i64, list_opt_i64)
+
+    // Never and Error handling
+    assert type_is_compatible(t, TY_I64, TY_NEVER)
+    assert not type_is_compatible(t, TY_NEVER, TY_I64)
+    assert type_is_compatible(t, TY_ERROR, TY_STR)
+    assert type_is_compatible(t, TY_I64, TY_ERROR)
+
+    // Branch unification
+    assert type_unify_branches(t, TY_NEVER, TY_I64) == Some(TY_I64)
+    assert type_unify_branches(t, TY_I64, TY_NEVER) == Some(TY_I64)
+    assert type_unify_branches(t, TY_NEVER, TY_NEVER) == Some(TY_NEVER)
+    assert type_unify_branches(t, TY_I64, opt_i64) == Some(opt_i64)
+    assert type_unify_branches(t, opt_i64, TY_I64) == Some(opt_i64)
+    assert type_unify_branches(t, TY_I64, TY_STR) == none
+
+    // Explicit numeric conversion constructors
+    assert type_numeric_cast_target("i8") == Some(TY_I8)
+    assert type_numeric_cast_target("u64") == Some(TY_U64)
+    assert type_numeric_cast_target("f32") == Some(TY_F32)
+    assert type_numeric_cast_target("f64") == Some(TY_F64)
+    assert type_numeric_cast_target("bool") == none
+    assert type_numeric_cast_target("str") == none
+    assert type_check_numeric_cast(TY_F64, TY_I64)
+    assert type_check_numeric_cast(TY_U8, TY_F32)
+    assert not type_check_numeric_cast(TY_I64, TY_BOOL)
+    assert not type_check_numeric_cast(TY_I64, TY_STR)
+    assert not type_check_numeric_cast(TY_BOOL, TY_I64)
+    assert type_check_numeric_cast(TY_I64, TY_ERROR)
 }
