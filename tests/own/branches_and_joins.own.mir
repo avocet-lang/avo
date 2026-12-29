@@ -1,0 +1,56 @@
+body #0 branches -> str entry=bb0
+  local _0 flag: bool (param)
+  local _1 early: bool (param)
+  local _2 x: str (binding)
+  local _3 r: str (binding)
+  local _4 : str (temp)
+  local _5 : bool (temp)
+  local _6 : str (temp)
+  local _7 : () (temp)
+  local _8 : str (temp)
+  local _9 : bool (temp)
+  local _10 : str (temp)
+  local _11 : () (temp)
+  local _12 : str (temp)
+  local _13 : () (temp)
+  local _14 : () (temp)
+  local _15 : str (temp)
+  bb0:
+    assign _4 = use[;](str("val"))
+    assign _2 = use[;](move(_4))
+    assign _5 = use[;](copy(_1))
+    branch operand=copy(_5) targets=1,2 cases=[] code="" message=""
+  bb1:
+    assign _6 = use[;](move(_2))
+    return operand=move(_6) targets=-1,-1 cases=[] code="" message=""
+  bb2:
+    assign _7 = use[;](unit)
+    assign _8 = use[;](str(""))
+    assign _3 = use[;](move(_8))
+    assign _9 = use[;](copy(_0))
+    branch operand=copy(_9) targets=3,4 cases=[] code="" message=""
+  bb3:
+    assign _10 = use[;](copy(_2))
+    assign _3 = use[;](move(_10))
+    assign _11 = use[;](unit)
+    goto operand=- targets=5,-1 cases=[] code="" message=""
+  bb4:
+    assign _12 = use[;](str("alt"))
+    assign _3 = use[;](move(_12))
+    assign _13 = use[;](unit)
+    goto operand=- targets=5,-1 cases=[] code="" message=""
+  bb5:
+    assign _14 = use[;](unit)
+    assign _15 = use[;](move(_3))
+    return operand=move(_15) targets=-1,-1 cases=[] code="" message=""
+body #1 main -> () entry=bb6
+  local _16 : bool (temp)
+  local _17 : bool (temp)
+  local _18 : str (temp)
+  local _19 : () (temp)
+  bb6:
+    assign _16 = use[;](bool(true))
+    assign _17 = use[;](bool(false))
+    call _18 = body#0(copy(_16), copy(_17))
+    assign _19 = use[;](unit)
+    return operand=- targets=-1,-1 cases=[] code="" message=""

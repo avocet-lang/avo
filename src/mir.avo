@@ -110,6 +110,7 @@ pub enum OperandKind {
     Constant
     Copy
     Move
+    Borrow
 }
 
 pub enum RvalueKind {
@@ -418,7 +419,7 @@ fn projection_name(k: ProjectionKind) -> str {
     match k { ProjectionKind.Field => return "field" ProjectionKind.TupleIndex => return "tuple" ProjectionKind.ListIndex => return "index" ProjectionKind.MapKey => return "key" ProjectionKind.EnumPayload => return "enum_payload" ProjectionKind.OptionalPayload => return "option_payload" ProjectionKind.ResultOkPayload => return "ok_payload" ProjectionKind.ResultErrPayload => return "err_payload" }
 }
 fn operand_name(k: OperandKind) -> str {
-    match k { OperandKind.Constant => return "const" OperandKind.Copy => return "copy" OperandKind.Move => return "move" }
+    match k { OperandKind.Constant => return "const" OperandKind.Copy => return "copy" OperandKind.Move => return "move" OperandKind.Borrow => return "borrow" }
 }
 fn value_name(k: RvalueKind) -> str {
     match k {

@@ -1,0 +1,39 @@
+fn pick(a: bool, b: bool, early: bool) -> str {
+    let base = "root"
+    if early {
+        return base
+    }
+    let mut res = ""
+    if a {
+        if b {
+            res = base
+        } else {
+            res = "branch_ab"
+        }
+    } else {
+        res = base + "_else"
+    }
+    let sym = if a { res + "!" } else { res + "?" }
+    return sym
+}
+
+fn reinit_branch(flag: bool) -> str {
+    let mut x = "first"
+    let mut taken = ""
+    if flag {
+        taken = x
+        x = "rebound"
+    } else {
+        taken = "none"
+    }
+    return taken + ":" + x
+}
+
+fn main() {
+    println(pick(true, true, true))
+    println(pick(true, true, false))
+    println(pick(true, false, false))
+    println(pick(false, true, false))
+    println(reinit_branch(true))
+    println(reinit_branch(false))
+}

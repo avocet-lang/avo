@@ -1,0 +1,62 @@
+body #0 step -> [str] entry=bb0
+  local _0 dst: [str] (param)
+  local _1 next: [str] (param)
+  local _2 saved: [str] (binding)
+  local _3 : [str] (temp)
+  local _4 : [str] (temp)
+  local _5 : [str] (temp)
+  bb0:
+    assign _3 = use[;](move(_0))
+    assign _2 = use[;](move(_3))
+    assign _4 = use[;](copy(_1))
+    assign _0 = use[;](move(_4))
+    assign _5 = use[;](move(_2))
+    return operand=move(_5) targets=-1,-1 cases=[] code="" message=""
+body #1 main -> () entry=bb1
+  local _6 cur: [str] (binding)
+  local _7 i: i64 (binding)
+  local _8 prev: [str] (binding)
+  local _9 : str (temp)
+  local _10 : [str] (temp)
+  local _11 : i64 (temp)
+  local _12 : i64 (temp)
+  local _13 : i64 (temp)
+  local _14 : bool (temp)
+  local _15 : str (temp)
+  local _16 : [str] (temp)
+  local _17 : [str] (temp)
+  local _18 : [str] (temp)
+  local _19 : i64 (temp)
+  local _20 : i64 (temp)
+  local _21 : i64 (temp)
+  local _22 : i64 (temp)
+  local _23 : () (temp)
+  local _24 : () (temp)
+  bb1:
+    assign _9 = use[;](str("a"))
+    assign _10 = list[;0](move(_9))
+    assign _6 = use[;](move(_10))
+    assign _11 = use[;](const(0))
+    assign _7 = use[;](copy(_11))
+    goto operand=- targets=2,-1 cases=[] code="" message=""
+  bb2:
+    assign _12 = use[;](copy(_7))
+    assign _13 = use[;](const(2))
+    assign _14 = binary[<;](copy(_12), copy(_13))
+    branch operand=copy(_14) targets=3,4 cases=[] code="" message=""
+  bb3:
+    assign _15 = use[;](str("b"))
+    assign _16 = list[;0](move(_15))
+    call _17 = body#0(mut _6, borrow(_16))
+    assign _8 = use[;](move(_17))
+    assign _18 = use[;](move(_8))
+    assign _19 = len[;](borrow(_18))
+    assign _20 = use[;](copy(_7))
+    assign _21 = use[;](const(1))
+    assign _22 = binary[+;](copy(_20), copy(_21))
+    assign _7 = use[;](copy(_22))
+    assign _23 = use[;](unit)
+    goto operand=- targets=2,-1 cases=[] code="" message=""
+  bb4:
+    assign _24 = use[;](unit)
+    return operand=- targets=-1,-1 cases=[] code="" message=""

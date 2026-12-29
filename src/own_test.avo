@@ -1,0 +1,203 @@
+// End-to-end ownership marking and interpreter equivalence tests (SC-03 / Week 11).
+// Verifies that real Avocet programs with branches, loops, short-circuit operators,
+// mutable parameters, structs, lists, maps, and traps produce identical interpreter
+// results before and after L6 ownership marking (`own.analyze_and_check`).
+
+use source
+use diag
+use mir
+use check
+use lower
+use verify
+use own
+use interp
+use interp_val
+
+fn lower_source(src_text: str) -> mir.MirProgram {
+    let checked = check.check_source(source.source_new(0, "own_test.avo", src_text))
+    if diag.diag_has_errors(checked.diagnostics) {
+        println(diag.diag_render_all_files(checked.hir.sources, checked.diagnostics))
+    }
+    assert not diag.diag_has_errors(checked.diagnostics)
+    assert checked.verify_errors.is_empty()
+    let lowered = lower.lower(checked.hir)
+    assert lowered.diagnostics.is_empty()
+    assert verify.verify(lowered.program).is_empty()
+    return lowered.program
+}
+
+fn verify_before_after_interp(src_text: str, want_stdout: str, want_trap_code: str) -> own.OwnStats {
+    let before = lower_source(src_text)
+    let mut after = lower_source(src_text)
+    let (stats, own_errs) = own.analyze_and_check(after)
+    assert own_errs.is_empty()
+    assert verify.verify(after).is_empty()
+
+    let main_before = interp.find_main_body(before)
+    let main_after = interp.find_main_body(after)
+    assert main_before >= 0 and main_before == main_after
+
+    let opts = interp.default_options()
+    let rb = interp.run_body(before, main_before, opts)
+    let ra = interp.run_body(after, main_after, opts)
+
+    assert rb.status == ra.status
+    assert rb.stdout == ra.stdout
+    assert rb.trap_code == ra.trap_code
+    assert rb.trap_msg == ra.trap_msg
+    assert rb.return_val.kind == ra.return_val.kind
+    assert rb.return_val.i == ra.return_val.i
+    assert rb.return_val.u == ra.return_val.u
+
+    if want_trap_code.is_empty() {
+        assert ra.status == interp.InterpStatus.Ok
+        assert ra.stdout == want_stdout
+    } else {
+        assert ra.status == interp.InterpStatus.Trap
+        assert ra.trap_code == want_trap_code
+        assert ra.stdout == want_stdout
+    }
+    return stats
+}
+
+test "surface assignment shares without invalidating source and preserves interpreter results" {
+    let lines = [
+        "struct Box \{ tag: str, items: [i64] \}",
+        "fn inspect(b: Box) -> i64 \{",
+        "    return b.tag.len + b.items.len",
+        "\}",
+        "fn main() \{",
+        "    let mut a = Box \{ tag: \"alpha\", items: [1, 2, 3] \}",
+        "    let b = a",
+        "    a.items.push(4)",
+        "    a.tag = \"beta\"",
+        "    println(\"\{a.tag\}:\{a.items.len\}|\{b.tag\}:\{b.items.len\}|\{inspect(a)\}|\{inspect(b)\}\")",
+        "\}",
+    ]
+    let stats = verify_before_after_interp(lines.join("\n"), "beta:4|alpha:3|8|8\n", "")
+    assert stats.marked_move > 0
+    assert stats.marked_borrow > 0
+    assert stats.marked_copy > 0
+}
+
+test "control flow branches, symmetric/asymmetric joins, and early returns preserve results" {
+    let lines = [
+        "fn choose(flag: bool, early: bool) -> str \{",
+        "    let x = \"hello\"",
+        "    if early \{",
+        "        return x",
+        "    \}",
+        "    let mut out = \"\"",
+        "    if flag \{",
+        "        out = x",
+        "    \} else \{",
+        "        out = \"world\"",
+        "    \}",
+        "    let sym = if flag \{ x + \"!\" \} else \{ x + \"?\" \}",
+        "    return out + \"/\" + sym",
+        "\}",
+        "fn main() \{",
+        "    println(choose(true, true))",
+        "    println(choose(true, false))",
+        "    println(choose(false, false))",
+        "\}",
+    ]
+    let stats = verify_before_after_interp(lines.join("\n"), "hello\nhello/hello!\nworld/hello?\n", "")
+    assert stats.marked_move > 0
+    assert stats.marked_borrow > 0
+}
+
+test "while loops, range/list for loops, and reassignment in loops preserve results" {
+    let lines = [
+        "fn main() \{",
+        "    let mut acc = \"\"",
+        "    let words = [\"a\", \"bb\", \"ccc\"]",
+        "    for w in words \{",
+        "        acc = acc + w",
+        "    \}",
+        "    let mut i: i64 = 0",
+        "    let mut xs: [str] = []",
+        "    while i < 3 \{",
+        "        let tmp = acc",
+        "        xs.push(tmp)",
+        "        i += 1",
+        "    \}",
+        "    let mut total: i64 = 0",
+        "    for k in 0..xs.len \{",
+        "        total += xs[k].len",
+        "    \}",
+        "    println(\"\{acc\}:\{xs.len\}:\{total\}\")",
+        "\}",
+    ]
+    let stats = verify_before_after_interp(lines.join("\n"), "abbccc:3:18\n", "")
+    assert stats.marked_move > 0
+    assert stats.marked_borrow > 0
+}
+
+test "mut parameters, swap/overwrite, and aliasing with value param preserve results" {
+    let lines = [
+        "fn take_and_replace(dst: mut [str], next: [str]) -> [str] \{",
+        "    let saved = dst",
+        "    dst = next",
+        "    return saved",
+        "\}",
+        "fn append_snapshot(dst: mut [i64], snap: [i64]) \{",
+        "    for v in snap \{",
+        "        dst.push(v * 10)",
+        "    \}",
+        "\}",
+        "fn main() \{",
+        "    let mut a = [\"one\", \"two\"]",
+        "    let prev = take_and_replace(a, [\"three\"])",
+        "    let mut nums = [1, 2]",
+        "    append_snapshot(nums, nums)",
+        "    println(\"\{prev.len\}:\{a[0]\}:\{nums.len\}:\{nums[2]\}:\{nums[3]\}\")",
+        "\}",
+    ]
+    let stats = verify_before_after_interp(lines.join("\n"), "2:three:4:10:20\n", "")
+    assert stats.marked_move > 0
+    assert stats.marked_borrow > 0
+}
+
+test "short-circuit and/or/coalesce, maps, and traps preserve results after marking" {
+    let lines = [
+        "fn main() \{",
+        "    let mut m: \{str: str\} = \{\"k\": \"val\"\}",
+        "    let k = \"k\"",
+        "    let got = m.get(k) ?? \"fallback\"",
+        "    let miss = m.get(\"missing\") ?? (\"def\" + \"ault\")",
+        "    let ok = m.contains(k) and got.len == 3 or miss.len == 0",
+        "    m[k] = k",
+        "    println(\"\{got\}|\{miss\}|\{ok\}|\{m[k]\}\")",
+        "\}",
+    ]
+    let stats = verify_before_after_interp(lines.join("\n"), "val|default|true|k\n", "")
+    assert stats.marked_move > 0
+    assert stats.marked_borrow > 0
+
+    let trap_lines = [
+        "fn main() \{",
+        "    let mut xs = [\"a\", \"b\"]",
+        "    let mut i = 5",
+        "    println(xs[i])",
+        "\}",
+    ]
+    let _ = verify_before_after_interp(trap_lines.join("\n"), "", "E3023")
+}
+
+test "self-referential acyclic update and collection adapters preserve results after marking" {
+    let lines = [
+        "struct Node \{ val: i64, next: [Node] \}",
+        "fn main() \{",
+        "    let mut a = Node \{ val: 1, next: [] \}",
+        "    a.next = [a]",
+        "    a.val = 2",
+        "    let names = [\"alice\", \"bob\", \"charlie\"]",
+        "    let lens = names.filter(|s| s.len >= 4).map(|s| s.len)",
+        "    println(\"\{a.val\}:\{a.next[0].val\}:\{lens.len\}:\{lens[0]\}:\{lens[1]\}\")",
+        "\}",
+    ]
+    let stats = verify_before_after_interp(lines.join("\n"), "2:1:2:5:7\n", "")
+    assert stats.marked_move > 0
+    assert stats.marked_borrow > 0
+}

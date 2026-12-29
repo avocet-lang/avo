@@ -300,7 +300,7 @@ fn init_const_cache(rt: mut Interp) {
     i = 0
     while i < rt.p.operands.len {
         let op = rt.p.operands[i]
-        if op.kind == mir.OperandKind.Copy and op.place >= 0 {
+        if (op.kind == mir.OperandKind.Copy or op.kind == mir.OperandKind.Borrow) and op.place >= 0 {
             rt.op_slot_rel.push(rt.place_slot_rel[op.place])
         } else {
             rt.op_slot_rel.push(-1)

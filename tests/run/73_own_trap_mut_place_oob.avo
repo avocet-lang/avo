@@ -1,0 +1,12 @@
+fn mutate_elem(dst: mut str, suffix: str) {
+    dst = dst + suffix
+}
+
+fn main() {
+    let mut xs = ["a", "b"]
+    let tag = "ok"
+    println(tag)
+    let mut bad: i64 = 5
+    mutate_elem(xs[bad], tag)
+    println(xs[0])
+}

@@ -1,0 +1,19 @@
+fn read_len(s: str) -> i64 {
+    return s.len
+}
+
+fn demo(borrowed: str, mut_p: mut str) -> str {
+    let n = read_len(borrowed)
+    let a = borrowed
+    let b = a
+    let c = a
+    let saved = mut_p
+    mut_p = b
+    let _ = n + saved.len
+    return c
+}
+
+fn main() {
+    let mut m = "start"
+    let _ = demo("hello", m)
+}

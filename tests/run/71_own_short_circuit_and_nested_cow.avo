@@ -1,0 +1,39 @@
+struct Node {
+    val: i64
+    next: [Node]
+}
+
+fn dup_pair(s: str) -> (str, str) {
+    let local = s + "!"
+    return (local, local)
+}
+
+fn check_len(s: str, expect: i64) -> bool {
+    return s.len == expect
+}
+
+fn main() {
+    let mut opt: str? = "init"
+    let mut i: i64 = 0
+    while i < 3 {
+        let cur = opt ?? "none"
+        let (p, q) = dup_pair(cur)
+        opt = Some(p + ":" + q)
+        i += 1
+    }
+    println(opt ?? "empty")
+
+    let mut m: {str: [str]} = {"a": ["1"]}
+    let k = "a"
+    let snap = m
+    m[k].push(k)
+    let k2 = "b"
+    m[k2] = [k2, k]
+    let ok = check_len(k, 1) and check_len(k2, 1) or check_len("zzz", 99)
+    println("{snap[k].len}|{m[k].len}|{m[k2].join(",")}|{ok}")
+
+    let mut n = Node { val: 1, next: [] }
+    n.next = [n]
+    n.val = 2
+    println("{n.val}:{n.next[0].val}")
+}

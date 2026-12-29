@@ -4,7 +4,7 @@
 // Each axis is a program family that repeats one kind of construct. The check compiles it at size n
 // and 4n. Linear work takes about 4 times longer and quadratic work 16 times longer, so a ratio above
 // MAX_RATIO means that some step scans or analyses the whole input again for every item.
-// `avo mir` runs every phase from reading files to verified MIR.
+// `avo own` runs every phase from reading files through verified and ownership-checked MIR.
 //
 // usage: check-scale.mjs [--no-build] [--linux] [--jobs n] [--only axis,axis] [--verbose]
 import { spawn } from "node:child_process";
@@ -44,6 +44,15 @@ const AXES = {
   float_ops: [2000, (n) => `fn g(x: f64) -> f64 {\n    let mut a = x\n${rep(n, (i) => `    a = (a + ${i}.5).min(${i + 10}.0)`)}\n    return a\n}${MAIN}`],
   list_adapters: [400, (n) => `fn g(xs: [i64]) -> i64 {\n    let mut a: i64 = 0\n${rep(n, (i) => `    a += xs.filter(|x| x > ${i}).count(|x| x > 0)`)}\n    return a\n}${MAIN}`],
   static_bounds: [2000, (n) => `fn g() -> i64 {\n    let xs = [1, 2, 3, 4]\n    let mut a: i64 = 0\n${rep(n, (i) => `    a += xs[${i % 4}]`)}\n    return a\n}${MAIN}`],
+  own_moves: [2000, (n) => `fn g() -> str {\n    let s0 = "a"\n${rep(n, (i) => `    let s${i + 1} = s${i}`)}\n    return s${n}\n}${MAIN}`],
+  own_long_lived: [500, (n) => `fn g(c: i64) -> i64 {\n${rep(n, (i) => ` let v${i} = [c, ${i}]`)}\n let mut a = 0\n${rep(n, (i) => ` if c > ${i} { a = a + 1 } else { a = a - 1 }`)}\n${rep(n, (i) => ` a = a + v${i}[0]`)}\n return a\n}\nfn main() { println("{g(1)}") }\n`],
+  own_live_in_loop: [500, (n) => `fn g(c: i64) -> i64 {\n let mut a = 0\n let mut k = 0\n while k < 2 { k = k + 1\n${rep(n, (i) => ` let v${i} = [c, ${i}]\n if c > ${i} { a = a + v${i}[0] } else { a = a - 1 }`)}\n${rep(n, (i) => ` a = a + v${i}[1]`)}\n }\n return a\n}\nfn main() { println("{g(1)}") }\n`],
+  own_live_across_branches: [500, (n) => `fn g(c: bool) {\n${rep(n, (i) => `    let s${i} = "v${i}"`)}\n${rep(n, () => `    if c { println("a") } else { println("b") }`)}\n${rep(n, (i) => `    println(s${i})`)}\n}${MAIN}`],
+  own_live_multiple_uses: [500, (n) => `fn g(c: bool) {\n${rep(n, (i) => `    let s${i} = "v${i}"`)}\n${rep(n, () => `    if c { println("a") } else { println("b") }`)}\n${rep(n, (i) => `    println(s${i})`)}\n    if c { println("end") }\n${rep(n, (i) => `    println(s${i})`)}\n}${MAIN}`],
+  own_live_between_uses: [500, (n) => `fn g(c: bool) {\n${rep(n, (i) => `    let s${i} = "v${i}"`)}\n${rep(n, (i) => `    println(s${i})`)}\n${rep(n, () => `    if c { println("a") } else { println("b") }`)}\n${rep(n, (i) => `    println(s${i})`)}\n}${MAIN}`],
+  own_branch_joins: [1000, (n) => `fn g(c: bool) -> str {\n    let mut acc = "init"\n${rep(n, (i) => `    let t${i} = "v${i}"\n    if c { acc = t${i} } else { acc = "alt" }`)}\n    return acc\n}${MAIN}`],
+  own_loop_reinit: [500, (n) => `fn g(k: i64) -> str {\n    let mut s = "s"\n    let mut i: i64 = 0\n${rep(n, (i) => `    while i < ${i} { let t = s\n s = t + "x"\n i += 1 }`)}\n    return s\n}${MAIN}`],
+  own_mut_params: [1500, (n) => `fn swap_in(dst: mut [str], src: [str]) -> i64 {\n    let prev = dst\n    dst = src\n    return prev.len\n}\nfn g() -> i64 {\n    let mut a = ["x"]\n    let mut total: i64 = 0\n${rep(n, (i) => `    total += swap_in(a, ["v${i}"])`)}\n    return total\n}${MAIN}`],
   structs: [1500, (n) => rep(n, (i) => `struct S${i} { a: i64, b: str }\nfn m${i}() -> S${i} { return S${i} { a: 1, b: "x" } }`) + MAIN],
   struct_fields: [3000, (n) => `struct S {\n${rep(n, (i) => ` f${i}: i64,`)}\n}\nfn mk() -> S { return S { ${rep(n, (i) => `f${i}: ${i}`, ", ")} } }\n` +
     `fn g(s: S) {\n${rep(n, (i) => ` let v${i} = s.f${i}`)}\n}` + MAIN],
@@ -96,7 +105,7 @@ function writeAxis(root, axis, n) {
 }
 
 function runOnce(ctx, file) {
-  const args = ["mir", toTargetPath(ctx, file)];
+  const args = ["own", toTargetPath(ctx, file)];
   const cmd = ctx.useWsl
     ? ["wsl.exe", ["-e", "bash", "-c", 'ulimit -v 8000000; exec "$@"', "_", ctx.targetAvo, ...args]]
     : ctx.targetLinux ? ["bash", ["-c", 'ulimit -v 8000000; exec "$@"', "_", ctx.targetAvo, ...args]] : [ctx.targetAvo, args];

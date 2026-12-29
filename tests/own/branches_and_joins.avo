@@ -1,0 +1,17 @@
+fn branches(flag: bool, early: bool) -> str {
+    let x = "val"
+    if early {
+        return x
+    }
+    let mut r = ""
+    if flag {
+        r = x
+    } else {
+        r = "alt"
+    }
+    return r
+}
+
+fn main() {
+    let _ = branches(true, false)
+}

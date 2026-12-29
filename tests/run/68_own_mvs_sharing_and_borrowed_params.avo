@@ -1,0 +1,29 @@
+struct Pair {
+    left: [i64]
+    right: str
+}
+
+fn sum_pair(p: Pair) -> i64 {
+    let mut s: i64 = p.right.len
+    for x in p.left {
+        s += x
+    }
+    return s
+}
+
+fn forward_len(s: str) -> i64 {
+    return inner_len(s) + s.len
+}
+
+fn inner_len(s: str) -> i64 {
+    return s.len
+}
+
+fn main() {
+    let mut a = Pair { left: [1, 2], right: "hi" }
+    let b = a
+    let c = a
+    a.left.push(3)
+    a.right = "hello"
+    println("{sum_pair(a)}|{sum_pair(b)}|{sum_pair(c)}|{forward_len(a.right)}|{forward_len(b.right)}")
+}

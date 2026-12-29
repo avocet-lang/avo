@@ -532,12 +532,10 @@ fn structural(p: mir.MirProgram) -> [str] {
 }
 
 // Definite initialization is tracked only for whole locals.
-// Sparse per-variable backward reachability over the reachable CFG avoids O(blocks * locals) blowup
-// while remaining exact with respect to M-04 intersection fixed-point semantics.
+// Summarize local events once; solve the M-04 fixed point in batches of 64 locals.
 struct InitScan {
     body: mir.MirBody
     cur_block: i64
-    entry_rel: i64
     local_stamp: [i64]
     local_state: [i64]
     touched_locals: [i64]
@@ -545,16 +543,12 @@ struct InitScan {
     var_use_last: [i64]
     use_block: [i64]
     use_next: [i64]
-    used_in_entry: [bool]
     var_gen_head: [i64]
     gen_block: [i64]
     gen_next: [i64]
-    gen_count: [i64]
-    gen_in_entry: [bool]
     var_kill_head: [i64]
     kill_block: [i64]
     kill_next: [i64]
-    kill_count: [i64]
 }
 
 fn scan_record_read(s: mut InitScan, local_rel: i64, errors: mut [str]) {
@@ -565,7 +559,6 @@ fn scan_record_read(s: mut InitScan, local_rel: i64, errors: mut [str]) {
             s.use_block.push(s.cur_block)
             s.use_next.push(s.var_use_head[local_rel])
             s.var_use_head[local_rel] = idx
-            if s.cur_block == s.entry_rel { s.used_in_entry[local_rel] = true }
         }
     } else if s.local_state[local_rel] == 0 {
         errors.push("read of uninitialized place")
@@ -648,14 +641,11 @@ fn scan_block_init(p: mir.MirProgram, s: mut InitScan, block: mir.MirBlock, erro
             s.gen_block.push(s.cur_block)
             s.gen_next.push(s.var_gen_head[v])
             s.var_gen_head[v] = idx
-            s.gen_count[v] += 1
-            if s.cur_block == s.entry_rel { s.gen_in_entry[v] = true }
         } else {
             let idx = s.kill_block.len
             s.kill_block.push(s.cur_block)
             s.kill_next.push(s.var_kill_head[v])
             s.var_kill_head[v] = idx
-            s.kill_count[v] += 1
         }
     }
     s.touched_locals = []
@@ -681,20 +671,18 @@ fn dataflow_body(p: mir.MirProgram, body_id: i64, errors: mut [str]) {
     let entry_rel = body.entry - body.blocks_start
     let mut reachable: [bool] = []
     let mut heads: [i64] = []
-    let mut gen_stamp: [i64] = []
-    let mut kill_stamp: [i64] = []
-    let mut visit_stamp: [i64] = []
+    let mut succ_heads: [i64] = []
     let mut i: i64 = 0
     while i < bcount {
         reachable.push(false)
         heads.push(-1)
-        gen_stamp.push(0)
-        kill_stamp.push(0)
-        visit_stamp.push(0)
+        succ_heads.push(-1)
         i += 1
     }
     let mut pred_from: [i64] = []
     let mut pred_next: [i64] = []
+    let mut succ_to: [i64] = []
+    let mut succ_next: [i64] = []
     i = 0
     while i < bcount {
         for target in successors(p, body.blocks_start + i) {
@@ -702,6 +690,9 @@ fn dataflow_body(p: mir.MirProgram, body_id: i64, errors: mut [str]) {
             pred_from.push(i)
             pred_next.push(heads[dest])
             heads[dest] = pred_from.len - 1
+            succ_to.push(dest)
+            succ_next.push(succ_heads[i])
+            succ_heads[i] = succ_to.len - 1
         }
         i += 1
     }
@@ -710,16 +701,17 @@ fn dataflow_body(p: mir.MirProgram, body_id: i64, errors: mut [str]) {
     let mut pos: i64 = 0
     while pos < queue.len {
         let bi = queue[pos]
-        for target in successors(p, body.blocks_start + bi) {
-            let dest = target - body.blocks_start
+        let mut edge = succ_heads[bi]
+        while edge >= 0 {
+            let dest = succ_to[edge]
             if not reachable[dest] { reachable[dest] = true queue.push(dest) }
+            edge = succ_next[edge]
         }
         pos += 1
     }
     let mut scan = InitScan {
         body: body,
         cur_block: 0,
-        entry_rel: entry_rel,
         local_stamp: [],
         local_state: [],
         touched_locals: [],
@@ -727,16 +719,12 @@ fn dataflow_body(p: mir.MirProgram, body_id: i64, errors: mut [str]) {
         var_use_last: [],
         use_block: [],
         use_next: [],
-        used_in_entry: [],
         var_gen_head: [],
         gen_block: [],
         gen_next: [],
-        gen_count: [],
-        gen_in_entry: [],
         var_kill_head: [],
         kill_block: [],
         kill_next: [],
-        kill_count: [],
     }
     i = 0
     while i < width {
@@ -744,12 +732,8 @@ fn dataflow_body(p: mir.MirProgram, body_id: i64, errors: mut [str]) {
         scan.local_state.push(0)
         scan.var_use_head.push(-1)
         scan.var_use_last.push(-1)
-        scan.used_in_entry.push(false)
         scan.var_gen_head.push(-1)
-        scan.gen_count.push(0)
-        scan.gen_in_entry.push(false)
         scan.var_kill_head.push(-1)
-        scan.kill_count.push(0)
         i += 1
     }
     i = 0
@@ -760,72 +744,107 @@ fn dataflow_body(p: mir.MirProgram, body_id: i64, errors: mut [str]) {
         }
         i += 1
     }
-    let mut stamp: i64 = 0
+    // Search backwards from upward-exposed reads in batches of 64 locals.
+    // A whole-local initialization stops a path; a move/drop or the original
+    // uninitialized entry witnesses an error. Event lists come from the scan.
+    let mut candidates: [i64] = []
     let mut v: i64 = 0
     while v < width {
-        if scan.var_use_head[v] >= 0 {
-            let local = p.locals[body.locals_start + v]
-            let is_param = local.origin == mir.LocalOrigin.Param
-            if is_param and scan.kill_count[v] == 0 {
-                // Parameter is initialized on entry and never killed.
-            } else if not is_param and scan.gen_count[v] == 0 {
-                errors.push("read of uninitialized place")
-            } else if scan.kill_count[v] == 0 and scan.gen_in_entry[v] {
-                if not is_param and scan.used_in_entry[v] {
-                    errors.push("read of uninitialized place")
-                }
-            } else {
-                stamp += 1
-                let mut e = scan.var_gen_head[v]
-                while e >= 0 {
-                    gen_stamp[scan.gen_block[e]] = stamp
-                    e = scan.gen_next[e]
-                }
-                e = scan.var_kill_head[v]
-                while e >= 0 {
-                    kill_stamp[scan.kill_block[e]] = stamp
-                    e = scan.kill_next[e]
-                }
-                let mut bfs: [i64] = []
-                let mut failed = false
-                e = scan.var_use_head[v]
-                while e >= 0 {
-                    let u = scan.use_block[e]
-                    if u == entry_rel and not is_param {
-                        failed = true
-                    } else if visit_stamp[u] != stamp {
-                        visit_stamp[u] = stamp
-                        bfs.push(u)
-                    }
-                    e = scan.use_next[e]
-                }
-                let mut qpos: i64 = 0
-                while qpos < bfs.len and not failed {
-                    let cur = bfs[qpos]
-                    qpos += 1
-                    let mut edge = heads[cur]
-                    while edge >= 0 and not failed {
-                        let pred = pred_from[edge]
-                        if reachable[pred] {
-                            if gen_stamp[pred] == stamp {
-                                // Predecessor definitely initializes v.
-                            } else if kill_stamp[pred] == stamp {
-                                failed = true
-                            } else if pred == entry_rel and not is_param {
-                                failed = true
-                            } else if visit_stamp[pred] != stamp {
-                                visit_stamp[pred] = stamp
-                                bfs.push(pred)
-                            }
-                        }
-                        edge = pred_next[edge]
-                    }
-                }
-                if failed { errors.push("read of uninitialized place") }
-            }
-        }
+        if scan.var_use_head[v] >= 0 { candidates.push(v) }
         v += 1
     }
+    let mut need: [u64] = []
+    let mut gen_bits: [u64] = []
+    let mut kill_bits: [u64] = []
+    let mut queued: [bool] = []
+    let mut active_stamp: [i64] = []
+    i = 0
+    while i < bcount {
+        need.push(0) gen_bits.push(0) kill_bits.push(0)
+        queued.push(false) active_stamp.push(0)
+        i += 1
+    }
+    let all: u64 = 18446744073709551615
+    let mut base: i64 = 0
+    let mut batch: i64 = 0
+    while base < candidates.len {
+        batch += 1
+        let mut active: [i64] = []
+        let mut work: [i64] = []
+        let mut entry_uninit: u64 = 0
+        let mut n: i64 = 0
+        while n < 64 and base + n < candidates.len {
+            v = candidates[base + n]
+            let one: u64 = 1
+            let bit = one << n
+            if p.locals[body.locals_start + v].origin != mir.LocalOrigin.Param {
+                entry_uninit = entry_uninit | bit
+            }
+            let mut e = scan.var_gen_head[v]
+            while e >= 0 {
+                let block = scan.gen_block[e]
+                if active_stamp[block] != batch { active_stamp[block] = batch active.push(block) }
+                gen_bits[block] = gen_bits[block] | bit
+                e = scan.gen_next[e]
+            }
+            e = scan.var_kill_head[v]
+            while e >= 0 {
+                let block = scan.kill_block[e]
+                if active_stamp[block] != batch { active_stamp[block] = batch active.push(block) }
+                kill_bits[block] = kill_bits[block] | bit
+                e = scan.kill_next[e]
+            }
+            e = scan.var_use_head[v]
+            while e >= 0 {
+                let block = scan.use_block[e]
+                if active_stamp[block] != batch { active_stamp[block] = batch active.push(block) }
+                need[block] = need[block] | bit
+                if not queued[block] { queued[block] = true work.push(block) }
+                e = scan.use_next[e]
+            }
+            n += 1
+        }
+        let mut failed: u64 = 0
+        while not work.is_empty() {
+            let cur = work[work.len - 1]
+            let _ = work.pop()
+            queued[cur] = false
+            let demand = need[cur] & (failed ^ all)
+            if cur == entry_rel { failed = failed | (demand & entry_uninit) }
+            let remaining = demand & (failed ^ all)
+            if remaining != 0 {
+                let mut edge = heads[cur]
+                while edge >= 0 {
+                    let pred = pred_from[edge]
+                    if reachable[pred] {
+                        failed = failed | (remaining & kill_bits[pred])
+                        let propagate = remaining & ((gen_bits[pred] | kill_bits[pred] | failed) ^ all)
+                        if propagate != 0 {
+                            let previous = need[pred]
+                            let next = previous | propagate
+                            if previous != next {
+                                if active_stamp[pred] != batch { active_stamp[pred] = batch active.push(pred) }
+                                need[pred] = next
+                                if not queued[pred] { queued[pred] = true work.push(pred) }
+                            }
+                        }
+                    }
+                    edge = pred_next[edge]
+                }
+            }
+        }
+        n = 0
+        while n < 64 and base + n < candidates.len {
+            let one: u64 = 1
+            if (failed & (one << n)) != 0 { errors.push("read of uninitialized place") }
+            n += 1
+        }
+        for block in active {
+            need[block] = 0 gen_bits[block] = 0 kill_bits[block] = 0
+        }
+        base += 64
+    }
+
 }
 
 pub fn verify(p: mir.MirProgram) -> [str] {
@@ -926,6 +945,40 @@ test "M-04 branch intersections and loop entry" {
     entry.statements = [0]
     p.blocks[0] = entry
     assert verify(p).is_empty()
+}
+
+test "M-04 checks initialization across word boundaries" {
+    let s = source.span_point(0, 0)
+    let mut p = test_program()
+    let mut initializers: [i64] = [0]
+    let mut reads: [i64] = [1]
+    let mut i: i64 = 1
+    while i < 130 {
+        let local = mir.add_local(p, mir.MirLocal { body: 0, name: "x", ty: types.TY_I64, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
+        let place = mir.add_place(p, mir.MirPlace { local: local, projections: [], ty: types.TY_I64, span: s })
+        let op = mir.add_operand(p, mir.MirOperand { constant_kind: mir.ConstantKind.Int, reference_id: -1, bool_value: false, kind: mir.OperandKind.Copy, ty: types.TY_I64, place: place, text: "", span: s })
+        let rv = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: types.TY_I64, operands: [op], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+        initializers.push(mir.add_statement(p, mir.MirStatement { call: -1, kind: mir.StatementKind.Assign, place: place, value: 0, span: s }))
+        reads.push(mir.add_statement(p, mir.MirStatement { call: -1, kind: mir.StatementKind.Assign, place: place, value: rv, span: s }))
+        i += 1
+    }
+    let go = mir.add_terminator(p, mir.MirTerminator { trap_code: "", cases: [], kind: mir.TerminatorKind.Goto, operand: -1, target0: 1, target1: -1, text: "", span: s })
+    p.blocks[0].statements = initializers
+    p.blocks[0].terminator = go
+    mir.add_block(p, mir.MirBlock { body: 0, statements: reads, terminator: 0, span: s })
+    assert verify(p).is_empty()
+    let mut missing: [i64] = []
+    i = 0
+    while i < initializers.len {
+        if i != 63 and i != 64 and i != 129 { missing.push(initializers[i]) }
+        i += 1
+    }
+    p.blocks[0].statements = missing
+    let errors = verify(p)
+    assert errors.len == 3
+    assert errors[0] == "read of uninitialized place"
+    assert errors[1] == "read of uninitialized place"
+    assert errors[2] == "read of uninitialized place"
 }
 
 test "MIR verifier detects use after move" {

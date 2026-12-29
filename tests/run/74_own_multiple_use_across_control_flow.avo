@@ -1,0 +1,22 @@
+fn edit(xs: mut [str], word: str, enabled: bool) -> str {
+    let previous = xs
+    if enabled {
+        xs.push(word)
+    }
+    let first = previous.join("/")
+    for ignored in 0..0 {
+        xs.push(ignored.to_str())
+    }
+    if not enabled {
+        xs = [word, word]
+    }
+    return first + ":" + previous.join("/")
+}
+
+fn main() {
+    let mut a = ["red", "blue"]
+    let snapshot = a
+    let x = edit(a, "green", true)
+    let y = edit(a, "white", false)
+    println("{x}|{y}|{snapshot.join(",")}|{a.join(",")}")
+}

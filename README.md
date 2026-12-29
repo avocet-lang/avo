@@ -9,7 +9,7 @@ Avo는 Avocet 언어로 작성하는 Avocet 컴파일러 프로젝트입니다. 
 
 ## 현재 상태
 
-Phase 2(Week 08–10)까지 완료했습니다. Week 07부터의 결과는 Linux에서만 검증했습니다. 현재 구현된 범위는 다음과 같습니다.
+Phase 2(Week 08–10)를 완료하고 Phase 3의 Week 11 소유권 분석까지 마쳤습니다. Week 07부터의 결과는 Linux에서만 검증했습니다. 현재 구현된 범위는 다음과 같습니다.
 
 - `src/source.avo`, `src/diag.avo`: 바이트 오프셋 기반 소스 위치, 줄·열(1-based Unicode scalar) 매핑, 진단 구조와 결정적 텍스트 출력
 - `src/token.avo`, `src/lexer.avo`: Avocet 전체 어휘 문법(식별자·키워드·수치 리터럴·이스케이프·삼중 문자열·보간 중첩·중첩 블록/문서 주석·shebang·연산자·어휘 진단)을 처리하는 선형 시간 렉서
@@ -20,9 +20,10 @@ Phase 2(Week 08–10)까지 완료했습니다. Week 07부터의 결과는 Linux
 - `src/hir.avo`: 타입이 확정된 HIR과 불변식 검증기
 - `src/mir.avo`, `src/lower.avo`, `src/verify.avo`: 값 생성·초기화, 변수·중첩 place 대입, 복합 대입(명세 §5 순서), 일반/`mut` 인자 직접 호출, 반환, 인덱스 읽기/쓰기, `.len`, `if`/`else`·`while`·범위/리스트 `for`·`and`/`or`·`??`/`unwrap_or`·`assert`, 전체 내장 메서드(`str`/`[T]`/`{K: V}`/수치/`bool`/`Option`/`Result`/`std.math.sqrt`/`range.enumerate`) 및 인라인 람다/`FnRef` 컬렉션 어댑터(`map`/`filter`/`any`/`all`/`count`/`find`/`fold`/`sort_by`)의 HIR → MIR 변환과 희소 선형 시간 MIR 검증기
 - `src/interp_val.avo`, `src/interp_ops.avo`, `src/interp_builtins.avo`, `src/interp.avo`: COW 평탄 아레나, 8종 정수 폭(`u64` 전 범위 포함)과 IEEE 754 `f32`/`f64` 연산·변환·형식화, 구조적 동등성(NaN 비반사성), 전체 내장 메서드, 트랩(`E3020`/`E3021`/`E3023`/`E3024`/`E3025`/`E3099`, 종료 코드 `101`), 단계·호출 깊이 제한(100,000 프레임)을 갖춘 MIR 참조 인터프리터
-- `src/main.avo`: `avo lex|parse|check|hir|mir|interp [--test] <file>` CLI
+- `src/own.avo`, `src/own_test.avo`: 타입별 소유권 분류, CFG 생존 분석과 MIR `Copy`/`Move`/`Borrow` 표시, 이동 상태 불변식 검사 및 전후 실행 비교
+- `src/main.avo`: `avo lex|parse|check|hir|mir|own|interp [--own] [--test] <file>` CLI
 
-`match`, `?`, 맵/문자열 `for`, 사용자 `impl` 메서드·트레이트·`std.math.sqrt` 외 표준 라이브러리·간접 클로저 호출, `Pool<T>`/`Id<T>` 런타임, 계약, `defer`, 비동기, FFI는 MIR/인터프리터에서 `E4017`로 거부합니다. 네이티브 실행 파일을 빌드하는 기능과 소유권 분석(`own*`), C11 코드 생성, 셀프 호스팅은 아직 구현되지 않았습니다. `Avocet.toml`의 패키지 버전은 컴파일러 기능의 완성을 뜻하지 않습니다.
+`match`, `?`, 맵/문자열 `for`, 사용자 `impl` 메서드·트레이트·`std.math.sqrt` 외 표준 라이브러리·간접 클로저 호출, `Pool<T>`/`Id<T>` 런타임, 계약, `defer`, 비동기, FFI는 MIR/인터프리터에서 `E4017`로 거부합니다. 네이티브 실행 파일을 빌드하는 기능과 C11 코드 생성, 셀프 호스팅은 아직 구현되지 않았습니다. 소유권 분석의 일반 CFG 최악 시간 복잡도는 미해결입니다. `Avocet.toml`의 패키지 버전은 컴파일러 기능의 완성을 뜻하지 않습니다.
 
 ## 시작하기
 
@@ -35,15 +36,18 @@ avocet test                              # 전체 모듈 인라인 테스트 실
 avocet build -o target-linux/debug/avo   # avo 실행 파일 빌드 (Linux 기준)
 ./target-linux/debug/avo check <file>    # 이름·타입·상수·정적 경계·HIR 검사
 ./target-linux/debug/avo mir <file>      # MIR 변환·검증 및 덤프 출력
+./target-linux/debug/avo own <file>      # 소유권 표시·검증 및 MIR 덤프
+./target-linux/debug/avo interp --own <file> # 소유권 표시 후 인터프리터 실행
 ./target-linux/debug/avo interp <file>   # MIR 인터프리터로 main 실행
 ./target-linux/debug/avo interp --test <file> # MIR 인터프리터로 인라인 test 실행
 node scripts/compare-check.mjs --no-build     # 기준 컴파일러와 정적 진단 비교
+node scripts/check-own.mjs --no-build         # 소유권 덤프·전후 실행 비교
 node scripts/check-mir.mjs --no-build         # MIR 덤프·검증 회귀 확인
 node scripts/compare-run.mjs --no-build       # 기준 컴파일러와 실행·트랩 대조
-node scripts/check-scale.mjs --no-build       # 선형 컴파일 시간(52축) 검증
+node scripts/check-scale.mjs --no-build       # 컴파일 시간 증가율(61축) 검증
 ```
 
-이 명령은 부트스트랩용 기존 `avocet`으로 `avo`를 빌드합니다. 현재 `avo`는 `lex`, `parse`, `check`, `hir`, `mir`, `interp [--test]` 하위 명령을 제공하며, 소유권 분석과 C11 백엔드는 후속 주차에서 구현합니다.
+이 명령은 부트스트랩용 기존 `avocet`으로 `avo`를 빌드합니다. 현재 `avo`는 `lex`, `parse`, `check`, `hir`, `mir`, `own`, `interp [--own] [--test]` 하위 명령을 제공합니다. C11 백엔드는 후속 작업입니다.
 
 ## 개발 방향
 

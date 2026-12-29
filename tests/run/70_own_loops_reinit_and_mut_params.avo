@@ -1,0 +1,48 @@
+struct Holder {
+    items: [str]
+}
+
+fn rotate(a: mut [str], b: mut [str], extra: [str]) -> str {
+    let saved = a
+    a = b
+    b = extra
+    return saved.join(",")
+}
+
+fn find_or_replace(xs: mut [str], needle: str) -> str {
+    for item in xs {
+        if item == needle {
+            return item
+        }
+    }
+    let backup = xs
+    xs = [needle]
+    return "replaced:" + backup.len.to_str()
+}
+
+fn extend_with_copy(dst: mut Holder, src: Holder) {
+    for s in src.items {
+        dst.items.push(s + "+")
+    }
+}
+
+fn main() {
+    let mut x = ["x1", "x2"]
+    let mut y = ["y1"]
+    let mut log = ""
+    for i in 0..4 {
+        let out = rotate(x, y, ["z" + i.to_str()])
+        log = log + out + ";"
+    }
+    println("{log}|{x.join(",")}|{y.join(",")}")
+
+    let mut pets = ["cat", "dog"]
+    println(find_or_replace(pets, "dog"))
+    println("{pets.len}:{pets[0]}")
+    println(find_or_replace(pets, "bird"))
+    println("{pets.len}:{pets[0]}")
+
+    let mut h = Holder { items: ["a", "b"] }
+    extend_with_copy(h, h)
+    println(h.items.join(","))
+}

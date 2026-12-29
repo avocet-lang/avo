@@ -1,0 +1,17 @@
+fn build(flag: bool) -> [str] {
+    let value = "shared"
+    let mut bag = [value, value]
+    let frozen = bag
+    if flag {
+        bag[0] = value + "!"
+    } else {
+        bag.push(value)
+    }
+    println("{frozen.join(",")}|{value}")
+    return bag
+}
+
+fn main() {
+    println(build(true).join("/"))
+    println(build(false).join("/"))
+}

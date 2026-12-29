@@ -1,0 +1,15 @@
+fn step(dst: mut [str], next: [str]) -> [str] {
+    let saved = dst
+    dst = next
+    return saved
+}
+
+fn main() {
+    let mut cur = ["a"]
+    let mut i: i64 = 0
+    while i < 2 {
+        let prev = step(cur, ["b"])
+        let _ = prev.len
+        i += 1
+    }
+}

@@ -1,0 +1,18 @@
+struct Box<T> {
+    label: str
+    value: T
+}
+
+fn wrap<T>(label: str, v: T) -> Box<T> {
+    return Box { label: label, value: v }
+}
+
+fn main() {
+    let b1 = wrap("nums", [3, 1, 4, 1, 5])
+    let b2 = wrap("words", ["delta", "al", "charlie", "bo"])
+    let filtered = b2.value.filter(|s| s.len >= 3).sort_by(|a, b| a.len < b.len)
+    let doubled = b1.value.map(|x| x * 2)
+    let total = doubled.fold(0, |acc, x| acc + x)
+    let opt_res = b1.value.first().map(|x| x + 10) ?? -1
+    println("{b1.label}:{total}:{opt_res}|{b2.label}:{filtered.join(",")}")
+}
