@@ -806,14 +806,10 @@ fn collect_module_impls(c: mut check_env.Checker, mod_id: i64) {
 
             // Check duplicate trait impl for same (trait_id, target_ty).
             if is_trait_impl and trait_id >= 0 and target_ty != types.TY_ERROR {
-                let mut dup_reported = false
-                for existing in c.hir.impls {
-                    if not dup_reported and existing.trait_id == trait_id and existing.target_ty == target_ty {
-                        let tr = c.hir.traits[trait_id]
-                        let ts = types.type_display(c.hir.types, target_ty)
-                        check_env.emit_error(c, "E4004", "Duplicate implementation of trait '{tr.name}' for '{ts}'.", d.span, "duplicate trait impl")
-                        dup_reported = true
-                    }
+                if check_gen.has_trait_impl(c, trait_id, target_ty) {
+                    let tr = c.hir.traits[trait_id]
+                    let ts = types.type_display(c.hir.types, target_ty)
+                    check_env.emit_error(c, "E4004", "Duplicate implementation of trait '{tr.name}' for '{ts}'.", d.span, "duplicate trait impl")
                 }
             }
 
@@ -1064,6 +1060,7 @@ fn collect_module_impls(c: mut check_env.Checker, mod_id: i64) {
                 methods_len: iml,
                 span: d.span,
             })
+            check_gen.index_impl(c, impl_id)
 
             c.current_self_ty = saved_self
             clear_gparams(c)
@@ -1211,17 +1208,16 @@ fn check_module_bodies(c: mut check_env.Checker, mod_id: i64) {
     }
 
     // Check all impl method bodies belonging to this module.
+    let hm = c.hir.modules[mod_id]
     let mut imi: i64 = 0
-    while imi < c.hir.impls.len {
-        let im = c.hir.impls[imi]
-        if im.module_id == mod_id {
-            let mut mi: i64 = 0
-            while mi < im.methods_len {
-                let fid = c.hir.id_pool[im.methods_start + mi]
-                let fmeta = c.fn_gen_meta[fid]
-                check_hir_fn_body(c, fid, fmeta.ast_fn_idx, im.target_ty)
-                mi += 1
-            }
+    while imi < hm.impls_len {
+        let im = c.hir.impls[hm.impls_start + imi]
+        let mut mi: i64 = 0
+        while mi < im.methods_len {
+            let fid = c.hir.id_pool[im.methods_start + mi]
+            let fmeta = c.fn_gen_meta[fid]
+            check_hir_fn_body(c, fid, fmeta.ast_fn_idx, im.target_ty)
+            mi += 1
         }
         imi += 1
     }

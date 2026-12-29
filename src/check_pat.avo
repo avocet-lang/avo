@@ -24,13 +24,9 @@ fn resolve_enum_variant_in_pat(
             if sym.kind == check_env.SymbolKind.Enum {
                 let en_id = sym.def_idx
                 let en = c.hir.enums[en_id]
-                let mut vi: i64 = 0
-                while vi < en.variants_len {
-                    let v = c.hir.enum_variants[en.variants_start + vi]
-                    if v.name == s1.name {
-                        return (en_id, vi, en.name + "." + v.name, s1.span)
-                    }
-                    vi += 1
+                let vi = check_env.enum_variant_position(c, en_id, s1.name)
+                if vi >= 0 {
+                    return (en_id, vi, en.name + "." + s1.name, s1.span)
                 }
                 check_env.emit_error(
                     c,
@@ -94,13 +90,9 @@ fn resolve_enum_variant_in_pat(
                     }
                     let en_id = sym.def_idx
                     let en = c.hir.enums[en_id]
-                    let mut vi: i64 = 0
-                    while vi < en.variants_len {
-                        let v = c.hir.enum_variants[en.variants_start + vi]
-                        if v.name == s2.name {
-                            return (en_id, vi, s0.name + "." + en.name + "." + v.name, s2.span)
-                        }
-                        vi += 1
+                    let vi = check_env.enum_variant_position(c, en_id, s2.name)
+                    if vi >= 0 {
+                        return (en_id, vi, s0.name + "." + en.name + "." + s2.name, s2.span)
                     }
                     check_env.emit_error(
                         c,
@@ -397,16 +389,11 @@ pub fn check_pat(c: mut check_env.Checker, pat_id: i64, expect_ty: i64, is_mut: 
             let mut i: i64 = 0
             while i < p.list_len {
                 let fp = c.cur_ast.field_pats[p.list_start + i]
-                let mut found_idx: i64 = -1
-                let mut found_ty = types.TY_ERROR
-                let mut fi: i64 = 0
-                while fi < v.fields_len {
-                    let vf = c.hir.variant_fields[v.fields_start + fi]
-                    if vf.name == fp.name.name {
-                        found_idx = fi
-                        found_ty = if subst.is_empty() { vf.ty } else { types.type_substitute(c.hir.types, vf.ty, subst) }
-                    }
-                    fi += 1
+                let found_idx = check_env.variant_field_position(c, en.variants_start + vi, fp.name.name)
+                let found_ty = if found_idx >= 0 {
+                    types.type_substitute(c.hir.types, c.hir.variant_fields[v.fields_start + found_idx].ty, subst)
+                } else {
+                    types.TY_ERROR
                 }
                 if found_idx < 0 {
                     check_env.emit_error(c, "E4008", "Unknown field '{fp.name.name}' on struct variant '{disp}'.", fp.name.span, "unknown field")
@@ -705,17 +692,6 @@ fn specialize_row(ctx: MatCtx, row: [i64], kind: MPatKind, tag: str, arity: i64)
     return Some(out)
 }
 
-fn specialize_matrix(ctx: MatCtx, rows: [[i64]], kind: MPatKind, tag: str, arity: i64) -> [[i64]] {
-    let mut out: [[i64]] = []
-    for r in rows {
-        match specialize_row(ctx, r, kind, tag, arity) {
-            Some(sr) => out.push(sr)
-            none => {}
-        }
-    }
-    return out
-}
-
 fn default_matrix(ctx: MatCtx, rows: [[i64]]) -> [[i64]] {
     let mut out: [[i64]] = []
     for r in rows {
@@ -774,6 +750,41 @@ fn format_ctor_witness(ctor: CtorSpec, sub_wits: [str]) -> str {
     return ctor.display + "(" + sub_wits.join(", ") + ")"
 }
 
+// Rows of a matrix by the constructor in their first column. A wildcard row belongs to every group.
+struct RowGroups {
+    slots: {str: i64}
+    buckets: [[i64]]
+}
+
+// One pass over the rows, so that specializing by every constructor does not rescan the matrix.
+fn group_rows(ctx: MatCtx, rows: [[i64]]) -> RowGroups {
+    let mut slots: {str: i64} = {:}
+    let mut buckets: [[i64]] = []
+    let mut wild_rows: [i64] = []
+    let mut ri: i64 = 0
+    while ri < rows.len {
+        let head = ctx.pats[rows[ri][0]]
+        if head.kind == MPatKind.Wild {
+            wild_rows.push(ri)
+            let mut gi: i64 = 0
+            while gi < buckets.len {
+                buckets[gi].push(ri)
+                gi += 1
+            }
+        } else {
+            let mut slot = slots.get(head.tag) ?? -1
+            if slot < 0 {
+                slot = buckets.len
+                slots[head.tag] = slot
+                buckets.push(wild_rows)
+            }
+            buckets[slot].push(ri)
+        }
+        ri += 1
+    }
+    return RowGroups { slots: slots, buckets: buckets }
+}
+
 // Returns missing witness tuples (each element is a list of strings matching `tys`).
 fn find_missing(c: mut check_env.Checker, ctx: MatCtx, rows: [[i64]], tys: [i64], limit: i64) -> [[str]] {
     if limit <= 0 {
@@ -785,16 +796,29 @@ fn find_missing(c: mut check_env.Checker, ctx: MatCtx, rows: [[i64]], tys: [i64]
         }
         return []
     }
-    let t0 = tys[0]
-    let ctors = ctors_for_type(c, t0)
+    // Rows whose first pattern is a wildcard match values of every constructor. When no row names a
+    // constructor and the remaining columns are covered, nothing is missing and the constructors
+    // (possibly many, or a recursive type's own) need not be listed.
+    let rem_tys = concat_tys([], tys, 1)
+    let groups = group_rows(ctx, rows)
+    let mut def_wits: [[str]] = []
+    let mut def_known = false
+    if groups.buckets.is_empty() {
+        def_wits = find_missing(c, ctx, default_matrix(ctx, rows), rem_tys, limit)
+        def_known = true
+        if def_wits.is_empty() {
+            return []
+        }
+    }
+    let ctors = ctors_for_type(c, tys[0])
 
     // Infinite type (int/str/float/etc.): covered only if default matrix covers remaining cols.
     if ctors.is_empty() {
-        let def_rows = default_matrix(ctx, rows)
-        let rem_tys = concat_tys([], tys, 1)
-        let sub_wits = find_missing(c, ctx, def_rows, rem_tys, limit)
+        if not def_known {
+            def_wits = find_missing(c, ctx, default_matrix(ctx, rows), rem_tys, limit)
+        }
         let mut out: [[str]] = []
-        for sw in sub_wits {
+        for sw in def_wits {
             let mut full: [str] = ["_"]
             for s in sw {
                 full.push(s)
@@ -802,15 +826,6 @@ fn find_missing(c: mut check_env.Checker, ctx: MatCtx, rows: [[i64]], tys: [i64]
             out.push(full)
         }
         return out
-    }
-
-    // Check which constructors appear explicitly in column 0.
-    let mut present: {str: bool} = {:}
-    for r in rows {
-        let head = ctx.pats[r[0]]
-        if head.kind != MPatKind.Wild {
-            present[head.tag] = true
-        }
     }
 
     // If all constructors appear, specialize every constructor.
@@ -821,12 +836,13 @@ fn find_missing(c: mut check_env.Checker, ctx: MatCtx, rows: [[i64]], tys: [i64]
             return results
         }
         let arity = ctor.sub_tys.len
-        let is_seen = present.contains(ctor.tag)
-        if not is_seen {
-            // Check default matrix for remaining columns; if missing, emit concise ctor(_, ...) witness!
-            let def_rows = default_matrix(ctx, rows)
-            let rem_tys = concat_tys([], tys, 1)
-            let rem_wits = find_missing(c, ctx, def_rows, rem_tys, limit - results.len)
+        let group = groups.slots.get(ctor.tag) ?? -1
+        if group < 0 {
+            // Only wildcard rows cover this constructor: report it as a concise ctor(_, ...) witness.
+            if not def_known {
+                def_wits = find_missing(c, ctx, default_matrix(ctx, rows), rem_tys, limit)
+                def_known = true
+            }
             let mut wilds: [str] = []
             let mut k: i64 = 0
             while k < arity {
@@ -834,7 +850,7 @@ fn find_missing(c: mut check_env.Checker, ctx: MatCtx, rows: [[i64]], tys: [i64]
                 k += 1
             }
             let head_str = format_ctor_witness(ctor, wilds)
-            for rw in rem_wits {
+            for rw in def_wits {
                 let mut full: [str] = [head_str]
                 for s in rw {
                     full.push(s)
@@ -845,7 +861,13 @@ fn find_missing(c: mut check_env.Checker, ctx: MatCtx, rows: [[i64]], tys: [i64]
                 }
             }
         } else {
-            let spec_rows = specialize_matrix(ctx, rows, ctor.kind, ctor.tag, arity)
+            let mut spec_rows: [[i64]] = []
+            for ri in groups.buckets[group] {
+                match specialize_row(ctx, rows[ri], ctor.kind, ctor.tag, arity) {
+                    Some(sr) => spec_rows.push(sr)
+                    none => {}
+                }
+            }
             let next_tys = concat_tys(ctor.sub_tys, tys, 1)
             let sub_wits = find_missing(c, ctx, spec_rows, next_tys, limit - results.len)
             for sw in sub_wits {
@@ -870,91 +892,6 @@ fn find_missing(c: mut check_env.Checker, ctx: MatCtx, rows: [[i64]], tys: [i64]
         }
     }
     return results
-}
-
-// Returns true if pattern row `pat_row` matches at least one value NOT matched by `prior_rows`.
-fn is_row_useful(c: mut check_env.Checker, ctx: MatCtx, prior_rows: [[i64]], pat_row: [i64], tys: [i64]) -> bool {
-    if tys.is_empty() {
-        return prior_rows.is_empty()
-    }
-    if prior_rows.is_empty() {
-        return true
-    }
-    let head = ctx.pats[pat_row[0]]
-    let t0 = tys[0]
-    let ctors = ctors_for_type(c, t0)
-
-    if head.kind == MPatKind.Wild {
-        if not ctors.is_empty() {
-            // Check whether every constructor is already present in prior_rows.
-            let mut present: {str: bool} = {:}
-            for r in prior_rows {
-                let h = ctx.pats[r[0]]
-                if h.kind != MPatKind.Wild {
-                    present[h.tag] = true
-                }
-            }
-            let mut all_present = true
-            for ct in ctors {
-                if not present.contains(ct.tag) {
-                    all_present = false
-                }
-            }
-            if all_present {
-                for ct in ctors {
-                    let arity = ct.sub_tys.len
-                    let sp_prior = specialize_matrix(ctx, prior_rows, ct.kind, ct.tag, arity)
-                    match specialize_row(ctx, pat_row, ct.kind, ct.tag, arity) {
-                        Some(sp_pat) => {
-                            let next_tys = concat_tys(ct.sub_tys, tys, 1)
-                            if is_row_useful(c, ctx, sp_prior, sp_pat, next_tys) {
-                                return true
-                            }
-                        }
-                        none => {}
-                    }
-                }
-                return false
-            }
-        }
-        let def_prior = default_matrix(ctx, prior_rows)
-        let mut tail_pat: [i64] = []
-        let mut j: i64 = 1
-        while j < pat_row.len {
-            tail_pat.push(pat_row[j])
-            j += 1
-        }
-        let rem_tys = concat_tys([], tys, 1)
-        return is_row_useful(c, ctx, def_prior, tail_pat, rem_tys)
-    }
-
-    // Specific constructor or literal
-    let mut sub_tys: [i64] = []
-    if head.kind == MPatKind.Lit {
-        // Literal has 0 sub-patterns; specialize directly against matching literal or wildcards.
-        let sp_prior = specialize_matrix(ctx, prior_rows, head.kind, head.tag, 0)
-        match specialize_row(ctx, pat_row, head.kind, head.tag, 0) {
-            Some(sp_pat) => {
-                let rem_tys = concat_tys([], tys, 1)
-                return is_row_useful(c, ctx, sp_prior, sp_pat, rem_tys)
-            }
-            none => return false
-        }
-    }
-    for ct in ctors {
-        if ct.kind == head.kind and ct.tag == head.tag {
-            sub_tys = ct.sub_tys
-        }
-    }
-    let arity = sub_tys.len
-    let sp_prior = specialize_matrix(ctx, prior_rows, head.kind, head.tag, arity)
-    match specialize_row(ctx, pat_row, head.kind, head.tag, arity) {
-        Some(sp_pat) => {
-            let next_tys = concat_tys(sub_tys, tys, 1)
-            return is_row_useful(c, ctx, sp_prior, sp_pat, next_tys)
-        }
-        none => return false
-    }
 }
 
 fn pat_children_irrefutable(h: hir.HirProgram, start: i64, count: i64) -> bool {

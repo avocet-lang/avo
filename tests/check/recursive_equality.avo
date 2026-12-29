@@ -1,0 +1,35 @@
+// Value equality over recursive types: only a record's own `T?` fields may form a cycle.
+
+struct Chain {
+    v: i64
+    next: Chain?
+}
+
+struct Tree {
+    a: [Tree]
+    b: [Tree]
+    c: [Tree]
+}
+
+struct Left {
+    r: Right?
+}
+
+struct Right {
+    l: Left?
+}
+
+fn ok(a: Chain, b: Chain) -> bool {
+    return a == b
+}
+
+fn list_cycle(a: Tree, b: Tree) -> bool {
+    return a == b
+}
+
+fn mutual_cycle(a: Left, b: Left) -> bool {
+    return a == b
+}
+
+fn main() {
+}

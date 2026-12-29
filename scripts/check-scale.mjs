@@ -1,0 +1,156 @@
+#!/usr/bin/env node
+// Compile time must grow in proportion to the input size.
+//
+// Each axis is a program family that repeats one kind of construct. The check compiles it at size n
+// and 4n. Linear work takes about 4 times longer and quadratic work 16 times longer, so a ratio above
+// MAX_RATIO means that some step scans or analyses the whole input again for every item.
+// `avo mir` runs every phase from reading files to verified MIR.
+//
+// usage: check-scale.mjs [--no-build] [--linux] [--jobs n] [--only axis,axis] [--verbose]
+import { spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { createContext, parseCommonArgs, repoRoot, runPool, toTargetPath } from "./lib.mjs";
+
+const FACTOR = 4;
+const MAX_RATIO = 7; // growth exponent 1.4
+const TIMEOUT_S = 20;
+const MIN_LARGE_S = 0.08; // below this, process start-up and timer noise dominate
+
+const rep = (n, f, sep = "\n") => Array.from({ length: n }, (_, i) => f(i)).join(sep);
+const MAIN = "\nfn main() { }\n";
+const body = (n, f, ret = "") => `fn g(x: i64) -> i64 {\n    let mut a = x\n${rep(n, f)}\n    return a${ret}\n}${MAIN}`;
+
+// name: [n, source generator]. A generator returns one file or { path: text } with a main.avo.
+const AXES = {
+  functions: [2000, (n) => rep(n, (i) => `fn f${i}(a: i64, b: i64) -> i64 { let c = a + b\n return c * 2 }`) + MAIN],
+  call_chain: [2000, (n) => `fn f0(a: i64) -> i64 { return a }\n` + rep(n, (i) => `fn f${i + 1}(a: i64) -> i64 { return f${i}(a) }`) + MAIN],
+  assignments: [4000, (n) => body(n, (i) => `    a = a + ${i}`)],
+  locals: [4000, (n) => `fn g() -> i64 {\n let v0 = 1\n` + rep(n, (i) => ` let v${i + 1} = v${i} + 1`) + `\n return v${n} }` + MAIN],
+  shadowing: [4000, (n) => `fn g() -> i64 {\n let v = 1\n` + rep(n, () => ` let v = v + 1`) + `\n return v }` + MAIN],
+  calls: [4000, (n) => `fn h(a: i64) -> i64 { return a }\nfn g() {\n` + rep(n, (i) => ` let v${i} = h(${i})`) + `\n}` + MAIN],
+  branches: [2000, (n) => body(n, (i) => `    if a > ${i} { a = a + 1 } else { a = a - 1 }`)],
+  else_if_chain: [100, (n) => `fn g(x: i64) -> i64 {\n ${rep(n, (i) => `if x == ${i} { return ${i} }`, " else ")}\n return 0 }` + MAIN],
+  loops: [1000, (n) => body(n, (i) => `    while a < ${i} { a = a + 1 }`)],
+  structs: [1500, (n) => rep(n, (i) => `struct S${i} { a: i64, b: str }\nfn m${i}() -> S${i} { return S${i} { a: 1, b: "x" } }`) + MAIN],
+  struct_fields: [3000, (n) => `struct S {\n${rep(n, (i) => ` f${i}: i64,`)}\n}\nfn mk() -> S { return S { ${rep(n, (i) => `f${i}: ${i}`, ", ")} } }\n` +
+    `fn g(s: S) {\n${rep(n, (i) => ` let v${i} = s.f${i}`)}\n}` + MAIN],
+  enum_variants: [2500, (n) => `enum E {\n${rep(n, (i) => ` V${i}(i64)`)}\n}\nfn g(e: E) -> i64 {\n match e {\n${rep(n, (i) => `  E.V${i}(x) => { return x + ${i} }`)}\n } }` + MAIN],
+  struct_variants: [1500, (n) => `enum E {\n${rep(n, (i) => ` V${i} { p: i64, q: i64 }`)}\n}\nfn g(e: E) -> i64 {\n match e {\n${rep(n, (i) => `  E.V${i} { p, q } => { return p + q }`)}\n } }` + MAIN],
+  tuple_match: [1500, (n) => `enum E {\n${rep(n, (i) => ` V${i}`)}\n}\nfn g(a: E, b: bool) -> i64 {\n match (a, b) {\n${rep(n, (i) => `  (E.V${i}, true) => { return ${i} }\n  (E.V${i}, false) => { return 0 }`)}\n } }` + MAIN],
+  int_match: [4000, (n) => `fn g(e: i64) -> i64 {\n match e {\n${rep(n, (i) => `  ${i} => { return ${i} }`)}\n  _ => { return 0 }\n } }` + MAIN],
+  recursive_type: [500, (n) => `struct T {\n${rep(n, (i) => ` f${i}: [T],`)}\n}\nfn g(a: T, b: T) -> bool { return a == b }` + MAIN],
+  shared_types: [1000, (n) => rep(n, (i) => `struct S${i} { a: S${i + 1}, b: S${i + 1} }\nfn e${i}(x: S${i}, y: S${i}) -> bool { return x == y }`) + `\nstruct S${n} { v: i64 }` + MAIN],
+  list_literal: [8000, (n) => `fn g() -> [i64] { return [${rep(n, (i) => `${i}`, ", ")}] }` + MAIN],
+  map_literal: [3000, (n) => `fn g() -> {i64: i64} { return {${rep(n, (i) => `${i}: ${i}`, ", ")}} }` + MAIN],
+  long_expression: [150, (n) => `fn g(a: i64) -> i64 { return a${" + a".repeat(n)} }` + MAIN],
+  generic_types: [1000, (n) => rep(n, (i) => `struct B${i}<T> { v: T }`) + `\nfn id<T>(x: T) -> T { return x }\nfn g() {\n${rep(n, (i) => ` let a${i} = id(B${i} { v: ${i} })`)}\n}` + MAIN],
+  generic_functions: [1000, (n) => rep(n, (i) => `fn e${i}<T>(a: T, b: T) -> bool { return a == b }`) + `\nfn g() {\n${rep(n, (i) => ` let a${i} = e${i}(${i}, 1)`)}\n}` + MAIN],
+  generic_equality: [2000, (n) => `fn e<T>(a: T, b: T) {\n${rep(n, (i) => ` let r${i} = a == b`)}\n}\nfn g() { e(1, 2) }` + MAIN],
+  methods: [1500, (n) => `struct C { n: i64 }\nimpl C {\n${rep(n, (i) => ` fn m${i}(self) -> i64 { return self.n }`)}\n}\nfn g(c: C) {\n${rep(n, (i) => ` let a${i} = c.m${i}()`)}\n}` + MAIN],
+  trait_impls: [1000, (n) => `trait T { fn t(self) -> i64 }\nfn b<X: T>(x: X) -> i64 { return x.t() }\n` + rep(n, (i) => `struct C${i} { n: i64 }\nimpl T for C${i} { fn t(self) -> i64 { return self.n } }\nfn u${i}(c: C${i}) -> i64 { return b(c) }`) + MAIN],
+  display_impls: [800, (n) => `trait Display { fn show(self) -> str }\n` + rep(n, (i) => `struct C${i} { n: i64 }\nimpl Display for C${i} { fn show(self) -> str { return "c" } }\nfn u${i}(c: C${i}) { println("{c}") }`) + MAIN],
+  constants: [3000, (n) => rep(n, (i) => `const K${i}: i64 = ${i}`) + `\nfn g() {\n${rep(n, (i) => ` let a${i} = K${i}`)}\n}` + MAIN],
+  open_bindings: [2000, (n) => `fn g() {\n${rep(n, (i) => ` let mut l${i} = []\n l${i}.push(${i})`)}\n}` + MAIN],
+  open_binding_chain: [1500, (n) => `fn g() {\n let v0 = none\n${rep(n, (i) => ` let v${i + 1} = v${i}`)}\n let r: i64? = v${n}\n}` + MAIN],
+  api_warnings: [2000, (n) => `@deprecated(since: "0.1.0", note: "use h")\nfn prev(a: i64) -> i64 { return a }\nfn g() {\n${rep(n, (i) => ` let v${i} = prev(${i})`)}\n}` + MAIN],
+  lambdas: [1000, (n) => `fn g(xs: [i64]) {\n${rep(n, (i) => ` let v${i} = xs.map(|x| x + ${i})`)}\n}` + MAIN],
+  strings: [3000, (n) => `fn g(a: i64) {\n${rep(n, (i) => ` println("v {a} ${i} 한글")`)}\n}` + MAIN],
+  long_string: [100000, (n) => `fn g() -> str { return "${"가a".repeat(n)}" }` + MAIN],
+  comments: [40000, (n) => rep(n, (i) => `// line ${i}`) + MAIN],
+  tests: [4000, (n) => rep(n, (i) => `test "t${i}" { let x = ${i} }`) + MAIN],
+  type_errors: [2000, (n) => `fn g() {\n${rep(n, (i) => ` let a${i}: str = ${i}`)}\n}` + MAIN],
+  name_errors: [3000, (n) => `fn g() {\n${rep(n, (i) => ` undefined${i}()`)}\n}` + MAIN],
+  syntax_errors: [2000, (n) => rep(n, (i) => `fn e${i}( { }`) + MAIN],
+  module_chain: [50, (n) => Object.fromEntries([
+    ...Array.from({ length: n }, (_, i) => [`m${i}.avo`, (i ? `use m${i - 1}\n` : "") + rep(40, (j) => `pub fn f${j}(a: i64) -> i64 { return ${i ? `m${i - 1}.f${j}(a)` : "a"} }`)]),
+    ["main.avo", `use m${n - 1}\nfn main() { let x = m${n - 1}.f0(1) }\n`]])],
+  module_fan: [100, (n) => Object.fromEntries([
+    ...Array.from({ length: n }, (_, i) => [`m${i}.avo`, rep(10, (j) => `pub fn f${j}(a: i64) -> i64 { return a }`)]),
+    ["main.avo", rep(n, (i) => `use m${i}`) + `\nfn main() {\n${rep(n, (i) => ` let v${i} = m${i}.f0(1)`)}\n}\n`]])],
+};
+
+// Axes that must be rejected. The others must pass, or stop only at lowering that is not written yet.
+const REJECTED = { recursive_type: "E4001", type_errors: "E4001", name_errors: "E4002", syntax_errors: "E102" };
+
+function writeAxis(root, axis, n) {
+  const dir = path.join(root, `${axis}-${n}`);
+  mkdirSync(dir);
+  const made = AXES[axis][1](n);
+  for (const [name, text] of Object.entries(typeof made === "string" ? { "main.avo": made } : made)) {
+    writeFileSync(path.join(dir, name), text);
+  }
+  return path.join(dir, "main.avo");
+}
+
+function runOnce(ctx, file) {
+  const args = ["mir", toTargetPath(ctx, file)];
+  const cmd = ctx.useWsl
+    ? ["wsl.exe", ["-e", "bash", "-c", 'ulimit -v 8000000; exec "$@"', "_", ctx.targetAvo, ...args]]
+    : ctx.targetLinux ? ["bash", ["-c", 'ulimit -v 8000000; exec "$@"', "_", ctx.targetAvo, ...args]] : [ctx.targetAvo, args];
+  return new Promise((resolve) => {
+    const start = process.hrtime.bigint();
+    let err = "";
+    const child = spawn(cmd[0], cmd[1], { cwd: repoRoot, env: ctx.env, stdio: ["ignore", "ignore", "pipe"], timeout: TIMEOUT_S * 1000, killSignal: "SIGKILL" });
+    child.stderr.on("data", (d) => { err += d; });
+    child.on("error", (e) => resolve({ time: 0, code: -1, err: String(e) }));
+    child.on("close", (code) => resolve({ time: Number(process.hrtime.bigint() - start) / 1e9, code: code ?? 124, err }));
+  });
+}
+
+function judge(axis, small, large) {
+  for (const r of [small, large]) {
+    if (r.code !== 0 && r.code !== 1) return `did not finish normally (exit=${r.code}) ${r.err.slice(0, 200)}`;
+    if (r.err.includes("internal compiler error")) return `internal compiler error: ${r.err.slice(0, 200)}`;
+    const codes = [...r.err.matchAll(/^error\[(E\d+)\]/gm)].map((m) => m[1]);
+    const want = REJECTED[axis] || "E4017";
+    if ((r.code === 1 || axis in REJECTED) && (!codes.length || codes.some((c) => !c.startsWith(want)))) {
+      return `unexpected result (exit=${r.code}): ${r.err.slice(0, 200)}`;
+    }
+  }
+  const ratio = large.time / small.time;
+  return large.time >= MIN_LARGE_S && ratio > MAX_RATIO ? `time grew ${ratio.toFixed(1)} times for ${FACTOR} times the input` : "";
+}
+
+async function main() {
+  const ctx = await createContext(parseCommonArgs(process.argv));
+  const only = process.argv.includes("--only") ? process.argv[process.argv.indexOf("--only") + 1].split(",") : Object.keys(AXES);
+  const unknown = only.filter((axis) => !Object.hasOwn(AXES, axis));
+  if (unknown.length) throw new Error(`unknown axis: ${unknown.join(", ")}`);
+  const tmpBase = path.join(repoRoot, ".avocet", "tmp");
+  mkdirSync(tmpBase, { recursive: true });
+  const root = mkdtempSync(path.join(tmpBase, "scale-"));
+  const start = Date.now();
+  const failures = [];
+  try {
+    const items = only.map((axis) => ({ axis, small: writeAxis(root, axis, AXES[axis][0]), large: writeAxis(root, axis, AXES[axis][0] * FACTOR) }));
+    const results = await runPool(items, ctx.jobs, async (item) => ({ small: await runOnce(ctx, item.small), large: await runOnce(ctx, item.large) }));
+    for (let i = 0; i < items.length; i++) {
+      let { small, large } = results[i];
+      let problem = judge(items[i].axis, small, large);
+      // Other work on the machine can distort one measurement. Confirm alone with the best of three.
+      for (let k = 0; problem.startsWith("time grew") && k < 2; k++) {
+        const s = await runOnce(ctx, items[i].small);
+        const l = await runOnce(ctx, items[i].large);
+        if (s.time < small.time) small = s;
+        if (l.time < large.time) large = l;
+        problem = judge(items[i].axis, small, large);
+      }
+      if (problem) failures.push(`${items[i].axis}: ${problem}`);
+      if (problem || process.argv.includes("--verbose")) {
+        console.log(`${items[i].axis.padEnd(20)} n=${String(AXES[items[i].axis][0]).padEnd(7)} ${small.time.toFixed(3)}s -> ${large.time.toFixed(3)}s  ratio=${(large.time / small.time).toFixed(1)} exit=${large.code}`);
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+  for (const f of failures) console.log(`FAIL ${f}`);
+  console.log(`SUMMARY: ${failures.length ? "FAIL" : "PASS"} check-scale (axes=${only.length}, failed=${failures.length}, ${Date.now() - start} ms)`);
+  process.exitCode = failures.length ? 1 : 0;
+}
+
+main().catch((e) => {
+  console.error(e.stack || String(e));
+  console.log("SUMMARY: FAIL check-scale (setup)");
+  process.exitCode = 1;
+});

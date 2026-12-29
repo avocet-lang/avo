@@ -56,6 +56,11 @@ pub struct TypeEntry {
     pub args_start: i64
     pub args_len: i64
     pub name: str
+    // Properties of the whole type term, computed once when the type is interned. Every expression
+    // asks for them, so they must not be recomputed by walking the term.
+    has_param: bool
+    has_error: bool
+    has_scope_bound: bool
 }
 
 pub struct TypeTable {
@@ -79,6 +84,9 @@ fn prim_entry(tag: TypeTag) -> TypeEntry {
         args_start: 0,
         args_len: 0,
         name: "",
+        has_param: false,
+        has_error: tag == TypeTag.Error,
+        has_scope_bound: false,
     }
 }
 
@@ -165,39 +173,54 @@ fn push_type_args(t: mut TypeTable, ids: [i64]) -> (i64, i64) {
     return (start, ids.len)
 }
 
-fn intern_entry(t: mut TypeTable, key: str, entry: TypeEntry) -> i64 {
-    match t.intern.get(key) {
-        Some(existing) => return existing
-        none => {}
+fn find_type(t: TypeTable, key: str) -> i64 {
+    return t.intern.get(key) ?? -1
+}
+
+// Adds a new type under `key` and derives its term properties from its direct components.
+fn add_type(t: mut TypeTable, key: str, tag: TypeTag, arg0: i64, arg1: i64, args: [i64], name: str) -> i64 {
+    let mut has_param = tag == TypeTag.TypeParam
+    let mut has_error = false
+    let mut has_scope_bound = tag == TypeTag.Struct and scope_bound_kind_of_name(name) != 0
+    let mut parts = args
+    if tag != TypeTag.TypeParam and (tag == TypeTag.Fn or args.is_empty()) and tag != TypeTag.Struct and tag != TypeTag.Enum {
+        parts.push(arg0)
+        if tag == TypeTag.Map or tag == TypeTag.Result {
+            parts.push(arg1)
+        }
     }
+    for part in parts {
+        has_param = has_param or type_contains_param(t, part)
+        has_error = has_error or type_contains_error(t, part)
+        has_scope_bound = has_scope_bound or type_contains_scope_bound(t, part)
+    }
+    let (start, count) = push_type_args(t, args)
     let id = t.entries.len
-    t.entries.push(entry)
+    t.entries.push(TypeEntry {
+        tag: tag,
+        arg0: arg0,
+        arg1: arg1,
+        args_start: start,
+        args_len: count,
+        name: name,
+        has_param: has_param,
+        has_error: has_error,
+        has_scope_bound: has_scope_bound,
+    })
     t.intern[key] = id
     return id
 }
 
 pub fn type_list(t: mut TypeTable, elem: i64) -> i64 {
     let key = "list:" + elem.to_str()
-    return intern_entry(t, key, TypeEntry {
-        tag: TypeTag.List,
-        arg0: elem,
-        arg1: -1,
-        args_start: 0,
-        args_len: 0,
-        name: "",
-    })
+    let found = find_type(t, key)
+    return if found >= 0 { found } else { add_type(t, key, TypeTag.List, elem, -1, [], "") }
 }
 
 pub fn type_map(t: mut TypeTable, key_ty: i64, val_ty: i64) -> i64 {
     let key = "map:" + key_ty.to_str() + ":" + val_ty.to_str()
-    return intern_entry(t, key, TypeEntry {
-        tag: TypeTag.Map,
-        arg0: key_ty,
-        arg1: val_ty,
-        args_start: 0,
-        args_len: 0,
-        name: "",
-    })
+    let found = find_type(t, key)
+    return if found >= 0 { found } else { add_type(t, key, TypeTag.Map, key_ty, val_ty, [], "") }
 }
 
 pub fn type_tuple(t: mut TypeTable, elems: [i64]) -> i64 {
@@ -206,118 +229,65 @@ pub fn type_tuple(t: mut TypeTable, elems: [i64]) -> i64 {
         return TY_UNIT
     }
     let key = "tuple:" + ids_key(elems)
-    match t.intern.get(key) {
-        Some(existing) => return existing
-        none => {}
-    }
-    let (start, count) = push_type_args(t, elems)
-    let id = t.entries.len
-    t.entries.push(TypeEntry {
-        tag: TypeTag.Tuple,
-        arg0: -1,
-        arg1: -1,
-        args_start: start,
-        args_len: count,
-        name: "",
-    })
-    t.intern[key] = id
-    return id
+    let found = find_type(t, key)
+    return if found >= 0 { found } else { add_type(t, key, TypeTag.Tuple, -1, -1, elems, "") }
 }
 
 pub fn type_option(t: mut TypeTable, inner: i64) -> i64 {
     let key = "opt:" + inner.to_str()
-    return intern_entry(t, key, TypeEntry {
-        tag: TypeTag.Option,
-        arg0: inner,
-        arg1: -1,
-        args_start: 0,
-        args_len: 0,
-        name: "",
-    })
+    let found = find_type(t, key)
+    return if found >= 0 { found } else { add_type(t, key, TypeTag.Option, inner, -1, [], "") }
 }
 
 pub fn type_result(t: mut TypeTable, ok_ty: i64, err_ty: i64) -> i64 {
     let key = "res:" + ok_ty.to_str() + ":" + err_ty.to_str()
-    return intern_entry(t, key, TypeEntry {
-        tag: TypeTag.Result,
-        arg0: ok_ty,
-        arg1: err_ty,
-        args_start: 0,
-        args_len: 0,
-        name: "",
-    })
+    let found = find_type(t, key)
+    return if found >= 0 { found } else { add_type(t, key, TypeTag.Result, ok_ty, err_ty, [], "") }
 }
 
 pub fn type_fn(t: mut TypeTable, params: [i64], ret_ty: i64) -> i64 {
     let key = "fn:" + ids_key(params) + "->" + ret_ty.to_str()
-    match t.intern.get(key) {
-        Some(existing) => return existing
-        none => {}
-    }
-    let (start, count) = push_type_args(t, params)
-    let id = t.entries.len
-    t.entries.push(TypeEntry {
-        tag: TypeTag.Fn,
-        arg0: ret_ty,
-        arg1: -1,
-        args_start: start,
-        args_len: count,
-        name: "",
-    })
-    t.intern[key] = id
-    return id
+    let found = find_type(t, key)
+    return if found >= 0 { found } else { add_type(t, key, TypeTag.Fn, ret_ty, -1, params, "") }
 }
 
 pub fn type_struct(t: mut TypeTable, name: str, args: [i64]) -> i64 {
     let key = "struct:" + name.len.to_str() + ":" + name + ":" + ids_key(args)
-    match t.intern.get(key) {
-        Some(existing) => return existing
-        none => {}
-    }
-    let (start, count) = push_type_args(t, args)
-    let id = t.entries.len
-    t.entries.push(TypeEntry {
-        tag: TypeTag.Struct,
-        arg0: -1,
-        arg1: -1,
-        args_start: start,
-        args_len: count,
-        name: name,
-    })
-    t.intern[key] = id
-    return id
+    let found = find_type(t, key)
+    return if found >= 0 { found } else { add_type(t, key, TypeTag.Struct, -1, -1, args, name) }
 }
 
 pub fn type_enum(t: mut TypeTable, name: str, args: [i64]) -> i64 {
     let key = "enum:" + name.len.to_str() + ":" + name + ":" + ids_key(args)
-    match t.intern.get(key) {
-        Some(existing) => return existing
-        none => {}
-    }
-    let (start, count) = push_type_args(t, args)
-    let id = t.entries.len
-    t.entries.push(TypeEntry {
-        tag: TypeTag.Enum,
-        arg0: -1,
-        arg1: -1,
-        args_start: start,
-        args_len: count,
-        name: name,
-    })
-    t.intern[key] = id
-    return id
+    let found = find_type(t, key)
+    return if found >= 0 { found } else { add_type(t, key, TypeTag.Enum, -1, -1, args, name) }
 }
 
 pub fn type_param(t: mut TypeTable, index: i64, name: str) -> i64 {
     let key = "tparam:" + index.to_str() + ":" + name
-    return intern_entry(t, key, TypeEntry {
-        tag: TypeTag.TypeParam,
-        arg0: index,
-        arg1: -1,
-        args_start: 0,
-        args_len: 0,
-        name: name,
-    })
+    let found = find_type(t, key)
+    return if found >= 0 { found } else { add_type(t, key, TypeTag.TypeParam, index, -1, [], name) }
+}
+
+// Key shared by a type and every impl target pattern that can match it, or "*" when the pattern
+// matches any type. Two types with different heads never match in `type_match_pattern`.
+pub fn type_head_key(t: TypeTable, id: i64) -> str {
+    if id < 0 or id >= t.entries.len or id == TY_ERROR {
+        return "*"
+    }
+    let e = t.entries[id]
+    return match e.tag {
+        TypeTag.TypeParam => "*"
+        TypeTag.List => "list"
+        TypeTag.Map => "map"
+        TypeTag.Option => "opt"
+        TypeTag.Result => "res"
+        TypeTag.Tuple => "tuple:" + e.args_len.to_str()
+        TypeTag.Fn => "fn:" + e.args_len.to_str()
+        TypeTag.Struct => "struct:" + e.args_len.to_str() + ":" + e.name
+        TypeTag.Enum => "enum:" + e.args_len.to_str() + ":" + e.name
+        _ => "#" + id.to_str()
+    }
 }
 
 pub fn type_entry(t: TypeTable, id: i64) -> TypeEntry {
@@ -438,15 +408,22 @@ pub fn type_scope_bound_kind(t: TypeTable, id: i64) -> i64 {
         return 0
     }
     let e = t.entries[id]
-    if e.tag == TypeTag.Struct {
-        if e.name == "TaskHandle" or e.name == "TaskScope" {
-            return 1
-        }
-        if e.name == "ffi.View" or e.name == "ffi.PinGuard" {
-            return 2
-        }
+    return if e.tag == TypeTag.Struct { scope_bound_kind_of_name(e.name) } else { 0 }
+}
+
+fn scope_bound_kind_of_name(name: str) -> i64 {
+    if name == "TaskHandle" or name == "TaskScope" {
+        return 1
+    }
+    if name == "ffi.View" or name == "ffi.PinGuard" {
+        return 2
     }
     return 0
+}
+
+// Whether a scope-bound type occurs anywhere in the type term (fields of named types are not looked at).
+pub fn type_contains_scope_bound(t: TypeTable, id: i64) -> bool {
+    return id >= 0 and id < t.entries.len and t.entries[id].has_scope_bound
 }
 
 pub fn type_is_comparable(t: TypeTable, id: i64) -> bool {
@@ -712,63 +689,7 @@ pub fn type_unify_branches(t: TypeTable, a: i64, b: i64) -> i64? {
 }
 
 pub fn type_contains_error(t: TypeTable, id: i64) -> bool {
-    if id < 0 or id >= t.entries.len {
-        return true
-    }
-    if id == TY_ERROR {
-        return true
-    }
-    let e = t.entries[id]
-    return match e.tag {
-        TypeTag.List => type_contains_error(t, e.arg0)
-        TypeTag.Option => type_contains_error(t, e.arg0)
-        TypeTag.Map => type_contains_error(t, e.arg0) or type_contains_error(t, e.arg1)
-        TypeTag.Result => type_contains_error(t, e.arg0) or type_contains_error(t, e.arg1)
-        TypeTag.Fn => {
-            if type_contains_error(t, e.arg0) {
-                return true
-            }
-            let mut i: i64 = 0
-            while i < e.args_len {
-                if type_contains_error(t, t.type_args[e.args_start + i]) {
-                    return true
-                }
-                i += 1
-            }
-            return false
-        }
-        TypeTag.Tuple => {
-            let mut i: i64 = 0
-            while i < e.args_len {
-                if type_contains_error(t, t.type_args[e.args_start + i]) {
-                    return true
-                }
-                i += 1
-            }
-            return false
-        }
-        TypeTag.Struct => {
-            let mut i: i64 = 0
-            while i < e.args_len {
-                if type_contains_error(t, t.type_args[e.args_start + i]) {
-                    return true
-                }
-                i += 1
-            }
-            return false
-        }
-        TypeTag.Enum => {
-            let mut i: i64 = 0
-            while i < e.args_len {
-                if type_contains_error(t, t.type_args[e.args_start + i]) {
-                    return true
-                }
-                i += 1
-            }
-            return false
-        }
-        _ => false
-    }
+    return id < 0 or id >= t.entries.len or t.entries[id].has_error
 }
 
 pub fn type_unwrap_list(t: TypeTable, id: i64) -> i64? {
@@ -1049,65 +970,11 @@ pub fn type_refine_open(t: mut TypeTable, open_ty: i64, target: i64) -> i64 {
 // --- Generic type parameter queries, substitution, and pattern matching ---
 
 pub fn type_contains_param(t: TypeTable, id: i64) -> bool {
-    if id < 0 or id >= t.entries.len {
-        return false
-    }
-    let e = t.entries[id]
-    return match e.tag {
-        TypeTag.TypeParam => true
-        TypeTag.List => type_contains_param(t, e.arg0)
-        TypeTag.Option => type_contains_param(t, e.arg0)
-        TypeTag.Map => type_contains_param(t, e.arg0) or type_contains_param(t, e.arg1)
-        TypeTag.Result => type_contains_param(t, e.arg0) or type_contains_param(t, e.arg1)
-        TypeTag.Fn => {
-            if type_contains_param(t, e.arg0) {
-                return true
-            }
-            let mut i: i64 = 0
-            while i < e.args_len {
-                if type_contains_param(t, t.type_args[e.args_start + i]) {
-                    return true
-                }
-                i += 1
-            }
-            return false
-        }
-        TypeTag.Tuple => {
-            let mut i: i64 = 0
-            while i < e.args_len {
-                if type_contains_param(t, t.type_args[e.args_start + i]) {
-                    return true
-                }
-                i += 1
-            }
-            return false
-        }
-        TypeTag.Struct => {
-            let mut i: i64 = 0
-            while i < e.args_len {
-                if type_contains_param(t, t.type_args[e.args_start + i]) {
-                    return true
-                }
-                i += 1
-            }
-            return false
-        }
-        TypeTag.Enum => {
-            let mut i: i64 = 0
-            while i < e.args_len {
-                if type_contains_param(t, t.type_args[e.args_start + i]) {
-                    return true
-                }
-                i += 1
-            }
-            return false
-        }
-        _ => false
-    }
+    return id >= 0 and id < t.entries.len and t.entries[id].has_param
 }
 
 pub fn type_substitute(t: mut TypeTable, id: i64, subst: [i64]) -> i64 {
-    if id < 0 or id >= t.entries.len or subst.is_empty() {
+    if subst.is_empty() or not type_contains_param(t, id) {
         return id
     }
     let e = t.entries[id]

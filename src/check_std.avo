@@ -4,6 +4,7 @@
 use source
 use types
 use check_env
+use check_props
 
 // --- Format spec validation for string interpolation (E4016) ---
 // Grammar: [[fill]align][+][0][width][.precision][type]
@@ -452,14 +453,14 @@ pub fn lookup_builtin_method(c: mut check_env.Checker, recv_ty: i64, method: str
             if method == "get" { return reg_method([types.TY_I64], std_opt(c, elem), false) }
             if method == "first" or method == "last" { return reg_method([], std_opt(c, elem), false) }
             if method == "contains" {
-                if elem != types.TY_ERROR and not check_env.is_type_comparable_deep(c, elem, 0) {
+                if elem != types.TY_ERROR and not check_props.is_type_comparable(c, elem) {
                     let es = types.type_display(c.hir.types, elem)
                     return constraint_err_sig("E4014", "Method 'contains' requires comparable elements, found '{es}'.")
                 }
                 return reg_method([elem], types.TY_BOOL, false)
             }
             if method == "index_of" {
-                if elem != types.TY_ERROR and not check_env.is_type_comparable_deep(c, elem, 0) {
+                if elem != types.TY_ERROR and not check_props.is_type_comparable(c, elem) {
                     let es = types.type_display(c.hir.types, elem)
                     return constraint_err_sig("E4014", "Method 'index_of' requires comparable elements, found '{es}'.")
                 }

@@ -1,0 +1,216 @@
+// Type properties that depend on the declarations a type refers to: value equality and JSON support.
+//
+// A property holds for a type when it holds for every type reachable through elements, fields and
+// payloads. Types form a graph with shared and recursive nodes, so the walk visits each type once and
+// remembers the answer in the checker. Expanding the graph again for each question would take time
+// exponential in the nesting depth.
+
+use source
+use ast
+use types
+use hir
+use check_env
+
+enum TypeProp {
+    Equality
+    Json
+}
+
+const STATE_ACTIVE: i64 = 1
+const STATE_HOLDS: i64 = 2
+const STATE_FAILS: i64 = 3
+
+// A recursive generic type whose arguments grow at each step (`struct P<T> { next: P<[T]>? }`) has
+// infinitely many instances. No finite program needs a path this long through instances of generics.
+const MAX_INSTANCE_PATH: i64 = 64
+
+fn get_state(c: check_env.Checker, prop: TypeProp, ty: i64) -> i64 {
+    return if prop == TypeProp.Equality { c.equality_states.get(ty) ?? 0 } else { c.json_states.get(ty) ?? 0 }
+}
+
+fn set_state(c: mut check_env.Checker, prop: TypeProp, ty: i64, state: i64) {
+    if prop == TypeProp.Equality {
+        c.equality_states[ty] = state
+    } else {
+        c.json_states[ty] = state
+    }
+}
+
+fn declared_components(c: mut check_env.Checker, ty: i64) -> [i64] {
+    let e = c.hir.types.entries[ty]
+    let subst = types.type_args_of(c.hir.types, ty)
+    let mut out: [i64] = []
+    if e.tag == types.TypeTag.Struct {
+        let st = c.hir.structs[c.struct_by_name[e.name]]
+        let mut i: i64 = 0
+        while i < st.fields_len {
+            out.push(types.type_substitute(c.hir.types, c.hir.struct_fields[st.fields_start + i].ty, subst))
+            i += 1
+        }
+        return out
+    }
+    let en = c.hir.enums[c.enum_by_name[e.name]]
+    let mut vi: i64 = 0
+    while vi < en.variants_len {
+        let v = c.hir.enum_variants[en.variants_start + vi]
+        let mut pi: i64 = 0
+        while pi < v.payload_len {
+            out.push(types.type_substitute(c.hir.types, c.hir.variant_payload_tys[v.payload_start + pi], subst))
+            pi += 1
+        }
+        let mut fi: i64 = 0
+        while fi < v.fields_len {
+            out.push(types.type_substitute(c.hir.types, c.hir.variant_fields[v.fields_start + fi].ty, subst))
+            fi += 1
+        }
+        vi += 1
+    }
+    return out
+}
+
+// Types that must have the property for `ty` to have it, or `none` when `ty` itself rules it out.
+fn equality_components(c: mut check_env.Checker, ty: i64) -> [i64]? {
+    let e = c.hir.types.entries[ty]
+    return match e.tag {
+        types.TypeTag.Fn => none
+        types.TypeTag.TypeParam => none
+        types.TypeTag.List => Some([e.arg0])
+        types.TypeTag.Option => Some([e.arg0])
+        types.TypeTag.Map => Some([e.arg0, e.arg1])
+        types.TypeTag.Result => Some([e.arg0, e.arg1])
+        types.TypeTag.Tuple => Some(types.type_args_of(c.hir.types, ty))
+        types.TypeTag.Struct => {
+            let id = c.struct_by_name.get(e.name) ?? -1
+            if id >= 0 and c.hir.structs[id].module_id >= 0 {
+                return Some(declared_components(c, ty))
+            }
+            return if types.type_is_comparable(c.hir.types, ty) { Some([]) } else { none }
+        }
+        types.TypeTag.Enum => {
+            let id = c.enum_by_name.get(e.name) ?? -1
+            if id >= 0 and c.hir.enums[id].module_id >= 0 {
+                return Some(declared_components(c, ty))
+            }
+            return if types.type_is_comparable(c.hir.types, ty) { Some([]) } else { none }
+        }
+        _ => Some([])
+    }
+}
+
+fn json_components(c: mut check_env.Checker, ty: i64) -> [i64]? {
+    if types.type_scope_bound_kind(c.hir.types, ty) != 0 {
+        return none
+    }
+    let e = c.hir.types.entries[ty]
+    return match e.tag {
+        types.TypeTag.Fn => none
+        types.TypeTag.TypeParam => none
+        types.TypeTag.Result => none
+        types.TypeTag.Enum => none
+        types.TypeTag.List => Some([e.arg0])
+        types.TypeTag.Option => Some([e.arg0])
+        types.TypeTag.Map => if e.arg0 == types.TY_STR { Some([e.arg1]) } else { none }
+        types.TypeTag.Tuple => Some(types.type_args_of(c.hir.types, ty))
+        types.TypeTag.Struct => if c.struct_by_name.contains(e.name) { Some(declared_components(c, ty)) } else { none }
+        _ => Some([])
+    }
+}
+
+// Structural equality compares a record's own `T?` fields with a work list, so that cycle is allowed.
+// Every other cycle has no equality (spec: mutually recursive types are E4001).
+fn is_self_optional_cycle(c: check_env.Checker, a: i64, b: i64) -> bool {
+    let ea = c.hir.types.entries[a]
+    let eb = c.hir.types.entries[b]
+    return (ea.tag == types.TypeTag.Struct and eb.tag == types.TypeTag.Option and eb.arg0 == a)
+        or (eb.tag == types.TypeTag.Struct and ea.tag == types.TypeTag.Option and ea.arg0 == b)
+}
+
+// Depth-first walk with an explicit stack. `kids` holds the pending components of the types on the path.
+fn property_holds(c: mut check_env.Checker, prop: TypeProp, root: i64) -> bool {
+    if root < 0 or root == types.TY_ERROR or root == types.TY_NEVER {
+        return true
+    }
+    let known = get_state(c, prop, root)
+    if known != 0 {
+        return known == STATE_HOLDS
+    }
+    let mut path: [i64] = []
+    let mut path_next: [i64] = []
+    let mut path_end: [i64] = []
+    let mut kids: [i64] = []
+    let mut instances: i64 = 0
+    let mut enter = root
+    let mut holds = true
+    while holds and (enter >= 0 or not path.is_empty()) {
+        if enter >= 0 {
+            let ty = enter
+            enter = -1
+            set_state(c, prop, ty, STATE_ACTIVE)
+            path.push(ty)
+            path_next.push(kids.len)
+            if c.hir.types.entries[ty].args_len > 0 {
+                instances += 1
+            }
+            let parts = if prop == TypeProp.Equality { equality_components(c, ty) } else { json_components(c, ty) }
+            match parts {
+                Some(list) => {
+                    for part in list {
+                        kids.push(part)
+                    }
+                }
+                none => { holds = false }
+            }
+            if instances > MAX_INSTANCE_PATH {
+                holds = false
+            }
+            path_end.push(kids.len)
+        } else {
+            let top = path.len - 1
+            if path_next[top] < path_end[top] {
+                let kid = kids[path_next[top]]
+                path_next[top] += 1
+                if kid >= 0 and kid != types.TY_ERROR and kid != types.TY_NEVER {
+                    let state = get_state(c, prop, kid)
+                    if state == 0 {
+                        enter = kid
+                    } else if state == STATE_FAILS {
+                        holds = false
+                    } else if state == STATE_ACTIVE and prop == TypeProp.Equality {
+                        let direct = path.len >= 2 and path[path.len - 2] == kid
+                        if not direct or not is_self_optional_cycle(c, path[top], kid) {
+                            holds = false
+                        }
+                    }
+                }
+            } else {
+                set_state(c, prop, path[top], STATE_HOLDS)
+                if c.hir.types.entries[path[top]].args_len > 0 {
+                    instances -= 1
+                }
+                let _ = path.pop()
+                let _ = path_end.pop()
+                let _ = path_next.pop()
+                while kids.len > (if path.is_empty() { 0 } else { path_end[path.len - 1] }) {
+                    let _ = kids.pop()
+                }
+            }
+        }
+    }
+    if not holds {
+        // Every type on the path reaches the failing one.
+        for ty in path {
+            set_state(c, prop, ty, STATE_FAILS)
+        }
+    }
+    return holds
+}
+
+// Whether `==` and `!=` are defined for a concrete type (RFC-0019 of the reference compiler).
+pub fn is_type_comparable(c: mut check_env.Checker, ty: i64) -> bool {
+    return property_holds(c, TypeProp.Equality, ty)
+}
+
+// Whether the built-in marker traits `std.json.Serialize` and `Deserialize` hold for a type.
+pub fn is_json_marker_derivable(c: mut check_env.Checker, ty: i64) -> bool {
+    return property_holds(c, TypeProp.Json, ty)
+}

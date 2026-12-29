@@ -105,7 +105,6 @@ pub struct ApiUse {
 }
 
 pub struct GenericEqObligation {
-    pub fn_id: i64
     pub ty: i64
     pub span: source.Span
 }
@@ -128,6 +127,32 @@ pub struct DeferredGenericExpr {
     pub targs_len: i64
     pub name: str
     pub span: source.Span
+}
+
+// A `let` whose type is still open, with everything to update once the type becomes known.
+pub struct OpenBinding {
+    pub sym_id: i64
+    pub init_expr: i64
+    pub init_pat: i64
+    pub uses: [i64]
+    pub links: [i64]
+}
+
+pub struct ImplMethodRef {
+    pub impl_id: i64
+    pub fn_id: i64
+}
+
+// Finds impls without scanning all of them. Each bucket keeps declaration order. Keys end with
+// `types.type_head_key` of the impl target, so one lookup reads the bucket of the type's head and
+// the "*" bucket of impls whose target is a bare type parameter.
+pub struct ImplIndex {
+    pub method_slots: {str: i64}
+    pub method_buckets: [[ImplMethodRef]]
+    pub trait_slots: {str: i64}
+    pub trait_buckets: [[i64]]
+    pub assoc_fns: {str: ImplMethodRef}
+    pub trait_impl_seen: {str: bool}
 }
 
 pub struct CheckResult {
@@ -164,15 +189,23 @@ pub struct Checker {
     pub gbounds_pool: [GenericBoundSpec]
     pub api_statuses: {str: ApiStatus}
     pub api_uses: [ApiUse]
-    pub eq_obligations: [GenericEqObligation]
+    // `==` uses on type parameters, listed by the generic function (index = fn id) that contains them.
+    pub eq_obligations_by_fn: [[GenericEqObligation]]
     pub deferred_generics: [DeferredGenericExpr]
     pub defer_generic_depth: i64
+    // Local scopes, innermost last. Entry 0 stands for the module scope and stays empty: module-level
+    // names live only in `mod_globals[cur_mod_id]`.
     pub scopes: [Scope]
-    pub open_syms: [i64]
-    pub open_init_expr: {i64: i64}
-    pub open_init_pat: {i64: i64}
-    pub open_use_exprs: {i64: [i64]}
-    pub open_links: {i64: [i64]}
+    pub open_bindings: [OpenBinding]
+    pub open_slot_by_sym: {i64: i64}
+    pub open_slot_by_local: {i64: i64}
+    pub impl_index: ImplIndex
+    // Name -> position maps of structs, enums and struct variants, built on first use.
+    pub member_slots: {str: i64}
+    pub member_maps: [{str: i64}]
+    // Memoized answers of `check_props`: type id -> state.
+    pub equality_states: {i64: i64}
+    pub json_states: {i64: i64}
     pub diagnostics: [diag.Diagnostic]
     pub current_ret_ty: i64
     pub current_self_ty: i64
@@ -360,15 +393,25 @@ pub fn checker_new(loaded: loader.LoadedProgram) -> Checker {
         gbounds_pool: [],
         api_statuses: {:},
         api_uses: [],
-        eq_obligations: [],
+        eq_obligations_by_fn: [],
         deferred_generics: [],
         defer_generic_depth: 0,
         scopes: [Scope { bindings: {:} }],
-        open_syms: [],
-        open_init_expr: {:},
-        open_init_pat: {:},
-        open_use_exprs: {:},
-        open_links: {:},
+        open_bindings: [],
+        open_slot_by_sym: {:},
+        open_slot_by_local: {:},
+        impl_index: ImplIndex {
+            method_slots: {:},
+            method_buckets: [],
+            trait_slots: {:},
+            trait_buckets: [],
+            assoc_fns: {:},
+            trait_impl_seen: {:},
+        },
+        member_slots: {:},
+        member_maps: [],
+        equality_states: {:},
+        json_states: {:},
         diagnostics: [],
         current_ret_ty: types.TY_UNIT,
         current_self_ty: -1,
@@ -431,11 +474,7 @@ pub fn checker_new(loaded: loader.LoadedProgram) -> Checker {
 pub fn set_current_module(c: mut Checker, mod_id: i64) {
     c.cur_mod_id = mod_id
     c.cur_ast = c.prog.modules[mod_id].ast
-    c.scopes = [Scope { bindings: c.mod_globals[mod_id] }]
-}
-
-pub fn sync_module_globals(c: mut Checker) {
-    c.mod_globals[c.cur_mod_id] = c.scopes[0].bindings
+    c.scopes = [Scope { bindings: {:} }]
 }
 
 pub fn canonical_type_name(c: Checker, mod_id: i64, name: str) -> str {
@@ -476,11 +515,9 @@ pub fn pop_scope(c: mut Checker) {
 }
 
 pub fn reset_fn_open_state(c: mut Checker) {
-    c.open_syms = []
-    c.open_init_expr = {:}
-    c.open_init_pat = {:}
-    c.open_use_exprs = {:}
-    c.open_links = {:}
+    c.open_bindings = []
+    c.open_slot_by_sym = {:}
+    c.open_slot_by_local = {:}
     c.had_error_in_fn = false
 }
 
@@ -509,17 +546,20 @@ pub fn define_symbol(
         decl_node: decl_node,
         is_open: false,
     })
+    // Update in place: taking the map out, changing it and storing it back would copy it each time.
     let top_idx = c.scopes.len - 1
-    let mut top = c.scopes[top_idx]
-    top.bindings[name] = id
-    c.scopes[top_idx] = top
     if top_idx == 0 {
-        c.mod_globals[c.cur_mod_id] = top.bindings
+        c.mod_globals[c.cur_mod_id][name] = id
+    } else {
+        c.scopes[top_idx].bindings[name] = id
     }
     return id
 }
 
 pub fn lookup_current_scope(c: Checker, name: str) -> i64 {
+    if c.scopes.len <= 1 {
+        return lookup_module_global(c, c.cur_mod_id, name)
+    }
     let top = c.scopes[c.scopes.len - 1]
     match top.bindings.get(name) {
         Some(id) => return id
@@ -541,16 +581,11 @@ pub fn lookup_local_only(c: Checker, name: str) -> i64 {
 }
 
 pub fn lookup_symbol(c: Checker, name: str) -> i64 {
-    let mut idx = c.scopes.len - 1
-    while idx >= 0 {
-        let sc = c.scopes[idx]
-        match sc.bindings.get(name) {
-            Some(id) => return id
-            none => {}
-        }
-        idx -= 1
+    let local = lookup_local_only(c, name)
+    if local >= 0 {
+        return local
     }
-    return NO_SYM
+    return lookup_module_global(c, c.cur_mod_id, name)
 }
 
 pub fn lookup_module_global(c: Checker, mod_id: i64, name: str) -> i64 {
@@ -569,17 +604,91 @@ pub fn lookup_import(c: Checker, alias: str) -> ImportBinding? {
     return imps.get(alias)
 }
 
+// --- Member lookup by name ---
+
+fn member_position(c: Checker, key: str, name: str) -> i64 {
+    let slot = c.member_slots.get(key) ?? -1
+    return if slot >= 0 { c.member_maps[slot].get(name) ?? -1 } else { -1 }
+}
+
+fn add_member_map(c: mut Checker, key: str, names: [str]) {
+    let mut positions: {str: i64} = {:}
+    let mut i: i64 = 0
+    while i < names.len {
+        // The first of several members with one name wins; the declaration already reported E4004.
+        if not positions.contains(names[i]) {
+            positions[names[i]] = i
+        }
+        i += 1
+    }
+    c.member_slots[key] = c.member_maps.len
+    c.member_maps.push(positions)
+}
+
+// Position of a field within its struct, or -1.
+pub fn struct_field_position(c: mut Checker, st_id: i64, name: str) -> i64 {
+    let key = "struct:" + st_id.to_str()
+    let st = c.hir.structs[st_id]
+    if st.fields_len > 0 and not c.member_slots.contains(key) {
+        let mut names: [str] = []
+        let mut i: i64 = 0
+        while i < st.fields_len {
+            names.push(c.hir.struct_fields[st.fields_start + i].name)
+            i += 1
+        }
+        add_member_map(c, key, names)
+    }
+    return member_position(c, key, name)
+}
+
+// Position of a variant within its enum, or -1.
+pub fn enum_variant_position(c: mut Checker, en_id: i64, name: str) -> i64 {
+    let key = "enum:" + en_id.to_str()
+    let en = c.hir.enums[en_id]
+    if en.variants_len > 0 and not c.member_slots.contains(key) {
+        let mut names: [str] = []
+        let mut i: i64 = 0
+        while i < en.variants_len {
+            names.push(c.hir.enum_variants[en.variants_start + i].name)
+            i += 1
+        }
+        add_member_map(c, key, names)
+    }
+    return member_position(c, key, name)
+}
+
+// Position of a field within a struct variant (`variant_id` indexes `hir.enum_variants`), or -1.
+pub fn variant_field_position(c: mut Checker, variant_id: i64, name: str) -> i64 {
+    let key = "variant:" + variant_id.to_str()
+    let v = c.hir.enum_variants[variant_id]
+    if v.fields_len > 0 and not c.member_slots.contains(key) {
+        let mut names: [str] = []
+        let mut i: i64 = 0
+        while i < v.fields_len {
+            names.push(c.hir.variant_fields[v.fields_start + i].name)
+            i += 1
+        }
+        add_member_map(c, key, names)
+    }
+    return member_position(c, key, name)
+}
+
 // --- Delayed inference helpers for open `none`/`[]`/`{:}`/`Ok`/`Err` bindings ---
 
 pub fn register_open_binding(c: mut Checker, sym_id: i64, init_expr: i64, pat_id: i64) {
     let mut sym = c.symbols[sym_id]
     sym.is_open = true
     c.symbols[sym_id] = sym
-    c.open_syms.push(sym_id)
-    c.open_init_expr[sym_id] = init_expr
-    c.open_init_pat[sym_id] = pat_id
-    c.open_use_exprs[sym_id] = []
-    c.open_links[sym_id] = []
+    let slot = c.open_bindings.len
+    c.open_bindings.push(OpenBinding { sym_id: sym_id, init_expr: init_expr, init_pat: pat_id, uses: [], links: [] })
+    c.open_slot_by_sym[sym_id] = slot
+    c.open_slot_by_local[sym.def_idx] = slot
+}
+
+// The symbol of the open `let` that introduced a HIR local, or NO_SYM.
+pub fn open_symbol_of_local(c: Checker, local_id: i64) -> i64 {
+    let slot = c.open_slot_by_local.get(local_id) ?? -1
+    return if slot >= 0 { c.open_bindings[slot].sym_id } else { NO_SYM }
 }
 
 pub fn record_open_use(c: mut Checker, sym_id: i64, hir_expr_id: i64) {
@@ -587,18 +696,19 @@ pub fn record_open_use(c: mut Checker, sym_id: i64, hir_expr_id: i64) {
     if not sym.is_open {
         return
     }
-    let mut uses = c.open_use_exprs.get(sym_id) ?? []
-    uses.push(hir_expr_id)
-    c.open_use_exprs[sym_id] = uses
+    let slot = c.open_slot_by_sym.get(sym_id) ?? -1
+    if slot >= 0 {
+        c.open_bindings[slot].uses.push(hir_expr_id)
+    }
 }
 
 pub fn link_open_symbols(c: mut Checker, src_sym: i64, dst_sym: i64) {
-    let mut s_links = c.open_links.get(src_sym) ?? []
-    s_links.push(dst_sym)
-    c.open_links[src_sym] = s_links
-    let mut d_links = c.open_links.get(dst_sym) ?? []
-    d_links.push(src_sym)
-    c.open_links[dst_sym] = d_links
+    let src_slot = c.open_slot_by_sym.get(src_sym) ?? -1
+    let dst_slot = c.open_slot_by_sym.get(dst_sym) ?? -1
+    if src_slot >= 0 and dst_slot >= 0 {
+        c.open_bindings[src_slot].links.push(dst_sym)
+        c.open_bindings[dst_slot].links.push(src_sym)
+    }
 }
 
 fn patch_open_expr_ty(c: mut Checker, expr_id: i64, new_ty: i64) {
@@ -664,30 +774,21 @@ pub fn refine_open_symbol(c: mut Checker, sym_id: i64, target_ty: i64) {
         loc.ty = new_ty
         c.hir.locals[updated.def_idx] = loc
     }
-    match c.open_init_expr.get(sym_id) {
-        Some(ie) => patch_open_expr_ty(c, ie, new_ty)
-        none => {}
+    let slot = c.open_slot_by_sym.get(sym_id) ?? -1
+    if slot < 0 {
+        return
     }
-    match c.open_init_pat.get(sym_id) {
-        Some(pid) => {
-            if pid >= 0 and pid < c.hir.pats.len {
-                let mut p = c.hir.pats[pid]
-                p.ty = new_ty
-                c.hir.pats[pid] = p
-            }
-        }
-        none => {}
+    let open = c.open_bindings[slot]
+    patch_open_expr_ty(c, open.init_expr, new_ty)
+    if open.init_pat >= 0 and open.init_pat < c.hir.pats.len {
+        c.hir.pats[open.init_pat].ty = new_ty
     }
-    let uses = c.open_use_exprs.get(sym_id) ?? []
-    for ue in uses {
+    for ue in open.uses {
         if ue >= 0 and ue < c.hir.exprs.len {
-            let mut ex = c.hir.exprs[ue]
-            ex.ty = new_ty
-            c.hir.exprs[ue] = ex
+            c.hir.exprs[ue].ty = new_ty
         }
     }
-    let links = c.open_links.get(sym_id) ?? []
-    for linked in links {
+    for linked in open.links {
         refine_open_symbol(c, linked, new_ty)
     }
 }
@@ -701,15 +802,10 @@ pub fn refine_expr_from_expected(c: mut Checker, hir_expr_id: i64, expected_ty: 
         return
     }
     if e.kind == hir.HirExprKind.Local {
-        let mut i: i64 = 0
-        while i < c.open_syms.len {
-            let sid = c.open_syms[i]
-            let s = c.symbols[sid]
-            if s.def_idx == e.sym_id {
-                refine_open_symbol(c, sid, expected_ty)
-                return
-            }
-            i += 1
+        let sid = open_symbol_of_local(c, e.sym_id)
+        if sid >= 0 {
+            refine_open_symbol(c, sid, expected_ty)
+            return
         }
     }
     patch_open_expr_ty(c, hir_expr_id, expected_ty)
@@ -719,8 +815,8 @@ pub fn check_unresolved_open_locals(c: mut Checker) {
     if c.had_error_in_fn {
         return
     }
-    for sid in c.open_syms {
-        let sym = c.symbols[sid]
+    for open in c.open_bindings {
+        let sym = c.symbols[open.sym_id]
         if types.type_contains_error(c.hir.types, sym.ty) {
             let ts = types.type_display(c.hir.types, sym.ty)
             emit_error(
@@ -1093,93 +1189,6 @@ pub fn effective_numeric_hint(c: Checker, expect_ty: i64) -> i64 {
             return -1
         }
         none => return -1
-    }
-}
-
-// Structural comparability including nominal generic struct/enum field/payload checks.
-pub fn is_type_comparable_deep(c: mut Checker, ty: i64, depth: i64) -> bool {
-    if depth > 32 or ty == types.TY_ERROR or ty == types.TY_NEVER {
-        return true
-    }
-    let e = c.hir.types.entries[ty]
-    return match e.tag {
-        types.TypeTag.Fn => false
-        types.TypeTag.TypeParam => false
-        types.TypeTag.List => is_type_comparable_deep(c, e.arg0, depth + 1)
-        types.TypeTag.Option => is_type_comparable_deep(c, e.arg0, depth + 1)
-        types.TypeTag.Map => is_type_comparable_deep(c, e.arg0, depth + 1) and is_type_comparable_deep(c, e.arg1, depth + 1)
-        types.TypeTag.Result => is_type_comparable_deep(c, e.arg0, depth + 1) and is_type_comparable_deep(c, e.arg1, depth + 1)
-        types.TypeTag.Tuple => {
-            let args = types.type_args_of(c.hir.types, ty)
-            for a in args {
-                if not is_type_comparable_deep(c, a, depth + 1) {
-                    return false
-                }
-            }
-            return true
-        }
-        types.TypeTag.Struct => {
-            if e.name == "std.arena.Id" or e.name == "ffi.Ptr" {
-                return true
-            }
-            if not types.type_is_comparable(c.hir.types, ty) {
-                return false
-            }
-            let subst = types.type_args_of(c.hir.types, ty)
-            match c.struct_by_name.get(e.name) {
-                Some(st_id) => {
-                    let st = c.hir.structs[st_id]
-                    let mut i: i64 = 0
-                    while i < st.fields_len {
-                        let f = c.hir.struct_fields[st.fields_start + i]
-                        let concrete_fty = if subst.is_empty() { f.ty } else { types.type_substitute(c.hir.types, f.ty, subst) }
-                        if not is_type_comparable_deep(c, concrete_fty, depth + 1) {
-                            return false
-                        }
-                        i += 1
-                    }
-                    return true
-                }
-                none => return true
-            }
-        }
-        types.TypeTag.Enum => {
-            if not types.type_is_comparable(c.hir.types, ty) {
-                return false
-            }
-            let subst = types.type_args_of(c.hir.types, ty)
-            match c.enum_by_name.get(e.name) {
-                Some(en_id) => {
-                    let en = c.hir.enums[en_id]
-                    let mut vi: i64 = 0
-                    while vi < en.variants_len {
-                        let v = c.hir.enum_variants[en.variants_start + vi]
-                        let mut pi: i64 = 0
-                        while pi < v.payload_len {
-                            let pt = c.hir.variant_payload_tys[v.payload_start + pi]
-                            let cpt = if subst.is_empty() { pt } else { types.type_substitute(c.hir.types, pt, subst) }
-                            if not is_type_comparable_deep(c, cpt, depth + 1) {
-                                return false
-                            }
-                            pi += 1
-                        }
-                        let mut fi: i64 = 0
-                        while fi < v.fields_len {
-                            let vf = c.hir.variant_fields[v.fields_start + fi]
-                            let cft = if subst.is_empty() { vf.ty } else { types.type_substitute(c.hir.types, vf.ty, subst) }
-                            if not is_type_comparable_deep(c, cft, depth + 1) {
-                                return false
-                            }
-                            fi += 1
-                        }
-                        vi += 1
-                    }
-                    return true
-                }
-                none => return true
-            }
-        }
-        _ => true
     }
 }
 

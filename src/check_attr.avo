@@ -305,26 +305,40 @@ fn api_use_less(a: check_env.ApiUse, b: check_env.ApiUse) -> bool {
 }
 
 // Merges nested use-site warnings of the same kind and emits W4025 / W4026.
+// Stable merge sort by (kind, file_id, start asc, end desc) for deterministic merging.
+fn sort_api_uses(uses: [check_env.ApiUse]) -> [check_env.ApiUse] {
+    let mut input = uses
+    let mut width: i64 = 1
+    while width < input.len {
+        let mut output: [check_env.ApiUse] = []
+        let mut start: i64 = 0
+        while start < input.len {
+            let middle = if width < input.len - start { start + width } else { input.len }
+            let end = if width < input.len - middle { middle + width } else { input.len }
+            let mut left = start
+            let mut right = middle
+            while left < middle or right < end {
+                if right >= end or (left < middle and not api_use_less(input[right], input[left])) {
+                    output.push(input[left])
+                    left += 1
+                } else {
+                    output.push(input[right])
+                    right += 1
+                }
+            }
+            start = end
+        }
+        input = output
+        width *= 2
+    }
+    return input
+}
+
 pub fn emit_api_use_warnings(c: mut check_env.Checker) {
     if c.api_uses.is_empty() {
         return
     }
-    // Insertion sort by (kind, file_id, start asc, end desc) for deterministic merging.
-    let mut uses: [check_env.ApiUse] = []
-    for u in c.api_uses {
-        uses.push(u)
-    }
-    let mut i: i64 = 1
-    while i < uses.len {
-        let cur = uses[i]
-        let mut j = i
-        while j > 0 and api_use_less(cur, uses[j - 1]) {
-            uses[j] = uses[j - 1]
-            j -= 1
-        }
-        uses[j] = cur
-        i += 1
-    }
+    let uses = sort_api_uses(c.api_uses)
 
     let mut group_is_dep: [bool] = []
     let mut group_spans: [source.Span] = []
@@ -343,10 +357,8 @@ pub fn emit_api_use_warnings(c: mut check_env.Checker) {
                 and gsp.start <= u.span.start
                 and u.span.end <= gsp.end
             {
-                let mut seen_d = group_seen_decls[last]
-                if not seen_d.contains(decl_key) {
-                    seen_d[decl_key] = true
-                    group_seen_decls[last] = seen_d
+                if not group_seen_decls[last].contains(decl_key) {
+                    group_seen_decls[last][decl_key] = true
                     group_msgs[last] = group_msgs[last] + " " + describe_api_state(u.state, word)
                 }
                 merged = true

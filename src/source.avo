@@ -1,4 +1,10 @@
 // Source file representation, byte spans, and 1-based Unicode line/column mapping.
+//
+// This module owns every access to file text. Text and columns are requested once per token,
+// diagnostic and IR node, so one request must not cost time proportional to the file or line
+// length. The text is therefore also kept in small chunks, and a request only reads the chunks it
+// overlaps. Other modules must use `source_slice` instead of slicing `content`, because slicing a
+// `str` validates the whole string each time.
 
 pub struct Span {
     pub file_id: i64
@@ -16,7 +22,16 @@ pub struct SourceFile {
     pub name: str
     pub content: str
     pub line_starts: [i64]
+    // Character index (Unicode scalar values from the start of the file) of each line start.
+    line_start_chars: [i64]
+    // `content` cut at character boundaries into pieces of about CHUNK_BYTES bytes. The two index
+    // lists have one extra entry that holds the totals of the whole file.
+    chunks: [str]
+    chunk_starts: [i64]
+    chunk_start_chars: [i64]
 }
+
+const CHUNK_BYTES: i64 = 256
 
 pub fn span_new(file_id: i64, start: i64, end: i64) -> Span {
     return Span { file_id: file_id, start: start, end: end }
@@ -45,18 +60,44 @@ pub fn span_is_empty(s: Span) -> bool {
 
 pub fn source_new(id: i64, name: str, content: str) -> SourceFile {
     let mut line_starts: [i64] = [0]
+    let mut line_start_chars: [i64] = [0]
+    let mut chunks: [str] = []
+    let mut chunk_starts: [i64] = [0]
+    let mut chunk_start_chars: [i64] = [0]
+    let mut piece: [str] = []
+    let mut piece_start: i64 = 0
     let mut byte_off: i64 = 0
+    let mut char_idx: i64 = 0
     for ch in content.chars() {
         byte_off += ch.len
+        char_idx += 1
+        piece.push(ch)
         if ch == "\n" {
             line_starts.push(byte_off)
+            line_start_chars.push(char_idx)
         }
+        if byte_off - piece_start >= CHUNK_BYTES {
+            chunks.push(piece.join(""))
+            chunk_starts.push(byte_off)
+            chunk_start_chars.push(char_idx)
+            piece = []
+            piece_start = byte_off
+        }
+    }
+    if chunks.is_empty() or not piece.is_empty() {
+        chunks.push(piece.join(""))
+        chunk_starts.push(byte_off)
+        chunk_start_chars.push(char_idx)
     }
     return SourceFile {
         id: id,
         name: name,
         content: content,
         line_starts: line_starts,
+        line_start_chars: line_start_chars,
+        chunks: chunks,
+        chunk_starts: chunk_starts,
+        chunk_start_chars: chunk_start_chars,
     }
 }
 
@@ -82,23 +123,37 @@ pub fn str_char_count(s: str) -> i64 {
     return count
 }
 
-// Converts a byte offset to 1-based (line, col), where col counts Unicode scalar values.
-pub fn source_line_col(src: SourceFile, byte_offset: i64) -> LineCol {
-    let offset = clamp_offset(src.content.len, byte_offset)
+// Index of the last entry of the ascending list `starts` that is <= `offset` (0 if there is none).
+fn last_start_at(starts: [i64], count: i64, offset: i64) -> i64 {
     let mut lo: i64 = 0
-    let mut hi: i64 = src.line_starts.len
+    let mut hi = count
     while lo < hi {
         let mid = lo + ((hi - lo) / 2)
-        if src.line_starts[mid] <= offset {
+        if starts[mid] <= offset {
             lo = mid + 1
         } else {
             hi = mid
         }
     }
-    let line_idx = if lo > 0 { lo - 1 } else { 0 }
-    let line_start = src.line_starts[line_idx]
-    let prefix = src.content.slice(line_start, offset)
-    let col = str_char_count(prefix) + 1
+    return if lo > 0 { lo - 1 } else { 0 }
+}
+
+// Number of characters before a byte offset. An offset inside a character counts as its start.
+fn char_index_at(src: SourceFile, offset: i64) -> i64 {
+    let k = last_start_at(src.chunk_starts, src.chunks.len, offset)
+    let rel = offset - src.chunk_starts[k]
+    let chunk = src.chunks[k]
+    if src.chunk_start_chars[k + 1] - src.chunk_start_chars[k] == chunk.len {
+        return src.chunk_start_chars[k] + rel
+    }
+    return src.chunk_start_chars[k] + str_char_count(chunk.slice(0, rel))
+}
+
+// Converts a byte offset to 1-based (line, col), where col counts Unicode scalar values.
+pub fn source_line_col(src: SourceFile, byte_offset: i64) -> LineCol {
+    let offset = clamp_offset(src.content.len, byte_offset)
+    let line_idx = last_start_at(src.line_starts, src.line_starts.len, offset)
+    let col = char_index_at(src, offset) - src.line_start_chars[line_idx] + 1
     return LineCol { line: line_idx + 1, col: col }
 }
 
@@ -113,14 +168,14 @@ pub fn source_line_text(src: SourceFile, line_1based: i64) -> str {
     } else {
         src.content.len
     }
-    let mut line = src.content.slice(start, end)
+    let mut line = source_slice(src, start, end)
     if line.ends_with("\n") {
         end -= 1
-        line = src.content.slice(start, end)
+        line = source_slice(src, start, end)
     }
     if line.ends_with("\r") {
         end -= 1
-        line = src.content.slice(start, end)
+        line = source_slice(src, start, end)
     }
     return line
 }
@@ -142,12 +197,31 @@ pub fn source_span_col_end(src: SourceFile, span: Span) -> i64 {
     return start_lc.col
 }
 
+// Text between two byte offsets. Offsets are clamped to the file, and an offset inside a character
+// snaps down to its start, exactly like `str.slice`.
 pub fn source_slice(src: SourceFile, start: i64, end: i64) -> str {
-    return src.content.slice(start, end)
+    let lo = clamp_offset(src.content.len, start)
+    let hi = clamp_offset(src.content.len, end)
+    if hi <= lo {
+        return ""
+    }
+    let first = last_start_at(src.chunk_starts, src.chunks.len, lo)
+    let last = last_start_at(src.chunk_starts, src.chunks.len, hi)
+    if first == last {
+        return src.chunks[first].slice(lo - src.chunk_starts[first], hi - src.chunk_starts[first])
+    }
+    let mut parts: [str] = [src.chunks[first].slice(lo - src.chunk_starts[first], src.chunks[first].len)]
+    let mut k = first + 1
+    while k < last {
+        parts.push(src.chunks[k])
+        k += 1
+    }
+    parts.push(src.chunks[last].slice(0, hi - src.chunk_starts[last]))
+    return parts.join("")
 }
 
 pub fn source_span_text(src: SourceFile, span: Span) -> str {
-    return src.content.slice(span.start, span.end)
+    return source_slice(src, span.start, span.end)
 }
 
 test "source maps utf8 and crlf positions" {
@@ -181,6 +255,36 @@ test "source clamps out of bounds and mid-utf8 offsets" {
     // Past EOF clamps to end of line 2 (after '다').
     let past = source_line_col(src, 999)
     assert past.line == 2 and past.col == 2
+}
+
+test "source text access across chunks matches slicing the whole text" {
+    // Mixes 1 to 4 byte characters so that chunk edges fall at many different offsets.
+    let mut parts: [str] = []
+    let mut i: i64 = 0
+    while i < 120 {
+        parts.push("a{i}가é😀")
+        if i % 17 == 0 {
+            parts.push("\n")
+        }
+        i += 1
+    }
+    let text = parts.join("")
+    let src = source_new(2, "chunks.avo", text)
+    assert src.chunks.len > 4
+    assert src.chunks.join("") == text
+    let mut off: i64 = -2
+    while off <= text.len + 2 {
+        assert source_slice(src, off, off + 5) == text.slice(off, off + 5)
+        assert source_slice(src, off, off + 600) == text.slice(off, off + 600)
+        assert source_slice(src, 3, off) == text.slice(3, off)
+        let lc = source_line_col(src, off)
+        let clamped = clamp_offset(text.len, off)
+        assert lc.col == str_char_count(text.slice(src.line_starts[lc.line - 1], clamped)) + 1
+        off += 1
+    }
+    let empty = source_new(3, "empty.avo", "")
+    assert source_slice(empty, 0, 4) == ""
+    assert source_line_col(empty, 9).col == 1
 }
 
 test "span helpers" {

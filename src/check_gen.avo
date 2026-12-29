@@ -6,6 +6,7 @@ use types
 use ast
 use hir
 use check_env
+use check_props
 use check_attr
 
 // --- Trait path resolution ---
@@ -127,64 +128,132 @@ pub fn resolve_generic_bounds(
     return out
 }
 
-// --- Built-in JSON marker trait derivation (std.json.Serialize / Deserialize) ---
+// --- Impl index ---
 
-fn is_json_marker_derivable(c: mut check_env.Checker, ty: i64, depth: i64) -> bool {
-    if depth > 16 or ty == types.TY_ERROR or ty == types.TY_NEVER {
-        return true
+fn method_key(is_trait: bool, name: str, head: str) -> str {
+    return (if is_trait { "trait " } else { "own " }) + name + "@" + head
+}
+
+fn trait_key(trait_id: i64, head: str) -> str {
+    return trait_id.to_str() + "@" + head
+}
+
+fn assoc_key(target_canon: str, name: str) -> str {
+    return target_canon + " " + name
+}
+
+// Records a finished impl (the last one in `hir.impls`) for the lookups below.
+pub fn index_impl(c: mut check_env.Checker, impl_id: i64) {
+    let im = c.hir.impls[impl_id]
+    let is_trait = im.trait_id >= 0
+    let head = types.type_head_key(c.hir.types, im.target_ty)
+    if is_trait {
+        c.impl_index.trait_impl_seen[trait_key(im.trait_id, im.target_ty.to_str())] = true
+        let key = trait_key(im.trait_id, head)
+        let mut slot = c.impl_index.trait_slots.get(key) ?? -1
+        if slot < 0 {
+            slot = c.impl_index.trait_buckets.len
+            c.impl_index.trait_slots[key] = slot
+            c.impl_index.trait_buckets.push([])
+        }
+        c.impl_index.trait_buckets[slot].push(impl_id)
     }
-    if types.type_scope_bound_kind(c.hir.types, ty) != 0 {
+    let canon = c.impl_gen_meta[impl_id].target_canon_name
+    let mut mi: i64 = 0
+    while mi < im.methods_len {
+        let fid = c.hir.id_pool[im.methods_start + mi]
+        let f = c.hir.fns[fid]
+        let entry = check_env.ImplMethodRef { impl_id: impl_id, fn_id: fid }
+        if f.has_self {
+            let key = method_key(is_trait, f.name, head)
+            let mut slot = c.impl_index.method_slots.get(key) ?? -1
+            if slot < 0 {
+                slot = c.impl_index.method_buckets.len
+                c.impl_index.method_slots[key] = slot
+                c.impl_index.method_buckets.push([])
+            }
+            c.impl_index.method_buckets[slot].push(entry)
+        } else if not is_trait {
+            let key = assoc_key(canon, f.name)
+            if not c.impl_index.assoc_fns.contains(key) {
+                c.impl_index.assoc_fns[key] = entry
+            }
+        }
+        mi += 1
+    }
+}
+
+pub fn has_trait_impl(c: check_env.Checker, trait_id: i64, target_ty: i64) -> bool {
+    return c.impl_index.trait_impl_seen.contains(trait_key(trait_id, target_ty.to_str()))
+}
+
+// Methods named `name` of impls that may apply to `ty`, in declaration order.
+fn method_candidates(c: check_env.Checker, is_trait: bool, name: str, ty: i64) -> [check_env.ImplMethodRef] {
+    let exact_slot = c.impl_index.method_slots.get(method_key(is_trait, name, types.type_head_key(c.hir.types, ty))) ?? -1
+    let any_slot = c.impl_index.method_slots.get(method_key(is_trait, name, "*")) ?? -1
+    let exact = if exact_slot >= 0 { c.impl_index.method_buckets[exact_slot] } else { [] }
+    if any_slot < 0 or any_slot == exact_slot {
+        return exact
+    }
+    let any = c.impl_index.method_buckets[any_slot]
+    let mut out: [check_env.ImplMethodRef] = []
+    let mut i: i64 = 0
+    let mut j: i64 = 0
+    while i < exact.len or j < any.len {
+        if j >= any.len or (i < exact.len and exact[i].impl_id < any[j].impl_id) {
+            out.push(exact[i])
+            i += 1
+        } else {
+            out.push(any[j])
+            j += 1
+        }
+    }
+    return out
+}
+
+// Type arguments that make the impl's target equal to `ty` with all bounds satisfied, or `none`.
+fn match_impl(c: mut check_env.Checker, impl_id: i64, ty: i64, bound_depth: i64) -> [i64]? {
+    let im = c.hir.impls[impl_id]
+    let mut bindings: [i64] = []
+    let mut k: i64 = 0
+    while k < im.gparams_count {
+        bindings.push(-1)
+        k += 1
+    }
+    if not types.type_match_pattern(c.hir.types, im.target_ty, ty, bindings, false) {
+        return none
+    }
+    for b in bindings {
+        if b < 0 {
+            return none
+        }
+    }
+    let meta = c.impl_gen_meta[impl_id]
+    let mut bi: i64 = 0
+    while bi < meta.bounds_len {
+        let gb = c.gbounds_pool[meta.bounds_start + bi]
+        if gb.param_idx >= 0 and gb.param_idx < bindings.len {
+            if not type_satisfies_trait(c, bindings[gb.param_idx], gb.trait_id, bound_depth) {
+                return none
+            }
+        }
+        bi += 1
+    }
+    return Some(bindings)
+}
+
+fn any_impl_matches(c: mut check_env.Checker, slot: i64, ty: i64, bound_depth: i64) -> bool {
+    if slot < 0 {
         return false
     }
-    let e = c.hir.types.entries[ty]
-    return match e.tag {
-        types.TypeTag.Unit => true
-        types.TypeTag.Bool => true
-        types.TypeTag.I8 => true
-        types.TypeTag.I16 => true
-        types.TypeTag.I32 => true
-        types.TypeTag.I64 => true
-        types.TypeTag.U8 => true
-        types.TypeTag.U16 => true
-        types.TypeTag.U32 => true
-        types.TypeTag.U64 => true
-        types.TypeTag.F32 => true
-        types.TypeTag.F64 => true
-        types.TypeTag.Str => true
-        types.TypeTag.List => is_json_marker_derivable(c, e.arg0, depth + 1)
-        types.TypeTag.Option => is_json_marker_derivable(c, e.arg0, depth + 1)
-        types.TypeTag.Map => e.arg0 == types.TY_STR and is_json_marker_derivable(c, e.arg1, depth + 1)
-        types.TypeTag.Tuple => {
-            let args = types.type_args_of(c.hir.types, ty)
-            for a in args {
-                if not is_json_marker_derivable(c, a, depth + 1) {
-                    return false
-                }
-            }
-            return true
+    let bucket = c.impl_index.trait_buckets[slot]
+    for impl_id in bucket {
+        match match_impl(c, impl_id, ty, bound_depth) {
+            Some(_) => return true
+            none => {}
         }
-        types.TypeTag.Struct => {
-            let subst = types.type_args_of(c.hir.types, ty)
-            match c.struct_by_name.get(e.name) {
-                Some(st_id) => {
-                    let st = c.hir.structs[st_id]
-                    let mut i: i64 = 0
-                    while i < st.fields_len {
-                        let f = c.hir.struct_fields[st.fields_start + i]
-                        let ft = if subst.is_empty() { f.ty } else { types.type_substitute(c.hir.types, f.ty, subst) }
-                        if not is_json_marker_derivable(c, ft, depth + 1) {
-                            return false
-                        }
-                        i += 1
-                    }
-                    return true
-                }
-                none => return false
-            }
-        }
-        types.TypeTag.Fn => false
-        _ => false
     }
+    return false
 }
 
 // --- Trait satisfaction & bound checking (E4014) ---
@@ -208,47 +277,12 @@ pub fn type_satisfies_trait(c: mut check_env.Checker, ty: i64, trait_id: i64, de
 
     let tr = c.hir.traits[trait_id]
     if tr.canonical_name == "std.json.Serialize" or tr.canonical_name == "std.json.Deserialize" {
-        return is_json_marker_derivable(c, ty, 0)
+        return check_props.is_json_marker_derivable(c, ty)
     }
 
-    // Search trait impls for a matching target_ty (including generic impls).
-    let mut ii: i64 = 0
-    while ii < c.hir.impls.len {
-        let im = c.hir.impls[ii]
-        if im.trait_id == trait_id {
-            let mut bindings: [i64] = []
-            let mut k: i64 = 0
-            while k < im.gparams_count {
-                bindings.push(-1)
-                k += 1
-            }
-            if types.type_match_pattern(c.hir.types, im.target_ty, ty, bindings, false) {
-                let mut all_bound = true
-                for b in bindings {
-                    if b < 0 { all_bound = false }
-                }
-                if all_bound {
-                    let meta = c.impl_gen_meta[ii]
-                    let mut bounds_ok = true
-                    let mut bi: i64 = 0
-                    while bi < meta.bounds_len {
-                        let gb = c.gbounds_pool[meta.bounds_start + bi]
-                        if gb.param_idx >= 0 and gb.param_idx < bindings.len {
-                            if not type_satisfies_trait(c, bindings[gb.param_idx], gb.trait_id, depth + 1) {
-                                bounds_ok = false
-                            }
-                        }
-                        bi += 1
-                    }
-                    if bounds_ok {
-                        return true
-                    }
-                }
-            }
-        }
-        ii += 1
-    }
-    return false
+    let head_slot = c.impl_index.trait_slots.get(trait_key(trait_id, types.type_head_key(c.hir.types, ty))) ?? -1
+    let any_slot = c.impl_index.trait_slots.get(trait_key(trait_id, "*")) ?? -1
+    return any_impl_matches(c, head_slot, ty, depth + 1) or any_impl_matches(c, any_slot, ty, depth + 1)
 }
 
 pub fn check_bounds_satisfied(
@@ -345,60 +379,26 @@ pub fn lookup_display_show(c: mut check_env.Checker, ty: i64) -> DisplayLookup {
         return none_res
     }
 
-    let mut ii: i64 = 0
-    while ii < c.hir.impls.len {
-        let im = c.hir.impls[ii]
-        if im.trait_id >= 0 {
-            let midx = trait_has_display_show(c, im.trait_id)
-            if midx >= 0 {
-                let mut bindings: [i64] = []
-                let mut k: i64 = 0
-                while k < im.gparams_count {
-                    bindings.push(-1)
-                    k += 1
-                }
-                if types.type_match_pattern(c.hir.types, im.target_ty, ty, bindings, false) {
-                    let mut all_bound = true
-                    for b in bindings {
-                        if b < 0 { all_bound = false }
-                    }
-                    if all_bound {
-                        let meta = c.impl_gen_meta[ii]
-                        let mut bounds_ok = true
-                        let mut bi: i64 = 0
-                        while bi < meta.bounds_len {
-                            let gb = c.gbounds_pool[meta.bounds_start + bi]
-                            if gb.param_idx >= 0 and gb.param_idx < bindings.len {
-                                if not type_satisfies_trait(c, bindings[gb.param_idx], gb.trait_id, 0) {
-                                    bounds_ok = false
-                                }
-                            }
-                            bi += 1
-                        }
-                        if bounds_ok {
-                            let mut mi: i64 = 0
-                            while mi < im.methods_len {
-                                let fid = c.hir.id_pool[im.methods_start + mi]
-                                let f = c.hir.fns[fid]
-                                if f.name == "show" and f.has_self and f.params_len == 1 and f.ret_ty == types.TY_STR {
-                                    return DisplayLookup {
-                                        found: true,
-                                        is_trait_param: false,
-                                        fn_id: fid,
-                                        trait_id: im.trait_id,
-                                        trait_method_idx: midx,
-                                        is_mut_self: f.is_mut_self,
-                                        targs: bindings,
-                                    }
-                                }
-                                mi += 1
-                            }
-                        }
+    for cand in method_candidates(c, true, "show", ty) {
+        let trait_id = c.hir.impls[cand.impl_id].trait_id
+        let midx = trait_has_display_show(c, trait_id)
+        let f = c.hir.fns[cand.fn_id]
+        if midx >= 0 and f.params_len == 1 and f.ret_ty == types.TY_STR {
+            match match_impl(c, cand.impl_id, ty, 0) {
+                Some(bindings) => {
+                    return DisplayLookup {
+                        found: true,
+                        is_trait_param: false,
+                        fn_id: cand.fn_id,
+                        trait_id: trait_id,
+                        trait_method_idx: midx,
+                        is_mut_self: f.is_mut_self,
+                        targs: bindings,
                     }
                 }
+                none => {}
             }
         }
-        ii += 1
     }
     return none_res
 }
@@ -466,64 +466,23 @@ pub fn lookup_user_method(c: mut check_env.Checker, recv_ty: i64, method_name: s
     }
 
     // 2. Inherent impl methods first (so inherent methods take priority over trait methods).
-    let mut pass: i64 = 0
-    while pass < 2 {
-        let want_trait = pass == 1
-        let mut ii: i64 = 0
-        while ii < c.hir.impls.len {
-            let im = c.hir.impls[ii]
-            let is_tr = im.trait_id >= 0
-            if is_tr == want_trait {
-                let mut bindings: [i64] = []
-                let mut k: i64 = 0
-                while k < im.gparams_count {
-                    bindings.push(-1)
-                    k += 1
-                }
-                if types.type_match_pattern(c.hir.types, im.target_ty, recv_ty, bindings, false) {
-                    let mut all_bound = true
-                    for b in bindings {
-                        if b < 0 { all_bound = false }
-                    }
-                    if all_bound {
-                        let meta = c.impl_gen_meta[ii]
-                        let mut bounds_ok = true
-                        let mut bi: i64 = 0
-                        while bi < meta.bounds_len {
-                            let gb = c.gbounds_pool[meta.bounds_start + bi]
-                            if gb.param_idx >= 0 and gb.param_idx < bindings.len {
-                                if not type_satisfies_trait(c, bindings[gb.param_idx], gb.trait_id, 0) {
-                                    bounds_ok = false
-                                }
-                            }
-                            bi += 1
-                        }
-                        if bounds_ok {
-                            let mut mi: i64 = 0
-                            while mi < im.methods_len {
-                                let fid = c.hir.id_pool[im.methods_start + mi]
-                                let f = c.hir.fns[fid]
-                                if f.name == method_name and f.has_self {
-                                    let fmeta = c.fn_gen_meta[fid]
-                                    return MethodLookup {
-                                        kind: MethodLookupKind.ImplFn,
-                                        fn_id: fid,
-                                        impl_id: ii,
-                                        trait_id: im.trait_id,
-                                        trait_method_idx: fmeta.trait_method_idx,
-                                        impl_subst: bindings,
-                                        is_trait_impl: is_tr,
-                                    }
-                                }
-                                mi += 1
-                            }
-                        }
+    for want_trait in [false, true] {
+        for cand in method_candidates(c, want_trait, method_name, recv_ty) {
+            match match_impl(c, cand.impl_id, recv_ty, 0) {
+                Some(bindings) => {
+                    return MethodLookup {
+                        kind: MethodLookupKind.ImplFn,
+                        fn_id: cand.fn_id,
+                        impl_id: cand.impl_id,
+                        trait_id: c.hir.impls[cand.impl_id].trait_id,
+                        trait_method_idx: c.fn_gen_meta[cand.fn_id].trait_method_idx,
+                        impl_subst: bindings,
+                        is_trait_impl: want_trait,
                     }
                 }
+                none => {}
             }
-            ii += 1
         }
-        pass += 1
     }
     return empty_method_lookup()
 }
@@ -531,30 +490,14 @@ pub fn lookup_user_method(c: mut check_env.Checker, recv_ty: i64, method_name: s
 // Finds an associated function (no `self` param) on a named struct/enum type.
 pub fn lookup_assoc_fn(c: check_env.Checker, target_canon: str, method_name: str) -> (i64, i64) {
     // Returns (fn_id, impl_id) or (-1, -1).
-    let mut ii: i64 = 0
-    while ii < c.hir.impls.len {
-        let im = c.hir.impls[ii]
-        if im.trait_id < 0 {
-            let meta = c.impl_gen_meta[ii]
-            if meta.target_canon_name == target_canon {
-                let mut mi: i64 = 0
-                while mi < im.methods_len {
-                    let fid = c.hir.id_pool[im.methods_start + mi]
-                    let f = c.hir.fns[fid]
-                    if f.name == method_name and not f.has_self {
-                        return (fid, ii)
-                    }
-                    mi += 1
-                }
-            }
-        }
-        ii += 1
+    match c.impl_index.assoc_fns.get(assoc_key(target_canon, method_name)) {
+        Some(entry) => return (entry.fn_id, entry.impl_id)
+        none => return (-1, -1)
     }
-    return (-1, -1)
 }
 
 // Checks whether a struct already has a function-value field with `method_name` (spec §2: E4004).
-pub fn struct_has_fn_value_field(c: check_env.Checker, target_ty: i64, method_name: str) -> bool {
+pub fn struct_has_fn_value_field(c: mut check_env.Checker, target_ty: i64, method_name: str) -> bool {
     if target_ty < 0 or target_ty >= c.hir.types.entries.len {
         return false
     }
@@ -565,15 +508,8 @@ pub fn struct_has_fn_value_field(c: check_env.Checker, target_ty: i64, method_na
     match c.struct_by_name.get(e.name) {
         Some(st_id) => {
             let st = c.hir.structs[st_id]
-            let mut fi: i64 = 0
-            while fi < st.fields_len {
-                let f = c.hir.struct_fields[st.fields_start + fi]
-                if f.name == method_name and types.type_is_fn(c.hir.types, f.ty) {
-                    return true
-                }
-                fi += 1
-            }
-            return false
+            let fi = check_env.struct_field_position(c, st_id, method_name)
+            return fi >= 0 and types.type_is_fn(c.hir.types, c.hir.struct_fields[st.fields_start + fi].ty)
         }
         none => return false
     }

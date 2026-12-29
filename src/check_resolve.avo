@@ -127,19 +127,6 @@ pub fn resolve_enum_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
     return -1
 }
 
-pub fn find_enum_variant(c: check_env.Checker, en_id: i64, vname: str) -> i64 {
-    let en = c.hir.enums[en_id]
-    let mut i: i64 = 0
-    while i < en.variants_len {
-        let v = c.hir.enum_variants[en.variants_start + i]
-        if v.name == vname {
-            return i
-        }
-        i += 1
-    }
-    return -1
-}
-
 // Function value with explicit type arguments; `use_span` is where its use is recorded.
 fn check_fn_instance(c: mut check_env.Checker, sym_id: i64, targs: [i64], use_span: source.Span, span: source.Span) -> i64 {
     let sym = c.symbols[sym_id]
@@ -204,7 +191,7 @@ pub fn check_instantiate_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64
         let en_id = resolve_enum_expr(c, target.node0)
         if en_id >= 0 {
             let en = c.hir.enums[en_id]
-            let vi = find_enum_variant(c, en_id, target.text)
+            let vi = check_env.enum_variant_position(c, en_id, target.text)
             if vi >= 0 {
                 check_env.record_api_use_key(c, "enum:" + en_id.to_str(), target.span)
                 let emeta = c.enum_gen_meta[en_id]
@@ -321,7 +308,7 @@ pub fn check_module_member_value(c: mut check_env.Checker, e: ast.ExprNode, targ
 // Enum variant used as a value: a unit variant, or a tuple variant as a function value.
 pub fn check_variant_value(c: mut check_env.Checker, e: ast.ExprNode, en_id: i64, expect_ty: i64) -> i64 {
     let en = c.hir.enums[en_id]
-    let vi = find_enum_variant(c, en_id, e.text)
+    let vi = check_env.enum_variant_position(c, en_id, e.text)
     if vi < 0 {
         check_env.emit_error(c, "E4008", "Unknown variant '{e.text}' on enum '{en.name}'.", e.ident_span, "unknown variant")
         return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, en.ty, e.span))

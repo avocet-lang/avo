@@ -8,6 +8,7 @@ use ast
 use hir
 use check_env
 use check_gen
+use check_props
 
 pub const MAX_MONO_DEPTH: i64 = 64
 
@@ -33,13 +34,14 @@ fn prepend_path(step: str, rest: str) -> str {
 // Finds any scope-bound type stored inside a container at arbitrary nesting depth.
 // When `inside_container` is false, top-level plain TaskHandle<T>/TaskScope/ffi.View<T>/ffi.PinGuard<T>
 // is allowed (and TaskHandle<T>'s own T is its result, not storage).
+// Struct and enum declarations check their own fields, so a named type is searched only through its
+// type arguments and the walk is limited to the type term.
 pub fn find_stored_scope_bound(
     c: mut check_env.Checker,
     ty: i64,
     inside_container: bool,
-    depth: i64,
 ) -> ScopeBoundHit {
-    if depth > 32 or ty < 0 or ty >= c.hir.types.entries.len or ty == types.TY_ERROR or ty == types.TY_NEVER {
+    if not types.type_contains_scope_bound(c.hir.types, ty) {
         return no_scope_hit()
     }
     let sb_kind = types.type_scope_bound_kind(c.hir.types, ty)
@@ -58,36 +60,36 @@ pub fn find_stored_scope_bound(
     let e = c.hir.types.entries[ty]
     return match e.tag {
         types.TypeTag.Option => {
-            let h = find_stored_scope_bound(c, e.arg0, true, depth + 1)
+            let h = find_stored_scope_bound(c, e.arg0, true)
             if h.kind != 0 {
                 return ScopeBoundHit { kind: h.kind, bad_type: h.bad_type, path: prepend_path("optional payload", h.path) }
             }
             return no_scope_hit()
         }
         types.TypeTag.List => {
-            let h = find_stored_scope_bound(c, e.arg0, true, depth + 1)
+            let h = find_stored_scope_bound(c, e.arg0, true)
             if h.kind != 0 {
                 return ScopeBoundHit { kind: h.kind, bad_type: h.bad_type, path: prepend_path("list element", h.path) }
             }
             return no_scope_hit()
         }
         types.TypeTag.Map => {
-            let hk = find_stored_scope_bound(c, e.arg0, true, depth + 1)
+            let hk = find_stored_scope_bound(c, e.arg0, true)
             if hk.kind != 0 {
                 return ScopeBoundHit { kind: hk.kind, bad_type: hk.bad_type, path: prepend_path("map key", hk.path) }
             }
-            let hv = find_stored_scope_bound(c, e.arg1, true, depth + 1)
+            let hv = find_stored_scope_bound(c, e.arg1, true)
             if hv.kind != 0 {
                 return ScopeBoundHit { kind: hv.kind, bad_type: hv.bad_type, path: prepend_path("map value", hv.path) }
             }
             return no_scope_hit()
         }
         types.TypeTag.Result => {
-            let ho = find_stored_scope_bound(c, e.arg0, true, depth + 1)
+            let ho = find_stored_scope_bound(c, e.arg0, true)
             if ho.kind != 0 {
                 return ScopeBoundHit { kind: ho.kind, bad_type: ho.bad_type, path: prepend_path("Result ok value", ho.path) }
             }
-            let he = find_stored_scope_bound(c, e.arg1, true, depth + 1)
+            let he = find_stored_scope_bound(c, e.arg1, true)
             if he.kind != 0 {
                 return ScopeBoundHit { kind: he.kind, bad_type: he.bad_type, path: prepend_path("Result error value", he.path) }
             }
@@ -97,7 +99,7 @@ pub fn find_stored_scope_bound(
             let args = types.type_args_of(c.hir.types, ty)
             let mut i: i64 = 0
             while i < args.len {
-                let h = find_stored_scope_bound(c, args[i], true, depth + 1)
+                let h = find_stored_scope_bound(c, args[i], true)
                 if h.kind != 0 {
                     return ScopeBoundHit { kind: h.kind, bad_type: h.bad_type, path: prepend_path("tuple element {i}", h.path) }
                 }
@@ -113,7 +115,7 @@ pub fn find_stored_scope_bound(
             }
             let mut ai: i64 = 0
             while ai < args.len {
-                let h = find_stored_scope_bound(c, args[ai], true, depth + 1)
+                let h = find_stored_scope_bound(c, args[ai], true)
                 if h.kind != 0 {
                     return ScopeBoundHit {
                         kind: h.kind,
@@ -122,26 +124,6 @@ pub fn find_stored_scope_bound(
                     }
                 }
                 ai += 1
-            }
-            match c.struct_by_name.get(e.name) {
-                Some(st_id) => {
-                    let st = c.hir.structs[st_id]
-                    let mut fi: i64 = 0
-                    while fi < st.fields_len {
-                        let f = c.hir.struct_fields[st.fields_start + fi]
-                        let ft = if args.is_empty() { f.ty } else { types.type_substitute(c.hir.types, f.ty, args) }
-                        let h = find_stored_scope_bound(c, ft, true, depth + 1)
-                        if h.kind != 0 {
-                            return ScopeBoundHit {
-                                kind: h.kind,
-                                bad_type: h.bad_type,
-                                path: prepend_path("field '{f.name}' of '{st.name}'", h.path),
-                            }
-                        }
-                        fi += 1
-                    }
-                }
-                none => {}
             }
             return no_scope_hit()
         }
@@ -153,7 +135,7 @@ pub fn find_stored_scope_bound(
             }
             let mut ai: i64 = 0
             while ai < args.len {
-                let h = find_stored_scope_bound(c, args[ai], true, depth + 1)
+                let h = find_stored_scope_bound(c, args[ai], true)
                 if h.kind != 0 {
                     return ScopeBoundHit {
                         kind: h.kind,
@@ -162,45 +144,6 @@ pub fn find_stored_scope_bound(
                     }
                 }
                 ai += 1
-            }
-            match c.enum_by_name.get(e.name) {
-                Some(en_id) => {
-                    let en = c.hir.enums[en_id]
-                    let mut vi: i64 = 0
-                    while vi < en.variants_len {
-                        let v = c.hir.enum_variants[en.variants_start + vi]
-                        let mut pi: i64 = 0
-                        while pi < v.payload_len {
-                            let pt = c.hir.variant_payload_tys[v.payload_start + pi]
-                            let cpt = if args.is_empty() { pt } else { types.type_substitute(c.hir.types, pt, args) }
-                            let h = find_stored_scope_bound(c, cpt, true, depth + 1)
-                            if h.kind != 0 {
-                                return ScopeBoundHit {
-                                    kind: h.kind,
-                                    bad_type: h.bad_type,
-                                    path: prepend_path("variant '{en.name}.{v.name}'", h.path),
-                                }
-                            }
-                            pi += 1
-                        }
-                        let mut fi: i64 = 0
-                        while fi < v.fields_len {
-                            let vf = c.hir.variant_fields[v.fields_start + fi]
-                            let cft = if args.is_empty() { vf.ty } else { types.type_substitute(c.hir.types, vf.ty, args) }
-                            let h = find_stored_scope_bound(c, cft, true, depth + 1)
-                            if h.kind != 0 {
-                                return ScopeBoundHit {
-                                    kind: h.kind,
-                                    bad_type: h.bad_type,
-                                    path: prepend_path("field '{vf.name}' of '{en.name}.{v.name}'", h.path),
-                                }
-                            }
-                            fi += 1
-                        }
-                        vi += 1
-                    }
-                }
-                none => {}
             }
             return no_scope_hit()
         }
@@ -228,14 +171,14 @@ fn emit_scope_bound_hit(
 }
 
 pub fn check_scope_bound_field(c: mut check_env.Checker, ty: i64, context: str, span: source.Span) {
-    let hit = find_stored_scope_bound(c, ty, true, 0)
+    let hit = find_stored_scope_bound(c, ty, true)
     if hit.kind != 0 {
         emit_scope_bound_hit(c, hit, context, ty, span)
     }
 }
 
 pub fn check_scope_bound_param(c: mut check_env.Checker, ty: i64, param_name: str, span: source.Span) {
-    let hit = find_stored_scope_bound(c, ty, false, 0)
+    let hit = find_stored_scope_bound(c, ty, false)
     if hit.kind != 0 {
         emit_scope_bound_hit(c, hit, "Parameter '{param_name}'", ty, span)
     }
@@ -274,14 +217,14 @@ pub fn check_scope_bound_return(c: mut check_env.Checker, ty: i64, fn_name: str,
             return
         }
     }
-    let hit = find_stored_scope_bound(c, ty, false, 0)
+    let hit = find_stored_scope_bound(c, ty, false)
     if hit.kind != 0 {
         emit_scope_bound_hit(c, hit, "Return type of '{fn_name}'", ty, span)
     }
 }
 
 pub fn check_scope_bound_value(c: mut check_env.Checker, ty: i64, context: str, span: source.Span) -> bool {
-    let hit = find_stored_scope_bound(c, ty, false, 0)
+    let hit = find_stored_scope_bound(c, ty, false)
     if hit.kind != 0 {
         emit_scope_bound_hit(c, hit, context, ty, span)
         return false
@@ -299,6 +242,7 @@ struct MonoWorkItem {
 }
 
 struct MonoCollector {
+    seen_types: {i64: bool}
     seen_fns: {str: bool}
     seen_structs: {str: bool}
     seen_enums: {str: bool}
@@ -337,6 +281,11 @@ fn record_concrete_type_instances(
     if types.type_contains_error(c.hir.types, ty) or types.type_contains_param(c.hir.types, ty) {
         return
     }
+    // Every expression asks for its type. The first request already recorded all its instances.
+    if mc.seen_types.contains(ty) {
+        return
+    }
+    mc.seen_types[ty] = true
     let e = c.hir.types.entries[ty]
     match e.tag {
         types.TypeTag.List => record_concrete_type_instances(c, mc, e.arg0, origin_span, depth + 1)
@@ -482,30 +431,29 @@ fn enqueue_fn_instance(
     })
 
     // Per-instance generic equality obligation verification.
-    let mut oi: i64 = 0
-    while oi < c.eq_obligations.len {
-        let ob = c.eq_obligations[oi]
-        if ob.fn_id == fn_id {
-            let concrete_ty = types.type_substitute(c.hir.types, ob.ty, concrete_targs)
-            if not types.type_contains_error(c.hir.types, concrete_ty)
-                and not types.type_contains_param(c.hir.types, concrete_ty)
-                and not check_env.is_type_comparable_deep(c, concrete_ty, 0)
-            {
-                let dkey = ob.span.file_id.to_str() + ":" + ob.span.start.to_str() + ":" + concrete_ty.to_str()
-                if not mc.seen_eq_diags.contains(dkey) {
-                    mc.seen_eq_diags[dkey] = true
-                    let ts_s = types.type_display(c.hir.types, concrete_ty)
-                    check_env.emit_error(
-                        c,
-                        "E4001",
-                        "Type '{ts_s}' does not support equality comparison (instantiated in '{f.name}').",
-                        ob.span,
-                        "type is not comparable",
-                    )
-                }
+    if fn_id >= c.eq_obligations_by_fn.len {
+        return
+    }
+    let obligations = c.eq_obligations_by_fn[fn_id]
+    for ob in obligations {
+        let concrete_ty = types.type_substitute(c.hir.types, ob.ty, concrete_targs)
+        if not types.type_contains_error(c.hir.types, concrete_ty)
+            and not types.type_contains_param(c.hir.types, concrete_ty)
+            and not check_props.is_type_comparable(c, concrete_ty)
+        {
+            let dkey = ob.span.file_id.to_str() + ":" + ob.span.start.to_str() + ":" + concrete_ty.to_str()
+            if not mc.seen_eq_diags.contains(dkey) {
+                mc.seen_eq_diags[dkey] = true
+                let ts_s = types.type_display(c.hir.types, concrete_ty)
+                check_env.emit_error(
+                    c,
+                    "E4001",
+                    "Type '{ts_s}' does not support equality comparison (instantiated in '{f.name}').",
+                    ob.span,
+                    "type is not comparable",
+                )
             }
         }
-        oi += 1
     }
 }
 
@@ -516,7 +464,7 @@ fn check_mono_scope_bound_once(
     context: str,
     span: source.Span,
 ) -> bool {
-    let hit = find_stored_scope_bound(c, ty, false, 0)
+    let hit = find_stored_scope_bound(c, ty, false)
     if hit.kind != 0 {
         let code = if hit.kind == 1 { "E2044" } else { "E6010" }
         let line_key = if span.file_id >= 0 and span.file_id < c.hir.sources.len {
@@ -547,7 +495,7 @@ fn scope_bound_report_span(c: mut check_env.Checker, e: hir.HirExpr, subst: [i64
         while i < e.list0_len {
             let cid = c.hir.id_pool[e.list0_start + i]
             let ct = if subst.is_empty() { c.hir.exprs[cid].ty } else { types.type_substitute(c.hir.types, c.hir.exprs[cid].ty, subst) }
-            if types.type_scope_bound_kind(c.hir.types, ct) != 0 or find_stored_scope_bound(c, ct, false, 0).kind != 0 {
+            if types.type_scope_bound_kind(c.hir.types, ct) != 0 or find_stored_scope_bound(c, ct, false).kind != 0 {
                 return c.hir.exprs[cid].span
             }
             i += 1
@@ -558,7 +506,7 @@ fn scope_bound_report_span(c: mut check_env.Checker, e: hir.HirExpr, subst: [i64
         while i < e.list0_len {
             let ent = c.hir.map_entries[e.list0_start + i]
             let vt = if subst.is_empty() { c.hir.exprs[ent.val_expr].ty } else { types.type_substitute(c.hir.types, c.hir.exprs[ent.val_expr].ty, subst) }
-            if types.type_scope_bound_kind(c.hir.types, vt) != 0 or find_stored_scope_bound(c, vt, false, 0).kind != 0 {
+            if types.type_scope_bound_kind(c.hir.types, vt) != 0 or find_stored_scope_bound(c, vt, false).kind != 0 {
                 return c.hir.exprs[ent.val_expr].span
             }
             i += 1
@@ -569,7 +517,7 @@ fn scope_bound_report_span(c: mut check_env.Checker, e: hir.HirExpr, subst: [i64
         while i < e.list0_len {
             let cid = c.hir.id_pool[e.list0_start + i]
             let ct = if subst.is_empty() { c.hir.exprs[cid].ty } else { types.type_substitute(c.hir.types, c.hir.exprs[cid].ty, subst) }
-            if types.type_scope_bound_kind(c.hir.types, ct) != 0 or find_stored_scope_bound(c, ct, false, 0).kind != 0 {
+            if types.type_scope_bound_kind(c.hir.types, ct) != 0 or find_stored_scope_bound(c, ct, false).kind != 0 {
                 return c.hir.exprs[cid].span
             }
             i += 1
@@ -903,6 +851,7 @@ fn walk_hir_block_mono(
 
 pub fn collect_monomorphization_instances(c: mut check_env.Checker) {
     let mut mc = MonoCollector {
+        seen_types: {:},
         seen_fns: {:},
         seen_structs: {:},
         seen_enums: {:},
@@ -1003,7 +952,7 @@ pub fn collect_monomorphization_instances(c: mut check_env.Checker) {
         record_concrete_type_instances(c, mc, inst_ret, item.origin_span, 0)
         // If the call itself already reported a scope-bound return type (e.g. wrap(v) -> ffi.View<u8>?),
         // skip re-reporting the same storage inside the generic callee body.
-        let ret_has_sb = find_stored_scope_bound(c, inst_ret, false, 0).kind != 0
+        let ret_has_sb = find_stored_scope_bound(c, inst_ret, false).kind != 0
         if f.body_block >= 0 and not ret_has_sb {
             walk_hir_block_mono(c, mc, f.body_block, item.subst, item.depth, true)
         }

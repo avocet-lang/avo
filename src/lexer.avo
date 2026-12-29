@@ -629,7 +629,7 @@ fn lex_ident_or_keyword(st: mut LexerState) {
     while st.pos < st.limit and is_ident_continue(st.chars[st.pos]) {
         st.pos += 1
     }
-    let lexeme = st.src.content.slice(st.offsets[start], st.offsets[st.pos])
+    let lexeme = source.source_slice(st.src, st.offsets[start], st.offsets[st.pos])
     let kind = token.keyword_kind(lexeme)
     state_push_token(st, kind, lexeme, start, st.pos)
 }
@@ -656,7 +656,7 @@ fn lex_number(st: mut LexerState) {
                     "invalid numeric literal",
                 )
             }
-            let raw = st.src.content.slice(st.offsets[start], st.offsets[st.pos])
+            let raw = source.source_slice(st.src, st.offsets[start], st.offsets[st.pos])
             state_push_token(st, token.TokenKind.IntLit, raw, start, st.pos)
             return
         }
@@ -676,7 +676,7 @@ fn lex_number(st: mut LexerState) {
                     "invalid numeric literal",
                 )
             }
-            let raw = st.src.content.slice(st.offsets[start], st.offsets[st.pos])
+            let raw = source.source_slice(st.src, st.offsets[start], st.offsets[st.pos])
             state_push_token(st, token.TokenKind.IntLit, raw, start, st.pos)
             return
         }
@@ -696,7 +696,7 @@ fn lex_number(st: mut LexerState) {
                     "invalid numeric literal",
                 )
             }
-            let raw = st.src.content.slice(st.offsets[start], st.offsets[st.pos])
+            let raw = source.source_slice(st.src, st.offsets[start], st.offsets[st.pos])
             state_push_token(st, token.TokenKind.IntLit, raw, start, st.pos)
             return
         }
@@ -740,7 +740,7 @@ fn lex_number(st: mut LexerState) {
         }
     }
 
-    let raw = st.src.content.slice(st.offsets[start], st.offsets[st.pos])
+    let raw = source.source_slice(st.src, st.offsets[start], st.offsets[st.pos])
     if is_float {
         state_push_token(st, token.TokenKind.FloatLit, raw, start, st.pos)
     } else {
@@ -777,21 +777,21 @@ fn lex_string(st: mut LexerState) {
         let ch = st.chars[st.pos]
         if multiline and is_triple_quote_at(st.chars, st.pos, st.limit) {
             if st.pos > seg_start {
-                parts.push(st.src.content.slice(st.offsets[seg_start], st.offsets[st.pos]))
+                parts.push(source.source_slice(st.src, st.offsets[seg_start], st.offsets[st.pos]))
             }
             st.pos += 3
             closed = true
             stopped = true
         } else if not multiline and ch == "\"" {
             if st.pos > seg_start {
-                parts.push(st.src.content.slice(st.offsets[seg_start], st.offsets[st.pos]))
+                parts.push(source.source_slice(st.src, st.offsets[seg_start], st.offsets[st.pos]))
             }
             st.pos += 1
             closed = true
             stopped = true
         } else if not multiline and (ch == "\n" or ch == "\r") {
             if st.pos > seg_start {
-                parts.push(st.src.content.slice(st.offsets[seg_start], st.offsets[st.pos]))
+                parts.push(source.source_slice(st.src, st.offsets[seg_start], st.offsets[st.pos]))
             }
             seg_start = st.pos
             stopped = true
@@ -817,7 +817,7 @@ fn lex_string(st: mut LexerState) {
             }
         } else if ch == "\\" {
             if st.pos > seg_start {
-                parts.push(st.src.content.slice(st.offsets[seg_start], st.offsets[st.pos]))
+                parts.push(source.source_slice(st.src, st.offsets[seg_start], st.offsets[st.pos]))
             }
             let esc_start = st.pos
             st.pos += 1
@@ -835,7 +835,7 @@ fn lex_string(st: mut LexerState) {
                 stopped = true
             } else {
                 st.pos += esc.chars_consumed
-                let raw_esc = st.src.content.slice(st.offsets[esc_start], st.offsets[st.pos])
+                let raw_esc = source.source_slice(st.src, st.offsets[esc_start], st.offsets[st.pos])
                 parts.push(raw_esc)
                 state_push_error(
                     st,
@@ -854,7 +854,7 @@ fn lex_string(st: mut LexerState) {
 
     if not closed {
         if st.pos > seg_start {
-            parts.push(st.src.content.slice(st.offsets[seg_start], st.offsets[st.pos]))
+            parts.push(source.source_slice(st.src, st.offsets[seg_start], st.offsets[st.pos]))
         }
         let quote = if multiline { "\"\"\"" } else { "\"" }
         state_push_error(
@@ -1049,7 +1049,7 @@ fn lex_next_token(st: mut LexerState) {
             while st.pos < st.limit and is_ident_continue(st.chars[st.pos]) {
                 st.pos += 1
             }
-            let lifetime = st.src.content.slice(st.offsets[start], st.offsets[st.pos])
+            let lifetime = source.source_slice(st.src, st.offsets[start], st.offsets[st.pos])
             state_push_error(
                 st,
                 "E1016",
@@ -1195,7 +1195,7 @@ pub fn lex_range(src: source.SourceFile, start_byte: i64, end_byte: i64) -> LexR
     let total_len = src.content.len
     let clamped_start = if start_byte < 0 { 0 } else if start_byte > total_len { total_len } else { start_byte }
     let clamped_end = if end_byte < clamped_start { clamped_start } else if end_byte > total_len { total_len } else { end_byte }
-    let slice = src.content.slice(clamped_start, clamped_end)
+    let slice = source.source_slice(src, clamped_start, clamped_end)
     let mut chars: [str] = []
     let mut offsets: [i64] = [clamped_start]
     let mut off = clamped_start

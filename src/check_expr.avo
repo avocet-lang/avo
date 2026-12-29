@@ -6,6 +6,7 @@ use types
 use ast
 use hir
 use check_env
+use check_props
 use check_const
 use check_std
 use check_gen
@@ -52,7 +53,7 @@ fn check_default_in_decl_mod(c: mut check_env.Checker, decl_mod: i64, ast_expr_i
     let saved_scopes = c.scopes
     c.cur_mod_id = decl_mod
     c.cur_ast = c.prog.modules[decl_mod].ast
-    c.scopes = [check_env.Scope { bindings: c.mod_globals[decl_mod] }]
+    c.scopes = [check_env.Scope { bindings: {:} }]
     let expr_hir = check_expr(c, ast_expr_id, field_ty)
     let (_, coerced) = check_env.expect_compatible(c, field_ty, expr_hir, c.hir.exprs[expr_hir].span, "default value")
     c.cur_mod_id = saved_mod
@@ -220,13 +221,12 @@ fn check_binary_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64)
             if not is_none_cmp and lt != types.TY_ERROR {
                 if types.type_contains_param(c.hir.types, lt) {
                     if c.current_fn_id >= 0 {
-                        c.eq_obligations.push(check_env.GenericEqObligation {
-                            fn_id: c.current_fn_id,
-                            ty: lt,
-                            span: e.span,
-                        })
+                        while c.eq_obligations_by_fn.len <= c.current_fn_id {
+                            c.eq_obligations_by_fn.push([])
+                        }
+                        c.eq_obligations_by_fn[c.current_fn_id].push(check_env.GenericEqObligation { ty: lt, span: e.span })
                     }
-                } else if not check_env.is_type_comparable_deep(c, lt, 0) {
+                } else if not check_props.is_type_comparable(c, lt) {
                     let ls = types.type_display(c.hir.types, lt)
                     check_env.emit_error(
                         c,
@@ -1105,22 +1105,19 @@ fn check_method_call(
             match c.struct_by_name.get(re.name) {
                 Some(st_id) => {
                     let st = c.hir.structs[st_id]
-                    let mut fi: i64 = 0
-                    while fi < st.fields_len {
+                    let fi = check_env.struct_field_position(c, st_id, method_name)
+                    if fi >= 0 {
                         let f = c.hir.struct_fields[st.fields_start + fi]
-                        if f.name == method_name {
-                            if st.module_id >= 0 and st.module_id != c.cur_mod_id and not f.is_pub {
-                                check_env.emit_error(c, "E4011", "Field '{method_name}' on struct '{st.canonical_name}' is private.", method_span, "private field")
-                            }
-                            let fty = if subst.is_empty() { f.ty } else { types.type_substitute(c.hir.types, f.ty, subst) }
-                            let mut fexpr = hir.hir_make_expr(hir.HirExprKind.Field, fty, call_span)
-                            fexpr.node0 = recv_hir
-                            fexpr.extra_id = fi
-                            fexpr.text = method_name
-                            let fexpr_id = hir.hir_add_expr(c.hir, fexpr)
-                            return check_indirect_call(c, fexpr_id, args_start, args_len, call_span)
+                        if st.module_id >= 0 and st.module_id != c.cur_mod_id and not f.is_pub {
+                            check_env.emit_error(c, "E4011", "Field '{method_name}' on struct '{st.canonical_name}' is private.", method_span, "private field")
                         }
-                        fi += 1
+                        let fty = if subst.is_empty() { f.ty } else { types.type_substitute(c.hir.types, f.ty, subst) }
+                        let mut fexpr = hir.hir_make_expr(hir.HirExprKind.Field, fty, call_span)
+                        fexpr.node0 = recv_hir
+                        fexpr.extra_id = fi
+                        fexpr.text = method_name
+                        let fexpr_id = hir.hir_add_expr(c.hir, fexpr)
+                        return check_indirect_call(c, fexpr_id, args_start, args_len, call_span)
                     }
                 }
                 none => {}
@@ -1582,7 +1579,7 @@ fn check_struct_member_call(c: mut check_env.Checker, e: ast.ExprNode, callee: a
 // Enum tuple variant constructor (`E.Var(a, b)`, `mod.E.Var(a)`, `E.Var<T>(a)`) or enum associated function
 fn check_enum_member_call(c: mut check_env.Checker, e: ast.ExprNode, callee: ast.ExprNode, en_id: i64, expect_ty: i64) -> i64 {
     let en = c.hir.enums[en_id]
-    let vi = check_resolve.find_enum_variant(c, en_id, callee.text)
+    let vi = check_env.enum_variant_position(c, en_id, callee.text)
     if vi < 0 {
         let (afid, _) = check_gen.lookup_assoc_fn(c, en.canonical_name, callee.text)
         if afid >= 0 {
@@ -2024,21 +2021,18 @@ fn check_field_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) 
         match c.struct_by_name.get(be.name) {
             Some(st_id) => {
                 let st = c.hir.structs[st_id]
-                let mut fi: i64 = 0
-                while fi < st.fields_len {
+                let fi = check_env.struct_field_position(c, st_id, e.text)
+                if fi >= 0 {
                     let f = c.hir.struct_fields[st.fields_start + fi]
-                    if f.name == e.text {
-                        if st.module_id >= 0 and st.module_id != c.cur_mod_id and not f.is_pub {
-                            check_env.emit_error(c, "E4011", "Field '{e.text}' on struct '{st.canonical_name}' is private.", e.ident_span, "private field")
-                        }
-                        let fty = if subst.is_empty() { f.ty } else { types.type_substitute(c.hir.types, f.ty, subst) }
-                        let mut he = hir.hir_make_expr(hir.HirExprKind.Field, fty, e.span)
-                        he.node0 = base_hir
-                        he.extra_id = fi
-                        he.text = e.text
-                        return hir.hir_add_expr(c.hir, he)
+                    if st.module_id >= 0 and st.module_id != c.cur_mod_id and not f.is_pub {
+                        check_env.emit_error(c, "E4011", "Field '{e.text}' on struct '{st.canonical_name}' is private.", e.ident_span, "private field")
                     }
-                    fi += 1
+                    let fty = if subst.is_empty() { f.ty } else { types.type_substitute(c.hir.types, f.ty, subst) }
+                    let mut he = hir.hir_make_expr(hir.HirExprKind.Field, fty, e.span)
+                    he.node0 = base_hir
+                    he.extra_id = fi
+                    he.text = e.text
+                    return hir.hir_add_expr(c.hir, he)
                 }
                 check_env.emit_error(c, "E4008", "Unknown field '{e.text}' on struct '{st.name}'.", e.ident_span, "unknown field")
                 return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
@@ -2100,7 +2094,7 @@ fn check_struct_lit_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: 
                 let sym_id = check_env.lookup_module_global(c, c.cur_mod_id, s0.name)
                 if sym_id >= 0 and c.symbols[sym_id].kind == check_env.SymbolKind.Enum {
                     en_id = c.symbols[sym_id].def_idx
-                    var_idx = check_resolve.find_enum_variant(c, en_id, s1.name)
+                    var_idx = check_env.enum_variant_position(c, en_id, s1.name)
                     if var_idx < 0 {
                         check_env.emit_error(c, "E4008", "Unknown variant '{s1.name}' on enum '{s0.name}'.", s1.span, "unknown variant")
                     } else {
@@ -2127,7 +2121,7 @@ fn check_struct_lit_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: 
                             check_env.emit_error(c, "E4011", "Enum '{s1.name}' from module '{imp.mod_path}' is private.", s1.span, "private enum")
                         }
                         en_id = sym.def_idx
-                        var_idx = check_resolve.find_enum_variant(c, en_id, s2.name)
+                        var_idx = check_env.enum_variant_position(c, en_id, s2.name)
                         if var_idx < 0 {
                             check_env.emit_error(c, "E4008", "Unknown variant '{s2.name}' on enum '{s1.name}'.", s2.span, "unknown variant")
                         } else {
@@ -2248,18 +2242,10 @@ fn check_struct_lit_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: 
     let mut i: i64 = 0
     while i < e.list1_len {
         let init_f = c.cur_ast.struct_lit_fields[e.list1_start + i]
-        let mut match_idx: i64 = -1
-        let mut fi: i64 = 0
-        while fi < fields_len {
-            let decl_f = if is_enum_variant {
-                c.hir.variant_fields[fields_start + fi]
-            } else {
-                c.hir.struct_fields[fields_start + fi]
-            }
-            if decl_f.name == init_f.name.name {
-                match_idx = fi
-            }
-            fi += 1
+        let match_idx = if is_enum_variant {
+            check_env.variant_field_position(c, c.hir.enums[en_id].variants_start + var_idx, init_f.name.name)
+        } else {
+            check_env.struct_field_position(c, st_id, init_f.name.name)
         }
         if match_idx < 0 {
             check_env.emit_error(c, "E4008", "Unknown field '{init_f.name.name}' on '{owner_name}'.", init_f.name.span, "unknown field")
@@ -3383,10 +3369,9 @@ fn check_stmt(c: mut check_env.Checker, stmt_id: i64) -> i64 {
                     check_env.register_open_binding(c, sym_id, init_final, pat_hir)
                     let init_node = c.hir.exprs[init_final]
                     if init_node.kind == hir.HirExprKind.Local {
-                        for os in c.open_syms {
-                            if os != sym_id and c.symbols[os].def_idx == init_node.sym_id {
-                                check_env.link_open_symbols(c, os, sym_id)
-                            }
+                        let source_sym = check_env.open_symbol_of_local(c, init_node.sym_id)
+                        if source_sym >= 0 and source_sym != sym_id {
+                            check_env.link_open_symbols(c, source_sym, sym_id)
                         }
                     }
                 }

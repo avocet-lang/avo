@@ -155,6 +155,8 @@ pub fn run_mir_file(path: str) -> i32 {
     }
     if not res.diagnostics.is_empty() {
         io.eprintln(diag.diag_render_all_files(res.hir.sources, res.diagnostics))
+    }
+    if diag.diag_has_errors(res.diagnostics) {
         return 1
     }
     if not res.verify_errors.is_empty() {

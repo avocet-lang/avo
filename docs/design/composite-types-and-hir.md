@@ -3,7 +3,7 @@
 - **상태**: 채택 (Week 06 구현 계약; 제네릭 단형화·트레이트·FFI·비동기 전체는 후속 주차에서 확장)
 - **작성일**: 2026-12-29
 - **관련 문서**: [RFC-0001](../rfcs/0001-compiler-architecture.md), [타입 모델](type-model.md), [타입 호환성과 변환](type-compatibility.md), [언어 명세](../spec.md), [Week 06 계획](../weekplan/weekplan-06.md)
-- **구현 모듈**: `src/types.avo`, `src/hir.avo`, `src/loader.avo`, `src/check_env.avo`, `src/check_std.avo`, `src/check_pat.avo`, `src/check_const.avo`, `src/check_resolve.avo`, `src/check_expr.avo`, `src/check.avo`
+- **구현 모듈**: `src/types.avo`, `src/hir.avo`, `src/loader.avo`, `src/check_env.avo`, `src/check_props.avo`, `src/check_std.avo`, `src/check_pat.avo`, `src/check_const.avo`, `src/check_resolve.avo`, `src/check_expr.avo`, `src/check.avo`
 
 ## 1. 목적과 범위
 
@@ -164,3 +164,12 @@ AST와 달리 HIR은 다음 의미를 모두 명시적 노드로 고정한다.
 `check_expr`은 약 3,650줄이지만 더 나누지 않는다. 함수 48개 중 41개가 `check_expr` 함수를 통해 서로 재귀 호출하고, 호출·리터럴·연산자 검사는 하위 식 검사와 타입 규칙이 번갈아 나온다. 이를 떼면 순환 import가 생기거나 규칙 하나를 두 파일에서 읽어야 한다. 대신 호출 검사는 같은 모듈 안에서 대상 종류별 함수로 나누었다.
 
 값의 발산 여부는 HIR만 보는 질의이므로 `hir`에 둔다.
+
+## 선언에 의존하는 타입 성질과 색인
+
+- `check_props`는 값 동등성과 JSON 지원 여부를 판정한다. 타입 그래프를 깊이 우선으로 한 번만 걷고 결과를 `TypeId`별로 기억한다. 자기 자신의 `T?` 필드를 제외한 순환 타입은 명세대로 비교할 수 없다(`E4001`). 이전 구현은 순환을 비교 가능하다고 잘못 판정했다.
+- 스코프 제한 타입의 저장 검사는 타입 인자까지만 살핀다. `struct`와 `enum`의 필드는 선언에서 검사하므로 사용하는 곳에서 다시 펼치지 않는다.
+- `impl` 메서드, trait 구현, 연관 함수는 `ImplIndex`로 찾는다. 키는 대상 타입의 머리(`type_head_key`)와 이름이며, 버킷 안에서는 선언 순서를 지킨다. 필드와 variant는 처음 쓸 때 만든 이름 표로 찾는다.
+- 모듈 전역 이름은 `mod_globals`에만 있고 `scopes[0]`은 비어 있다.
+- `match` 완전성 검사는 행을 생성자별로 한 번에 묶는다. 중첩 패턴의 최악의 경우는 알고리즘의 성질상 여전히 지수적이다.
+- 인자가 끝없이 커지는 재귀 제네릭 타입은 비교할 수 없는 타입으로 처리한다. 이런 타입 자체를 거부하는 진단은 아직 없다.
