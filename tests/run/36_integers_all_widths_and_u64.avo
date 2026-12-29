@@ -1,0 +1,64 @@
+// Integer arithmetic, boundaries, bitwise, shifts, and u64 full range across all 8 widths.
+fn main() {
+    // Signed boundaries and MIN % -1 == 0 at every signed width
+    let i8_min: i8 = -128
+    let i8_max: i8 = 127
+    assert i8_min + i8_max == i8(-1)
+    assert i8_min % i8(-1) == i8(0)
+    assert i8(-7) / i8(2) == i8(-3)
+    assert i8(-7) % i8(2) == i8(-1)
+
+    let i16_min: i16 = -32768
+    let i16_max: i16 = 32767
+    assert i16_min + i16_max == i16(-1)
+    assert i16_min % i16(-1) == i16(0)
+
+    let i32_min: i32 = -2147483648
+    let i32_max: i32 = 2147483647
+    assert i32_min + i32_max == i32(-1)
+    assert i32_min % i32(-1) == i32(0)
+
+    let i64_min: i64 = -9223372036854775808
+    let i64_max: i64 = 9223372036854775807
+    assert i64_min + i64_max == -1
+    assert i64_min % -1 == 0
+
+    // Unsigned boundaries including u64 full 64-bit range
+    let u8_max: u8 = 255
+    let u16_max: u16 = 65535
+    let u32_max: u32 = 4294967295
+    let u64_max: u64 = 18446744073709551615
+    assert u8_max - u8(1) == u8(254)
+    assert u16_max / u16(255) == u16(257)
+    assert u32_max % u32(16) == u32(15)
+    assert u64_max - u64(1) == 18446744073709551614
+    assert u64_max / u64(2) == u64(9223372036854775807)
+    assert u64_max % u64(2) == u64(1)
+    assert (~u64(0)) == u64_max
+    assert (u64(1) << 63) == 9223372036854775808
+    assert (u64_max >> u8(63)) == u64(1)
+    assert "{u64_max}" == "18446744073709551615"
+
+    // Bitwise & shift width semantics
+    assert (~u8(0)) == u8(255)
+    assert (~i8(0)) == i8(-1)
+    assert (i8(1) << 7) == i8(-128)
+    assert (i8(-128) >> 7) == i8(-1)
+    assert (u16(1) << 15) == u16(32768)
+    assert (i32(1) << 31) == i32(-2147483648)
+    assert (i32(-2147483648) >> 31) == i32(-1)
+
+    // Checked int-to-int conversions & numeric methods
+    assert i64(u8_max) == 255
+    assert u64(i64_max) == u64(9223372036854775807)
+    assert i8(-127).abs() == i8(127)
+    assert u64_max.abs() == u64_max
+    assert u64_max.min(u64(10)) == u64(10)
+    assert u64(10).max(u64_max) == u64_max
+    assert u64(5).clamp(u64(1), u64(3)) == u64(3)
+    assert i8(-50).clamp(i8(-10), i8(10)) == i8(-10)
+
+    println("{i8_min}|{i16_min}|{i32_min}|{i64_min}")
+    println("{u8_max}|{u16_max}|{u32_max}|{u64_max}")
+    println("{u64_max:x}|{u64_max:X}|{u8_max:08b}|{u16_max:o}")
+}

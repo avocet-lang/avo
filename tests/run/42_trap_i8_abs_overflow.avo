@@ -1,0 +1,5 @@
+// Trap: i8 overflow via abs(MIN) -> E3021
+fn main() {
+    let x: i8 = -128
+    println(x.abs())
+}

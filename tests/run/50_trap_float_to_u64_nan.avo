@@ -1,0 +1,5 @@
+// Trap: float -> u64 out of range (NaN) -> E3021
+fn main() {
+    let x: f64 = 0.0 / 0.0
+    println(u64(x))
+}

@@ -1,0 +1,50 @@
+// Generics with built-in methods, nested Option<T?> coalesce, range.enumerate, and float compound assign.
+fn id<T>(x: T) -> T { return x }
+fn wrap_push<T>(xs: mut [T], v: T) { xs.push(v) }
+fn swap_t<A, B>(t: (A, B)) -> (B, A) { return (t.1, t.0) }
+fn opt_or<T>(o: T?, d: T) -> T { return o ?? d }
+fn res_or<T, E>(r: Result<T, E>, d: T) -> T { return r.unwrap_or(d) }
+fn map_or<V>(m: {str: V}, k: str, d: V) -> V { return m.get(k) ?? d }
+fn apply_id(xs: [i64]) -> [i64] { return xs.map(id<i64>) }
+
+fn main() {
+    let mut xs = [1, 2]
+    wrap_push(xs, 3)
+    let sw = swap_t((10, "hi"))
+    let m: {str: i64} = {"a": 42}
+    let o1: i64? = Some(7)
+    let o2: i64? = none
+    let r1: Result<i64, str> = Ok(9)
+    let r2: Result<i64, str> = Err("e")
+    let mapped = apply_id(xs)
+
+    // Nested Option<i64?> coalesce preserves inner none
+    let nx: Option<i64?> = Some(none)
+    let ny: Option<i64?> = none
+    assert (nx ?? Some(9)) == none
+    assert (ny ?? Some(9)) == Some(9)
+
+    // Negative-step and narrow unsigned range.enumerate
+    let e1 = (5..0 by -2).enumerate()
+    let e2 = (5..5).enumerate()
+    let e3 = (5..0).enumerate()
+    let e4 = (u8(250)..u8(255) by u8(3)).enumerate()
+
+    // Float compound assignments (f64, f32, list element, map value)
+    let mut f: f64 = 10.0
+    f += 2.5
+    f -= 0.5
+    f *= 2.0
+    f /= 4.0
+    let mut f32v: f32 = f32(8.0)
+    f32v += f32(2.0)
+    f32v /= f32(4.0)
+    let mut fs: [f64] = [1.0, 2.0]
+    fs[1] += 3.5
+    let mut fm: {str: f64} = {"k": 4.0}
+    fm["k"] *= 1.5
+
+    println("{xs.len}|{sw.0}|{sw.1}|{opt_or(o1, 0)}|{opt_or(o2, 5)}|{res_or(r1, 0)}|{res_or(r2, 6)}|{map_or(m, "a", 0)}|{map_or(m, "b", 8)}|{mapped[2]}")
+    println("{e1.len}:{e1[0].0},{e1[0].1},{e1[2].1}|{e2.len}|{e3.len}|{e4.len}:{e4[1].1}")
+    println("{f}|{f32v}|{fs[1]}|{fm["k"]}")
+}

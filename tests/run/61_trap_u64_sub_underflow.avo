@@ -1,0 +1,6 @@
+// Trap: u64 subtraction underflow -> E3021
+fn main() {
+    let a: u64 = 0
+    let b: u64 = 1
+    println(a - b)
+}

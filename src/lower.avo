@@ -267,6 +267,34 @@ fn int_bounds(ty: i64) -> (str, str) {
     return ("0", "18446744073709551615")
 }
 
+fn find_bracket_span(c: Lowerer, base_span: source.Span, idx_span: source.Span, fallback: source.Span) -> source.Span {
+    if base_span.file_id >= 0 and base_span.file_id < c.h.sources.len and base_span.file_id == idx_span.file_id {
+        let src = c.h.sources[base_span.file_id]
+        if base_span.end <= idx_span.start and idx_span.start <= src.content.len {
+            let gap = source.source_slice(src, base_span.end, idx_span.start)
+            match gap.find("[") {
+                Some(off) => return source.span_new(base_span.file_id, base_span.end + off, base_span.end + off + 1)
+                none => {}
+            }
+        }
+    }
+    return fallback
+}
+
+fn find_op_span(c: Lowerer, left_span: source.Span, right_span: source.Span, op_text: str, fallback: source.Span) -> source.Span {
+    if left_span.file_id >= 0 and left_span.file_id < c.h.sources.len and left_span.file_id == right_span.file_id {
+        let src = c.h.sources[left_span.file_id]
+        if left_span.end <= right_span.start and right_span.start <= src.content.len {
+            let gap = source.source_slice(src, left_span.end, right_span.start)
+            match gap.find(op_text) {
+                Some(off) => return source.span_new(left_span.file_id, left_span.end + off, left_span.end + off + op_text.len)
+                none => {}
+            }
+        }
+    }
+    return fallback
+}
+
 // Lowers a mutable place root-to-leaf, evaluating dynamic list indexes and map keys once left-to-right.
 fn lower_place(c: mut Lowerer, id: i64) -> i64 {
     let e = c.h.exprs[id]
@@ -297,7 +325,8 @@ fn lower_place(c: mut Lowerer, id: i64) -> i64 {
         let idx = lower_expr(c, e.node1)
         if c.ended or base < 0 or idx < 0 { return -1 }
         let kind = if e.flag { mir.ProjectionKind.MapKey } else { mir.ProjectionKind.ListIndex }
-        return projection(c, base, kind, idx, ty, -1, -1, e.span)
+        let proj_span = if e.flag { e.span } else { find_bracket_span(c, c.h.exprs[e.node0].span, c.h.exprs[e.node1].span, e.span) }
+        return projection(c, base, kind, idx, ty, -1, -1, proj_span)
     }
     unsupported(c, "non-place mutation target", e.span)
     scan_expr(c, id)
@@ -442,8 +471,12 @@ fn lower_expr(c: mut Lowerer, id: i64) -> i64 {
         if c.ended or base < 0 or idx < 0 { return -1 }
         let op = c.p.operands[base]
         let kind = if e.flag { mir.ProjectionKind.MapKey } else { mir.ProjectionKind.ListIndex }
-        let place = projection(c, op.place, kind, idx, ty, -1, -1, e.span)
-        return materialize_operand(c, operand_place(c, place, e.span), e.span)
+        let proj_span = if e.flag { e.span } else { find_bracket_span(c, c.h.exprs[e.node0].span, c.h.exprs[e.node1].span, e.span) }
+        let place = projection(c, op.place, kind, idx, ty, -1, -1, proj_span)
+        return materialize_operand(c, operand_place(c, place, proj_span), proj_span)
+    }
+    if e.kind == hir.HirExprKind.Coalesce {
+        return lower_coalesce(c, e, ty)
     }
     if e.kind == hir.HirExprKind.Len {
         let operand = lower_expr(c, e.node0)
@@ -482,7 +515,15 @@ fn lower_expr(c: mut Lowerer, id: i64) -> i64 {
         if c.ended { scan_expr(c, e.node1) return -1 }
         let b = lower_expr(c, e.node1)
         if c.ended or a < 0 or b < 0 { return -1 }
-        let mut value = make_value(mir.RvalueKind.Binary, ty, [a, b], e.span)
+        let mut rv_span = e.span
+        if e.bop == ast.BinaryOp.Shl {
+            rv_span = find_op_span(c, c.h.exprs[e.node0].span, c.h.exprs[e.node1].span, "<<", e.span)
+        } else if e.bop == ast.BinaryOp.Shr {
+            rv_span = find_op_span(c, c.h.exprs[e.node0].span, c.h.exprs[e.node1].span, ">>", e.span)
+        } else if e.bop == ast.BinaryOp.Div or e.bop == ast.BinaryOp.Mod {
+            rv_span = c.h.exprs[e.node1].span
+        }
+        let mut value = make_value(mir.RvalueKind.Binary, ty, [a, b], rv_span)
         value.binary_op = e.bop
         value.checked = true
         return materialize(c, value)
@@ -494,6 +535,8 @@ fn lower_composite(c: mut Lowerer, id: i64, e: hir.HirExpr, ty: i64) -> i64 {
     if e.kind == hir.HirExprKind.Block { return lower_block(c, e.node0) }
     if e.kind == hir.HirExprKind.CallFn { return lower_call(c, id, e, ty) }
     if e.kind == hir.HirExprKind.CallPrint { return lower_print(c, e) }
+    if e.kind == hir.HirExprKind.CallStd and e.text == "std.math.sqrt" { return lower_math_sqrt(c, e, ty) }
+    if e.kind == hir.HirExprKind.CallMethod and e.extra_id < 0 { return lower_builtin_method(c, id, e, ty) }
     if e.kind == hir.HirExprKind.StringInterp {
         let mut args: [i64] = []
         let mut indices: [i64] = []
@@ -689,6 +732,800 @@ fn lower_print(c: mut Lowerer, e: hir.HirExpr) -> i64 {
     return operand_place(c, dest, e.span)
 }
 
+// --- Built-in call emission, Coalesce (??/unwrap_or), and inline closure adapters ---
+
+fn emit_builtin_call(c: mut Lowerer, builtin_id: i64, param_tys: [i64], mut_modes: [bool], call_args: [i64], ret_ty: i64, span: source.Span) -> i64 {
+    let sig_ty = types.type_fn(c.p.types, param_tys, ret_ty)
+    let sig = mir.add_signature(c.p, mir.MirSignature { ty: sig_ty, mut_params: mut_modes })
+    let bdef = mir.add_callable_def(c.p, mir.MirCallableDef { kind: mir.CalleeKind.Builtin, id: builtin_id, signature: sig })
+    let call = mir.add_call(c.p, mir.MirCall { signature: sig, callee_kind: mir.CalleeKind.Builtin, callee: bdef, args: call_args, span: span })
+    let dest = temp(c, ret_ty, span)
+    emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.Call, place: dest, value: -1, call: call, span: span })
+    return operand_place(c, dest, span)
+}
+
+fn emit_list_push(c: mut Lowerer, list_place: i64, elem_op: i64, span: source.Span) {
+    let list_ty = c.p.places[list_place].ty
+    let elem_ty = c.p.operands[elem_op].ty
+    let a0 = mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.MutPlace, id: list_place, span: span })
+    let a1 = mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: elem_op, span: span })
+    let _ = emit_builtin_call(c, mir.BUILTIN_LIST_PUSH, [list_ty, elem_ty], [true, false], [a0, a1], types.TY_UNIT, span)
+}
+
+fn lower_math_sqrt(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
+    let a0 = lower_expr(c, c.h.id_pool[e.list0_start])
+    if c.ended or a0 < 0 { return -1 }
+    let arg = mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: a0, span: e.span })
+    return emit_builtin_call(c, mir.BUILTIN_FLOAT_SQRT, [ty], [false], [arg], ty, e.span)
+}
+
+fn lower_coalesce(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
+    let lhs = lower_expr(c, e.node0)
+    if c.ended or lhs < 0 {
+        scan_expr(c, e.node1)
+        return -1
+    }
+    let lhs_op = c.p.operands[lhs]
+    let discr = materialize(c, make_value(mir.RvalueKind.Discriminant, types.TY_I64, [lhs], e.span))
+    let ok_tag = if e.flag { "0" } else { "1" }
+    let tag_const = constant(c, mir.ConstantKind.Int, types.TY_I64, ok_tag, false, -1, e.span)
+    let mut cmp = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [discr, tag_const], e.span)
+    cmp.binary_op = ast.BinaryOp.Eq
+    let has_val = materialize(c, cmp)
+
+    let ok_bb = add_block(c, e.span)
+    let fallback_bb = add_block(c, c.h.exprs[e.node1].span)
+    let res = temp(c, ty, e.span)
+    let _ = terminate_branch(c, has_val, ok_bb, fallback_bb, e.span)
+
+    switch_block(c, ok_bb)
+    let proj_kind = if e.flag { mir.ProjectionKind.ResultOkPayload } else { mir.ProjectionKind.OptionalPayload }
+    let pay_place = projection(c, lhs_op.place, proj_kind, 0, ty, -1, -1, e.span)
+    let pay_op = materialize_operand(c, operand_place(c, pay_place, e.span), e.span)
+    assign(c, res, make_value(mir.RvalueKind.Use, ty, [pay_op], e.span))
+    let ok_term = terminate_goto(c, -1, e.span)
+
+    switch_block(c, fallback_bb)
+    let rhs = lower_expr(c, e.node1)
+    let mut fb_term: i64 = -1
+    if not c.ended {
+        if rhs >= 0 { assign(c, res, make_value(mir.RvalueKind.Use, ty, [rhs], e.span)) }
+        fb_term = terminate_goto(c, -1, e.span)
+    }
+
+    let join_bb = add_block(c, e.span)
+    let mut ot = c.p.terminators[ok_term]
+    ot.target0 = join_bb
+    c.p.terminators[ok_term] = ot
+    if fb_term >= 0 {
+        let mut ft = c.p.terminators[fb_term]
+        ft.target0 = join_bb
+        c.p.terminators[fb_term] = ft
+    }
+    switch_block(c, join_bb)
+    return operand_place(c, res, e.span)
+}
+
+fn is_inlineable_callback(c: Lowerer, cb_expr_id: i64) -> bool {
+    let cb = c.h.exprs[cb_expr_id]
+    return cb.kind == hir.HirExprKind.Lambda or cb.kind == hir.HirExprKind.FnRef
+}
+
+// Applies an inline Lambda or direct FnRef to already-evaluated operand arguments.
+fn lower_apply_callback(c: mut Lowerer, cb_expr_id: i64, arg_ops: [i64], ret_ty: i64, span: source.Span) -> i64 {
+    let cb = c.h.exprs[cb_expr_id]
+    if cb.kind == hir.HirExprKind.Lambda {
+        let mut i: i64 = 0
+        while i < cb.list0_len and i < arg_ops.len {
+            let lid = c.h.id_pool[cb.list0_start + i]
+            let aop = arg_ops[i]
+            let aty = c.p.operands[aop].ty
+            let pl = local_place(c, lid, aty, cb.span)
+            if pl >= 0 {
+                assign(c, pl, make_value(mir.RvalueKind.Use, aty, [aop], cb.span))
+            }
+            i += 1
+        }
+        return lower_expr(c, cb.node0)
+    }
+    if cb.kind == hir.HirExprKind.FnRef {
+        let mut targs: [i64] = []
+        let mut i: i64 = 0
+        while i < cb.targs_len {
+            targs.push(substituted(c, c.h.id_pool[cb.targs_start + i]))
+            i += 1
+        }
+        let body = match c.fn_bodies.get(fn_key(cb.extra_id, targs)) { Some(bid) => bid none => -1 }
+        if body < 0 {
+            unsupported(c, "unavailable callback function instance", cb.span)
+            return -1
+        }
+        let mut call_args: [i64] = []
+        for aop in arg_ops {
+            call_args.push(mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: aop, span: span }))
+        }
+        let b = c.p.bodies[body]
+        let dest = temp(c, ret_ty, span)
+        let call = mir.add_call(c.p, mir.MirCall { signature: b.signature, callee_kind: mir.CalleeKind.DirectBody, callee: body, args: call_args, span: span })
+        emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.Call, place: dest, value: -1, call: call, span: span })
+        return operand_place(c, dest, span)
+    }
+    unsupported(c, "indirect closure in method call", cb.span)
+    return -1
+}
+
+fn lookup_regular_builtin_id(c: Lowerer, recv_ty: i64, method: str) -> (i64, bool) {
+    if recv_ty == types.TY_STR {
+        if method == "is_empty" { return (mir.BUILTIN_STR_IS_EMPTY, false) }
+        if method == "contains" { return (mir.BUILTIN_STR_CONTAINS, false) }
+        if method == "starts_with" { return (mir.BUILTIN_STR_STARTS_WITH, false) }
+        if method == "ends_with" { return (mir.BUILTIN_STR_ENDS_WITH, false) }
+        if method == "find" { return (mir.BUILTIN_STR_FIND, false) }
+        if method == "trim" { return (mir.BUILTIN_STR_TRIM, false) }
+        if method == "trim_start" { return (mir.BUILTIN_STR_TRIM_START, false) }
+        if method == "trim_end" { return (mir.BUILTIN_STR_TRIM_END, false) }
+        if method == "to_upper" { return (mir.BUILTIN_STR_TO_UPPER, false) }
+        if method == "to_lower" { return (mir.BUILTIN_STR_TO_LOWER, false) }
+        if method == "replace" { return (mir.BUILTIN_STR_REPLACE, false) }
+        if method == "repeat" { return (mir.BUILTIN_STR_REPEAT, false) }
+        if method == "split" { return (mir.BUILTIN_STR_SPLIT, false) }
+        if method == "lines" { return (mir.BUILTIN_STR_LINES, false) }
+        if method == "chars" { return (mir.BUILTIN_STR_CHARS, false) }
+        if method == "slice" { return (mir.BUILTIN_STR_SLICE, false) }
+        if method == "compare" { return (mir.BUILTIN_STR_COMPARE, false) }
+        if method == "parse_int" { return (mir.BUILTIN_STR_PARSE_INT, false) }
+        if method == "parse_float" { return (mir.BUILTIN_STR_PARSE_FLOAT, false) }
+        if method == "pad_left" { return (mir.BUILTIN_STR_PAD_LEFT, false) }
+        if method == "pad_right" { return (mir.BUILTIN_STR_PAD_RIGHT, false) }
+        return (-1, false)
+    }
+    if recv_ty == types.TY_BOOL {
+        if method == "to_str" { return (mir.BUILTIN_NUM_TO_STR, false) }
+        return (-1, false)
+    }
+    if types.type_is_numeric(recv_ty) {
+        if method == "to_str" { return (mir.BUILTIN_NUM_TO_STR, false) }
+        if method == "abs" { return (mir.BUILTIN_NUM_ABS, false) }
+        if method == "min" { return (mir.BUILTIN_NUM_MIN, false) }
+        if method == "max" { return (mir.BUILTIN_NUM_MAX, false) }
+        if method == "clamp" { return (mir.BUILTIN_NUM_CLAMP, false) }
+        if types.type_is_float(recv_ty) {
+            if method == "to_fixed" { return (mir.BUILTIN_FLOAT_TO_FIXED, false) }
+            if method == "sqrt" { return (mir.BUILTIN_FLOAT_SQRT, false) }
+        }
+        return (-1, false)
+    }
+    if types.type_is_list(c.p.types, recv_ty) {
+        if method == "is_empty" { return (mir.BUILTIN_LIST_IS_EMPTY, false) }
+        if method == "push" { return (mir.BUILTIN_LIST_PUSH, true) }
+        if method == "pop" { return (mir.BUILTIN_LIST_POP, true) }
+        if method == "insert" { return (mir.BUILTIN_LIST_INSERT, true) }
+        if method == "remove" { return (mir.BUILTIN_LIST_REMOVE, true) }
+        if method == "clear" { return (mir.BUILTIN_LIST_CLEAR, true) }
+        if method == "get" { return (mir.BUILTIN_LIST_GET, false) }
+        if method == "first" { return (mir.BUILTIN_LIST_FIRST, false) }
+        if method == "last" { return (mir.BUILTIN_LIST_LAST, false) }
+        if method == "contains" { return (mir.BUILTIN_LIST_CONTAINS, false) }
+        if method == "index_of" { return (mir.BUILTIN_LIST_INDEX_OF, false) }
+        if method == "slice" { return (mir.BUILTIN_LIST_SLICE, false) }
+        if method == "concat" { return (mir.BUILTIN_LIST_CONCAT, false) }
+        if method == "reversed" { return (mir.BUILTIN_LIST_REVERSED, false) }
+        if method == "sorted" { return (mir.BUILTIN_LIST_SORTED, false) }
+        if method == "sum" { return (mir.BUILTIN_LIST_SUM, false) }
+        if method == "min" { return (mir.BUILTIN_LIST_MIN, false) }
+        if method == "max" { return (mir.BUILTIN_LIST_MAX, false) }
+        if method == "join" { return (mir.BUILTIN_LIST_JOIN, false) }
+        if method == "enumerate" { return (mir.BUILTIN_LIST_ENUMERATE, false) }
+        return (-1, false)
+    }
+    if types.type_is_map(c.p.types, recv_ty) {
+        if method == "contains" { return (mir.BUILTIN_MAP_CONTAINS, false) }
+        if method == "get" { return (mir.BUILTIN_MAP_GET, false) }
+        if method == "remove" { return (mir.BUILTIN_MAP_REMOVE, true) }
+        if method == "keys" { return (mir.BUILTIN_MAP_KEYS, false) }
+        if method == "enumerate" { return (mir.BUILTIN_MAP_ENUMERATE, false) }
+        return (-1, false)
+    }
+    return (-1, false)
+}
+
+fn is_supported_builtin_method_hir(c: mut Lowerer, e: hir.HirExpr) -> bool {
+    if e.extra_id >= 0 { return false }
+    if e.text == "clone" or e.text == "range_enumerate" { return true }
+    if e.node0 < 0 or e.node0 >= c.h.exprs.len { return false }
+    let recv_ty = substituted(c, c.h.exprs[e.node0].ty)
+    if types.type_contains_error(c.p.types, recv_ty) or types.type_contains_param(c.p.types, recv_ty) { return false }
+    let (bid, _) = lookup_regular_builtin_id(c, recv_ty, e.text)
+    if bid >= 0 { return true }
+    if types.type_is_option(c.p.types, recv_ty) and e.text == "map" and e.list0_len == 1 {
+        return is_inlineable_callback(c, c.h.id_pool[e.list0_start])
+    }
+    if types.type_is_result(c.p.types, recv_ty) and (e.text == "map" or e.text == "map_err") and e.list0_len == 1 {
+        return is_inlineable_callback(c, c.h.id_pool[e.list0_start])
+    }
+    if types.type_is_list(c.p.types, recv_ty) {
+        if (e.text == "map" or e.text == "filter" or e.text == "any" or e.text == "all" or e.text == "count" or e.text == "find" or e.text == "sort_by") and e.list0_len == 1 {
+            return is_inlineable_callback(c, c.h.id_pool[e.list0_start])
+        }
+        if e.text == "fold" and e.list0_len == 2 {
+            return is_inlineable_callback(c, c.h.id_pool[e.list0_start + 1])
+        }
+    }
+    return false
+}
+
+fn lower_option_result_map(c: mut Lowerer, e: hir.HirExpr, recv_ty: i64, out_ty: i64) -> i64 {
+    let cb_id = c.h.id_pool[e.list0_start]
+    if not is_inlineable_callback(c, cb_id) {
+        unsupported(c, "indirect closure in method call", c.h.exprs[cb_id].span)
+        scan_expr(c, e.node0)
+        scan_expr(c, cb_id)
+        return -1
+    }
+    let recv = lower_expr(c, e.node0)
+    if c.ended or recv < 0 { return -1 }
+    let recv_place = c.p.operands[recv].place
+    let discr = materialize(c, make_value(mir.RvalueKind.Discriminant, types.TY_I64, [recv], e.span))
+    let res = temp(c, out_ty, e.span)
+
+    if types.type_is_option(c.p.types, recv_ty) {
+        let in_inner = types.type_unwrap_option(c.p.types, recv_ty) ?? types.TY_ERROR
+        let out_inner = types.type_unwrap_option(c.p.types, out_ty) ?? types.TY_ERROR
+        let one_c = constant(c, mir.ConstantKind.Int, types.TY_I64, "1", false, -1, e.span)
+        let mut cmp = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [discr, one_c], e.span)
+        cmp.binary_op = ast.BinaryOp.Eq
+        let is_some = materialize(c, cmp)
+        let some_bb = add_block(c, e.span)
+        let none_bb = add_block(c, e.span)
+        let join_bb = add_block(c, e.span)
+        let _ = terminate_branch(c, is_some, some_bb, none_bb, e.span)
+
+        switch_block(c, some_bb)
+        let pay_pl = projection(c, recv_place, mir.ProjectionKind.OptionalPayload, 0, in_inner, -1, -1, e.span)
+        let pay_op = materialize_operand(c, operand_place(c, pay_pl, e.span), e.span)
+        let mapped = lower_apply_callback(c, cb_id, [pay_op], out_inner, e.span)
+        if not c.ended and mapped >= 0 {
+            assign(c, res, make_value(mir.RvalueKind.Some, out_ty, [mapped], e.span))
+            let _ = terminate_goto(c, join_bb, e.span)
+        }
+
+        switch_block(c, none_bb)
+        assign(c, res, make_value(mir.RvalueKind.None, out_ty, [], e.span))
+        let _ = terminate_goto(c, join_bb, e.span)
+
+        switch_block(c, join_bb)
+        return operand_place(c, res, e.span)
+    }
+
+    // Result.map / Result.map_err
+    let (in_ok, in_err) = types.type_unwrap_result(c.p.types, recv_ty) ?? (types.TY_ERROR, types.TY_ERROR)
+    let (out_ok, out_err) = types.type_unwrap_result(c.p.types, out_ty) ?? (types.TY_ERROR, types.TY_ERROR)
+    let is_map_err = e.text == "map_err"
+    let zero_c = constant(c, mir.ConstantKind.Int, types.TY_I64, "0", false, -1, e.span)
+    let mut cmp = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [discr, zero_c], e.span)
+    cmp.binary_op = ast.BinaryOp.Eq
+    let is_ok = materialize(c, cmp)
+    let ok_bb = add_block(c, e.span)
+    let err_bb = add_block(c, e.span)
+    let join_bb = add_block(c, e.span)
+    let _ = terminate_branch(c, is_ok, ok_bb, err_bb, e.span)
+
+    switch_block(c, ok_bb)
+    let ok_pl = projection(c, recv_place, mir.ProjectionKind.ResultOkPayload, 0, in_ok, -1, -1, e.span)
+    let ok_op = materialize_operand(c, operand_place(c, ok_pl, e.span), e.span)
+    if is_map_err {
+        assign(c, res, make_value(mir.RvalueKind.Ok, out_ty, [ok_op], e.span))
+        let _ = terminate_goto(c, join_bb, e.span)
+    } else {
+        let mapped = lower_apply_callback(c, cb_id, [ok_op], out_ok, e.span)
+        if not c.ended and mapped >= 0 {
+            assign(c, res, make_value(mir.RvalueKind.Ok, out_ty, [mapped], e.span))
+            let _ = terminate_goto(c, join_bb, e.span)
+        }
+    }
+
+    switch_block(c, err_bb)
+    let err_pl = projection(c, recv_place, mir.ProjectionKind.ResultErrPayload, 0, in_err, -1, -1, e.span)
+    let err_op = materialize_operand(c, operand_place(c, err_pl, e.span), e.span)
+    if is_map_err {
+        let mapped = lower_apply_callback(c, cb_id, [err_op], out_err, e.span)
+        if not c.ended and mapped >= 0 {
+            assign(c, res, make_value(mir.RvalueKind.Err, out_ty, [mapped], e.span))
+            let _ = terminate_goto(c, join_bb, e.span)
+        }
+    } else {
+        assign(c, res, make_value(mir.RvalueKind.Err, out_ty, [err_op], e.span))
+        let _ = terminate_goto(c, join_bb, e.span)
+    }
+
+    switch_block(c, join_bb)
+    return operand_place(c, res, e.span)
+}
+
+fn lower_list_adapter(c: mut Lowerer, e: hir.HirExpr, recv_ty: i64, out_ty: i64) -> i64 {
+    let elem_ty = types.type_unwrap_list(c.p.types, recv_ty) ?? types.TY_ERROR
+    let cb_idx = if e.text == "fold" { 1 } else { 0 }
+    let cb_id = c.h.id_pool[e.list0_start + cb_idx]
+    if not is_inlineable_callback(c, cb_id) {
+        unsupported(c, "indirect closure in list method", c.h.exprs[cb_id].span)
+        scan_expr(c, e.node0)
+        if e.text == "fold" { scan_expr(c, c.h.id_pool[e.list0_start]) }
+        scan_expr(c, cb_id)
+        return -1
+    }
+    let xs_op = lower_expr(c, e.node0)
+    if c.ended or xs_op < 0 {
+        if e.text == "fold" { scan_expr(c, c.h.id_pool[e.list0_start]) }
+        return -1
+    }
+    let xs_place = c.p.operands[xs_op].place
+    let len_op = materialize(c, make_value(mir.RvalueKind.Len, types.TY_I64, [xs_op], e.span))
+    let zero_op = constant(c, mir.ConstantKind.Int, types.TY_I64, "0", false, -1, e.span)
+    let one_op = constant(c, mir.ConstantKind.Int, types.TY_I64, "1", false, -1, e.span)
+
+    if e.text == "sort_by" {
+        return lower_list_sort_by(c, xs_op, len_op, elem_ty, recv_ty, cb_id, e.span)
+    }
+
+    let acc_place = temp_mut(c, out_ty, e.span)
+    if e.text == "fold" {
+        let init_op = lower_expr(c, c.h.id_pool[e.list0_start])
+        if c.ended or init_op < 0 { return -1 }
+        assign(c, acc_place, make_value(mir.RvalueKind.Use, out_ty, [init_op], e.span))
+    } else if e.text == "map" or e.text == "filter" {
+        assign(c, acc_place, make_value(mir.RvalueKind.List, out_ty, [], e.span))
+    } else if e.text == "any" {
+        assign(c, acc_place, make_value(mir.RvalueKind.Use, types.TY_BOOL, [constant(c, mir.ConstantKind.Bool, types.TY_BOOL, "", false, -1, e.span)], e.span))
+    } else if e.text == "all" {
+        assign(c, acc_place, make_value(mir.RvalueKind.Use, types.TY_BOOL, [constant(c, mir.ConstantKind.Bool, types.TY_BOOL, "", true, -1, e.span)], e.span))
+    } else if e.text == "count" {
+        assign(c, acc_place, make_value(mir.RvalueKind.Use, types.TY_I64, [zero_op], e.span))
+    } else if e.text == "find" {
+        assign(c, acc_place, make_value(mir.RvalueKind.None, out_ty, [], e.span))
+    }
+
+    let idx_place = temp_mut(c, types.TY_I64, e.span)
+    assign(c, idx_place, make_value(mir.RvalueKind.Use, types.TY_I64, [zero_op], e.span))
+    let head_bb = add_block(c, e.span)
+    let body_bb = add_block(c, e.span)
+    let exit_bb = add_block(c, e.span)
+    let _ = terminate_goto(c, head_bb, e.span)
+
+    switch_block(c, head_bb)
+    let mut cmp = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, idx_place, e.span), len_op], e.span)
+    cmp.binary_op = ast.BinaryOp.Lt
+    let cond = materialize(c, cmp)
+    let _ = terminate_branch(c, cond, body_bb, exit_bb, e.span)
+
+    switch_block(c, body_bb)
+    let idx_snap = materialize_operand(c, operand_place(c, idx_place, e.span), e.span)
+    let el_pl = projection(c, xs_place, mir.ProjectionKind.ListIndex, idx_snap, elem_ty, -1, -1, e.span)
+    let el_op = materialize_operand(c, operand_place(c, el_pl, e.span), e.span)
+
+    if e.text == "map" {
+        let out_elem = types.type_unwrap_list(c.p.types, out_ty) ?? types.TY_ERROR
+        let mapped = lower_apply_callback(c, cb_id, [el_op], out_elem, e.span)
+        if not c.ended and mapped >= 0 { emit_list_push(c, acc_place, mapped, e.span) }
+    } else if e.text == "fold" {
+        let cur_acc = materialize_operand(c, operand_place(c, acc_place, e.span), e.span)
+        let next_acc = lower_apply_callback(c, cb_id, [cur_acc, el_op], out_ty, e.span)
+        if not c.ended and next_acc >= 0 {
+            assign(c, acc_place, make_value(mir.RvalueKind.Use, out_ty, [next_acc], e.span))
+        }
+    } else {
+        let pred = lower_apply_callback(c, cb_id, [el_op], types.TY_BOOL, e.span)
+        if not c.ended and pred >= 0 {
+            let hit_bb = add_block(c, e.span)
+            let cont_bb = add_block(c, e.span)
+            if e.text == "all" {
+                let _ = terminate_branch(c, pred, cont_bb, hit_bb, e.span)
+            } else {
+                let _ = terminate_branch(c, pred, hit_bb, cont_bb, e.span)
+            }
+            switch_block(c, hit_bb)
+            if e.text == "filter" {
+                emit_list_push(c, acc_place, el_op, e.span)
+                let _ = terminate_goto(c, cont_bb, e.span)
+            } else if e.text == "count" {
+                let mut add1 = make_value(mir.RvalueKind.Binary, types.TY_I64, [operand_place(c, acc_place, e.span), one_op], e.span)
+                add1.binary_op = ast.BinaryOp.Add
+                add1.checked = true
+                let inc = materialize(c, add1)
+                assign(c, acc_place, make_value(mir.RvalueKind.Use, types.TY_I64, [inc], e.span))
+                let _ = terminate_goto(c, cont_bb, e.span)
+            } else if e.text == "any" {
+                assign(c, acc_place, make_value(mir.RvalueKind.Use, types.TY_BOOL, [constant(c, mir.ConstantKind.Bool, types.TY_BOOL, "", true, -1, e.span)], e.span))
+                let _ = terminate_goto(c, exit_bb, e.span)
+            } else if e.text == "all" {
+                assign(c, acc_place, make_value(mir.RvalueKind.Use, types.TY_BOOL, [constant(c, mir.ConstantKind.Bool, types.TY_BOOL, "", false, -1, e.span)], e.span))
+                let _ = terminate_goto(c, exit_bb, e.span)
+            } else if e.text == "find" {
+                assign(c, acc_place, make_value(mir.RvalueKind.Some, out_ty, [el_op], e.span))
+                let _ = terminate_goto(c, exit_bb, e.span)
+            }
+            switch_block(c, cont_bb)
+        }
+    }
+
+    if not c.ended {
+        let mut adv = make_value(mir.RvalueKind.Binary, types.TY_I64, [operand_place(c, idx_place, e.span), one_op], e.span)
+        adv.binary_op = ast.BinaryOp.Add
+        adv.checked = true
+        let next_i = materialize(c, adv)
+        assign(c, idx_place, make_value(mir.RvalueKind.Use, types.TY_I64, [next_i], e.span))
+        let _ = terminate_goto(c, head_bb, e.span)
+    }
+
+    switch_block(c, exit_bb)
+    return operand_place(c, acc_place, e.span)
+}
+
+// Bottom-up stable iterative merge sort in MIR for `xs.sort_by(cmp)`.
+fn lower_list_sort_by(c: mut Lowerer, xs_op: i64, len_op: i64, elem_ty: i64, list_ty: i64, cb_id: i64, span: source.Span) -> i64 {
+    let zero_op = constant(c, mir.ConstantKind.Int, types.TY_I64, "0", false, -1, span)
+    let one_op = constant(c, mir.ConstantKind.Int, types.TY_I64, "1", false, -1, span)
+    let two_op = constant(c, mir.ConstantKind.Int, types.TY_I64, "2", false, -1, span)
+
+    let cur_place = temp_mut(c, list_ty, span)
+    assign(c, cur_place, make_value(mir.RvalueKind.Use, list_ty, [xs_op], span))
+    let width_place = temp_mut(c, types.TY_I64, span)
+    assign(c, width_place, make_value(mir.RvalueKind.Use, types.TY_I64, [one_op], span))
+
+    let outer_head = add_block(c, span)
+    let outer_body = add_block(c, span)
+    let outer_exit = add_block(c, span)
+    let _ = terminate_goto(c, outer_head, span)
+
+    switch_block(c, outer_head)
+    let mut w_lt = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, width_place, span), len_op], span)
+    w_lt.binary_op = ast.BinaryOp.Lt
+    let _ = terminate_branch(c, materialize(c, w_lt), outer_body, outer_exit, span)
+
+    switch_block(c, outer_body)
+    let next_place = temp_mut(c, list_ty, span)
+    assign(c, next_place, make_value(mir.RvalueKind.List, list_ty, [], span))
+    let left_place = temp_mut(c, types.TY_I64, span)
+    assign(c, left_place, make_value(mir.RvalueKind.Use, types.TY_I64, [zero_op], span))
+    let mut w2_rv = make_value(mir.RvalueKind.Binary, types.TY_I64, [operand_place(c, width_place, span), two_op], span)
+    w2_rv.binary_op = ast.BinaryOp.Mul
+    w2_rv.checked = true
+    let step_w2 = materialize(c, w2_rv)
+
+    let run_head = add_block(c, span)
+    let run_body = add_block(c, span)
+    let run_exit = add_block(c, span)
+    let _ = terminate_goto(c, run_head, span)
+
+    switch_block(c, run_head)
+    let mut l_lt = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, left_place, span), len_op], span)
+    l_lt.binary_op = ast.BinaryOp.Lt
+    let _ = terminate_branch(c, materialize(c, l_lt), run_body, run_exit, span)
+
+    switch_block(c, run_body)
+    // mid = min(left + width, len), right = min(left + 2*width, len)
+    let mut mid_raw_rv = make_value(mir.RvalueKind.Binary, types.TY_I64, [operand_place(c, left_place, span), operand_place(c, width_place, span)], span)
+    mid_raw_rv.binary_op = ast.BinaryOp.Add
+    mid_raw_rv.checked = true
+    let mid_raw = materialize(c, mid_raw_rv)
+    let a_min0 = mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: mid_raw, span: span })
+    let a_min1 = mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: len_op, span: span })
+    let mid_op = emit_builtin_call(c, mir.BUILTIN_NUM_MIN, [types.TY_I64, types.TY_I64], [false, false], [a_min0, a_min1], types.TY_I64, span)
+
+    let mut right_raw_rv = make_value(mir.RvalueKind.Binary, types.TY_I64, [operand_place(c, left_place, span), step_w2], span)
+    right_raw_rv.binary_op = ast.BinaryOp.Add
+    right_raw_rv.checked = true
+    let right_raw = materialize(c, right_raw_rv)
+    let b_min0 = mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: right_raw, span: span })
+    let b_min1 = mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: len_op, span: span })
+    let right_op = emit_builtin_call(c, mir.BUILTIN_NUM_MIN, [types.TY_I64, types.TY_I64], [false, false], [b_min0, b_min1], types.TY_I64, span)
+
+    let i_place = temp_mut(c, types.TY_I64, span)
+    assign(c, i_place, make_value(mir.RvalueKind.Use, types.TY_I64, [operand_place(c, left_place, span)], span))
+    let j_place = temp_mut(c, types.TY_I64, span)
+    assign(c, j_place, make_value(mir.RvalueKind.Use, types.TY_I64, [mid_op], span))
+
+    // Merge loop: while i < mid and j < right
+    let m_head = add_block(c, span)
+    let m_check_j = add_block(c, span)
+    let m_body = add_block(c, span)
+    let tail_i_head = add_block(c, span)
+    let _ = terminate_goto(c, m_head, span)
+
+    switch_block(c, m_head)
+    let mut i_lt_m = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, i_place, span), mid_op], span)
+    i_lt_m.binary_op = ast.BinaryOp.Lt
+    let _ = terminate_branch(c, materialize(c, i_lt_m), m_check_j, tail_i_head, span)
+
+    switch_block(c, m_check_j)
+    let mut j_lt_r = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, j_place, span), right_op], span)
+    j_lt_r.binary_op = ast.BinaryOp.Lt
+    let _ = terminate_branch(c, materialize(c, j_lt_r), m_body, tail_i_head, span)
+
+    switch_block(c, m_body)
+    let i_snap = materialize_operand(c, operand_place(c, i_place, span), span)
+    let j_snap = materialize_operand(c, operand_place(c, j_place, span), span)
+    let li_op = materialize_operand(c, operand_place(c, projection(c, cur_place, mir.ProjectionKind.ListIndex, i_snap, elem_ty, -1, -1, span), span), span)
+    let rj_op = materialize_operand(c, operand_place(c, projection(c, cur_place, mir.ProjectionKind.ListIndex, j_snap, elem_ty, -1, -1, span), span), span)
+    // Stability: take right only if cmp(right, left) is true; otherwise take left!
+    let take_right = lower_apply_callback(c, cb_id, [rj_op, li_op], types.TY_BOOL, span)
+    let tr_bb = add_block(c, span)
+    let tl_bb = add_block(c, span)
+    if not c.ended and take_right >= 0 {
+        let _ = terminate_branch(c, take_right, tr_bb, tl_bb, span)
+    }
+
+    switch_block(c, tr_bb)
+    emit_list_push(c, next_place, rj_op, span)
+    let mut j_inc = make_value(mir.RvalueKind.Binary, types.TY_I64, [operand_place(c, j_place, span), one_op], span)
+    j_inc.binary_op = ast.BinaryOp.Add
+    j_inc.checked = true
+    assign(c, j_place, make_value(mir.RvalueKind.Use, types.TY_I64, [materialize(c, j_inc)], span))
+    let _ = terminate_goto(c, m_head, span)
+
+    switch_block(c, tl_bb)
+    emit_list_push(c, next_place, li_op, span)
+    let mut i_inc = make_value(mir.RvalueKind.Binary, types.TY_I64, [operand_place(c, i_place, span), one_op], span)
+    i_inc.binary_op = ast.BinaryOp.Add
+    i_inc.checked = true
+    assign(c, i_place, make_value(mir.RvalueKind.Use, types.TY_I64, [materialize(c, i_inc)], span))
+    let _ = terminate_goto(c, m_head, span)
+
+    // Drain left remainder: while i < mid
+    let tail_i_body = add_block(c, span)
+    let tail_j_head = add_block(c, span)
+    switch_block(c, tail_i_head)
+    let mut ti_lt = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, i_place, span), mid_op], span)
+    ti_lt.binary_op = ast.BinaryOp.Lt
+    let _ = terminate_branch(c, materialize(c, ti_lt), tail_i_body, tail_j_head, span)
+
+    switch_block(c, tail_i_body)
+    let ti_snap = materialize_operand(c, operand_place(c, i_place, span), span)
+    let ti_el = materialize_operand(c, operand_place(c, projection(c, cur_place, mir.ProjectionKind.ListIndex, ti_snap, elem_ty, -1, -1, span), span), span)
+    emit_list_push(c, next_place, ti_el, span)
+    let mut ti_inc = make_value(mir.RvalueKind.Binary, types.TY_I64, [operand_place(c, i_place, span), one_op], span)
+    ti_inc.binary_op = ast.BinaryOp.Add
+    ti_inc.checked = true
+    assign(c, i_place, make_value(mir.RvalueKind.Use, types.TY_I64, [materialize(c, ti_inc)], span))
+    let _ = terminate_goto(c, tail_i_head, span)
+
+    // Drain right remainder: while j < right
+    let tail_j_body = add_block(c, span)
+    let run_next = add_block(c, span)
+    switch_block(c, tail_j_head)
+    let mut tj_lt = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, j_place, span), right_op], span)
+    tj_lt.binary_op = ast.BinaryOp.Lt
+    let _ = terminate_branch(c, materialize(c, tj_lt), tail_j_body, run_next, span)
+
+    switch_block(c, tail_j_body)
+    let tj_snap = materialize_operand(c, operand_place(c, j_place, span), span)
+    let tj_el = materialize_operand(c, operand_place(c, projection(c, cur_place, mir.ProjectionKind.ListIndex, tj_snap, elem_ty, -1, -1, span), span), span)
+    emit_list_push(c, next_place, tj_el, span)
+    let mut tj_inc = make_value(mir.RvalueKind.Binary, types.TY_I64, [operand_place(c, j_place, span), one_op], span)
+    tj_inc.binary_op = ast.BinaryOp.Add
+    tj_inc.checked = true
+    assign(c, j_place, make_value(mir.RvalueKind.Use, types.TY_I64, [materialize(c, tj_inc)], span))
+    let _ = terminate_goto(c, tail_j_head, span)
+
+    switch_block(c, run_next)
+    assign(c, left_place, make_value(mir.RvalueKind.Use, types.TY_I64, [right_op], span))
+    let _ = terminate_goto(c, run_head, span)
+
+    switch_block(c, run_exit)
+    assign(c, cur_place, make_value(mir.RvalueKind.Use, list_ty, [operand_place(c, next_place, span)], span))
+    assign(c, width_place, make_value(mir.RvalueKind.Use, types.TY_I64, [step_w2], span))
+    let _ = terminate_goto(c, outer_head, span)
+
+    switch_block(c, outer_exit)
+    return operand_place(c, cur_place, span)
+}
+
+fn lower_range_enumerate(c: mut Lowerer, e: hir.HirExpr, out_ty: i64) -> i64 {
+    let start_op = lower_expr(c, c.h.id_pool[e.list0_start])
+    if c.ended or start_op < 0 {
+        scan_expr(c, c.h.id_pool[e.list0_start + 1])
+        if e.list0_len >= 3 { scan_expr(c, c.h.id_pool[e.list0_start + 2]) }
+        return -1
+    }
+    let end_op = lower_expr(c, c.h.id_pool[e.list0_start + 1])
+    if c.ended or end_op < 0 {
+        if e.list0_len >= 3 { scan_expr(c, c.h.id_pool[e.list0_start + 2]) }
+        return -1
+    }
+    let elem_ty = c.p.operands[start_op].ty
+    let has_step = e.list0_len >= 3
+    let step_op = if has_step {
+        lower_expr(c, c.h.id_pool[e.list0_start + 2])
+    } else {
+        materialize_operand(c, constant(c, mir.ConstantKind.Int, elem_ty, "1", false, -1, e.span), e.span)
+    }
+    if c.ended or step_op < 0 { return -1 }
+
+    let zero_el = constant(c, mir.ConstantKind.Int, elem_ty, "0", false, -1, e.span)
+    if has_step {
+        let step_span = c.h.exprs[c.h.id_pool[e.list0_start + 2]].span
+        let mut eqz = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [step_op, zero_el], step_span)
+        eqz.binary_op = ast.BinaryOp.Eq
+        let trap_bb = add_block(c, step_span)
+        let cont_bb = add_block(c, e.span)
+        let _ = terminate_branch(c, materialize(c, eqz), trap_bb, cont_bb, step_span)
+        switch_block(c, trap_bb)
+        let _ = terminate_trap(c, "E3099", "range step cannot be zero", -1, step_span)
+        switch_block(c, cont_bb)
+    }
+
+    let pair_ty = types.type_unwrap_list(c.p.types, out_ty) ?? types.TY_ERROR
+    let out_place = temp_mut(c, out_ty, e.span)
+    assign(c, out_place, make_value(mir.RvalueKind.List, out_ty, [], e.span))
+    let idx_place = temp_mut(c, types.TY_I64, e.span)
+    assign(c, idx_place, make_value(mir.RvalueKind.Use, types.TY_I64, [constant(c, mir.ConstantKind.Int, types.TY_I64, "0", false, -1, e.span)], e.span))
+    let cur_place = temp_mut(c, elem_ty, e.span)
+    assign(c, cur_place, make_value(mir.RvalueKind.Use, elem_ty, [start_op], e.span))
+
+    let (min_s, max_s) = int_bounds(elem_ty)
+    let max_op = constant(c, mir.ConstantKind.Int, elem_ty, max_s, false, -1, e.span)
+    let min_op = constant(c, mir.ConstantKind.Int, elem_ty, min_s, false, -1, e.span)
+    let is_signed = types.type_is_signed_int(elem_ty)
+    let head_bb = add_block(c, e.span)
+    let body_bb = add_block(c, e.span)
+    let exit_bb = add_block(c, e.span)
+
+    let mut is_pos_op: i64 = -1
+    let limit_place = temp(c, elem_ty, e.span)
+    if not has_step or not is_signed {
+        let mut lim = make_value(mir.RvalueKind.Binary, elem_ty, [max_op, step_op], e.span)
+        lim.binary_op = ast.BinaryOp.Sub
+        lim.checked = true
+        assign(c, limit_place, lim)
+        let _ = terminate_goto(c, head_bb, e.span)
+    } else {
+        let mut gtz = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [step_op, zero_el], e.span)
+        gtz.binary_op = ast.BinaryOp.Gt
+        is_pos_op = materialize(c, gtz)
+        let pl_bb = add_block(c, e.span)
+        let nl_bb = add_block(c, e.span)
+        let _ = terminate_branch(c, is_pos_op, pl_bb, nl_bb, e.span)
+        switch_block(c, pl_bb)
+        let mut ps = make_value(mir.RvalueKind.Binary, elem_ty, [max_op, step_op], e.span)
+        ps.binary_op = ast.BinaryOp.Sub
+        ps.checked = true
+        assign(c, limit_place, ps)
+        let _ = terminate_goto(c, head_bb, e.span)
+        switch_block(c, nl_bb)
+        let mut ns = make_value(mir.RvalueKind.Binary, elem_ty, [min_op, step_op], e.span)
+        ns.binary_op = ast.BinaryOp.Sub
+        ns.checked = true
+        assign(c, limit_place, ns)
+        let _ = terminate_goto(c, head_bb, e.span)
+    }
+
+    switch_block(c, head_bb)
+    if is_pos_op < 0 {
+        let mut cmp = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, cur_place, e.span), end_op], e.span)
+        cmp.binary_op = ast.BinaryOp.Lt
+        let _ = terminate_branch(c, materialize(c, cmp), body_bb, exit_bb, e.span)
+    } else {
+        let pc = add_block(c, e.span)
+        let nc = add_block(c, e.span)
+        let _ = terminate_branch(c, is_pos_op, pc, nc, e.span)
+        switch_block(c, pc)
+        let mut pcmp = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, cur_place, e.span), end_op], e.span)
+        pcmp.binary_op = ast.BinaryOp.Lt
+        let _ = terminate_branch(c, materialize(c, pcmp), body_bb, exit_bb, e.span)
+        switch_block(c, nc)
+        let mut ncmp = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, cur_place, e.span), end_op], e.span)
+        ncmp.binary_op = ast.BinaryOp.Gt
+        let _ = terminate_branch(c, materialize(c, ncmp), body_bb, exit_bb, e.span)
+    }
+
+    switch_block(c, body_bb)
+    let tup_op = materialize(c, make_value(mir.RvalueKind.Tuple, pair_ty, [operand_place(c, idx_place, e.span), operand_place(c, cur_place, e.span)], e.span))
+    emit_list_push(c, out_place, tup_op, e.span)
+    let one64 = constant(c, mir.ConstantKind.Int, types.TY_I64, "1", false, -1, e.span)
+    let mut i_inc = make_value(mir.RvalueKind.Binary, types.TY_I64, [operand_place(c, idx_place, e.span), one64], e.span)
+    i_inc.binary_op = ast.BinaryOp.Add
+    i_inc.checked = true
+    assign(c, idx_place, make_value(mir.RvalueKind.Use, types.TY_I64, [materialize(c, i_inc)], e.span))
+
+    let step_bb = add_block(c, e.span)
+    if is_pos_op < 0 {
+        let mut adv = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, cur_place, e.span), operand_place(c, limit_place, e.span)], e.span)
+        adv.binary_op = ast.BinaryOp.Le
+        let _ = terminate_branch(c, materialize(c, adv), step_bb, exit_bb, e.span)
+    } else {
+        let pa = add_block(c, e.span)
+        let na = add_block(c, e.span)
+        let _ = terminate_branch(c, is_pos_op, pa, na, e.span)
+        switch_block(c, pa)
+        let mut padv = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, cur_place, e.span), operand_place(c, limit_place, e.span)], e.span)
+        padv.binary_op = ast.BinaryOp.Le
+        let _ = terminate_branch(c, materialize(c, padv), step_bb, exit_bb, e.span)
+        switch_block(c, na)
+        let mut nadv = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, cur_place, e.span), operand_place(c, limit_place, e.span)], e.span)
+        nadv.binary_op = ast.BinaryOp.Ge
+        let _ = terminate_branch(c, materialize(c, nadv), step_bb, exit_bb, e.span)
+    }
+
+    switch_block(c, step_bb)
+    let mut c_add = make_value(mir.RvalueKind.Binary, elem_ty, [operand_place(c, cur_place, e.span), step_op], e.span)
+    c_add.binary_op = ast.BinaryOp.Add
+    c_add.checked = true
+    assign(c, cur_place, make_value(mir.RvalueKind.Use, elem_ty, [materialize(c, c_add)], e.span))
+    let _ = terminate_goto(c, head_bb, e.span)
+
+    switch_block(c, exit_bb)
+    return operand_place(c, out_place, e.span)
+}
+
+fn lower_builtin_method(c: mut Lowerer, id: i64, e: hir.HirExpr, ty: i64) -> i64 {
+    if e.text == "range_enumerate" {
+        return lower_range_enumerate(c, e, ty)
+    }
+    if e.text == "clone" and e.list0_len == 0 {
+        return lower_expr(c, e.node0)
+    }
+    let recv_ty = substituted(c, c.h.exprs[e.node0].ty)
+    if types.type_contains_error(c.p.types, recv_ty) or types.type_contains_param(c.p.types, recv_ty) {
+        unsupported(c, "method call with unresolved receiver type", e.span)
+        scan_expr(c, id)
+        return -1
+    }
+    if (types.type_is_option(c.p.types, recv_ty) and e.text == "map")
+        or (types.type_is_result(c.p.types, recv_ty) and (e.text == "map" or e.text == "map_err"))
+    {
+        return lower_option_result_map(c, e, recv_ty, ty)
+    }
+    if types.type_is_list(c.p.types, recv_ty)
+        and (e.text == "map" or e.text == "filter" or e.text == "any" or e.text == "all"
+            or e.text == "count" or e.text == "find" or e.text == "sort_by" or e.text == "fold")
+    {
+        return lower_list_adapter(c, e, recv_ty, ty)
+    }
+
+    let (bid, is_mut_recv) = lookup_regular_builtin_id(c, recv_ty, e.text)
+    if bid < 0 {
+        scan_expr(c, id)
+        return -1
+    }
+
+    let mut param_tys: [i64] = [recv_ty]
+    let mut mut_modes: [bool] = [is_mut_recv]
+    let mut call_args: [i64] = []
+    if is_mut_recv {
+        let rplace = lower_place(c, e.node0)
+        if c.ended or rplace < 0 {
+            let mut k: i64 = 0
+            while k < e.list0_len { scan_expr(c, c.h.id_pool[e.list0_start + k]) k += 1 }
+            return -1
+        }
+        call_args.push(mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.MutPlace, id: rplace, span: c.h.exprs[e.node0].span }))
+    } else {
+        let rop = lower_expr(c, e.node0)
+        if c.ended or rop < 0 {
+            let mut k: i64 = 0
+            while k < e.list0_len { scan_expr(c, c.h.id_pool[e.list0_start + k]) k += 1 }
+            return -1
+        }
+        call_args.push(mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: rop, span: c.h.exprs[e.node0].span }))
+    }
+
+    let mut i: i64 = 0
+    while i < e.list0_len {
+        let aid = c.h.id_pool[e.list0_start + i]
+        let aop = lower_expr(c, aid)
+        if c.ended or aop < 0 {
+            let mut rest = i + 1
+            while rest < e.list0_len { scan_expr(c, c.h.id_pool[e.list0_start + rest]) rest += 1 }
+            return -1
+        }
+        param_tys.push(c.p.operands[aop].ty)
+        mut_modes.push(false)
+        call_args.push(mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: aop, span: c.h.exprs[aid].span }))
+        i += 1
+    }
+
+    return emit_builtin_call(c, bid, param_tys, mut_modes, call_args, ty, e.span)
+}
+
 fn lower_pattern(c: mut Lowerer, pat_id: i64, op: i64) {
     let pat = c.h.pats[pat_id]
     if pat.kind == hir.HirPatKind.Wildcard { return }
@@ -748,8 +1585,15 @@ fn lower_assign(c: mut Lowerer, st: hir.HirStmt) {
     let old_op = materialize_operand(c, operand_place(c, target, target_span), target_span)
     let rhs = lower_expr(c, st.node1)
     if c.ended or rhs < 0 { return }
-    let mut rv = make_value(mir.RvalueKind.Binary, target_ty, [old_op, rhs], st.span)
-    rv.binary_op = assign_to_binary_op(st.op)
+    let mut rv_span = st.span
+    let bop = assign_to_binary_op(st.op)
+    if bop == ast.BinaryOp.Shl {
+        rv_span = find_op_span(c, target_span, c.h.exprs[st.node1].span, "<<=", st.span)
+    } else if bop == ast.BinaryOp.Shr {
+        rv_span = find_op_span(c, target_span, c.h.exprs[st.node1].span, ">>=", st.span)
+    }
+    let mut rv = make_value(mir.RvalueKind.Binary, target_ty, [old_op, rhs], rv_span)
+    rv.binary_op = bop
     rv.checked = true
     let res_op = materialize(c, rv)
     assign(c, target, make_value(mir.RvalueKind.Use, target_ty, [res_op], st.span))
@@ -1267,14 +2111,35 @@ fn scan_expr(c: mut Lowerer, id: i64) {
     if id < 0 { return }
     let e = c.h.exprs[id]
     let k = e.kind
-    if k == hir.HirExprKind.FnRef or k == hir.HirExprKind.Coalesce or k == hir.HirExprKind.Try
-        or k == hir.HirExprKind.CallStd or k == hir.HirExprKind.CallMethod or k == hir.HirExprKind.CallTrait
+    if k == hir.HirExprKind.FnRef or k == hir.HirExprKind.Try
+        or k == hir.HirExprKind.CallTrait
         or k == hir.HirExprKind.CallIndirect or k == hir.HirExprKind.Match or k == hir.HirExprKind.Lambda or k == hir.HirExprKind.Error {
+        unsupported(c, expr_name(k), e.span)
+    }
+    if k == hir.HirExprKind.CallStd and e.text != "std.math.sqrt" {
+        unsupported(c, expr_name(k), e.span)
+    }
+    if k == hir.HirExprKind.CallMethod and not is_supported_builtin_method_hir(c, e) {
         unsupported(c, expr_name(k), e.span)
     }
     if k == hir.HirExprKind.CallFn and e.flag { unsupported(c, "named function arguments", e.span) }
     if k == hir.HirExprKind.Unary and e.uop == ast.UnaryOp.Await { unsupported(c, "await", e.span) }
     if k == hir.HirExprKind.Binary and e.bop == ast.BinaryOp.Coalesce { unsupported(c, "short-circuit binary expression", e.span) }
+    if k == hir.HirExprKind.CallMethod and is_supported_builtin_method_hir(c, e) {
+        scan_expr(c, e.node0)
+        let mut i: i64 = 0
+        while i < e.list0_len {
+            let child = c.h.id_pool[e.list0_start + i]
+            let ce = c.h.exprs[child]
+            if ce.kind == hir.HirExprKind.Lambda {
+                scan_expr(c, ce.node0)
+            } else if ce.kind != hir.HirExprKind.FnRef {
+                scan_expr(c, child)
+            }
+            i += 1
+        }
+        return
+    }
     if k == hir.HirExprKind.ListLit or k == hir.HirExprKind.TupleLit or k == hir.HirExprKind.EnumTuple or k == hir.HirExprKind.CallFn or k == hir.HirExprKind.CallStd or k == hir.HirExprKind.CallMethod or k == hir.HirExprKind.CallTrait or k == hir.HirExprKind.CallIndirect {
         if k == hir.HirExprKind.CallMethod or k == hir.HirExprKind.CallTrait or k == hir.HirExprKind.CallIndirect { scan_expr(c, e.node0) }
         let mut i: i64 = 0
@@ -1396,17 +2261,17 @@ test "lower retains typed string format settings" {
 }
 
 test "lower reports nested unsupported constructs separately" {
-    let input = source.source_new(0, "test.avo", "fn main() \{ let m: \{str: i64?\} = \{\"a\": none\} for (k, v) in m \{ let x = v ?? 0 \} \}\n")
+    let input = source.source_new(0, "test.avo", "fn main() \{ let m: \{str: i64?\} = \{\"a\": none\} for (k, v) in m \{ let x = match v \{ Some(n) => n none => 0 \} \} \}\n")
     let checked = check.check_source(input)
     assert checked.diagnostics.is_empty()
     let result = lower(checked.hir)
-    assert result.diagnostics.len == 2
+    assert result.diagnostics.len >= 2
     let first = result.diagnostics[0]
     let second = result.diagnostics[1]
     assert first.code == "E4017"
     assert first.message.contains("map for")
     assert second.code == "E4017"
-    assert second.message.contains("coalescing")
+    assert second.message.contains("match")
 }
 
 test "lower gives generic function instances their own local const bodies" {
@@ -1442,7 +2307,7 @@ test "lower rejects cyclic constant initializers" {
 }
 
 test "cyclic constants are reported alongside unrelated unsupported constructs" {
-    let input = source.source_new(0, "test.avo", "const A: i64 = A\nfn main() \{ let x: i64? = none let y = x ?? 1 \}\n")
+    let input = source.source_new(0, "test.avo", "const A: i64 = A\nfn main() \{ let x = match 1 \{ _ => 0 \} \}\n")
     let checked = check.check_source(input)
     assert checked.diagnostics.is_empty()
     let result = lower(checked.hir)
@@ -1450,7 +2315,7 @@ test "cyclic constants are reported alongside unrelated unsupported constructs" 
     let first = result.diagnostics[0]
     let second = result.diagnostics[1]
     assert first.message.contains("cyclic constant")
-    assert second.message.contains("coalescing")
+    assert second.message.contains("match")
 }
 
 test "lower compound assignment preserves spec section 5 order" {

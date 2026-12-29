@@ -1,0 +1,6 @@
+// Trap: u64 remainder by zero -> E3020
+fn main() {
+    let a: u64 = 18446744073709551615
+    let b: u64 = 0
+    println(a % b)
+}

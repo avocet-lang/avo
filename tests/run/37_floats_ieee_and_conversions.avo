@@ -1,0 +1,62 @@
+// Float f32/f64 arithmetic, IEEE comparisons, NaN, signed zero, sqrt, min/max/abs/clamp, and conversions.
+fn main() {
+    let z: f64 = 0.0
+    let nz: f64 = -0.0
+    let nan: f64 = z / z
+    let inf: f64 = 1.0 / z
+    let ninf: f64 = -1.0 / z
+
+    assert z == nz
+    assert not (z < nz) and not (nz < z)
+    assert nan != nan
+    assert not (nan == nan)
+    assert not (nan < 0.0) and not (nan <= 0.0) and not (nan > 0.0) and not (nan >= 0.0)
+    assert ninf < -1e300 and 1e300 < inf
+    assert (inf + ninf) != (inf + ninf)
+    assert (z * inf) != (z * inf)
+
+    // abs, min, max, clamp, sqrt (f64 and f32)
+    assert (1.0 / nz.abs()) > 0.0
+    assert (1.0 / z.min(nz)) < 0.0
+    assert (1.0 / nz.min(z)) < 0.0
+    assert (1.0 / z.max(nz)) > 0.0
+    assert (1.0 / nz.max(z)) > 0.0
+    assert nan.min(1.0) != nan.min(1.0)
+    assert (1.0).min(nan) != (1.0).min(nan)
+    assert nan.max(1.0) != nan.max(1.0)
+    assert (1.0).max(nan) != (1.0).max(nan)
+    assert nan.clamp(0.0, 1.0) != nan.clamp(0.0, 1.0)
+    assert (5.0).clamp(1.0, 3.0) == 3.0
+    assert (-5.0).clamp(-inf, 3.0) == -5.0
+
+    assert (4.0).sqrt() == 2.0
+    assert std.math.sqrt(9.0) == 3.0
+    assert std.math.sqrt<f32>(f32(16.0)) == f32(4.0)
+    assert (-1.0).sqrt() != (-1.0).sqrt()
+    assert (1.0 / nz.sqrt()) < 0.0
+    assert inf.sqrt() == inf
+
+    // f32 operations & widening
+    let a32: f32 = f32(0.1)
+    let b32: f32 = f32(0.2)
+    let s32: f32 = a32 + b32
+    assert f32(1.5) * f32(2.0) == f32(3.0)
+    assert f32(0.0) / f32(0.0) != f32(0.0) / f32(0.0)
+
+    // Conversions int <-> float and u64 <-> float
+    let umax: u64 = 18446744073709551615
+    assert f64(umax) == 18446744073709551616.0
+    assert u64(nz) == u64(0)
+    assert u64(42.9) == u64(42)
+    assert u64(f32(100.75)) == u64(100)
+    assert i64(-42.9) == -42
+    assert i64(nan) == 0
+    assert i64(1e30) == 9223372036854775807
+    assert i64(-1e30) == -9223372036854775808
+    assert i8(-128.9) == i8(-128)
+    assert u8(255.9) == u8(255)
+    assert u8(nz) == u8(0)
+
+    println("{0.1 + 0.2}|{a32}|{s32}|{f64(umax)}|{f64(umax).to_fixed(0)}")
+    println("{z}|{nz}|{nan}|{inf}|{ninf}")
+}

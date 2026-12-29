@@ -51,17 +51,23 @@ pub fn validate_format_spec(c: mut check_env.Checker, spec: str, val_ty: i64, sp
     }
 
     // Optional width digits
+    let mut width_val: i64 = 0
     while i < n and is_ascii_digit(chars[i]) {
+        let d = match chars[i] { "0" => 0 "1" => 1 "2" => 2 "3" => 3 "4" => 4 "5" => 5 "6" => 6 "7" => 7 "8" => 8 _ => 9 }
+        if width_val <= 100000 { width_val = width_val * 10 + d }
         i += 1
     }
 
     // Optional .precision
     let mut has_prec = false
+    let mut prec_val: i64 = 0
     if i < n and chars[i] == "." {
         has_prec = true
         i += 1
         let start_p = i
         while i < n and is_ascii_digit(chars[i]) {
+            let d = match chars[i] { "0" => 0 "1" => 1 "2" => 2 "3" => 3 "4" => 4 "5" => 5 "6" => 6 "7" => 7 "8" => 8 _ => 9 }
+            if prec_val <= 100000 { prec_val = prec_val * 10 + d }
             i += 1
         }
         if i == start_p {
@@ -110,6 +116,27 @@ pub fn validate_format_spec(c: mut check_env.Checker, spec: str, val_ty: i64, sp
     let is_num = is_int or is_flt
     let ts = types.type_display(c.hir.types, val_ty)
 
+    if width_val > 4096 {
+        check_env.emit_error(
+            c,
+            "E4016",
+            "Invalid format spec '{spec}' for '{ts}': width must be at most 4096.",
+            span,
+            "width exceeds 4096",
+        )
+        return
+    }
+    if has_prec and prec_val > 64 {
+        check_env.emit_error(
+            c,
+            "E4016",
+            "Invalid format spec '{spec}' for '{ts}': precision must be at most 64.",
+            span,
+            "precision exceeds 64",
+        )
+        return
+    }
+
     if has_sign and not is_num {
         check_env.emit_error(
             c,
@@ -130,13 +157,13 @@ pub fn validate_format_spec(c: mut check_env.Checker, spec: str, val_ty: i64, sp
         )
         return
     }
-    if has_prec and val_ty == types.TY_BOOL {
+    if has_prec and (val_ty == types.TY_BOOL or is_int) {
         check_env.emit_error(
             c,
             "E4016",
-            "Invalid format spec '{spec}' for 'bool': precision is not supported for 'bool'.",
+            "Invalid format spec '{spec}' for '{ts}': '.precision' applies to floats and strings.",
             span,
-            "precision not allowed on bool",
+            "precision not allowed",
         )
         return
     }
@@ -307,6 +334,9 @@ pub fn lookup_std_fn(c: mut check_env.Checker, module: str, name: str) -> StdFnS
     }
     if module == "std.mime" {
         if name == "from_extension" { return make_found([s], std_opt(c, s), false, false) }
+        return make_unknown()
+    }
+    if module == "std.math" {
         return make_unknown()
     }
     return make_unsup()

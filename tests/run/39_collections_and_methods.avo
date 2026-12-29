@@ -1,0 +1,82 @@
+// Lists, maps, tuples, empty collections, mutating methods with COW, and built-in methods.
+struct Pair {
+    k: str
+    v: i64
+}
+
+fn main() {
+    // Empty collections
+    let mut e_list: [i64] = []
+    let mut e_map: {str: i64} = {:}
+    assert e_list.is_empty() and e_list.len == 0
+    assert e_list.first() == none and e_list.last() == none
+    assert e_list.pop() == none and e_list.remove(0) == none
+    assert e_list.sum() == 0 and e_list.min() == none and e_list.max() == none
+    assert e_map.len == 0 and not e_map.contains("a") and e_map.get("a") == none and e_map.remove("a") == none
+    assert e_map.keys().is_empty() and e_map.enumerate().is_empty()
+
+    // List mutating methods + COW isolation
+    e_list.push(10)
+    e_list.push(30)
+    e_list.insert(1, 20)
+    e_list.insert(0, 5)
+    e_list.insert(4, 40)
+    let snap = e_list
+    assert e_list.remove(10) == none
+    assert e_list.remove(-1) == none
+    assert e_list.remove(2) == Some(20)
+    assert e_list.pop() == Some(40)
+    assert snap == [5, 10, 20, 30, 40]
+    assert e_list == [5, 10, 30]
+    e_list.clear()
+    assert e_list.is_empty() and snap.len == 5
+
+    // List queries, sorting, enumerate, adapters
+    let xs = [5, 3, 8, 1, 9, 2]
+    assert xs.contains(8) and not xs.contains(7)
+    assert xs.index_of(8) == Some(2) and xs.index_of(7) == none
+    assert xs.slice(1, 4) == [3, 8, 1]
+    assert xs.slice(-5, 2) == [5, 3]
+    assert xs.slice(4, 2) == []
+    assert xs.reversed() == [2, 9, 1, 8, 3, 5]
+    assert xs.sorted() == [1, 2, 3, 5, 8, 9]
+    assert xs.concat([0]) == [5, 3, 8, 1, 9, 2, 0]
+    assert xs.enumerate() == [(0, 5), (1, 3), (2, 8), (3, 1), (4, 9), (5, 2)]
+    assert (10..14).enumerate() == [(0, 10), (1, 11), (2, 12), (3, 13)]
+
+    let pairs = [
+        Pair { k: "b", v: 2 },
+        Pair { k: "a", v: 1 },
+        Pair { k: "c", v: 2 },
+        Pair { k: "d", v: 1 },
+    ]
+    let by_v = pairs.sort_by(|p, q| p.v < q.v)
+    let names = by_v.map(|p| p.k)
+    assert names.join(",") == "a,d,b,c"
+    assert xs.filter(|x| x > 4) == [5, 8, 9]
+    assert xs.any(|x| x == 9) and xs.all(|x| x > 0) and xs.count(|x| x % 2 == 1) == 4
+    assert xs.find(|x| x > 6) == Some(8)
+    assert xs.fold(0, |acc, x| acc + x) == 28
+
+    // Map duplicate keys, stored none vs absent, remove COW
+    let mut m: {str: i64?} = {"a": Some(1), "a": none, "b": Some(2)}
+    let m_snap = m
+    assert m.len == 2
+    assert m.contains("a") and m.get("a") == Some(none)
+    assert not m.contains("c") and m.get("c") == none
+    assert m.remove("a") == Some(none)
+    assert m.len == 1 and m_snap.len == 2
+    assert m.remove("missing") == none
+    let ks = m_snap.keys().sorted()
+    assert ks == ["a", "b"]
+
+    // Single-element & nested tuples
+    let mut one: (i64,) = (7,)
+    let one_snap = one
+    one.0 = 9
+    assert one_snap.0 == 7 and one.0 == 9
+    let (a, (b, c)) = (1, ("hi", true))
+    assert a == 1 and b == "hi" and c
+
+    println("{names.join(",")}|{ks.join(",")}|{one.0}|{e_list.len}")
+}

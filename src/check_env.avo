@@ -47,6 +47,31 @@ pub struct ConstIntVal {
     pub ty: i64
 }
 
+pub enum ConstValKind {
+    Invalid
+    Int
+    F32
+    F64
+    Bool
+    Str
+}
+
+pub struct ConstVal {
+    pub kind: ConstValKind
+    pub ty: i64
+    pub is_neg: bool
+    pub mag: u64
+    pub bits: u64
+    pub flag: bool
+    pub text: str
+}
+
+pub struct ListShape {
+    pub len: i64
+    pub rows_start: i64
+    pub rows_len: i64
+}
+
 pub struct Scope {
     pub bindings: {str: i64}
 }
@@ -174,7 +199,12 @@ pub struct Checker {
     pub trait_by_name: {str: i64}
     pub fn_by_sym: {i64: i64}
     pub const_by_sym: {i64: i64}
-    pub const_vals: {i64: ConstIntVal}
+    pub const_vals: {i64: ConstVal}
+    pub list_shapes: [ListShape]
+    pub list_shape_rows: [i64]
+    pub local_list_shapes: {i64: i64}
+    pub local_known_ints: {i64: i64}
+    pub unreachable_bounds: bool
     pub struct_field_ast_default: [i64]
     pub struct_field_decl_mod: [i64]
     pub variant_field_ast_default: [i64]
@@ -379,6 +409,11 @@ pub fn checker_new(loaded: loader.LoadedProgram) -> Checker {
         fn_by_sym: {:},
         const_by_sym: {:},
         const_vals: {:},
+        list_shapes: [],
+        list_shape_rows: [],
+        local_list_shapes: {:},
+        local_known_ints: {:},
+        unreachable_bounds: false,
         struct_field_ast_default: [],
         struct_field_decl_mod: [],
         variant_field_ast_default: [],
@@ -1235,6 +1270,10 @@ fn digit_val(ch: str, base: i64) -> i64 {
         return v
     }
     return -1
+}
+
+pub fn const_val_invalid() -> ConstVal {
+    return ConstVal { kind: ConstValKind.Invalid, ty: types.TY_ERROR, is_neg: false, mag: u64(0), bits: u64(0), flag: false, text: "" }
 }
 
 pub fn const_int_invalid() -> ConstIntVal {

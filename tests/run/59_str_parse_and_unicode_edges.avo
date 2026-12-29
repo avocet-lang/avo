@@ -1,0 +1,19 @@
+// String parse_float, UTF-8 boundary slicing, padding, splitting, and lines edge cases.
+fn show_opt_f(o: f64?) -> str {
+    let v = o ?? -999.0
+    if v != v { return "Some(NaN)" }
+    if o == none { return "none" }
+    return "Some({v})"
+}
+
+fn main() {
+    println("{show_opt_f("".parse_float())}|{show_opt_f(".".parse_float())}|{show_opt_f(".5".parse_float())}|{show_opt_f("5.".parse_float())}")
+    println("{show_opt_f("1.5e".parse_float())}|{show_opt_f("1.5e+".parse_float())}|{show_opt_f("1.2.3".parse_float())}")
+    println("{show_opt_f("-nan".parse_float())}|{show_opt_f("+nan".parse_float())}|{show_opt_f("INF".parse_float())}|{show_opt_f("-Infinity".parse_float())}|{show_opt_f("+infinity".parse_float())}")
+    println("{show_opt_f("1_000.0".parse_float())}|{show_opt_f("1e-324".parse_float())}|{show_opt_f("2.5e-324".parse_float())}|{show_opt_f("1e309".parse_float())}|{show_opt_f("-1e309".parse_float())}")
+    println("{show_opt_f("-0.0".parse_float())}|{show_opt_f("0e999999".parse_float())}")
+    println("{"".split("").len}|{"ab".split("").len}|{"\n".lines().len}|{"\r\n".lines().len}|{"a\n\n".lines().len}")
+    println("{"".find("") ?? -1}|{"abc".find("") ?? -1}|{"ab".pad_left(-5, "x")}|{"ab".pad_left(5, "xy")}|{"ab".repeat(0)}")
+    let u = "🚀한글a"
+    println("{u.len}|{u.chars().len}|{u.slice(0, 5)}|{u.slice(4, 9)}|{u.find("글") ?? -1}")
+}

@@ -1,0 +1,15 @@
+// Trap: mut method receiver m["a"].xs.push(f(m)) checks key AFTER argument runs -> E3099
+struct BoxL {
+    xs: [i64]
+}
+
+fn wipe(m: mut {str: BoxL}) -> i64 {
+    println("arg_ran")
+    let _ = m.remove("a")
+    return 99
+}
+
+fn main() {
+    let mut m: {str: BoxL} = {"a": BoxL { xs: [1] }}
+    m["a"].xs.push(wipe(m))
+}

@@ -1,0 +1,5 @@
+// Trap: missing i64 key in {i64: str} map -> E3099
+fn main() {
+    let m: {i64: str} = {1: "one", 2: "two"}
+    println(m[999])
+}

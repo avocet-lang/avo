@@ -4,12 +4,9 @@
   ],
   "unsupported_match.avo": [
     { "code": "E4017", "line": 3, "column": 13, "message": "match expression" },
-    { "code": "E4017", "line": 4, "column": 9, "message": "destructuring pattern" },
-    { "code": "E4017", "line": 5, "column": 14, "message": "method call" },
-    { "code": "E4017", "line": 5, "column": 14, "message": "method call" }
+    { "code": "E4017", "line": 4, "column": 9, "message": "destructuring pattern" }
   ],
   "unsupported_for_map.avo": [
-    { "code": "E4017", "line": 3, "column": 5, "message": "map for statement" },
-    { "code": "E4017", "line": 4, "column": 17, "message": "coalescing" }
+    { "code": "E4017", "line": 3, "column": 5, "message": "map for statement" }
   ]
 }

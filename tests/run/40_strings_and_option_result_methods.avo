@@ -1,0 +1,60 @@
+// All str built-in methods and Option/Result methods (??, unwrap_or, map, map_err).
+fn double_it(x: i64) -> i64 { return x * 2 }
+fn err_len(s: str) -> i64 { return s.len }
+
+fn side(label: str, v: i64) -> i64 {
+    println(label)
+    return v
+}
+
+fn main() {
+    let s = "  Hello, 한글!  "
+    assert s.trim() == "Hello, 한글!"
+    assert s.trim_start() == "Hello, 한글!  "
+    assert s.trim_end() == "  Hello, 한글!"
+    assert "abc".to_upper() == "ABC"
+    assert "ABC".to_lower() == "abc"
+    assert "hello".starts_with("he") and "hello".ends_with("lo")
+    assert "hello".contains("ell")
+    assert "hello".find("ll") == Some(2) and "hello".find("z") == none
+    assert "a-b-a".replace("a", "x") == "x-b-x"
+    assert "abc".replace("", "x") == "abc"
+    assert "ab".repeat(3) == "ababab" and "ab".repeat(-2) == ""
+    assert "a,b,c".split(",") == ["a", "b", "c"]
+    assert "가b".split("") == ["가", "b"]
+    assert "a\r\nb\nc\n".lines() == ["a", "b", "c"]
+    assert "가b".chars() == ["가", "b"]
+    assert "한글ab".slice(0, 4) == "한"
+    assert "한글ab".slice(3, 6) == "글"
+    assert "a".compare("b") == -1 and "b".compare("b") == 0 and "c".compare("b") == 1
+    assert "42".parse_int() == Some(42) and "-9223372036854775808".parse_int() == Some(-9223372036854775808)
+    assert " 42".parse_int() == none
+    assert "2.5".parse_float() == Some(2.5) and "nope".parse_float() == none
+    assert "7".pad_left(3, "0") == "007"
+    assert "7".pad_left(3, "") == "  7"
+    assert "ab".pad_right(4, ".") == "ab.."
+
+    // Option & Result methods + lazy ?? / unwrap_or
+    let o1: i64? = Some(5)
+    let o2: i64? = none
+    assert (o1 ?? side("skip1", 99)) == 5
+    assert o1.unwrap_or(side("skip2", 99)) == 5
+    assert (o2 ?? side("eval1", 7)) == 7
+    assert o2.unwrap_or(side("eval2", 8)) == 8
+    assert o1.map(|x| x + 10) == Some(15)
+    assert o1.map(double_it) == Some(10)
+    assert o2.map(|x| side("skip3", x)) == none
+
+    let r1: Result<i64, str> = Ok(4)
+    let r2: Result<i64, str> = Err("oops")
+    assert (r1 ?? side("skip4", 0)) == 4
+    assert r1.unwrap_or(side("skip5", 0)) == 4
+    assert (r2 ?? side("eval3", 12)) == 12
+    assert r1.map(|x| x * 3) == Ok(12)
+    assert r1.map(double_it) == Ok(8)
+    assert r2.map(|x| side("skip6", x)) == Err("oops")
+    assert r1.map_err(|e| side("skip7", e.len)) == Ok(4)
+    assert r2.map_err(|e| e.len) == Err(4)
+    assert r2.map_err(err_len) == Err(4)
+    println("ok")
+}

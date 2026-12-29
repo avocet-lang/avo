@@ -1,0 +1,7 @@
+// Trap: compound shift count out of range on u8 -> E3024
+fn main() {
+    let mut a: u8 = 1
+    let s: i64 = 8
+    a <<= s
+    println(a)
+}

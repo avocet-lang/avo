@@ -1,0 +1,6 @@
+// Trap: u64 addition overflow -> E3021
+fn main() {
+    let a: u64 = 18446744073709551615
+    let b: u64 = 1
+    println(a + b)
+}

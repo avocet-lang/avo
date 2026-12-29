@@ -1,0 +1,22 @@
+// Shortest decimal formatting, to_fixed half-even rounding, and full format specs.
+fn main() {
+    let z: f64 = 0.0
+    let nz: f64 = -0.0
+    let nan: f64 = z / z
+    let inf: f64 = 1.0 / z
+    let ninf: f64 = -1.0 / z
+
+    println("{z}|{nz}|{1.0}|{0.1 + 0.2}|{1e20}|{1e-6}")
+    println("{nan}|{inf}|{ninf}|{f32(0.1)}|{f32(1.0)}")
+    println("{nz.to_fixed(2)}|{(1.25).to_fixed(1)}|{(1.35).to_fixed(1)}|{(2.5).to_fixed(0)}|{(3.5).to_fixed(0)}")
+    println("{nan.to_fixed(2)}|{inf.to_fixed(2)}|{ninf.to_fixed(2)}|{(3.14159).to_fixed(-3)}|{(1.5).to_fixed(20)}")
+    println("[{nz:.2}] [{nz:+.2}] [{nan:8}] [{inf:+8}] [{ninf:08}]")
+    println("[{1234.5:e}] [{1234.5:.2e}] [{0.00123:e}] [{0.0:e}] [{nz:e}] [{nan:e}] [{inf:e}]")
+
+    let n = -42
+    let u: u64 = 255
+    let s = "한글ab"
+    let b = true
+    println("[{n:06}] [{n:+06}] [{n:*^8}] [{u:04x}] [{u:#>6X}] [{u:08b}] [{u:o}]")
+    println("[{s:.2}] [{s:>6}] [{s:-<6.3}] [{b:>6}] [{b:^7}]")
+}

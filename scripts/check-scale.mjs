@@ -39,6 +39,11 @@ const AXES = {
   for_list: [500, (n) => `fn g(xs: [i64]) -> i64 {\n    let mut a: i64 = 0\n${rep(n, () => `    for x in xs { a += x }`)}\n    return a\n}${MAIN}`],
   short_circuit: [1500, (n) => body(n, (i) => `    let ok${i} = a > ${i} and a < ${i + 10} or a == ${i}`)],
   asserts: [2000, (n) => body(n, (i) => `    assert a >= -${i + 1}, "ok"`)],
+  builtin_methods: [1500, (n) => `fn g(s: str, xs: mut [i64], m: mut {str: i64}) -> i64 {\n    let mut a = s.trim().len\n${rep(n, (i) => `    xs.push(${i})\n    a += (m.get("k") ?? ${i})`)}\n    return a\n}${MAIN}`],
+  coalesce_chain: [1500, (n) => `fn g(o: i64?) -> i64 {\n    let mut a: i64 = 0\n${rep(n, (i) => `    a += (o ?? ${i})`)}\n    return a\n}${MAIN}`],
+  float_ops: [2000, (n) => `fn g(x: f64) -> f64 {\n    let mut a = x\n${rep(n, (i) => `    a = (a + ${i}.5).min(${i + 10}.0)`)}\n    return a\n}${MAIN}`],
+  list_adapters: [400, (n) => `fn g(xs: [i64]) -> i64 {\n    let mut a: i64 = 0\n${rep(n, (i) => `    a += xs.filter(|x| x > ${i}).count(|x| x > 0)`)}\n    return a\n}${MAIN}`],
+  static_bounds: [2000, (n) => `fn g() -> i64 {\n    let xs = [1, 2, 3, 4]\n    let mut a: i64 = 0\n${rep(n, (i) => `    a += xs[${i % 4}]`)}\n    return a\n}${MAIN}`],
   structs: [1500, (n) => rep(n, (i) => `struct S${i} { a: i64, b: str }\nfn m${i}() -> S${i} { return S${i} { a: 1, b: "x" } }`) + MAIN],
   struct_fields: [3000, (n) => `struct S {\n${rep(n, (i) => ` f${i}: i64,`)}\n}\nfn mk() -> S { return S { ${rep(n, (i) => `f${i}: ${i}`, ", ")} } }\n` +
     `fn g(s: S) {\n${rep(n, (i) => ` let v${i} = s.f${i}`)}\n}` + MAIN],

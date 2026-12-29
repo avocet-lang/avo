@@ -1,0 +1,5 @@
+// Trap: list.insert out of range -> E3023
+fn main() {
+    let mut xs = [1, 2]
+    xs.insert(3, 9)
+}

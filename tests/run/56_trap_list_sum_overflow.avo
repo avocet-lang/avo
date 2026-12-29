@@ -1,0 +1,5 @@
+// Trap: list.sum() checked integer overflow -> E3021
+fn main() {
+    let xs: [i8] = [100, 100]
+    println(xs.sum())
+}

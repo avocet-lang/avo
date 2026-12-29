@@ -1,0 +1,555 @@
+// Built-in method runtime implementations for the MIR interpreter:
+// str, [T], {K: V}, numbers (int/uint/f32/f64), bool, and std.math.sqrt.
+// Strictly follows the RFC-0001 self-build subset (zero host float operations).
+
+use types
+use ast
+use mir
+use ieee754
+use interp_val
+use interp_ops
+
+pub struct BuiltinResult {
+    pub ok: bool
+    pub ret_val: interp_val.Val
+    pub updated_recv: interp_val.Val
+    pub has_updated_recv: bool
+    pub trap_code: str
+    pub trap_msg: str
+    pub internal_err: bool
+}
+
+fn br_ok(v: interp_val.Val) -> BuiltinResult {
+    return BuiltinResult { ok: true, ret_val: v, updated_recv: interp_val.val_uninit(), has_updated_recv: false, trap_code: "", trap_msg: "", internal_err: false }
+}
+
+fn br_ok_mut(recv: interp_val.Val, v: interp_val.Val) -> BuiltinResult {
+    return BuiltinResult { ok: true, ret_val: v, updated_recv: recv, has_updated_recv: true, trap_code: "", trap_msg: "", internal_err: false }
+}
+
+fn br_trap(code: str, msg: str) -> BuiltinResult {
+    return BuiltinResult { ok: false, ret_val: interp_val.val_uninit(), updated_recv: interp_val.val_uninit(), has_updated_recv: false, trap_code: code, trap_msg: msg, internal_err: false }
+}
+
+fn br_internal(msg: str) -> BuiltinResult {
+    return BuiltinResult { ok: false, ret_val: interp_val.val_uninit(), updated_recv: interp_val.val_uninit(), has_updated_recv: false, trap_code: "", trap_msg: msg, internal_err: true }
+}
+
+// --- Total ordering comparator for list.sorted() ---
+
+fn val_sort_cmp(a: interp_val.ValueArena, x: interp_val.Val, y: interp_val.Val) -> i64 {
+    if x.kind == interp_val.ValKind.Int or x.kind == interp_val.ValKind.Bool {
+        if x.i < y.i { return -1 }
+        if x.i > y.i { return 1 }
+        return 0
+    }
+    if x.kind == interp_val.ValKind.UInt {
+        if x.u < y.u { return -1 }
+        if x.u > y.u { return 1 }
+        return 0
+    }
+    if x.kind == interp_val.ValKind.Float {
+        if x.ty == types.TY_F32 { return ieee754.f32_total_cmp(x.u, y.u) }
+        return ieee754.f64_total_cmp(x.u, y.u)
+    }
+    if x.kind == interp_val.ValKind.Str {
+        return a.strings[x.ref_id].compare(a.strings[y.ref_id])
+    }
+    return 0
+}
+
+// Stable iterative bottom-up merge sort on a value list.
+fn merge_sort_vals(a: interp_val.ValueArena, items: [interp_val.Val]) -> [interp_val.Val] {
+    let n = items.len
+    if n <= 1 { return items }
+    let mut cur = items
+    let mut width: i64 = 1
+    while width < n {
+        let mut next: [interp_val.Val] = []
+        let mut left: i64 = 0
+        while left < n {
+            let mid = (left + width).min(n)
+            let right = (left + width * 2).min(n)
+            let mut i = left
+            let mut j = mid
+            while i < mid and j < right {
+                if val_sort_cmp(a, cur[j], cur[i]) < 0 {
+                    next.push(cur[j])
+                    j += 1
+                } else {
+                    next.push(cur[i])
+                    i += 1
+                }
+            }
+            while i < mid { next.push(cur[i]) i += 1 }
+            while j < right { next.push(cur[j]) j += 1 }
+            left = right
+        }
+        cur = next
+        width = width * 2
+    }
+    return cur
+}
+
+fn signed_min_val(ty: i64) -> i64 {
+    if ty == types.TY_I8 { return -128 }
+    if ty == types.TY_I16 { return -32768 }
+    if ty == types.TY_I32 { return -2147483648 }
+    return -9223372036854775808
+}
+
+// Executes a built-in method call.
+// Ownership convention:
+// - `args` are owned by caller (caller releases non-mut args after this call returns).
+// - For mutating builtins (`has_updated_recv == true`), `args[0]` is moved into `updated_recv`
+//   on success (or left intact for caller cleanup on trap).
+pub fn exec_builtin(
+    a: mut interp_val.ValueArena,
+    p: mir.MirProgram,
+    builtin_id: i64,
+    args: [interp_val.Val],
+    ret_ty: i64,
+) -> BuiltinResult {
+    // --- Numbers & bool ---
+    if builtin_id == mir.BUILTIN_NUM_TO_STR {
+        let s = interp_val.val_format_default(a, args[0])
+        return br_ok(interp_val.arena_new_str(a, s))
+    }
+    if builtin_id == mir.BUILTIN_NUM_ABS {
+        let v = args[0]
+        if v.kind == interp_val.ValKind.Int {
+            if v.i == signed_min_val(v.ty) {
+                let ts = types.type_display(p.types, v.ty)
+                return br_trap("E3021", "Integer overflow: cannot negate minimum '{ts}'.")
+            }
+            return br_ok(interp_val.val_int(v.ty, if v.i < 0 { 0 - v.i } else { v.i }))
+        }
+        if v.kind == interp_val.ValKind.UInt { return br_ok(v) }
+        if v.kind == interp_val.ValKind.Float {
+            let b = if v.ty == types.TY_F32 { ieee754.f32_abs(v.u) } else { ieee754.f64_abs(v.u) }
+            return br_ok(interp_val.val_float(v.ty, b))
+        }
+        return br_internal("abs on non-numeric value")
+    }
+    if builtin_id == mir.BUILTIN_NUM_MIN or builtin_id == mir.BUILTIN_NUM_MAX {
+        let is_max = builtin_id == mir.BUILTIN_NUM_MAX
+        let x = args[0]
+        let y = args[1]
+        if x.kind == interp_val.ValKind.Int {
+            let out = if is_max { if x.i >= y.i { x.i } else { y.i } } else { if x.i <= y.i { x.i } else { y.i } }
+            return br_ok(interp_val.val_int(x.ty, out))
+        }
+        if x.kind == interp_val.ValKind.UInt {
+            let out = if is_max { if x.u >= y.u { x.u } else { y.u } } else { if x.u <= y.u { x.u } else { y.u } }
+            return br_ok(interp_val.val_uint(x.ty, out))
+        }
+        if x.kind == interp_val.ValKind.Float {
+            let is32 = x.ty == types.TY_F32
+            let b = if is_max {
+                if is32 { ieee754.f32_max(x.u, y.u) } else { ieee754.f64_max(x.u, y.u) }
+            } else {
+                if is32 { ieee754.f32_min(x.u, y.u) } else { ieee754.f64_min(x.u, y.u) }
+            }
+            return br_ok(interp_val.val_float(x.ty, b))
+        }
+        return br_internal("min/max on non-numeric value")
+    }
+    if builtin_id == mir.BUILTIN_NUM_CLAMP {
+        let x = args[0]
+        let lo = args[1]
+        let hi = args[2]
+        let ts = types.type_display(p.types, x.ty)
+        if x.kind == interp_val.ValKind.Int {
+            if lo.i > hi.i {
+                return br_trap("E3025", "invalid_clamp_bounds: lo={lo.i}, hi={hi.i} ({ts}); expected non-NaN lo <= hi")
+            }
+            if x.i < lo.i { return br_ok(lo) }
+            if x.i > hi.i { return br_ok(hi) }
+            return br_ok(x)
+        }
+        if x.kind == interp_val.ValKind.UInt {
+            if lo.u > hi.u {
+                let ls = interp_val.val_format_default(a, lo)
+                let hs = interp_val.val_format_default(a, hi)
+                return br_trap("E3025", "invalid_clamp_bounds: lo={ls}, hi={hs} ({ts}); expected non-NaN lo <= hi")
+            }
+            if x.u < lo.u { return br_ok(lo) }
+            if x.u > hi.u { return br_ok(hi) }
+            return br_ok(x)
+        }
+        if x.kind == interp_val.ValKind.Float {
+            let is32 = x.ty == types.TY_F32
+            let invalid = if is32 {
+                ieee754.f32_is_nan(lo.u) or ieee754.f32_is_nan(hi.u) or ieee754.f32_gt(lo.u, hi.u)
+            } else {
+                ieee754.f64_is_nan(lo.u) or ieee754.f64_is_nan(hi.u) or ieee754.f64_gt(lo.u, hi.u)
+            }
+            if invalid {
+                let ls = interp_val.val_format_default(a, lo)
+                let hs = interp_val.val_format_default(a, hi)
+                return br_trap("E3025", "invalid_clamp_bounds: lo={ls}, hi={hs} ({ts}); expected non-NaN lo <= hi")
+            }
+            let x_nan = if is32 { ieee754.f32_is_nan(x.u) } else { ieee754.f64_is_nan(x.u) }
+            if x_nan { return br_ok(x) }
+            let lt_lo = if is32 { ieee754.f32_lt(x.u, lo.u) } else { ieee754.f64_lt(x.u, lo.u) }
+            if lt_lo { return br_ok(lo) }
+            let gt_hi = if is32 { ieee754.f32_gt(x.u, hi.u) } else { ieee754.f64_gt(x.u, hi.u) }
+            if gt_hi { return br_ok(hi) }
+            return br_ok(x)
+        }
+        return br_internal("clamp on non-numeric value")
+    }
+    if builtin_id == mir.BUILTIN_FLOAT_TO_FIXED {
+        let v = args[0]
+        let digits = args[1].i.clamp(0, 17)
+        let bits64 = if v.ty == types.TY_F32 { ieee754.f32_to_f64(v.u) } else { v.u }
+        return br_ok(interp_val.arena_new_str(a, ieee754.format_f64_fixed(bits64, digits, true)))
+    }
+    if builtin_id == mir.BUILTIN_FLOAT_SQRT {
+        let v = args[0]
+        let b = if v.ty == types.TY_F32 { ieee754.f32_sqrt(v.u) } else { ieee754.f64_sqrt(v.u) }
+        return br_ok(interp_val.val_float(v.ty, b))
+    }
+
+    // --- Strings ---
+    if builtin_id >= 20 and builtin_id <= 40 {
+        let s = a.strings[args[0].ref_id]
+        if builtin_id == mir.BUILTIN_STR_IS_EMPTY { return br_ok(interp_val.val_bool(s.is_empty())) }
+        if builtin_id == mir.BUILTIN_STR_CONTAINS { return br_ok(interp_val.val_bool(s.contains(a.strings[args[1].ref_id]))) }
+        if builtin_id == mir.BUILTIN_STR_STARTS_WITH { return br_ok(interp_val.val_bool(s.starts_with(a.strings[args[1].ref_id]))) }
+        if builtin_id == mir.BUILTIN_STR_ENDS_WITH { return br_ok(interp_val.val_bool(s.ends_with(a.strings[args[1].ref_id]))) }
+        if builtin_id == mir.BUILTIN_STR_FIND {
+            match s.find(a.strings[args[1].ref_id]) {
+                Some(idx) => return br_ok(interp_val.arena_new_some(a, ret_ty, interp_val.val_int(types.TY_I64, idx)))
+                none => return br_ok(interp_val.val_none(ret_ty))
+            }
+        }
+        if builtin_id == mir.BUILTIN_STR_TRIM { return br_ok(interp_val.arena_new_str(a, s.trim())) }
+        if builtin_id == mir.BUILTIN_STR_TRIM_START { return br_ok(interp_val.arena_new_str(a, s.trim_start())) }
+        if builtin_id == mir.BUILTIN_STR_TRIM_END { return br_ok(interp_val.arena_new_str(a, s.trim_end())) }
+        if builtin_id == mir.BUILTIN_STR_TO_UPPER { return br_ok(interp_val.arena_new_str(a, s.to_upper())) }
+        if builtin_id == mir.BUILTIN_STR_TO_LOWER { return br_ok(interp_val.arena_new_str(a, s.to_lower())) }
+        if builtin_id == mir.BUILTIN_STR_REPLACE { return br_ok(interp_val.arena_new_str(a, s.replace(a.strings[args[1].ref_id], a.strings[args[2].ref_id]))) }
+        if builtin_id == mir.BUILTIN_STR_REPEAT { return br_ok(interp_val.arena_new_str(a, s.repeat(args[1].i))) }
+        if builtin_id == mir.BUILTIN_STR_SPLIT or builtin_id == mir.BUILTIN_STR_LINES or builtin_id == mir.BUILTIN_STR_CHARS {
+            let parts = if builtin_id == mir.BUILTIN_STR_SPLIT { s.split(a.strings[args[1].ref_id]) }
+                else if builtin_id == mir.BUILTIN_STR_LINES { s.lines() }
+                else { s.chars() }
+            let mut elems: [interp_val.Val] = []
+            for part in parts { elems.push(interp_val.arena_new_str(a, part)) }
+            return br_ok(interp_val.arena_new_list(a, ret_ty, elems))
+        }
+        if builtin_id == mir.BUILTIN_STR_SLICE { return br_ok(interp_val.arena_new_str(a, s.slice(args[1].i, args[2].i))) }
+        if builtin_id == mir.BUILTIN_STR_COMPARE { return br_ok(interp_val.val_int(types.TY_I64, s.compare(a.strings[args[1].ref_id]))) }
+        if builtin_id == mir.BUILTIN_STR_PARSE_INT {
+            match s.parse_int() {
+                Some(n) => return br_ok(interp_val.arena_new_some(a, ret_ty, interp_val.val_int(types.TY_I64, n)))
+                none => return br_ok(interp_val.val_none(ret_ty))
+            }
+        }
+        if builtin_id == mir.BUILTIN_STR_PARSE_FLOAT {
+            let (ok, bits) = ieee754.parse_f64_str(s)
+            if ok { return br_ok(interp_val.arena_new_some(a, ret_ty, interp_val.val_float(types.TY_F64, bits))) }
+            return br_ok(interp_val.val_none(ret_ty))
+        }
+        if builtin_id == mir.BUILTIN_STR_PAD_LEFT { return br_ok(interp_val.arena_new_str(a, s.pad_left(args[1].i, a.strings[args[2].ref_id]))) }
+        if builtin_id == mir.BUILTIN_STR_PAD_RIGHT { return br_ok(interp_val.arena_new_str(a, s.pad_right(args[1].i, a.strings[args[2].ref_id]))) }
+    }
+
+    // --- Lists ---
+    if builtin_id >= 50 and builtin_id <= 69 {
+        let lv = args[0]
+        let lid = lv.ref_id
+        if builtin_id == mir.BUILTIN_LIST_IS_EMPTY {
+            return br_ok(interp_val.val_bool(a.lists[lid].is_empty()))
+        }
+        if builtin_id == mir.BUILTIN_LIST_PUSH {
+            let elem = args[1]
+            if elem.ref_id >= 0 { interp_val.val_retain(a, elem) }
+            let updated = interp_val.list_push(a, lv, elem)
+            return br_ok_mut(updated, interp_val.val_unit())
+        }
+        if builtin_id == mir.BUILTIN_LIST_POP {
+            if a.lists[lid].is_empty() {
+                return br_ok_mut(lv, interp_val.val_none(ret_ty))
+            }
+            let uniq = interp_val.list_make_unique(a, lv)
+            let uid = uniq.ref_id
+            let last_v = a.lists[uid][a.lists[uid].len - 1]
+            let _ = a.lists[uid].pop()
+            return br_ok_mut(uniq, interp_val.arena_new_some(a, ret_ty, last_v))
+        }
+        if builtin_id == mir.BUILTIN_LIST_INSERT {
+            let idx = args[1].i
+            let n = a.lists[lid].len
+            if idx < 0 or idx > n {
+                return br_trap("E3023", "index_out_of_bounds index={idx} len={n}")
+            }
+            let elem = args[2]
+            if elem.ref_id >= 0 { interp_val.val_retain(a, elem) }
+            let uniq = interp_val.list_make_unique(a, lv)
+            a.lists[uniq.ref_id].insert(idx, elem)
+            return br_ok_mut(uniq, interp_val.val_unit())
+        }
+        if builtin_id == mir.BUILTIN_LIST_REMOVE {
+            let idx = args[1].i
+            let n = a.lists[lid].len
+            if idx < 0 or idx >= n {
+                return br_ok_mut(lv, interp_val.val_none(ret_ty))
+            }
+            let uniq = interp_val.list_make_unique(a, lv)
+            let uid = uniq.ref_id
+            let removed = a.lists[uid][idx]
+            let _ = a.lists[uid].remove(idx)
+            return br_ok_mut(uniq, interp_val.arena_new_some(a, ret_ty, removed))
+        }
+        if builtin_id == mir.BUILTIN_LIST_CLEAR {
+            if a.lists[lid].is_empty() {
+                return br_ok_mut(lv, interp_val.val_unit())
+            }
+            if a.list_rc[lid] == 1 {
+                let mut i: i64 = 0
+                let n = a.lists[lid].len
+                while i < n {
+                    let el = a.lists[lid][i]
+                    if el.ref_id >= 0 { interp_val.val_release(a, el) }
+                    i += 1
+                }
+                a.lists[lid].clear()
+                return br_ok_mut(lv, interp_val.val_unit())
+            }
+            interp_val.val_release(a, lv)
+            let fresh = interp_val.arena_new_list(a, lv.ty, [])
+            return br_ok_mut(fresh, interp_val.val_unit())
+        }
+        if builtin_id == mir.BUILTIN_LIST_GET {
+            let idx = args[1].i
+            let n = a.lists[lid].len
+            if idx < 0 or idx >= n { return br_ok(interp_val.val_none(ret_ty)) }
+            let el = a.lists[lid][idx]
+            if el.ref_id >= 0 { interp_val.val_retain(a, el) }
+            return br_ok(interp_val.arena_new_some(a, ret_ty, el))
+        }
+        if builtin_id == mir.BUILTIN_LIST_FIRST or builtin_id == mir.BUILTIN_LIST_LAST {
+            let n = a.lists[lid].len
+            if n == 0 { return br_ok(interp_val.val_none(ret_ty)) }
+            let el = a.lists[lid][if builtin_id == mir.BUILTIN_LIST_FIRST { 0 } else { n - 1 }]
+            if el.ref_id >= 0 { interp_val.val_retain(a, el) }
+            return br_ok(interp_val.arena_new_some(a, ret_ty, el))
+        }
+        if builtin_id == mir.BUILTIN_LIST_CONTAINS {
+            let needle = args[1]
+            let n = a.lists[lid].len
+            let mut i: i64 = 0
+            while i < n {
+                if interp_val.val_eq(a, a.lists[lid][i], needle) {
+                    return br_ok(interp_val.val_bool(true))
+                }
+                i += 1
+            }
+            return br_ok(interp_val.val_bool(false))
+        }
+        if builtin_id == mir.BUILTIN_LIST_INDEX_OF {
+            let needle = args[1]
+            let n = a.lists[lid].len
+            let mut i: i64 = 0
+            while i < n {
+                if interp_val.val_eq(a, a.lists[lid][i], needle) {
+                    return br_ok(interp_val.arena_new_some(a, ret_ty, interp_val.val_int(types.TY_I64, i)))
+                }
+                i += 1
+            }
+            return br_ok(interp_val.val_none(ret_ty))
+        }
+        if builtin_id == mir.BUILTIN_LIST_SLICE {
+            let n = a.lists[lid].len
+            let start = args[1].i.clamp(0, n)
+            let end = args[2].i.clamp(0, n).max(start)
+            let mut out: [interp_val.Val] = []
+            let mut i = start
+            while i < end {
+                let el = a.lists[lid][i]
+                if el.ref_id >= 0 { interp_val.val_retain(a, el) }
+                out.push(el)
+                i += 1
+            }
+            return br_ok(interp_val.arena_new_list(a, ret_ty, out))
+        }
+        if builtin_id == mir.BUILTIN_LIST_CONCAT {
+            let bid = args[1].ref_id
+            let mut out: [interp_val.Val] = []
+            let mut i: i64 = 0
+            let na = a.lists[lid].len
+            while i < na {
+                let el = a.lists[lid][i]
+                if el.ref_id >= 0 { interp_val.val_retain(a, el) }
+                out.push(el)
+                i += 1
+            }
+            i = 0
+            let nb = a.lists[bid].len
+            while i < nb {
+                let el = a.lists[bid][i]
+                if el.ref_id >= 0 { interp_val.val_retain(a, el) }
+                out.push(el)
+                i += 1
+            }
+            return br_ok(interp_val.arena_new_list(a, ret_ty, out))
+        }
+        if builtin_id == mir.BUILTIN_LIST_REVERSED {
+            let mut out: [interp_val.Val] = []
+            let mut i = a.lists[lid].len
+            while i > 0 {
+                i -= 1
+                let el = a.lists[lid][i]
+                if el.ref_id >= 0 { interp_val.val_retain(a, el) }
+                out.push(el)
+            }
+            return br_ok(interp_val.arena_new_list(a, ret_ty, out))
+        }
+        if builtin_id == mir.BUILTIN_LIST_SORTED {
+            let mut copy: [interp_val.Val] = []
+            let n = a.lists[lid].len
+            let mut i: i64 = 0
+            while i < n {
+                let el = a.lists[lid][i]
+                if el.ref_id >= 0 { interp_val.val_retain(a, el) }
+                copy.push(el)
+                i += 1
+            }
+            let sorted = merge_sort_vals(a, copy)
+            return br_ok(interp_val.arena_new_list(a, ret_ty, sorted))
+        }
+        if builtin_id == mir.BUILTIN_LIST_SUM {
+            let mut acc = if types.type_is_signed_int(ret_ty) { interp_val.val_int(ret_ty, 0) }
+                else if types.type_is_unsigned_int(ret_ty) { interp_val.val_uint(ret_ty, u64(0)) }
+                else { interp_val.val_float(ret_ty, u64(0)) }
+            let n = a.lists[lid].len
+            let mut i: i64 = 0
+            while i < n {
+                let step = interp_ops.eval_binary(a, ast.BinaryOp.Add, ret_ty, acc, a.lists[lid][i])
+                if not step.ok {
+                    if step.internal_err { return br_internal(step.trap_msg) }
+                    return br_trap(step.trap_code, step.trap_msg)
+                }
+                acc = step.val
+                i += 1
+            }
+            return br_ok(acc)
+        }
+        if builtin_id == mir.BUILTIN_LIST_MIN or builtin_id == mir.BUILTIN_LIST_MAX {
+            let n = a.lists[lid].len
+            if n == 0 { return br_ok(interp_val.val_none(ret_ty)) }
+            let cmp_op = if builtin_id == mir.BUILTIN_LIST_MIN { ast.BinaryOp.Lt } else { ast.BinaryOp.Gt }
+            let mut best = a.lists[lid][0]
+            let mut i: i64 = 1
+            while i < n {
+                let cand = a.lists[lid][i]
+                let cmp = interp_ops.eval_binary(a, cmp_op, types.TY_BOOL, cand, best)
+                if cmp.ok and cmp.val.i != 0 {
+                    best = cand
+                }
+                i += 1
+            }
+            if best.ref_id >= 0 { interp_val.val_retain(a, best) }
+            return br_ok(interp_val.arena_new_some(a, ret_ty, best))
+        }
+        if builtin_id == mir.BUILTIN_LIST_JOIN {
+            let sep = a.strings[args[1].ref_id]
+            let mut parts: [str] = []
+            let n = a.lists[lid].len
+            let mut i: i64 = 0
+            while i < n {
+                parts.push(a.strings[a.lists[lid][i].ref_id])
+                i += 1
+            }
+            return br_ok(interp_val.arena_new_str(a, parts.join(sep)))
+        }
+        if builtin_id == mir.BUILTIN_LIST_ENUMERATE {
+            let pair_ty = types.type_unwrap_list(p.types, ret_ty) ?? types.TY_ERROR
+            let mut out: [interp_val.Val] = []
+            let n = a.lists[lid].len
+            let mut i: i64 = 0
+            while i < n {
+                let el = a.lists[lid][i]
+                if el.ref_id >= 0 { interp_val.val_retain(a, el) }
+                let tup = interp_val.arena_new_tuple(a, pair_ty, [interp_val.val_int(types.TY_I64, i), el])
+                out.push(tup)
+                i += 1
+            }
+            return br_ok(interp_val.arena_new_list(a, ret_ty, out))
+        }
+    }
+
+    // --- Maps ---
+    if builtin_id >= 80 and builtin_id <= 84 {
+        let mv = args[0]
+        let mid = mv.ref_id
+        if builtin_id == mir.BUILTIN_MAP_CONTAINS {
+            return br_ok(interp_val.val_bool(interp_val.map_get_slot(a, mid, args[1]) >= 0))
+        }
+        if builtin_id == mir.BUILTIN_MAP_GET {
+            let slot = interp_val.map_get_slot(a, mid, args[1])
+            if slot < 0 { return br_ok(interp_val.val_none(ret_ty)) }
+            let val = a.map_vals[mid][slot]
+            if val.ref_id >= 0 { interp_val.val_retain(a, val) }
+            return br_ok(interp_val.arena_new_some(a, ret_ty, val))
+        }
+        if builtin_id == mir.BUILTIN_MAP_REMOVE {
+            let slot = interp_val.map_get_slot(a, mid, args[1])
+            if slot < 0 { return br_ok_mut(mv, interp_val.val_none(ret_ty)) }
+            let uniq = interp_val.map_make_unique(a, mv)
+            let uid = uniq.ref_id
+            let enc = interp_val.map_key_encode(a, args[1])
+            let rem_k = a.map_keys[uid][slot]
+            let rem_v = a.map_vals[uid][slot]
+            let last = a.map_keys[uid].len - 1
+            let _ = a.map_index[uid].remove(enc)
+            if slot != last {
+                let lk = a.map_keys[uid][last]
+                let lv = a.map_vals[uid][last]
+                a.map_keys[uid][slot] = lk
+                a.map_vals[uid][slot] = lv
+                let lenc = interp_val.map_key_encode(a, lk)
+                a.map_index[uid][lenc] = slot
+            }
+            let _ = a.map_keys[uid].pop()
+            let _ = a.map_vals[uid].pop()
+            if rem_k.ref_id >= 0 { interp_val.val_release(a, rem_k) }
+            return br_ok_mut(uniq, interp_val.arena_new_some(a, ret_ty, rem_v))
+        }
+        if builtin_id == mir.BUILTIN_MAP_KEYS {
+            let mut out: [interp_val.Val] = []
+            let n = a.map_keys[mid].len
+            let mut i: i64 = 0
+            while i < n {
+                let k = a.map_keys[mid][i]
+                if k.ref_id >= 0 { interp_val.val_retain(a, k) }
+                out.push(k)
+                i += 1
+            }
+            return br_ok(interp_val.arena_new_list(a, ret_ty, out))
+        }
+        if builtin_id == mir.BUILTIN_MAP_ENUMERATE {
+            let pair_ty = types.type_unwrap_list(p.types, ret_ty) ?? types.TY_ERROR
+            let pair_entry = p.types.entries[pair_ty]
+            let entry_ty = p.types.type_args[pair_entry.args_start + 1]
+            let mut out: [interp_val.Val] = []
+            let n = a.map_keys[mid].len
+            let mut i: i64 = 0
+            while i < n {
+                let k = a.map_keys[mid][i]
+                let v = a.map_vals[mid][i]
+                if k.ref_id >= 0 { interp_val.val_retain(a, k) }
+                if v.ref_id >= 0 { interp_val.val_retain(a, v) }
+                let entry_tup = interp_val.arena_new_tuple(a, entry_ty, [k, v])
+                let pair_tup = interp_val.arena_new_tuple(a, pair_ty, [interp_val.val_int(types.TY_I64, i), entry_tup])
+                out.push(pair_tup)
+                i += 1
+            }
+            return br_ok(interp_val.arena_new_list(a, ret_ty, out))
+        }
+    }
+
+    return br_internal("unknown builtin id #{builtin_id}")
+}

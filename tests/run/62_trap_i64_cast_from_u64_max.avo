@@ -1,0 +1,5 @@
+// Trap: i64(u64_max) cast overflow -> E3021
+fn main() {
+    let a: u64 = 18446744073709551615
+    println(i64(a))
+}

@@ -1,0 +1,45 @@
+// Ties-to-even rounding, f32/f64 subnormals, float->int saturation/checks,
+// and format-spec / to_fixed edge cases compared against pinned.
+fn main() {
+    let p53 = f64(9007199254740992)
+    let p53_1 = f64(9007199254740993)
+    let p53_2 = f64(9007199254740994)
+    let p53_3 = f64(9007199254740995)
+    println("p53:{p53}|{p53_1}|{p53_2}|{p53_3}")
+    println("add:{p53 + 1.0}|{p53 + 1.5}|{(p53 + 2.0) + 1.0}")
+
+    let f24 = f32(16777216)
+    let f24_1 = f32(16777217)
+    let f24_2 = f32(16777218)
+    let f24_3 = f32(16777219)
+    println("f24:{f24}|{f24_1}|{f24_2}|{f24_3}")
+
+    let tiny64 = 5e-324
+    let sub64 = 1e-320
+    println("sub64:{tiny64}|{tiny64 + tiny64}|{tiny64 * 0.5}|{tiny64 * 1.5}|{sub64.sqrt()}")
+    let tiny32: f32 = f32(1.4e-45)
+    println("sub32:{tiny32}|{tiny32 + tiny32}|{tiny32 * f32(0.5)}|{tiny32.sqrt()}")
+
+    let u1: u64 = 9223372036854775808
+    let u2: u64 = 18446744073709549568
+    let u3: u64 = 18446744073709550592
+    println("u2f:{f64(u1)}|{f64(u2)}|{f64(u3)}|{u64(f64(u1))}|{u64(f64(u2))}")
+    println("sat:{i64(1e30)}|{i64(-1e30)}|{i64(0.0 / 0.0)}|{i64(1.0 / 0.0)}|{i64(-1.0 / 0.0)}")
+    println("sat32:{i64(f32(1e30))}|{i64(f32(-1e30))}|{i64(f32(0.0) / f32(0.0))}")
+    println("negz_u64:{u64(-0.0)}|{u64(f32(-0.0))}")
+
+    let nz = -0.0
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    let ninf = -1.0 / 0.0
+    println("tf:{nz.to_fixed(0)}|{nz.to_fixed(3)}|{nz.to_fixed(-5)}|{1.5.to_fixed(25)}")
+    println("tf_sp:{nan.to_fixed(2)}|{inf.to_fixed(2)}|{ninf.to_fixed(2)}")
+    println("f1:{nz:.0}|{nz:.2}|{nz:+.2}|{nz:08.2}")
+    println("f2:{nan:8.2}|{inf:+8.2}|{ninf:08.2}|{nan:e}|{inf:e}")
+    println("f3:{0.0:e}|{nz:e}|{1.0:.0e}|{9.999:.2e}|{0.00012345:.3e}")
+    println("f4:{123456.789:.0}|{0.5:.0}|{1.5:.0}|{2.5:.0}|{3.5:.0}")
+    println("f5:{1.25:.1}|{1.35:.1}|{2.25:.1}|{2.35:.1}")
+    println("f6:{1e20:.2}|{1e-10:.2}|{1e-10:e}")
+    let s = "abcdef"
+    println("sfmt:{s:*>8}|{s:^8}|{s:<8}|{s:.3}|{"가나다라":.2}|{true:>6}|{false:*<7}")
+}

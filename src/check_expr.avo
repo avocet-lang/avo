@@ -1341,6 +1341,50 @@ fn try_desugar_display(c: mut check_env.Checker, val_hir: i64, val_span: source.
     return hir.hir_add_expr(c.hir, he)
 }
 
+// `std.math.sqrt(x)` / `std.math.sqrt<f32|f64>(x)`
+fn check_math_sqrt(c: mut check_env.Checker, e: ast.ExprNode, callee: ast.ExprNode) -> i64 {
+    let mut target_ty: i64 = -1
+    if e.list0_len == 1 {
+        target_ty = check_env.resolve_type_expr(c, c.cur_ast.type_id_pool[e.list0_start])
+        if target_ty != types.TY_ERROR and not types.type_is_float(target_ty) {
+            let ts = types.type_display(c.hir.types, target_ty)
+            check_env.emit_error(c, "E4001", "'std.math.sqrt' requires f32 or f64, found '{ts}'.", e.span, "expected f32 or f64")
+            target_ty = types.TY_ERROR
+        }
+    } else if e.list0_len > 1 {
+        check_env.emit_error(c, "E4003", "'std.math.sqrt' accepts at most one type argument.", e.span, "too many type arguments")
+    }
+    if e.list1_len != 1 {
+        check_env.emit_error(c, "E4003", "'std.math.sqrt' expects 1 argument, found {e.list1_len}.", callee.ident_span, "expected 1 argument")
+        check_discarded_args(c, e.list1_start, e.list1_len)
+        return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, if target_ty >= 0 { target_ty } else { types.TY_ERROR }, e.span))
+    }
+    let a_ast = c.cur_ast.id_pool[e.list1_start]
+    let ah = check_expr(c, a_ast, target_ty)
+    let aty = c.hir.exprs[ah].ty
+    if target_ty >= 0 {
+        let (_, coerced) = check_env.expect_compatible(c, target_ty, ah, c.cur_ast.exprs[a_ast].span, "'std.math.sqrt' argument")
+        let (ls, ll) = hir.hir_push_ids(c.hir, [coerced])
+        let mut he = hir.hir_make_expr(hir.HirExprKind.CallStd, target_ty, e.span)
+        he.text = "std.math.sqrt"
+        he.list0_start = ls
+        he.list0_len = ll
+        return hir.hir_add_expr(c.hir, he)
+    }
+    if aty != types.TY_ERROR and aty != types.TY_NEVER and not types.type_is_float(aty) {
+        let ts = types.type_display(c.hir.types, aty)
+        check_env.emit_error(c, "E4001", "'std.math.sqrt' requires f32 or f64, found '{ts}'.", c.cur_ast.exprs[a_ast].span, "expected f32 or f64")
+        return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
+    }
+    let out_ty = if aty == types.TY_NEVER { types.TY_F64 } else { aty }
+    let (ls, ll) = hir.hir_push_ids(c.hir, [ah])
+    let mut he = hir.hir_make_expr(hir.HirExprKind.CallStd, out_ty, e.span)
+    he.text = "std.math.sqrt"
+    he.list0_start = ls
+    he.list0_len = ll
+    return hir.hir_add_expr(c.hir, he)
+}
+
 // `std.json.decode<T>(text: str) -> Result<T, std.json.JsonError>`
 fn check_json_decode(c: mut check_env.Checker, e: ast.ExprNode, callee: ast.ExprNode) -> i64 {
     if e.list0_len != 1 {
@@ -1767,6 +1811,9 @@ fn check_member_call(c: mut check_env.Checker, e: ast.ExprNode, callee: ast.Expr
     }
     if std_mod == "std.json" and callee.text == "encode" {
         return check_json_encode(c, e, callee)
+    }
+    if std_mod == "std.math" and callee.text == "sqrt" {
+        return check_math_sqrt(c, e, callee)
     }
     if check_resolve.is_pool_namespace_expr(c, callee.node0) {
         return check_pool_constructor(c, e, callee, expect_ty)
@@ -2766,6 +2813,64 @@ fn check_string_interp_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
     return hir.hir_add_expr(c.hir, he)
 }
 
+fn find_index_bracket_span(c: check_env.Checker, base_span: source.Span, idx_span: source.Span) -> source.Span {
+    if base_span.file_id >= 0 and base_span.file_id < c.hir.sources.len and base_span.file_id == idx_span.file_id {
+        let src = c.hir.sources[base_span.file_id]
+        if base_span.end <= idx_span.start and idx_span.start <= src.content.len {
+            let gap = source.source_slice(src, base_span.end, idx_span.start)
+            match gap.find("[") {
+                Some(off) => return source.span_new(base_span.file_id, base_span.end + off, base_span.end + off + 1)
+                none => {}
+            }
+        }
+    }
+    return idx_span
+}
+
+fn list_shape_of(c: mut check_env.Checker, expr_id: i64) -> i64 {
+    if expr_id < 0 or expr_id >= c.hir.exprs.len { return -1 }
+    let e = c.hir.exprs[expr_id]
+    let elem_ty = match types.type_unwrap_list(c.hir.types, e.ty) {
+        Some(el) => el
+        none => return -1
+    }
+    if e.kind == hir.HirExprKind.ListLit {
+        let mut child_shapes: [i64] = []
+        if types.type_is_list(c.hir.types, elem_ty) {
+            let mut i: i64 = 0
+            while i < e.list0_len {
+                child_shapes.push(list_shape_of(c, c.hir.id_pool[e.list0_start + i]))
+                i += 1
+            }
+        }
+        let rstart = c.list_shape_rows.len
+        for cs in child_shapes { c.list_shape_rows.push(cs) }
+        let sid = c.list_shapes.len
+        c.list_shapes.push(check_env.ListShape { len: e.list0_len, rows_start: rstart, rows_len: child_shapes.len })
+        return sid
+    }
+    if e.kind == hir.HirExprKind.Local {
+        match c.local_list_shapes.get(e.sym_id) {
+            Some(sid) => return sid
+            none => return -1
+        }
+    }
+    if e.kind == hir.HirExprKind.Index and not e.flag {
+        match check_const.eval_known_int_silent(c, e.node1) {
+            Some(row) => {
+                if row < 0 { return -1 }
+                let bshape = list_shape_of(c, e.node0)
+                if bshape < 0 { return -1 }
+                let sh = c.list_shapes[bshape]
+                if row < sh.rows_len { return c.list_shape_rows[sh.rows_start + row] }
+                return -1
+            }
+            none => return -1
+        }
+    }
+    return -1
+}
+
 fn check_index_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
     let e = c.cur_ast.exprs[ast_expr_id]
     let base_hir = check_expr(c, e.node0, -1)
@@ -2780,15 +2885,34 @@ fn check_index_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
     match types.type_unwrap_list(c.hir.types, bty) {
         Some(elem_ty) => {
             let idx_hir = check_expr(c, e.node1, types.TY_I64)
-            let it = c.hir.exprs[idx_hir].ty
-            if it != types.TY_ERROR and not types.type_is_int(it) {
-                let is_s = types.type_display(c.hir.types, it)
-                check_env.emit_error(c, "E4001", "List index must be an integer, found '{is_s}'.", c.cur_ast.exprs[e.node1].span, "expected integer index")
+            let (_, idx_coerced) = check_env.expect_compatible(c, types.TY_I64, idx_hir, c.cur_ast.exprs[e.node1].span, "index")
+            let it = c.hir.exprs[idx_coerced].ty
+            if not c.unreachable_bounds and it == types.TY_I64 {
+                let bshape = list_shape_of(c, base_hir)
+                let has_len = bshape >= 0
+                let len_v = if has_len { c.list_shapes[bshape].len } else { -1 }
+                let known_i = check_const.eval_known_int_silent(c, idx_coerced)
+                let mut oob = has_len and len_v == 0
+                let mut idx_text = ""
+                match known_i {
+                    Some(iv) => {
+                        idx_text = " index={iv}"
+                        if iv < 0 or (has_len and iv >= len_v) {
+                            oob = true
+                        }
+                    }
+                    none => {}
+                }
+                if oob {
+                    let len_text = if has_len { " len={len_v}" } else { "" }
+                    let site = find_index_bracket_span(c, c.cur_ast.exprs[e.node0].span, c.cur_ast.exprs[e.node1].span)
+                    check_env.emit_error(c, "E3023", "index_out_of_bounds{idx_text}{len_text}", site, "list index out of bounds")
+                }
             }
             let mut he = hir.hir_make_expr(hir.HirExprKind.Index, elem_ty, e.span)
             he.flag = false
             he.node0 = base_hir
-            he.node1 = idx_hir
+            he.node1 = idx_coerced
             return hir.hir_add_expr(c.hir, he)
         }
         none => {}
@@ -2931,9 +3055,15 @@ fn check_if_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) -> 
     let e = c.cur_ast.exprs[ast_expr_id]
     let cond_hir = check_expr(c, e.node0, types.TY_BOOL)
     let (_, cond_final) = check_env.expect_compatible(c, types.TY_BOOL, cond_hir, c.cur_ast.exprs[e.node0].span, "'if' condition")
+    let was_dead = c.unreachable_bounds
+    let truth = check_const.eval_known_int_silent(c, cond_final)
+    let is_always_false = match truth { Some(v) => v == 0 none => false }
+    let is_always_true = match truth { Some(v) => v == 1 none => false }
 
     if e.node2 < 0 {
+        c.unreachable_bounds = was_dead or is_always_false
         let then_blk = check_block(c, e.node1, -1)
+        c.unreachable_bounds = was_dead
         let mut he = hir.hir_make_expr(hir.HirExprKind.If, types.TY_UNIT, e.span)
         he.node0 = cond_final
         he.node1 = then_blk
@@ -2941,6 +3071,7 @@ fn check_if_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) -> 
         return hir.hir_add_expr(c.hir, he)
     }
 
+    c.unreachable_bounds = was_dead or is_always_false
     let then_blk = check_block(c, e.node1, expect_ty)
     let then_ty = c.hir.blocks[then_blk].ty
     let else_hint = if expect_ty >= 0 and not types.type_contains_error(c.hir.types, expect_ty) {
@@ -2950,6 +3081,7 @@ fn check_if_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) -> 
     } else {
         -1
     }
+    c.unreachable_bounds = was_dead or is_always_true
     let else_hir = if e.flag {
         check_expr(c, e.node2, else_hint)
     } else {
@@ -2959,6 +3091,7 @@ fn check_if_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) -> 
         be.node0 = eblk
         hir.hir_add_expr(c.hir, be)
     }
+    c.unreachable_bounds = was_dead
     let else_ty = c.hir.exprs[else_hir].ty
 
     match types.type_unify(c.hir.types, then_ty, else_ty) {
@@ -3096,13 +3229,9 @@ fn check_range_parts(c: mut check_env.Checker, range_ast_id: i64) -> (i64, i64, 
         } else if elem_ty != types.TY_ERROR {
             let _ = check_env.expect_compatible(c, elem_ty, step_h, step_ast.span, "range step")
         }
-        // Reject literal zero step!
-        let sh_node = c.hir.exprs[step_h]
-        if sh_node.kind == hir.HirExprKind.IntLit {
-            let cv = check_env.parse_const_int(sh_node.text, if elem_ty != types.TY_ERROR { elem_ty } else { types.TY_I64 })
-            if cv.valid and cv.mag == u64(0) {
-                check_env.emit_error(c, "E4001", "Range step cannot be zero.", step_ast.span, "step must be non-zero")
-            }
+        // Reject statically known zero step (literal, const, or immutable known-zero local).
+        if check_const.eval_is_known_zero_int(c, step_h) {
+            check_env.emit_error(c, "E4001", "Range step cannot be zero.", step_ast.span, "step must be non-zero")
         }
     }
     return (sh, eh, step_h, elem_ty)
@@ -3303,10 +3432,10 @@ pub fn check_const_decl_body(c: mut check_env.Checker, const_ast_idx: i64, sym_i
     let vh = check_expr(c, d.value_expr, decl_ty)
     let (compat, coerced) = check_env.expect_compatible(c, decl_ty, vh, c.cur_ast.exprs[d.value_expr].span, "constant value")
     check_const.validate_const_hir_expr(c, coerced)
-    // Only statically evaluate const int when type matched (fixes Week 05 diff #1: `const C: u8 = 1 << 8` -> E4001 only).
-    if compat and types.type_is_int(decl_ty) {
-        let cv = check_const.eval_const_hir_int(c, coerced)
-        if cv.valid {
+    // Only statically evaluate const when type matched (fixes Week 05 diff #1: `const C: u8 = 1 << 8` -> E4001 only).
+    if compat and (types.type_is_int(decl_ty) or types.type_is_float(decl_ty) or decl_ty == types.TY_BOOL or decl_ty == types.TY_STR) {
+        let cv = check_const.eval_const_hir(c, coerced)
+        if cv.kind != check_env.ConstValKind.Invalid {
             c.const_vals[sym_id] = cv
         }
     }
@@ -3363,6 +3492,20 @@ fn check_stmt(c: mut check_env.Checker, stmt_id: i64) -> i64 {
                 bp.local_id = lid
                 bp.text = s.name.name
                 pat_hir = hir.hir_add_pat(c.hir, bp)
+
+                // Track immutable list shapes and known scalar values for static E3023 bounds checking.
+                if not s.flag {
+                    if types.type_is_list(c.hir.types, final_ty) {
+                        let sh_id = list_shape_of(c, init_final)
+                        if sh_id >= 0 { c.local_list_shapes[lid] = sh_id }
+                    }
+                    if final_ty == types.TY_I64 or final_ty == types.TY_BOOL {
+                        match check_const.eval_known_int_silent(c, init_final) {
+                            Some(kv) => { c.local_known_ints[lid] = kv }
+                            none => {}
+                        }
+                    }
+                }
 
                 // Track open binding for delayed inference (`none`, `[]`, `{:}`, `Ok(v)`, `Err(e)`).
                 if decl_ty < 0 and final_ty != types.TY_ERROR and types.type_contains_error(c.hir.types, final_ty) {

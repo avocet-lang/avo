@@ -46,8 +46,8 @@ function parsePinnedTrap(stderr) {
   if (mDiag) {
     return { code: mDiag[1], line: Number.parseInt(mDiag[2], 10), col: Number.parseInt(mDiag[3], 10) };
   }
-  // Runtime error line with explicit code: `avocet runtime error: E3020: ...` or `E3024 invalid_shift_count: ...`
-  const mCode = /avocet runtime error:\s*(E30\d\d)\b/.exec(text);
+  // Runtime error line with explicit code: `avocet runtime error: E3020: ...` or `E3023 index_out_of_bounds (index=5, len=2)`
+  const mCode = /(?:avocet runtime error:\s*|^)(E30\d\d)\b/m.exec(text);
   if (mCode) {
     return { code: mCode[1], line: null, col: null };
   }
@@ -111,8 +111,8 @@ function compareRunCase(avoRes, refRes) {
     if (avoTrap.code !== refTrap.code) {
       return `trap code mismatch: avo=${avoTrap.code} pinned=${refTrap.code}`;
     }
-    if (refTrap.line !== null && avoTrap.line !== refTrap.line) {
-      return `trap line mismatch: avo=${avoTrap.code}@${avoTrap.line}:${avoTrap.col} pinned=${refTrap.code}@${refTrap.line}:${refTrap.col}`;
+    if (refTrap.line !== null && (avoTrap.line !== refTrap.line || (refTrap.col !== null && avoTrap.col !== refTrap.col))) {
+      return `trap location mismatch: avo=${avoTrap.code}@${avoTrap.line}:${avoTrap.col} pinned=${refTrap.code}@${refTrap.line}:${refTrap.col}`;
     }
   }
   return "";

@@ -1,0 +1,55 @@
+// Nested structural equality with NaN, signed zero, COW sharing, map order independence, and deep recursion.
+struct BoxF {
+    x: f64
+    xs: [f64]
+}
+
+enum E {
+    A(f64)
+    B(i64)
+}
+
+fn sum_down(n: i64, acc: i64) -> i64 {
+    if n <= 0 { return acc }
+    return sum_down(n - 1, acc + 1)
+}
+
+fn main() {
+    let nan: f64 = 0.0 / 0.0
+    // Shared COW values containing NaN must still compare unequal to themselves.
+    let b = BoxF { x: nan, xs: [1.0, nan] }
+    let b_copy = b
+    assert b != b
+    assert b != b_copy
+    let xs = [1.0, nan]
+    let xs_copy = xs
+    assert xs != xs and xs != xs_copy
+    let m: {str: f64} = {"k": nan}
+    let m_copy = m
+    assert m != m and m != m_copy
+    let t = (1, nan)
+    assert t != t
+    let o: f64? = Some(nan)
+    assert o != o and o != none
+    let r: Result<f64, i64> = Ok(nan)
+    assert r != r
+    let e = E.A(nan)
+    assert e != e
+
+    // +0.0 == -0.0 inside nested values
+    let b0 = BoxF { x: 0.0, xs: [-0.0, 1.0] }
+    let b1 = BoxF { x: -0.0, xs: [0.0, 1.0] }
+    assert b0 == b1
+
+    // Map equality independent of insertion order and distinguishes absent vs none
+    let m1: {str: i64?} = {"a": Some(1), "b": none}
+    let m2: {str: i64?} = {"b": none, "a": Some(1)}
+    let m3: {str: i64?} = {"a": Some(1)}
+    assert m1 == m2
+    assert m1 != m3
+
+    // Deep recursion well beyond the old 1024 interpreter limit (3500 frames)
+    let deep = sum_down(3500, 0)
+    assert deep == 3500
+    println("eq_ok|{deep}")
+}

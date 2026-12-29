@@ -12,9 +12,10 @@ use lower
 use verify
 use interp_val
 use interp_ops
+use interp_builtins
 
 pub const DEFAULT_STEP_LIMIT: i64 = 50000000
-pub const DEFAULT_CALL_DEPTH_LIMIT: i64 = 1024
+pub const DEFAULT_CALL_DEPTH_LIMIT: i64 = 100000
 
 pub enum InterpStatus {
     Ok
@@ -961,6 +962,109 @@ fn cleanup_all_frames(rt: mut Interp) {
     }
 }
 
+fn exec_builtin_call(rt: mut Interp, f_idx: i64, sid: i64, stmt: mir.MirStatement, call: mir.MirCall, builtin_id: i64) {
+    let base = rt.frames[f_idx].base
+    let locals_start = rt.frames[f_idx].locals_start
+    let ret_ty = rt.p.places[stmt.place].ty
+
+    let has_mut_recv = not call.args.is_empty() and rt.p.call_arguments[call.args[0]].kind == mir.CallArgumentKind.MutPlace
+    let mut recv_slot: i64 = -1
+    let mut recv_steps: [ResolvedStep] = []
+    let mut recv_span = call.span
+    let mut arg_vals: [interp_val.Val] = []
+
+    if has_mut_recv {
+        let a0 = rt.p.call_arguments[call.args[0]]
+        let rplace = rt.p.places[a0.id]
+        recv_slot = base + (rplace.local - locals_start)
+        recv_span = a0.span
+        if not rplace.projections.is_empty() {
+            recv_steps = resolve_place_steps(rt, base, locals_start, a0.id)
+            if rt.status != InterpStatus.Ok { return }
+        }
+        arg_vals.push(interp_val.val_uninit())
+    }
+
+    let mut i: i64 = if has_mut_recv { 1 } else { 0 }
+    while i < call.args.len {
+        let arg = rt.p.call_arguments[call.args[i]]
+        let v = eval_operand(rt, base, locals_start, arg.id)
+        if rt.status != InterpStatus.Ok {
+            for av in arg_vals { if av.ref_id >= 0 { interp_val.val_release(rt.arena, av) } }
+            release_steps(rt, recv_steps)
+            return
+        }
+        arg_vals.push(v)
+        i += 1
+    }
+
+    let mut direct_moved = false
+    if has_mut_recv {
+        if recv_steps.is_empty() {
+            // Move direct local out of stack slot so rc stays 1 (in-place push/pop/remove with 0 COW copies).
+            let cur = rt.stack[recv_slot]
+            if cur.kind == interp_val.ValKind.Uninit {
+                for av in arg_vals { if av.ref_id >= 0 { interp_val.val_release(rt.arena, av) } }
+                fail_internal(rt, "mut builtin on uninitialized local", recv_span)
+                return
+            }
+            rt.stack[recv_slot] = interp_val.val_uninit()
+            arg_vals[0] = cur
+            direct_moved = true
+        } else {
+            let cur = read_resolved_path(rt, recv_slot, recv_steps, 0, recv_steps.len, recv_span)
+            if rt.status != InterpStatus.Ok {
+                for av in arg_vals { if av.ref_id >= 0 { interp_val.val_release(rt.arena, av) } }
+                release_steps(rt, recv_steps)
+                return
+            }
+            arg_vals[0] = cur
+        }
+    }
+
+    let res = interp_builtins.exec_builtin(rt.arena, rt.p, builtin_id, arg_vals, ret_ty)
+
+    // Release non-receiver args (and receiver if not moved into updated_recv).
+    let mut ri: i64 = if has_mut_recv { 1 } else { 0 }
+    while ri < arg_vals.len {
+        let av = arg_vals[ri]
+        if av.ref_id >= 0 { interp_val.val_release(rt.arena, av) }
+        ri += 1
+    }
+
+    if not res.ok {
+        if has_mut_recv {
+            if direct_moved {
+                rt.stack[recv_slot] = arg_vals[0]
+            } else if arg_vals[0].ref_id >= 0 {
+                interp_val.val_release(rt.arena, arg_vals[0])
+            }
+            release_steps(rt, recv_steps)
+        }
+        if res.internal_err { fail_internal(rt, res.trap_msg, call.span) }
+        else { fail_trap(rt, res.trap_code, res.trap_msg, call.span) }
+        return
+    }
+
+    if has_mut_recv {
+        if direct_moved {
+            rt.stack[recv_slot] = res.updated_recv
+        } else {
+            write_resolved_path(rt, recv_slot, recv_steps, 0, recv_steps.len, res.updated_recv, recv_span)
+            release_steps(rt, recv_steps)
+            if rt.status != InterpStatus.Ok {
+                if res.ret_val.ref_id >= 0 { interp_val.val_release(rt.arena, res.ret_val) }
+                return
+            }
+        }
+    }
+
+    write_place(rt, base, locals_start, stmt.place, res.ret_val, stmt.span)
+    if rt.status != InterpStatus.Ok { return }
+    rt.frames[f_idx].stmt_idx += 1
+    release_stmt_kills(rt, base, sid)
+}
+
 fn exec_call(rt: mut Interp, f_idx: i64, sid: i64, stmt: mir.MirStatement) {
     let call = rt.p.calls[stmt.call]
     let base = rt.frames[f_idx].base
@@ -981,7 +1085,7 @@ fn exec_call(rt: mut Interp, f_idx: i64, sid: i64, stmt: mir.MirStatement) {
             release_stmt_kills(rt, base, sid)
             return
         }
-        fail_internal(rt, "unknown builtin id #{def.id}", call.span)
+        exec_builtin_call(rt, f_idx, sid, stmt, call, def.id)
         return
     }
 
@@ -1249,32 +1353,6 @@ fn eval_const_body(rt: mut Interp, body_id: i64) -> interp_val.Val {
 pub fn check_supported(p: mir.MirProgram, sources: [source.SourceFile]) -> [diag.Diagnostic] {
     let mut diags: [diag.Diagnostic] = []
     let mut seen: {str: bool} = {:}
-    for rv in p.values {
-        if rv.kind == mir.RvalueKind.Binary {
-            let is_eq = rv.binary_op == ast.BinaryOp.Eq or rv.binary_op == ast.BinaryOp.Ne
-            if not is_eq and rv.operands.len == 2 {
-                let lty = p.operands[rv.operands[0]].ty
-                if types.type_is_float(lty) {
-                    let key = "{rv.span.file_id}:{rv.span.start}:{rv.span.end}:float_bin"
-                    if not seen.contains(key) {
-                        seen[key] = true
-                        diags.push(diag.diag_error("E4017", "MIR interpreter does not support floating-point arithmetic or ordered comparison.", rv.span, "unsupported in interpreter"))
-                    }
-                }
-            }
-        } else if rv.kind == mir.RvalueKind.Cast {
-            if rv.operands.len == 1 {
-                let src_ty = p.operands[rv.operands[0]].ty
-                if types.type_is_float(rv.ty) or types.type_is_float(src_ty) {
-                    let key = "{rv.span.file_id}:{rv.span.start}:{rv.span.end}:float_cast"
-                    if not seen.contains(key) {
-                        seen[key] = true
-                        diags.push(diag.diag_error("E4017", "MIR interpreter does not support floating-point cast.", rv.span, "unsupported in interpreter"))
-                    }
-                }
-            }
-        }
-    }
     for call in p.calls {
         if call.callee_kind != mir.CalleeKind.DirectBody
             and call.callee_kind != mir.CalleeKind.DirectInstance
@@ -1388,7 +1466,7 @@ test "interp traps with exact codes for arithmetic, shifts, bounds, map key, ass
     let r_sh = run_src_main("fn main() \{ let a: i32 = 1 let s = 32 let _ = a << s \}\n", default_options())
     assert r_sh.status == InterpStatus.Trap and r_sh.trap_code == "E3024"
 
-    let r_oob = run_src_main("fn main() \{ let xs = [1, 2] let i = -1 let _ = xs[i] \}\n", default_options())
+    let r_oob = run_src_main("fn main() \{ let xs = [1, 2] let mut i = -1 let _ = xs[i] \}\n", default_options())
     assert r_oob.status == InterpStatus.Trap and r_oob.trap_code == "E3023"
 
     let r_map = run_src_main("fn main() \{ let m = \{\"a\": 1\} let _ = m[\"b\"] \}\n", default_options())
@@ -1397,7 +1475,7 @@ test "interp traps with exact codes for arithmetic, shifts, bounds, map key, ass
     let r_assert = run_src_main("fn main() \{ assert false, \"nope\" \}\n", default_options())
     assert r_assert.status == InterpStatus.Trap and r_assert.trap_code == "E3099" and r_assert.trap_msg.contains("nope")
 
-    let r_step = run_src_main("fn main() \{ let s = 0 for i in 0..5 by s \{ println(i) \} \}\n", default_options())
+    let r_step = run_src_main("fn main() \{ let mut s = 0 for i in 0..5 by s \{ println(i) \} \}\n", default_options())
     assert r_step.status == InterpStatus.Trap and r_step.trap_code == "E3099"
 }
 
@@ -1477,4 +1555,29 @@ test "interp list updates in a loop do not copy the list on each iteration" {
     assert rf.status == InterpStatus.Ok
     assert rf.stdout == "100|999\n"
     assert rf.list_cow_copies == 1
+
+    // Push in a loop on a unique list stays in-place (0 COW copies).
+    let src_push = "fn main() \{\n    let mut xs: [i64] = []\n    let mut i = 0\n    while i < 2000 \{\n        xs.push(i)\n        i += 1\n    \}\n    println(xs.len)\n\}\n"
+    let rp = run_src_main(src_push, default_options())
+    assert rp.status == InterpStatus.Ok
+    assert rp.stdout == "2000\n"
+    assert rp.list_cow_copies == 0
+}
+
+test "interp handles deep recursion, floats, built-ins, coalesce, and adapters" {
+    let src_deep = "fn rec(n: i64, acc: i64) -> i64 \{\n    if n <= 0 \{ return acc \}\n    return rec(n - 1, acc + 1)\n\}\nfn main() \{ println(rec(3500, 0)) \}\n"
+    let rd = run_src_main(src_deep, default_options())
+    assert rd.status == InterpStatus.Ok and rd.stdout == "3500\n"
+
+    let src_flt = "fn main() \{\n    let nan = 0.0 / 0.0\n    println(\"\{0.1 + 0.2\}|\{nan != nan\}|\{(4.0).sqrt()\}|\{std.math.sqrt(9.0)\}|\{(1.25).to_fixed(1)\}\")\n\}\n"
+    let rf = run_src_main(src_flt, default_options())
+    assert rf.status == InterpStatus.Ok and rf.stdout == "0.30000000000000004|true|2|3|1.2\n"
+
+    let src_clamp = "fn main() \{ let _ = 5.clamp(10, 1) \}\n"
+    let rc = run_src_main(src_clamp, default_options())
+    assert rc.status == InterpStatus.Trap and rc.trap_code == "E3025"
+
+    let src_adp = "fn inc(x: i64) -> i64 \{ return x + 1 \}\nfn main() \{\n    let xs = [3, 1, 2]\n    let ys = xs.sorted().map(inc).filter(|x| x > 2)\n    let o: i64? = Some(5)\n    let v = o.map(|x| x * 2) ?? 0\n    println(\"\{ys.len\}|\{ys[0]\}|\{v\}\")\n\}\n"
+    let ra = run_src_main(src_adp, default_options())
+    assert ra.status == InterpStatus.Ok and ra.stdout == "2|3|10\n"
 }

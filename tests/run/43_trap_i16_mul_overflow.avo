@@ -1,0 +1,6 @@
+// Trap: i16 multiplication overflow -> E3021
+fn main() {
+    let a: i16 = 200
+    let b: i16 = 200
+    println(a * b)
+}

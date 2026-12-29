@@ -1,0 +1,6 @@
+// Trap: dynamic list index read out of bounds at exact bracket column -> E3023
+fn main() {
+    let xs = [10, 20]
+    let mut i = 2
+    println(xs[i])
+}

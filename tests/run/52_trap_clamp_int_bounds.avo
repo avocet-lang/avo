@@ -1,0 +1,6 @@
+// Trap: integer clamp lo > hi -> E3025
+fn main() {
+    let lo = 10
+    let hi = 2
+    println(5.clamp(lo, hi))
+}

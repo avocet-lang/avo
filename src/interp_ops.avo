@@ -4,6 +4,7 @@
 use types
 use ast
 use interp_val
+use ieee754
 
 const U64_MAX: u64 = 18446744073709551615
 
@@ -202,17 +203,8 @@ pub fn eval_unary(a: mut interp_val.ValueArena, op: ast.UnaryOp, ty: i64, v: int
             return op_ok(interp_val.val_int(ty, 0 - v.i))
         }
         if v.kind == interp_val.ValKind.Float {
-            let s = a.strings[v.ref_id]
-            let toggled = if s.starts_with("-") {
-                let cs = s.chars()
-                let mut rest: [str] = []
-                let mut i: i64 = 1
-                while i < cs.len { rest.push(cs[i]) i += 1 }
-                rest.join("")
-            } else {
-                "-" + s
-            }
-            return op_ok(interp_val.arena_new_float(a, ty, toggled))
+            let nb = if ty == types.TY_F32 { ieee754.f32_neg(v.u) } else { ieee754.f64_neg(v.u) }
+            return op_ok(interp_val.val_float(ty, nb))
         }
         return op_internal("negation on unsupported type")
     }
@@ -391,6 +383,14 @@ pub fn eval_binary(a: mut interp_val.ValueArena, op: ast.BinaryOp, ty: i64, lhs:
                 else { sx >= sy }
             return op_ok(interp_val.val_bool(res))
         }
+        if lhs.kind == interp_val.ValKind.Float and rhs.kind == interp_val.ValKind.Float {
+            let is32 = lhs.ty == types.TY_F32
+            let res = if op == ast.BinaryOp.Lt { if is32 { ieee754.f32_lt(lhs.u, rhs.u) } else { ieee754.f64_lt(lhs.u, rhs.u) } }
+                else if op == ast.BinaryOp.Le { if is32 { ieee754.f32_le(lhs.u, rhs.u) } else { ieee754.f64_le(lhs.u, rhs.u) } }
+                else if op == ast.BinaryOp.Gt { if is32 { ieee754.f32_gt(lhs.u, rhs.u) } else { ieee754.f64_gt(lhs.u, rhs.u) } }
+                else { if is32 { ieee754.f32_ge(lhs.u, rhs.u) } else { ieee754.f64_ge(lhs.u, rhs.u) } }
+            return op_ok(interp_val.val_bool(res))
+        }
         return op_internal("ordered comparison on unsupported type")
     }
     if op == ast.BinaryOp.Add and lhs.kind == interp_val.ValKind.Str and rhs.kind == interp_val.ValKind.Str {
@@ -405,6 +405,22 @@ pub fn eval_binary(a: mut interp_val.ValueArena, op: ast.BinaryOp, ty: i64, lhs:
     }
     if lhs.kind == interp_val.ValKind.UInt and rhs.kind == interp_val.ValKind.UInt {
         return eval_unsigned_arith(op, ty, lhs.u, rhs.u)
+    }
+    if lhs.kind == interp_val.ValKind.Float and rhs.kind == interp_val.ValKind.Float {
+        let is32 = ty == types.TY_F32
+        if op == ast.BinaryOp.Add {
+            return op_ok(interp_val.val_float(ty, if is32 { ieee754.f32_add(lhs.u, rhs.u) } else { ieee754.f64_add(lhs.u, rhs.u) }))
+        }
+        if op == ast.BinaryOp.Sub {
+            return op_ok(interp_val.val_float(ty, if is32 { ieee754.f32_sub(lhs.u, rhs.u) } else { ieee754.f64_sub(lhs.u, rhs.u) }))
+        }
+        if op == ast.BinaryOp.Mul {
+            return op_ok(interp_val.val_float(ty, if is32 { ieee754.f32_mul(lhs.u, rhs.u) } else { ieee754.f64_mul(lhs.u, rhs.u) }))
+        }
+        if op == ast.BinaryOp.Div {
+            return op_ok(interp_val.val_float(ty, if is32 { ieee754.f32_div(lhs.u, rhs.u) } else { ieee754.f64_div(lhs.u, rhs.u) }))
+        }
+        return op_internal("unsupported float binary op")
     }
     return op_internal("binary operation on unsupported operand kinds")
 }
@@ -423,6 +439,11 @@ pub fn eval_cast(a: mut interp_val.ValueArena, dst_ty: i64, v: interp_val.Val) -
                 return op_trap("E3021", "Integer overflow: the value does not fit in '{name}'.")
             }
             return op_ok(interp_val.val_int(dst_ty, i64(v.u)))
+        }
+        if v.kind == interp_val.ValKind.Float {
+            let sat = if v.ty == types.TY_F32 { ieee754.f32_to_i64_sat(v.u) } else { ieee754.f64_to_i64_sat(v.u) }
+            if dst_ty == types.TY_I64 { return op_ok(interp_val.val_int(dst_ty, sat)) }
+            return check_signed_range(dst_ty, sat)
         }
     }
     if types.type_is_unsigned_int(dst_ty) {
@@ -444,6 +465,50 @@ pub fn eval_cast(a: mut interp_val.ValueArena, dst_ty: i64, v: interp_val.Val) -
                 return op_trap("E3021", "Integer overflow: the value does not fit in '{name}'.")
             }
             return op_ok(interp_val.val_uint(dst_ty, v.u))
+        }
+        if v.kind == interp_val.ValKind.Float {
+            if dst_ty == types.TY_U64 {
+                let (ok, uv) = if v.ty == types.TY_F32 { ieee754.f32_to_u64_checked(v.u) } else { ieee754.f64_to_u64_checked(v.u) }
+                if not ok {
+                    return op_trap("E3021", "Integer overflow: the value does not fit in 'u64'.")
+                }
+                return op_ok(interp_val.val_uint(dst_ty, uv))
+            }
+            let sat = if v.ty == types.TY_F32 { ieee754.f32_to_i64_sat(v.u) } else { ieee754.f64_to_i64_sat(v.u) }
+            if sat < 0 {
+                let name = int_type_name(dst_ty)
+                return op_trap("E3021", "Integer overflow: negative value does not fit in '{name}'.")
+            }
+            let uv = u64(sat)
+            if uv > unsigned_max(dst_ty) {
+                let name = int_type_name(dst_ty)
+                return op_trap("E3021", "Integer overflow: the value does not fit in '{name}'.")
+            }
+            return op_ok(interp_val.val_uint(dst_ty, uv))
+        }
+    }
+    if dst_ty == types.TY_F64 {
+        if v.kind == interp_val.ValKind.Float {
+            if v.ty == types.TY_F64 { return op_ok(v) }
+            return op_ok(interp_val.val_float(types.TY_F64, ieee754.f32_to_f64(v.u)))
+        }
+        if v.kind == interp_val.ValKind.Int {
+            return op_ok(interp_val.val_float(types.TY_F64, ieee754.i64_to_f64(v.i)))
+        }
+        if v.kind == interp_val.ValKind.UInt {
+            return op_ok(interp_val.val_float(types.TY_F64, ieee754.u64_to_f64(v.u)))
+        }
+    }
+    if dst_ty == types.TY_F32 {
+        if v.kind == interp_val.ValKind.Float {
+            if v.ty == types.TY_F32 { return op_ok(v) }
+            return op_ok(interp_val.val_float(types.TY_F32, ieee754.f64_to_f32(v.u)))
+        }
+        if v.kind == interp_val.ValKind.Int {
+            return op_ok(interp_val.val_float(types.TY_F32, ieee754.i64_to_f32(v.i)))
+        }
+        if v.kind == interp_val.ValKind.UInt {
+            return op_ok(interp_val.val_float(types.TY_F32, ieee754.u64_to_f32(v.u)))
         }
     }
     return op_internal("unsupported cast between numeric types")

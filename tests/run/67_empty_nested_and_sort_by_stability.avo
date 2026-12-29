@@ -1,0 +1,70 @@
+// Empty/deeply nested collections, Option<i64?> coalescing, Result map/map_err,
+// evaluation order on range/compound/insert, and 35-element sort_by stability.
+struct Pair {
+    key: i64
+    seq: i64
+}
+
+fn side(n: mut i64, v: i64) -> i64 {
+    n += 1
+    return v
+}
+
+fn log_i(log: mut [str], tag: str, v: i64) -> i64 {
+    log.push(tag)
+    return v
+}
+
+fn main() {
+    let e1: [i64] = []
+    let e2: [i64] = []
+    let m1: {str: i64} = {}
+    let m2: {str: i64} = {}
+    println("emp:{e1 == e2}|{m1 == m2}|{e1.reversed().len}|{e1.sorted().len}|{e1.sum()}|{e1.min() ?? -1}|{e1.fold(7, |a, b| a + b)}")
+    let mut mm = m1
+    println("empm:{mm.keys().len}|{mm.enumerate().len}|{mm.contains("a")}|{mm.get("a") ?? -1}|{mm.remove("a") ?? -1}")
+
+    let mut deep: [[{str: (i64, [f64]?)}]] = [[{"k": (1, Some([1.5, -0.0]))}]]
+    let deep_copy = deep
+    deep[0][0]["k"] = (2, none)
+    let p_old = deep_copy[0][0]["k"]
+    let p_new = deep[0][0]["k"]
+    println("deep:{p_old.0}|{(p_old.1 ?? []).len}|{p_new.0}|{(p_new.1 ?? []).len}|{deep == deep_copy}")
+
+    let nested1: Option<i64?> = Some(none)
+    let nested2: Option<i64?> = none
+    println("nest:{(nested1 ?? Some(55)) ?? -1}|{(nested2 ?? Some(66)) ?? 0}")
+
+    let mut rc = 0
+    let okv: Result<i64, str> = Ok(10)
+    let errv: Result<i64, str> = Err("bad")
+    let ro1 = okv.unwrap_or(side(rc, 99))
+    let ro2 = errv.unwrap_or(side(rc, 88))
+    let rm1 = okv.map(|v| side(rc, v + 5)).unwrap_or(0)
+    let rm2 = errv.map(|v| side(rc, v + 5)).unwrap_or(-5)
+    println("res:{ro1}|{ro2}|{rm1}|{rm2}|rc={rc}")
+
+    let mut log: [str] = []
+    let mut sum = 0
+    for i in log_i(log, "s", 1)..log_i(log, "e", 6) by log_i(log, "st", 2) {
+        log.push("b:{i}")
+        sum += i
+    }
+    println("rng:{sum}|{log.join(",")}")
+
+    let mut xs: [Pair] = []
+    for i in 0..35 {
+        xs.push(Pair { key: (i * 7) % 5, seq: i })
+    }
+    let ys = xs.sort_by(|a, b| a.key < b.key)
+    let mut stable = true
+    let mut i = 1
+    while i < ys.len {
+        let prev = ys[i - 1]
+        let cur = ys[i]
+        if prev.key > cur.key { stable = false }
+        if prev.key == cur.key and prev.seq >= cur.seq { stable = false }
+        i += 1
+    }
+    println("stable:{stable}|len:{ys.len}|first:{ys[0].key}:{ys[0].seq}|last:{ys[34].key}:{ys[34].seq}")
+}

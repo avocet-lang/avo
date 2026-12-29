@@ -1,0 +1,5 @@
+// Trap: u32 conversion from negative i64 -> E3021
+fn main() {
+    let x: i64 = -1
+    println(u32(x))
+}

@@ -9,19 +9,20 @@ Avo는 Avocet 언어로 작성하는 Avocet 컴파일러 프로젝트입니다. 
 
 ## 현재 상태
 
-Phase 2 진행 중이며 Week 09까지 완료했습니다. Week 07부터의 결과는 Linux에서만 검증했습니다. 현재 구현된 범위는 다음과 같습니다.
+Phase 2(Week 08–10)까지 완료했습니다. Week 07부터의 결과는 Linux에서만 검증했습니다. 현재 구현된 범위는 다음과 같습니다.
 
 - `src/source.avo`, `src/diag.avo`: 바이트 오프셋 기반 소스 위치, 줄·열(1-based Unicode scalar) 매핑, 진단 구조와 결정적 텍스트 출력
 - `src/token.avo`, `src/lexer.avo`: Avocet 전체 어휘 문법(식별자·키워드·수치 리터럴·이스케이프·삼중 문자열·보간 중첩·중첩 블록/문서 주석·shebang·연산자·어휘 진단)을 처리하는 선형 시간 렉서
 - `src/types.avo`, `docs/design/type-model.md`: 평탄한 배열 기반 인터닝 타입 표(SC-01), 동일성·분류 술어·`u64` 포함 정수 범위·표준 표시 이름
 - `src/ast.avo`, `src/parser*.avo`: 전체 문법의 파서와 평탄한 배열 AST, 구문 진단과 오류 복구
-- `src/loader.avo`, `src/check*.avo`: 다중 모듈 적재, 이름·타입 분석, 제네릭·트레잇·`impl`, 가변성(`E2042`)과 패턴 완전성 검사
+- `src/ieee754.avo`: RFC-0001 자기 빌드 부분집합을 준수하는 순수 정수(`u64`/`i64`) 기반 IEEE 754 `f32`/`f64` 연산·비교·변환·파싱·Dragon4 최단/고정/과학 형식화 엔진
+- `src/loader.avo`, `src/check*.avo`: 다중 모듈 적재, 이름·타입 분석, 제네릭·트레잇·`impl`, 가변성(`E2042`), 패턴 완전성, 전체 스칼라 `const` 평가(`E3020`/`E3021`/`E3024`/`E3025`), 불변 리스트 정적 범위 검사(`E3023`), 알려진 0 범위 보폭 거부(`E4001`), 형식 지정자 검사(`E4016`)
 - `src/hir.avo`: 타입이 확정된 HIR과 불변식 검증기
-- `src/mir.avo`, `src/lower.avo`, `src/verify.avo`: 값 생성·초기화, 변수·중첩 place 대입, 복합 대입(명세 §5 순서), 일반/`mut` 인자 직접 호출, 반환, 인덱스 읽기/쓰기, `.len`, `if`/`else`·`while`·범위/리스트 `for`·`and`/`or`·`assert`의 HIR → MIR 변환과 희소 선형 시간 MIR 검증기
-- `src/interp_val.avo`, `src/interp_ops.avo`, `src/interp.avo`: COW 평탄 아레나, 폭 검사 정수 연산, 트랩(`E3020`/`E3021`/`E3023`/`E3024`/`E3099`), 활성 variant 검사, 단계·호출 깊이 제한을 갖춘 MIR 참조 인터프리터
+- `src/mir.avo`, `src/lower.avo`, `src/verify.avo`: 값 생성·초기화, 변수·중첩 place 대입, 복합 대입(명세 §5 순서), 일반/`mut` 인자 직접 호출, 반환, 인덱스 읽기/쓰기, `.len`, `if`/`else`·`while`·범위/리스트 `for`·`and`/`or`·`??`/`unwrap_or`·`assert`, 전체 내장 메서드(`str`/`[T]`/`{K: V}`/수치/`bool`/`Option`/`Result`/`std.math.sqrt`/`range.enumerate`) 및 인라인 람다/`FnRef` 컬렉션 어댑터(`map`/`filter`/`any`/`all`/`count`/`find`/`fold`/`sort_by`)의 HIR → MIR 변환과 희소 선형 시간 MIR 검증기
+- `src/interp_val.avo`, `src/interp_ops.avo`, `src/interp_builtins.avo`, `src/interp.avo`: COW 평탄 아레나, 8종 정수 폭(`u64` 전 범위 포함)과 IEEE 754 `f32`/`f64` 연산·변환·형식화, 구조적 동등성(NaN 비반사성), 전체 내장 메서드, 트랩(`E3020`/`E3021`/`E3023`/`E3024`/`E3025`/`E3099`, 종료 코드 `101`), 단계·호출 깊이 제한(100,000 프레임)을 갖춘 MIR 참조 인터프리터
 - `src/main.avo`: `avo lex|parse|check|hir|mir|interp [--test] <file>` CLI
 
-`match`, `??`, `?`, 맵/문자열 `for`, 메서드·트레이트·표준 라이브러리·간접 호출, 람다, 계약, `defer`, 비동기, FFI 및 인터프리터의 부동소수 연산·변환은 `E4017`로 거부합니다. 네이티브 실행 파일을 빌드하는 기능과 소유권 분석(`own*`), C11 코드 생성, 셀프 호스팅은 아직 구현되지 않았습니다. `Avocet.toml`의 패키지 버전은 컴파일러 기능의 완성을 뜻하지 않습니다.
+`match`, `?`, 맵/문자열 `for`, 사용자 `impl` 메서드·트레이트·`std.math.sqrt` 외 표준 라이브러리·간접 클로저 호출, `Pool<T>`/`Id<T>` 런타임, 계약, `defer`, 비동기, FFI는 MIR/인터프리터에서 `E4017`로 거부합니다. 네이티브 실행 파일을 빌드하는 기능과 소유권 분석(`own*`), C11 코드 생성, 셀프 호스팅은 아직 구현되지 않았습니다. `Avocet.toml`의 패키지 버전은 컴파일러 기능의 완성을 뜻하지 않습니다.
 
 ## 시작하기
 
@@ -32,10 +33,14 @@ Phase 2 진행 중이며 Week 09까지 완료했습니다. Week 07부터의 결�
 ```sh
 avocet test                              # 전체 모듈 인라인 테스트 실행
 avocet build -o target-linux/debug/avo   # avo 실행 파일 빌드 (Linux 기준)
-./target-linux/debug/avo check <file>    # 이름·타입·HIR 검사
+./target-linux/debug/avo check <file>    # 이름·타입·상수·정적 경계·HIR 검사
 ./target-linux/debug/avo mir <file>      # MIR 변환·검증 및 덤프 출력
 ./target-linux/debug/avo interp <file>   # MIR 인터프리터로 main 실행
 ./target-linux/debug/avo interp --test <file> # MIR 인터프리터로 인라인 test 실행
+node scripts/compare-check.mjs --no-build     # 기준 컴파일러와 정적 진단 비교
+node scripts/check-mir.mjs --no-build         # MIR 덤프·검증 회귀 확인
+node scripts/compare-run.mjs --no-build       # 기준 컴파일러와 실행·트랩 대조
+node scripts/check-scale.mjs --no-build       # 선형 컴파일 시간(52축) 검증
 ```
 
 이 명령은 부트스트랩용 기존 `avocet`으로 `avo`를 빌드합니다. 현재 `avo`는 `lex`, `parse`, `check`, `hir`, `mir`, `interp [--test]` 하위 명령을 제공하며, 소유권 분석과 C11 백엔드는 후속 주차에서 구현합니다.
@@ -59,17 +64,18 @@ avo/
 │   ├── source.avo, diag.avo     # 소스 위치, 줄·열 매핑, 진단 출력
 │   ├── token.avo, lexer.avo     # 선형 시간 어휘 분석기
 │   ├── types.avo                # 인터닝 타입 표 (SC-01)
+│   ├── ieee754.avo              # 순수 정수 소프트웨어 IEEE 754 f32/f64 엔진
 │   ├── ast*.avo, parser*.avo    # 평탄 배열 AST와 구문 분석기
-│   ├── loader.avo, check*.avo   # 다중 모듈 적재와 이름·타입 검사기
+│   ├── loader.avo, check*.avo   # 다중 모듈 적재, 타입·상수·정적 경계 검사기
 │   ├── hir.avo                  # 타입 확정 HIR과 불변식 검증기
 │   ├── mir.avo, lower.avo       # 평탄 배열 MIR과 HIR → MIR 변환기
 │   ├── verify.avo               # MIR 구조·선형 시간 초기화 검증기
-│   ├── interp*.avo              # COW 평탄 아레나 기반 MIR 참조 인터프리터
+│   ├── interp*.avo              # COW 평탄 아레나 기반 MIR 참조 인터프리터와 내장 메서드
 │   └── main.avo                 # `avo lex|parse|check|hir|mir|interp` CLI 진입점
 ├── tests/
-│   ├── check/                   # 타입·가변성(E2042)·초기화 진단 비교 테스트
+│   ├── check/                   # 타입·가변성(E2042)·초기화·상수·정적 경계 진단 비교 테스트
 │   ├── mir/                     # MIR 기대 덤프와 E4017 위치 테스트
-│   └── run/                     # `avo interp` vs 기준 구현 실행 비교 테스트
+│   └── run/                     # `avo interp` vs 기준 구현 실행·트랩 비교 테스트 (67건)
 ├── scripts/                     # 비교·회귀·선형 시간 검증 스크립트 (`compare-*.mjs`, `check-mir.mjs`, `check-scale.mjs`)
 └── docs/                        # 언어 명세, 설계 문서, 개발 계획·일정·로그
 ```

@@ -6,7 +6,7 @@
 | :---: | --- | --- | --- |
 | [ ] | Phase 0: 현황과 기준선 | 규칙·테스트 추적, 불일치와 실행 기준선, 독립 구현 범위 및 최소 ABI 조사 | 재산정 |
 | [x] | Phase 1: Type | 타입 표현과 분류·호환성 계약, 레이어 간 타입 일관성 테스트 | 재산정 |
-| [ ] | Phase 2: Value | 값의 생성·복사·이동·변경과 수치·컬렉션 의미, 표현 독립성 테스트 | 재산정 |
+| [x] | Phase 2: Value | 값의 생성·복사·이동·변경과 수치·컬렉션 의미, 표현 독립성 테스트 | 재산정 |
 | [ ] | Phase 3: Ownership | 이전·빌림·생명주기·공유와 RC/COW 계약, 소유권 경계 테스트 | 재산정 |
 | [ ] | Phase 4: Memory | 새 런타임의 할당·해제·RC/COW, 레이아웃과 자원·실패 경로 검증 | 재산정 |
 | [ ] | Phase 5: Execution / Effect / Error | 평가 순서, 효과, 오류 전파 및 정리 계약과 관찰 가능한 동작 테스트 | 재산정 |
@@ -21,7 +21,7 @@
 
 ## 진행 현황
 
-2026-12-29 기준 Week 04–09를 완료했고 Phase 1을 마친 뒤 Phase 2를 진행 중입니다. 근거는 [개발 로그](logs/)와 [Phase 1 점검 보고서](design/type-phase-report.md)에 있습니다. Week 07부터는 Linux 호스트에서 작업하므로 Windows 결과는 검증하지 못했으며, Windows에서 다시 실행해야 합니다. 이후 기간은 계속 재산정 상태로 둡니다.
+2026-12-29 기준 Week 04–10을 완료했고 Phase 1과 Phase 2를 마쳤습니다. 근거는 [개발 로그](logs/), [Phase 1 점검 보고서](design/type-phase-report.md), [Phase 2 점검 보고서](design/value-phase-report.md)에 있습니다. Week 07부터는 Linux 호스트에서 작업하므로 Windows 결과는 검증하지 못했으며, Windows에서 다시 실행해야 합니다. 이후 기간은 계속 재산정 상태로 둡니다.
 
 ## 부트스트랩 마일스톤
 

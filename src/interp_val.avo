@@ -3,6 +3,7 @@
 
 use types
 use mir
+use ieee754
 
 pub enum ValKind {
     Uninit
@@ -25,7 +26,7 @@ pub enum ValKind {
 // - Bool:   i = 0 or 1
 // - Int:    i = signed value within ty's width (i8..i64)
 // - UInt:   u = unsigned value within ty's width (u8..u64)
-// - Float:  ref_id = string slot holding literal/normalized float text (no float arithmetic in Avo src)
+// - Float:  u = raw IEEE 754 bits (binary64 for f64, low 32 bits binary32 for f32), ref_id = -1
 // - Str:    ref_id = string slot in ValueArena.strings
 // - List:   ref_id = list slot in ValueArena.lists
 // - Map:    ref_id = map slot in ValueArena.map_keys / map_vals / map_index
@@ -128,6 +129,11 @@ pub fn val_uint(ty: i64, v: u64) -> Val {
     return Val { kind: ValKind.UInt, ty: ty, i: 0, u: v, ref_id: -1 }
 }
 
+pub fn val_float(ty: i64, bits: u64) -> Val {
+    let b = if ty == types.TY_F32 { bits & ieee754.F32_MASK } else { bits }
+    return Val { kind: ValKind.Float, ty: ty, i: 0, u: b, ref_id: -1 }
+}
+
 pub fn val_none(ty: i64) -> Val {
     return Val { kind: ValKind.Option, ty: ty, i: 0, u: u64(0), ref_id: -1 }
 }
@@ -151,8 +157,12 @@ pub fn arena_new_str(a: mut ValueArena, s: str) -> Val {
 }
 
 pub fn arena_new_float(a: mut ValueArena, ty: i64, text: str) -> Val {
-    let s = arena_new_str(a, text)
-    return Val { kind: ValKind.Float, ty: ty, i: 0, u: u64(0), ref_id: s.ref_id }
+    if ty == types.TY_F32 {
+        let (_, b) = ieee754.parse_f32_literal(text)
+        return val_float(ty, b)
+    }
+    let (_, b) = ieee754.parse_f64_literal(text)
+    return val_float(ty, b)
 }
 
 pub fn arena_new_list(a: mut ValueArena, ty: i64, elems: [Val]) -> Val {
@@ -531,14 +541,12 @@ pub fn val_eq(a: ValueArena, lhs: Val, rhs: Val) -> bool {
         } else if x.kind == ValKind.Str {
             if a.strings[x.ref_id] != a.strings[y.ref_id] { return false }
         } else if x.kind == ValKind.Float {
-            let sx = a.strings[x.ref_id]
-            let sy = a.strings[y.ref_id]
-            if float_is_nan(sx) or float_is_nan(sy) { return false }
-            if float_is_zero(sx) and float_is_zero(sy) {
-                // +0.0 == -0.0
-            } else if sx != sy {
-                return false
+            let eq = if x.ty == types.TY_F32 {
+                ieee754.f32_eq(x.u, y.u)
+            } else {
+                ieee754.f64_eq(x.u, y.u)
             }
+            if not eq { return false }
         } else if x.kind == ValKind.Option {
             if x.i != y.i { return false }
             if x.i == 1 {
@@ -643,7 +651,10 @@ pub fn val_format_default(a: ValueArena, v: Val) -> str {
     if v.kind == ValKind.Bool { return if v.i != 0 { "true" } else { "false" } }
     if v.kind == ValKind.Int { return v.i.to_str() }
     if v.kind == ValKind.UInt { return uint_to_radix(v.u, u64(10), false) }
-    if v.kind == ValKind.Float { return a.strings[v.ref_id] }
+    if v.kind == ValKind.Float {
+        if v.ty == types.TY_F32 { return ieee754.format_f32_shortest(v.u) }
+        return ieee754.format_f64_shortest(v.u)
+    }
     if v.kind == ValKind.Unit { return "()" }
     return ""
 }
@@ -681,6 +692,25 @@ pub fn val_format_spec(a: ValueArena, v: Val, p: mir.MirProgram, fmt_id: i64) ->
             mir.FormatKind.Binary => uint_to_radix(mag, u64(2), false)
             mir.FormatKind.Octal => uint_to_radix(mag, u64(8), false)
             _ => uint_to_radix(mag, u64(10), false)
+        }
+    } else if v.kind == ValKind.Float {
+        let bits64 = if v.ty == types.TY_F32 { ieee754.f32_to_f64(v.u) } else { v.u }
+        let is_default_spec = f.fill.is_empty() and f.align == mir.FormatAlign.Default and not f.sign and not f.zero and width < 0 and prec < 0 and f.kind == mir.FormatKind.Default
+        if is_default_spec {
+            return ieee754.format_f64_shortest(bits64)
+        }
+        // Matches pinned avocet_fmt_f64: -0.0 has no sign; NaN has no sign.
+        let is_nan = ieee754.f64_is_nan(bits64)
+        let is_zero = ieee754.f64_is_zero(bits64)
+        let is_neg = ieee754.f64_is_neg(bits64) and not is_zero and not is_nan
+        if is_neg { sign_prefix = "-" } else if f.sign { sign_prefix = "+" }
+        let mag = ieee754.f64_abs(bits64)
+        if f.kind == mir.FormatKind.Scientific {
+            body = ieee754.format_f64_sci_mag(mag, prec)
+        } else if prec >= 0 {
+            body = ieee754.format_f64_fixed(mag, prec, false)
+        } else {
+            body = ieee754.format_f64_shortest(mag)
         }
     } else if v.kind == ValKind.Str {
         let raw = a.strings[v.ref_id]

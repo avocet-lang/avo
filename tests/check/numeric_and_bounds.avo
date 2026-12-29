@@ -1,0 +1,61 @@
+// Static compile-time violations matching pinned: E3020, E3021, E3023, E3024, E3025, E4016, E4001.
+
+const BAD_DIV: i64 = 10 / 0
+const BAD_OVF: u8 = u8(255) + u8(1)
+const BAD_CAST_U64: u64 = u64(-1.0)
+const BAD_CAST_I8: i8 = i8(200.0)
+const BAD_SHIFT: i32 = i32(1) << 32
+const BAD_CLAMP_INT: i64 = 5.clamp(10, 1)
+const BAD_CLAMP_NAN: f64 = (1.0).clamp(0.0 / 0.0, 2.0)
+const BAD_STR_ORD: bool = "a" < "b"
+const BAD_INT_ABS: i64 = (-5).abs()
+const BAD_CAST_NAN_U64: u64 = u64(0.0 / 0.0)
+const OK_MOD_MIN: i8 = i8(-128) % i8(-1)
+const OK_SHORT_AND: bool = false and (1 / 0 == 0)
+
+const OK_SQRT: f64 = std.math.sqrt(4.0)
+const OK_SQRT_M: f64 = (9.0).sqrt()
+const OK_BIT: u8 = ~u8(0)
+const OK_SHL: u8 = u8(1) << 7
+
+fn diverge_idx() -> i64 {
+    let xs = [1, 2]
+    return xs[return 42]
+}
+
+fn main() {
+    let xs = [1, 2]
+    let _ = xs[2]
+    let _ = xs[-1]
+    let empty: [i64] = []
+    let _ = empty[0]
+    let i = 2
+    let _ = xs[i]
+    if false {
+        let _ = xs[99]
+    }
+    let mut ys = [1, 2]
+    ys[-1] = 5
+    let _ = xs[u8(0)]
+
+    let n = 1
+    let _ = "{n:5000}"
+    let _ = "{n:.100}"
+    let _ = "{n:.2}"
+    let _ = std.math.sqrt(1)
+
+    // Known-zero range step is E4001 statically; mutable zero step is runtime E3099.
+    let z = 0
+    for k in 0..5 by z {
+        let _ = k
+    }
+    let _ = (0..5 by z).enumerate()
+    let mut mz = 0
+    for k in 0..5 by mz {
+        let _ = k
+    }
+    // Non-const local condition does not suppress static E3023 (matches pinned).
+    if i < 2 {
+        let _ = xs[i]
+    }
+}

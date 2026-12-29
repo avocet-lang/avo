@@ -1,0 +1,5 @@
+// Trap: float clamp NaN bound -> E3025
+fn main() {
+    let nan: f64 = 0.0 / 0.0
+    println((1.0).clamp(nan, 2.0))
+}

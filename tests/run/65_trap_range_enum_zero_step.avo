@@ -1,0 +1,5 @@
+// Trap: dynamic zero step in range.enumerate() -> E3099
+fn main() {
+    let mut z = 0
+    let _ = (0..5 by z).enumerate()
+}

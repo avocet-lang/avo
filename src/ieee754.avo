@@ -1,0 +1,1464 @@
+// Pure-integer software IEEE 754 binary32 (f32) and binary64 (f64) arithmetic,
+// comparisons, conversions, decimal parsing, and exact shortest/fixed/scientific formatting.
+// Uses ZERO floating-point operations in Avo source (strictly complies with RFC-0001).
+
+const U64_MAX: u64 = 18446744073709551615
+const I64_MAX_U64: u64 = 9223372036854775807
+const I64_MIN_MAG: u64 = 9223372036854775808
+
+// IEEE 754 binary64 bit constants
+pub const F64_SIGN: u64 = 9223372036854775808
+pub const F64_EXP_MASK: u64 = 9218868437227405312
+pub const F64_FRAC_MASK: u64 = 4503599627370495
+pub const F64_IMPLIED: u64 = 4503599627370496
+pub const F64_POS_ZERO: u64 = 0
+pub const F64_NEG_ZERO: u64 = 9223372036854775808
+pub const F64_POS_INF: u64 = 9218868437227405312
+pub const F64_NEG_INF: u64 = 18442240474082181120
+pub const F64_QNAN: u64 = 9221120237041090560
+
+// IEEE 754 binary32 bit constants (stored in low 32 bits of u64)
+pub const F32_MASK: u64 = 4294967295
+pub const F32_SIGN: u64 = 2147483648
+pub const F32_EXP_MASK: u64 = 2139095040
+pub const F32_FRAC_MASK: u64 = 8388607
+pub const F32_IMPLIED: u64 = 8388608
+pub const F32_POS_ZERO: u64 = 0
+pub const F32_NEG_ZERO: u64 = 2147483648
+pub const F32_POS_INF: u64 = 2139095040
+pub const F32_NEG_INF: u64 = 4286578688
+pub const F32_QNAN: u64 = 2143289344
+
+// --- 128-bit unsigned integer helpers ---
+
+struct U128 {
+    hi: u64
+    lo: u64
+}
+
+fn u128_mul(a: u64, b: u64) -> U128 {
+    let mask32: u64 = 4294967295
+    let a0 = a & mask32
+    let a1 = a >> 32
+    let b0 = b & mask32
+    let b1 = b >> 32
+
+    let p00 = a0 * b0
+    let p01 = a0 * b1
+    let p10 = a1 * b0
+    let p11 = a1 * b1
+
+    let mid1 = (p00 >> 32) + (p01 & mask32) + (p10 & mask32)
+    let lo = (p00 & mask32) | ((mid1 & mask32) << 32)
+    let hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid1 >> 32)
+    return U128 { hi: hi, lo: lo }
+}
+
+fn u128_add(a: U128, b: U128) -> U128 {
+    let mut carry: u64 = 0
+    let lo = if a.lo > U64_MAX - b.lo {
+        carry = 1
+        a.lo - (U64_MAX - b.lo) - u64(1)
+    } else {
+        a.lo + b.lo
+    }
+    return U128 { hi: a.hi + b.hi + carry, lo: lo }
+}
+
+fn u128_sub(a: U128, b: U128) -> U128 {
+    if a.lo >= b.lo {
+        return U128 { hi: a.hi - b.hi, lo: a.lo - b.lo }
+    }
+    let borrow_lo = (U64_MAX - b.lo) + u64(1) + a.lo
+    return U128 { hi: a.hi - b.hi - u64(1), lo: borrow_lo }
+}
+
+fn u128_ge(a: U128, b: U128) -> bool {
+    if a.hi != b.hi { return a.hi > b.hi }
+    return a.lo >= b.lo
+}
+
+fn u128_shl(a: U128, s: i64) -> U128 {
+    if s <= 0 { return a }
+    if s >= 128 { return U128 { hi: 0, lo: 0 } }
+    if s >= 64 { return U128 { hi: a.lo << (s - 64), lo: 0 } }
+    return U128 { hi: (a.hi << s) | (a.lo >> (64 - s)), lo: a.lo << s }
+}
+
+fn bit_len_u64(x: u64) -> i64 {
+    if x == u64(0) { return 0 }
+    let mut v = x
+    let mut n: i64 = 0
+    if (v >> 32) != u64(0) { v = v >> 32 n += 32 }
+    if (v >> 16) != u64(0) { v = v >> 16 n += 16 }
+    if (v >> 8) != u64(0) { v = v >> 8 n += 8 }
+    if (v >> 4) != u64(0) { v = v >> 4 n += 4 }
+    if (v >> 2) != u64(0) { v = v >> 2 n += 2 }
+    if (v >> 1) != u64(0) { v = v >> 1 n += 1 }
+    return n + 1
+}
+
+fn u128_bit_len(x: U128) -> i64 {
+    if x.hi != u64(0) { return 64 + bit_len_u64(x.hi) }
+    return bit_len_u64(x.lo)
+}
+
+// Returns (isqrt(n), remainder != 0) for any 128-bit unsigned integer.
+fn u128_isqrt(n: U128) -> (u64, bool) {
+    let mut q: u64 = 0
+    let mut r = U128 { hi: 0, lo: 0 }
+    let mut bit: i64 = 126
+    while bit >= 0 {
+        let two_bits: u64 = if bit >= 64 {
+            (n.hi >> (bit - 64)) & u64(3)
+        } else {
+            (n.lo >> bit) & u64(3)
+        }
+        r = u128_shl(r, 2)
+        r.lo = r.lo | two_bits
+        let t = U128 { hi: q >> 62, lo: (q << 2) | u64(1) }
+        if u128_ge(r, t) {
+            r = u128_sub(r, t)
+            q = (q << 1) | u64(1)
+        } else {
+            q = q << 1
+        }
+        bit -= 2
+    }
+    return (q, r.hi != u64(0) or r.lo != u64(0))
+}
+
+// --- Big unsigned integer (little-endian base 2^30 limbs) for exact parsing and Dragon4 ---
+
+const LIMB_BITS: i64 = 30
+const LIMB_BASE: u64 = 1073741824
+const LIMB_MASK: u64 = 1073741823
+
+fn big_trim(a: mut [u64]) {
+    while not a.is_empty() and a[a.len - 1] == u64(0) {
+        let _ = a.pop()
+    }
+}
+
+fn big_from_u64(v: u64) -> [u64] {
+    let mut out: [u64] = []
+    let mut cur = v
+    while cur > u64(0) {
+        out.push(cur & LIMB_MASK)
+        cur = cur >> LIMB_BITS
+    }
+    return out
+}
+
+fn big_is_zero(a: [u64]) -> bool {
+    return a.is_empty()
+}
+
+fn big_cmp(a: [u64], b: [u64]) -> i64 {
+    if a.len != b.len {
+        return if a.len < b.len { -1 } else { 1 }
+    }
+    let mut i = a.len
+    while i > 0 {
+        i -= 1
+        if a[i] != b[i] {
+            return if a[i] < b[i] { -1 } else { 1 }
+        }
+    }
+    return 0
+}
+
+fn big_add(a: [u64], b: [u64]) -> [u64] {
+    let n = if a.len > b.len { a.len } else { b.len }
+    let mut out: [u64] = []
+    let mut carry: u64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let av = if i < a.len { a[i] } else { u64(0) }
+        let bv = if i < b.len { b[i] } else { u64(0) }
+        let sum = av + bv + carry
+        out.push(sum & LIMB_MASK)
+        carry = sum >> LIMB_BITS
+        i += 1
+    }
+    if carry > u64(0) { out.push(carry) }
+    return out
+}
+
+// Assumes a >= b.
+fn big_sub(a: [u64], b: [u64]) -> [u64] {
+    let mut out: [u64] = []
+    let mut borrow: u64 = 0
+    let mut i: i64 = 0
+    while i < a.len {
+        let av = a[i]
+        let bv = (if i < b.len { b[i] } else { u64(0) }) + borrow
+        if av >= bv {
+            out.push(av - bv)
+            borrow = 0
+        } else {
+            out.push((av + LIMB_BASE) - bv)
+            borrow = 1
+        }
+        i += 1
+    }
+    big_trim(out)
+    return out
+}
+
+// In-place multiply by small u64 m (m < 2^34 so limb * m + carry fits in u64).
+fn big_mul_small(a: mut [u64], m: u64) {
+    if a.is_empty() or m == u64(1) { return }
+    if m == u64(0) { a.clear() return }
+    let mut carry: u64 = 0
+    let mut i: i64 = 0
+    while i < a.len {
+        let prod = a[i] * m + carry
+        a[i] = prod & LIMB_MASK
+        carry = prod >> LIMB_BITS
+        i += 1
+    }
+    while carry > u64(0) {
+        a.push(carry & LIMB_MASK)
+        carry = carry >> LIMB_BITS
+    }
+}
+
+fn big_add_small(a: mut [u64], add: u64) {
+    if add == u64(0) { return }
+    let mut carry = add
+    let mut i: i64 = 0
+    while i < a.len and carry > u64(0) {
+        let sum = a[i] + carry
+        a[i] = sum & LIMB_MASK
+        carry = sum >> LIMB_BITS
+        i += 1
+    }
+    while carry > u64(0) {
+        a.push(carry & LIMB_MASK)
+        carry = carry >> LIMB_BITS
+    }
+}
+
+fn big_shl(a: [u64], shift: i64) -> [u64] {
+    if a.is_empty() or shift <= 0 { return a }
+    let word_shift = shift / LIMB_BITS
+    let bit_shift = shift % LIMB_BITS
+    let mut out: [u64] = []
+    let mut i: i64 = 0
+    while i < word_shift { out.push(0) i += 1 }
+    if bit_shift == 0 {
+        for w in a { out.push(w) }
+        return out
+    }
+    let mut carry: u64 = 0
+    let rshift = LIMB_BITS - bit_shift
+    for w in a {
+        let combined = ((w << bit_shift) & LIMB_MASK) | carry
+        out.push(combined)
+        carry = w >> rshift
+    }
+    if carry > u64(0) { out.push(carry) }
+    return out
+}
+
+fn big_mul_pow5(a: mut [u64], p: i64) {
+    let mut rem = p
+    // 5^13 = 1220703125 < 2^31
+    while rem >= 13 {
+        big_mul_small(a, u64(1220703125))
+        rem -= 13
+    }
+    let mut f: u64 = 1
+    while rem > 0 {
+        f = f * u64(5)
+        rem -= 1
+    }
+    if f > u64(1) { big_mul_small(a, f) }
+}
+
+fn big_mul_pow10(a: [u64], p: i64) -> [u64] {
+    if p <= 0 or a.is_empty() { return a }
+    let mut tmp = a
+    big_mul_pow5(tmp, p)
+    return big_shl(tmp, p)
+}
+
+fn big_bit_len(a: [u64]) -> i64 {
+    if a.is_empty() { return 0 }
+    let top = a.len - 1
+    return top * LIMB_BITS + bit_len_u64(a[top])
+}
+
+// Divides a by small d (d <= 10^9), returning (quotient, remainder).
+fn big_div_small(a: [u64], d: u64) -> ([u64], u64) {
+    let mut q: [u64] = []
+    let mut i: i64 = 0
+    while i < a.len { q.push(0) i += 1 }
+    let mut rem: u64 = 0
+    i = a.len
+    while i > 0 {
+        i -= 1
+        let cur = (rem << LIMB_BITS) | a[i]
+        q[i] = cur / d
+        rem = cur % d
+    }
+    big_trim(q)
+    return (q, rem)
+}
+
+fn big_to_dec(a: [u64]) -> str {
+    if a.is_empty() { return "0" }
+    let mut cur = a
+    let mut chunks: [u64] = []
+    while not cur.is_empty() {
+        let (q, r) = big_div_small(cur, u64(1000000000))
+        chunks.push(r)
+        cur = q
+    }
+    let mut parts: [str] = []
+    let mut i = chunks.len
+    while i > 0 {
+        i -= 1
+        let s = i64(chunks[i]).to_str()
+        if i == chunks.len - 1 {
+            parts.push(s)
+        } else {
+            parts.push("0".repeat(9 - s.len) + s)
+        }
+    }
+    return parts.join("")
+}
+
+// Divides a by b using binary long division, returning (quotient, remainder).
+fn big_div_rem(a: [u64], b: [u64]) -> ([u64], [u64]) {
+    if big_cmp(a, b) < 0 { return ([], a) }
+    let mut shift = big_bit_len(a) - big_bit_len(b)
+    let mut rem = a
+    let mut den = big_shl(b, shift)
+    let mut q: [u64] = []
+    // Pre-size q limbs.
+    let q_limbs = (shift / LIMB_BITS) + 1
+    let mut i: i64 = 0
+    while i < q_limbs { q.push(0) i += 1 }
+    while shift >= 0 {
+        if big_cmp(rem, den) >= 0 {
+            rem = big_sub(rem, den)
+            let wi = shift / LIMB_BITS
+            let bi = shift % LIMB_BITS
+            q[wi] = q[wi] | (u64(1) << bi)
+        }
+        // Shift den right by 1.
+        let mut carry: u64 = 0
+        let mut k = den.len
+        while k > 0 {
+            k -= 1
+            let w = den[k]
+            den[k] = (w >> 1) | (carry << (LIMB_BITS - 1))
+            carry = w & u64(1)
+        }
+        big_trim(den)
+        shift -= 1
+    }
+    big_trim(q)
+    return (q, rem)
+}
+
+// --- Classification and bit helpers ---
+
+pub fn f64_is_nan(bits: u64) -> bool {
+    return (bits & F64_EXP_MASK) == F64_EXP_MASK and (bits & F64_FRAC_MASK) != u64(0)
+}
+
+pub fn f64_is_inf(bits: u64) -> bool {
+    return (bits & F64_EXP_MASK) == F64_EXP_MASK and (bits & F64_FRAC_MASK) == u64(0)
+}
+
+pub fn f64_is_zero(bits: u64) -> bool {
+    return (bits & (F64_EXP_MASK | F64_FRAC_MASK)) == u64(0)
+}
+
+pub fn f64_is_neg(bits: u64) -> bool {
+    return (bits & F64_SIGN) != u64(0)
+}
+
+pub fn f32_is_nan(bits: u64) -> bool {
+    let b = bits & F32_MASK
+    return (b & F32_EXP_MASK) == F32_EXP_MASK and (b & F32_FRAC_MASK) != u64(0)
+}
+
+pub fn f32_is_inf(bits: u64) -> bool {
+    let b = bits & F32_MASK
+    return (b & F32_EXP_MASK) == F32_EXP_MASK and (b & F32_FRAC_MASK) == u64(0)
+}
+
+pub fn f32_is_zero(bits: u64) -> bool {
+    return (bits & (F32_EXP_MASK | F32_FRAC_MASK)) == u64(0)
+}
+
+pub fn f32_is_neg(bits: u64) -> bool {
+    return (bits & F32_SIGN) != u64(0)
+}
+
+pub fn f64_neg(bits: u64) -> u64 { return bits ^ F64_SIGN }
+pub fn f64_abs(bits: u64) -> u64 { return bits & (F64_EXP_MASK | F64_FRAC_MASK) }
+pub fn f32_neg(bits: u64) -> u64 { return (bits & F32_MASK) ^ F32_SIGN }
+pub fn f32_abs(bits: u64) -> u64 { return bits & (F32_EXP_MASK | F32_FRAC_MASK) }
+
+fn ieee_zero(is_f32: bool, neg: bool) -> u64 {
+    if is_f32 { return if neg { F32_NEG_ZERO } else { F32_POS_ZERO } }
+    return if neg { F64_NEG_ZERO } else { F64_POS_ZERO }
+}
+
+fn ieee_inf(is_f32: bool, neg: bool) -> u64 {
+    if is_f32 { return if neg { F32_NEG_INF } else { F32_POS_INF } }
+    return if neg { F64_NEG_INF } else { F64_POS_INF }
+}
+
+fn ieee_qnan(is_f32: bool) -> u64 {
+    return if is_f32 { F32_QNAN } else { F64_QNAN }
+}
+
+fn ieee_is_nan(is_f32: bool, bits: u64) -> bool {
+    return if is_f32 { f32_is_nan(bits) } else { f64_is_nan(bits) }
+}
+
+fn ieee_is_inf(is_f32: bool, bits: u64) -> bool {
+    return if is_f32 { f32_is_inf(bits) } else { f64_is_inf(bits) }
+}
+
+fn ieee_is_zero(is_f32: bool, bits: u64) -> bool {
+    return if is_f32 { f32_is_zero(bits) } else { f64_is_zero(bits) }
+}
+
+fn ieee_is_neg(is_f32: bool, bits: u64) -> bool {
+    return if is_f32 { f32_is_neg(bits) } else { f64_is_neg(bits) }
+}
+
+// Decode a nonzero finite IEEE float into (neg, exp_msb, sig) where sig is normalized to bit (prec - 1),
+// and the mathematical value is (-1)^neg * sig * 2^(exp_msb - (prec - 1)).
+fn decode_finite(is_f32: bool, bits: u64) -> (bool, i64, u64) {
+    let prec: i64 = if is_f32 { 24 } else { 53 }
+    let bias: i64 = if is_f32 { 127 } else { 1023 }
+    let frac_bits = prec - 1
+    let frac_mask = if is_f32 { F32_FRAC_MASK } else { F64_FRAC_MASK }
+    let implied = if is_f32 { F32_IMPLIED } else { F64_IMPLIED }
+    let exp_mask = if is_f32 { F32_EXP_MASK } else { F64_EXP_MASK }
+    let neg = ieee_is_neg(is_f32, bits)
+    let raw_exp = i64((bits & exp_mask) >> frac_bits)
+    let frac = bits & frac_mask
+    if raw_exp > 0 {
+        return (neg, raw_exp - bias, implied | frac)
+    }
+    // Subnormal: normalize frac left so MSB sits at bit frac_bits.
+    let bl = bit_len_u64(frac)
+    let lshift = prec - bl
+    let sig = frac << lshift
+    let exp_msb = (1 - bias) - lshift
+    return (neg, exp_msb, sig)
+}
+
+// Pack and round-to-nearest ties-to-even for value (-1)^neg * (sig + tiny_if_sticky) * 2^exp2.
+// Precondition: sig > 0; if sticky is true then shifting right is required (msb >= prec).
+fn pack_round(is_f32: bool, neg: bool, exp2: i64, sig: u64, sticky: bool) -> u64 {
+    if sig == u64(0) { return ieee_zero(is_f32, neg) }
+    let prec: i64 = if is_f32 { 24 } else { 53 }
+    let frac_bits = prec - 1
+    let bias: i64 = if is_f32 { 127 } else { 1023 }
+    let max_biased: i64 = if is_f32 { 255 } else { 2047 }
+    let min_exp: i64 = 1 - bias
+    let sign_bit = if neg { if is_f32 { F32_SIGN } else { F64_SIGN } } else { u64(0) }
+    let frac_mask = if is_f32 { F32_FRAC_MASK } else { F64_FRAC_MASK }
+
+    let msb = bit_len_u64(sig)
+    let e = exp2 + (msb - 1)
+
+    let is_sub = e < min_exp
+    let shift = if is_sub {
+        (min_exp - frac_bits) - exp2
+    } else {
+        msb - prec
+    }
+
+    let mut q: u64 = 0
+    if shift < 0 {
+        q = sig << (0 - shift)
+    } else if shift == 0 {
+        q = sig
+    } else {
+        let mut guard = false
+        let mut rem_sticky = sticky
+        if shift > 64 {
+            q = 0
+            guard = false
+            rem_sticky = true
+        } else if shift == 64 {
+            q = 0
+            guard = (sig >> 63) != u64(0)
+            if (sig << 1) != u64(0) { rem_sticky = true }
+        } else {
+            q = sig >> shift
+            guard = ((sig >> (shift - 1)) & u64(1)) != u64(0)
+            if shift > 1 {
+                let low_mask = (u64(1) << (shift - 1)) - u64(1)
+                if (sig & low_mask) != u64(0) { rem_sticky = true }
+            }
+        }
+        if guard and (rem_sticky or (q & u64(1)) != u64(0)) {
+            q += u64(1)
+        }
+    }
+
+    if is_sub {
+        let implied = u64(1) << frac_bits
+        if q >= implied {
+            return sign_bit | (u64(1) << frac_bits)
+        }
+        return sign_bit | q
+    }
+
+    let mut eb = e + bias
+    if q >= (u64(1) << prec) {
+        q = q >> 1
+        eb += 1
+    }
+    if eb >= max_biased {
+        return ieee_inf(is_f32, neg)
+    }
+    return sign_bit | (u64(eb) << frac_bits) | (q & frac_mask)
+}
+
+// --- IEEE 754 arithmetic (f32 and f64 directly without double rounding) ---
+
+fn ieee_add_impl(is_f32: bool, a: u64, b: u64) -> u64 {
+    if ieee_is_nan(is_f32, a) or ieee_is_nan(is_f32, b) { return ieee_qnan(is_f32) }
+    let a_inf = ieee_is_inf(is_f32, a)
+    let b_inf = ieee_is_inf(is_f32, b)
+    let sa = ieee_is_neg(is_f32, a)
+    let sb = ieee_is_neg(is_f32, b)
+    if a_inf or b_inf {
+        if a_inf and b_inf and sa != sb { return ieee_qnan(is_f32) }
+        return if a_inf { a } else { b }
+    }
+    let a_zero = ieee_is_zero(is_f32, a)
+    let b_zero = ieee_is_zero(is_f32, b)
+    if a_zero and b_zero {
+        return ieee_zero(is_f32, sa and sb)
+    }
+    if a_zero { return b }
+    if b_zero { return a }
+
+    let prec: i64 = if is_f32 { 24 } else { 53 }
+    let mut (s1, e1, m1) = decode_finite(is_f32, a)
+    let mut (s2, e2, m2) = decode_finite(is_f32, b)
+    if e1 < e2 or (e1 == e2 and m1 < m2) {
+        let ts = s1 s1 = s2 s2 = ts
+        let te = e1 e1 = e2 e2 = te
+        let tm = m1 m1 = m2 m2 = tm
+    }
+    let diff = e1 - e2
+    let big1 = m1 << 3
+    let big2 = m2 << 3
+    let exp2 = (e1 - (prec - 1)) - 3
+    let mut b_sh: u64 = 0
+    let mut st = false
+    if diff == 0 {
+        b_sh = big2
+    } else if diff >= 64 {
+        b_sh = 0
+        st = true
+    } else {
+        b_sh = big2 >> diff
+        let mask = (u64(1) << diff) - u64(1)
+        st = (big2 & mask) != u64(0)
+    }
+
+    if s1 == s2 {
+        return pack_round(is_f32, s1, exp2, big1 + b_sh, st)
+    }
+    if big1 == b_sh and not st {
+        return ieee_zero(is_f32, false)
+    }
+    if st {
+        return pack_round(is_f32, s1, exp2, (big1 - b_sh) - u64(1), true)
+    }
+    return pack_round(is_f32, s1, exp2, big1 - b_sh, false)
+}
+
+fn ieee_mul_impl(is_f32: bool, a: u64, b: u64) -> u64 {
+    if ieee_is_nan(is_f32, a) or ieee_is_nan(is_f32, b) { return ieee_qnan(is_f32) }
+    let neg = ieee_is_neg(is_f32, a) != ieee_is_neg(is_f32, b)
+    let a_inf = ieee_is_inf(is_f32, a)
+    let b_inf = ieee_is_inf(is_f32, b)
+    let a_zero = ieee_is_zero(is_f32, a)
+    let b_zero = ieee_is_zero(is_f32, b)
+    if (a_inf and b_zero) or (b_inf and a_zero) { return ieee_qnan(is_f32) }
+    if a_inf or b_inf { return ieee_inf(is_f32, neg) }
+    if a_zero or b_zero { return ieee_zero(is_f32, neg) }
+
+    let prec: i64 = if is_f32 { 24 } else { 53 }
+    let (_, e1, m1) = decode_finite(is_f32, a)
+    let (_, e2, m2) = decode_finite(is_f32, b)
+    let prod = u128_mul(m1, m2)
+    let p_exp2 = (e1 - (prec - 1)) + (e2 - (prec - 1))
+    let bl = u128_bit_len(prod)
+    if bl <= 62 {
+        return pack_round(is_f32, neg, p_exp2, prod.lo, false)
+    }
+    let drop = bl - 62
+    let mut sig: u64 = 0
+    let mut st = false
+    if drop >= 64 {
+        sig = prod.hi >> (drop - 64)
+        st = prod.lo != u64(0)
+        if drop > 64 {
+            let mask = (u64(1) << (drop - 64)) - u64(1)
+            if (prod.hi & mask) != u64(0) { st = true }
+        }
+    } else {
+        sig = (prod.hi << (64 - drop)) | (prod.lo >> drop)
+        let mask = (u64(1) << drop) - u64(1)
+        st = (prod.lo & mask) != u64(0)
+    }
+    return pack_round(is_f32, neg, p_exp2 + drop, sig, st)
+}
+
+fn ieee_div_impl(is_f32: bool, a: u64, b: u64) -> u64 {
+    if ieee_is_nan(is_f32, a) or ieee_is_nan(is_f32, b) { return ieee_qnan(is_f32) }
+    let neg = ieee_is_neg(is_f32, a) != ieee_is_neg(is_f32, b)
+    let a_inf = ieee_is_inf(is_f32, a)
+    let b_inf = ieee_is_inf(is_f32, b)
+    let a_zero = ieee_is_zero(is_f32, a)
+    let b_zero = ieee_is_zero(is_f32, b)
+    if (a_inf and b_inf) or (a_zero and b_zero) { return ieee_qnan(is_f32) }
+    if a_inf or b_zero { return ieee_inf(is_f32, neg) }
+    if a_zero or b_inf { return ieee_zero(is_f32, neg) }
+
+    let prec: i64 = if is_f32 { 24 } else { 53 }
+    let (_, e1, m1) = decode_finite(is_f32, a)
+    let (_, e2, m2) = decode_finite(is_f32, b)
+    let mut rem = m1
+    let mut exp = e1 - e2
+    if rem < m2 {
+        rem = rem << 1
+        exp -= 1
+    }
+    let mut q: u64 = 0
+    let steps = prec + 2
+    let mut i: i64 = 0
+    while i < steps {
+        q = q << 1
+        if rem >= m2 {
+            rem -= m2
+            q = q | u64(1)
+        }
+        rem = rem << 1
+        i += 1
+    }
+    return pack_round(is_f32, neg, exp - (steps - 1), q, rem != u64(0))
+}
+
+fn ieee_sqrt_impl(is_f32: bool, a: u64) -> u64 {
+    if ieee_is_nan(is_f32, a) { return ieee_qnan(is_f32) }
+    if ieee_is_zero(is_f32, a) { return a }
+    if ieee_is_neg(is_f32, a) { return ieee_qnan(is_f32) }
+    if ieee_is_inf(is_f32, a) { return a }
+
+    let prec: i64 = if is_f32 { 24 } else { 53 }
+    let (_, e, m) = decode_finite(is_f32, a)
+    let mut e_lsb = e - (prec - 1)
+    let mut rad = U128 { hi: 0, lo: m }
+    if (e_lsb & 1) != 0 {
+        rad = u128_shl(rad, 1)
+        e_lsb -= 1
+    }
+    // Scale up so sqrt has prec + 2 bits.
+    let target_shift = if is_f32 { 28 } else { 58 }
+    rad = u128_shl(rad, target_shift)
+    let out_exp2 = (e_lsb - target_shift) / 2
+    let (q, rem_nz) = u128_isqrt(rad)
+    return pack_round(is_f32, false, out_exp2, q, rem_nz)
+}
+
+pub fn f64_add(a: u64, b: u64) -> u64 { return ieee_add_impl(false, a, b) }
+pub fn f64_sub(a: u64, b: u64) -> u64 { return ieee_add_impl(false, a, f64_neg(b)) }
+pub fn f64_mul(a: u64, b: u64) -> u64 { return ieee_mul_impl(false, a, b) }
+pub fn f64_div(a: u64, b: u64) -> u64 { return ieee_div_impl(false, a, b) }
+pub fn f64_sqrt(a: u64) -> u64 { return ieee_sqrt_impl(false, a) }
+
+pub fn f32_add(a: u64, b: u64) -> u64 { return ieee_add_impl(true, a & F32_MASK, b & F32_MASK) }
+pub fn f32_sub(a: u64, b: u64) -> u64 { return ieee_add_impl(true, a & F32_MASK, f32_neg(b)) }
+pub fn f32_mul(a: u64, b: u64) -> u64 { return ieee_mul_impl(true, a & F32_MASK, b & F32_MASK) }
+pub fn f32_div(a: u64, b: u64) -> u64 { return ieee_div_impl(true, a & F32_MASK, b & F32_MASK) }
+pub fn f32_sqrt(a: u64) -> u64 { return ieee_sqrt_impl(true, a & F32_MASK) }
+
+// --- IEEE 754 comparisons & total order & min/max ---
+
+pub fn f64_eq(a: u64, b: u64) -> bool {
+    if f64_is_nan(a) or f64_is_nan(b) { return false }
+    if f64_is_zero(a) and f64_is_zero(b) { return true }
+    return a == b
+}
+
+pub fn f32_eq(a: u64, b: u64) -> bool {
+    let x = a & F32_MASK
+    let y = b & F32_MASK
+    if f32_is_nan(x) or f32_is_nan(y) { return false }
+    if f32_is_zero(x) and f32_is_zero(y) { return true }
+    return x == y
+}
+
+fn ieee_lt_impl(is_f32: bool, a: u64, b: u64) -> bool {
+    if ieee_is_nan(is_f32, a) or ieee_is_nan(is_f32, b) { return false }
+    if ieee_is_zero(is_f32, a) and ieee_is_zero(is_f32, b) { return false }
+    let sa = ieee_is_neg(is_f32, a)
+    let sb = ieee_is_neg(is_f32, b)
+    if sa != sb { return sa }
+    if sa { return a > b }
+    return a < b
+}
+
+pub fn f64_lt(a: u64, b: u64) -> bool { return ieee_lt_impl(false, a, b) }
+pub fn f64_le(a: u64, b: u64) -> bool { return f64_lt(a, b) or f64_eq(a, b) }
+pub fn f64_gt(a: u64, b: u64) -> bool { return ieee_lt_impl(false, b, a) }
+pub fn f64_ge(a: u64, b: u64) -> bool { return f64_gt(a, b) or f64_eq(a, b) }
+
+pub fn f32_lt(a: u64, b: u64) -> bool { return ieee_lt_impl(true, a & F32_MASK, b & F32_MASK) }
+pub fn f32_le(a: u64, b: u64) -> bool { return f32_lt(a, b) or f32_eq(a, b) }
+pub fn f32_gt(a: u64, b: u64) -> bool { return ieee_lt_impl(true, b & F32_MASK, a & F32_MASK) }
+pub fn f32_ge(a: u64, b: u64) -> bool { return f32_gt(a, b) or f32_eq(a, b) }
+
+// IEEE 754 totalOrder (matches Rust f64::total_cmp / f32::total_cmp).
+fn total_key_f64(bits: u64) -> u64 {
+    if (bits & F64_SIGN) != u64(0) {
+        return U64_MAX - bits
+    }
+    return bits ^ F64_SIGN
+}
+
+fn total_key_f32(bits: u64) -> u64 {
+    let b = bits & F32_MASK
+    if (b & F32_SIGN) != u64(0) {
+        return F32_MASK - b
+    }
+    return b ^ F32_SIGN
+}
+
+pub fn f64_total_cmp(a: u64, b: u64) -> i64 {
+    let ka = total_key_f64(a)
+    let kb = total_key_f64(b)
+    if ka < kb { return -1 }
+    if ka > kb { return 1 }
+    return 0
+}
+
+pub fn f32_total_cmp(a: u64, b: u64) -> i64 {
+    let ka = total_key_f32(a)
+    let kb = total_key_f32(b)
+    if ka < kb { return -1 }
+    if ka > kb { return 1 }
+    return 0
+}
+
+// RFC-0022 min/max: propagate NaN; both zero -> min returns -0.0, max returns +0.0 regardless of order.
+pub fn f64_min(a: u64, b: u64) -> u64 {
+    if f64_is_nan(a) { return a }
+    if f64_is_nan(b) { return b }
+    if f64_is_zero(a) and f64_is_zero(b) { return F64_NEG_ZERO }
+    return if f64_le(a, b) { a } else { b }
+}
+
+pub fn f64_max(a: u64, b: u64) -> u64 {
+    if f64_is_nan(a) { return a }
+    if f64_is_nan(b) { return b }
+    if f64_is_zero(a) and f64_is_zero(b) { return F64_POS_ZERO }
+    return if f64_ge(a, b) { a } else { b }
+}
+
+pub fn f32_min(a: u64, b: u64) -> u64 {
+    let x = a & F32_MASK
+    let y = b & F32_MASK
+    if f32_is_nan(x) { return x }
+    if f32_is_nan(y) { return y }
+    if f32_is_zero(x) and f32_is_zero(y) { return F32_NEG_ZERO }
+    return if f32_le(x, y) { x } else { y }
+}
+
+pub fn f32_max(a: u64, b: u64) -> u64 {
+    let x = a & F32_MASK
+    let y = b & F32_MASK
+    if f32_is_nan(x) { return x }
+    if f32_is_nan(y) { return y }
+    if f32_is_zero(x) and f32_is_zero(y) { return F32_POS_ZERO }
+    return if f32_ge(x, y) { x } else { y }
+}
+
+// --- Conversions ---
+
+pub fn f32_to_f64(bits: u64) -> u64 {
+    let b = bits & F32_MASK
+    let neg = f32_is_neg(b)
+    if f32_is_nan(b) { return F64_QNAN }
+    if f32_is_inf(b) { return ieee_inf(false, neg) }
+    if f32_is_zero(b) { return ieee_zero(false, neg) }
+    let (_, e, m) = decode_finite(true, b)
+    // m has 24 bits (MSB at 23); shift left by 29 to place MSB at 52.
+    let exp_biased = u64(e + 1023)
+    let frac = (m << 29) & F64_FRAC_MASK
+    let sign_bit = if neg { F64_SIGN } else { u64(0) }
+    return sign_bit | (exp_biased << 52) | frac
+}
+
+pub fn f64_to_f32(bits: u64) -> u64 {
+    let neg = f64_is_neg(bits)
+    if f64_is_nan(bits) { return F32_QNAN }
+    if f64_is_inf(bits) { return ieee_inf(true, neg) }
+    if f64_is_zero(bits) { return ieee_zero(true, neg) }
+    let (_, e, m) = decode_finite(false, bits)
+    return pack_round(true, neg, e - 52, m, false)
+}
+
+pub fn u64_to_f64(v: u64) -> u64 {
+    if v == u64(0) { return F64_POS_ZERO }
+    return pack_round(false, false, 0, v, false)
+}
+
+pub fn u64_to_f32(v: u64) -> u64 {
+    if v == u64(0) { return F32_POS_ZERO }
+    return pack_round(true, false, 0, v, false)
+}
+
+pub fn i64_to_f64(v: i64) -> u64 {
+    if v == 0 { return F64_POS_ZERO }
+    if v > 0 { return pack_round(false, false, 0, u64(v), false) }
+    let mag = if v == -9223372036854775808 { I64_MIN_MAG } else { u64(0 - v) }
+    return pack_round(false, true, 0, mag, false)
+}
+
+pub fn i64_to_f32(v: i64) -> u64 {
+    if v == 0 { return F32_POS_ZERO }
+    if v > 0 { return pack_round(true, false, 0, u64(v), false) }
+    let mag = if v == -9223372036854775808 { I64_MIN_MAG } else { u64(0 - v) }
+    return pack_round(true, true, 0, mag, false)
+}
+
+// Saturating float -> i64 (matches Rust `f as i64`: NaN -> 0, truncate toward zero, saturate at bounds).
+pub fn f64_to_i64_sat(bits: u64) -> i64 {
+    if f64_is_nan(bits) or f64_is_zero(bits) { return 0 }
+    let neg = f64_is_neg(bits)
+    if f64_is_inf(bits) {
+        return if neg { -9223372036854775808 } else { 9223372036854775807 }
+    }
+    let (_, e, m) = decode_finite(false, bits)
+    if e < 0 { return 0 }
+    if e >= 63 {
+        return if neg { -9223372036854775808 } else { 9223372036854775807 }
+    }
+    let mag: u64 = if e >= 52 { m << (e - 52) } else { m >> (52 - e) }
+    if neg {
+        return 0 - i64(mag)
+    }
+    return i64(mag)
+}
+
+pub fn f32_to_i64_sat(bits: u64) -> i64 {
+    return f64_to_i64_sat(f32_to_f64(bits))
+}
+
+// Checked float -> u64: valid iff finite and in [0.0, 2^64) (including -0.0 -> 0).
+pub fn f64_to_u64_checked(bits: u64) -> (bool, u64) {
+    if f64_is_nan(bits) or f64_is_inf(bits) { return (false, u64(0)) }
+    if f64_is_zero(bits) { return (true, u64(0)) }
+    if f64_is_neg(bits) { return (false, u64(0)) }
+    let (_, e, m) = decode_finite(false, bits)
+    if e < 0 { return (true, u64(0)) }
+    if e >= 64 { return (false, u64(0)) }
+    let mag: u64 = if e >= 52 { m << (e - 52) } else { m >> (52 - e) }
+    return (true, mag)
+}
+
+pub fn f32_to_u64_checked(bits: u64) -> (bool, u64) {
+    return f64_to_u64_checked(f32_to_f64(bits))
+}
+
+// --- Exact decimal/scientific float parsing ---
+
+fn dec_digit(ch: str) -> i64 {
+    match ch {
+        "0" => 0 "1" => 1 "2" => 2 "3" => 3 "4" => 4
+        "5" => 5 "6" => 6 "7" => 7 "8" => 8 "9" => 9
+        _ => -1
+    }
+}
+
+fn parse_ieee_impl(is_f32: bool, raw: str, allow_underscores: bool) -> (bool, u64) {
+    let cs = raw.chars()
+    let n = cs.len
+    if n == 0 { return (false, u64(0)) }
+    let mut i: i64 = 0
+    let mut neg = false
+    if cs[i] == "-" { neg = true i += 1 }
+    else if cs[i] == "+" { i += 1 }
+    if i >= n { return (false, u64(0)) }
+
+    // Special values (case-insensitive, matching Rust str::parse::<f64>()).
+    let rest_lower = raw.to_lower()
+    let trimmed_rest = if raw.starts_with("-") or raw.starts_with("+") {
+        let mut ps: [str] = []
+        let mut k: i64 = 1
+        while k < n { ps.push(cs[k]) k += 1 }
+        ps.join("").to_lower()
+    } else {
+        rest_lower
+    }
+    if trimmed_rest == "inf" or trimmed_rest == "infinity" {
+        return (true, ieee_inf(is_f32, neg))
+    }
+    if trimmed_rest == "nan" {
+        return (true, ieee_qnan(is_f32))
+    }
+
+    let mut digits: [i64] = []
+    let mut saw_digit = false
+    let mut saw_dot = false
+    let mut frac_digits: i64 = 0
+    let mut significant_started = false
+    let mut truncated_nonzero = false
+    let mut dropped_int_digits: i64 = 0
+    let max_sig: i64 = 800
+
+    let mut done_mant = false
+    while i < n and not done_mant {
+        let ch = cs[i]
+        if allow_underscores and ch == "_" {
+            i += 1
+        } else if ch == "." and not saw_dot {
+            saw_dot = true
+            i += 1
+        } else if ch == "e" or ch == "E" {
+            done_mant = true
+        } else {
+            let d = dec_digit(ch)
+            if d < 0 { return (false, u64(0)) }
+            saw_digit = true
+            if d != 0 { significant_started = true }
+            if significant_started {
+                if digits.len < max_sig {
+                    digits.push(d)
+                    if saw_dot { frac_digits += 1 }
+                } else {
+                    if d != 0 { truncated_nonzero = true }
+                    if not saw_dot { dropped_int_digits += 1 }
+                }
+            } else if saw_dot {
+                frac_digits += 1
+            }
+            i += 1
+        }
+    }
+    if not saw_digit { return (false, u64(0)) }
+
+    let mut exp10: i64 = dropped_int_digits - frac_digits
+    if i < n and (cs[i] == "e" or cs[i] == "E") {
+        i += 1
+        let mut exp_neg = false
+        if i < n and (cs[i] == "+" or cs[i] == "-") {
+            exp_neg = cs[i] == "-"
+            i += 1
+        }
+        let mut saw_exp_digit = false
+        let mut exp_acc: i64 = 0
+        while i < n {
+            let ch = cs[i]
+            if allow_underscores and ch == "_" {
+                i += 1
+            } else {
+                let d = dec_digit(ch)
+                if d < 0 { return (false, u64(0)) }
+                saw_exp_digit = true
+                if exp_acc < 1000000 {
+                    exp_acc = exp_acc * 10 + d
+                }
+                i += 1
+            }
+        }
+        if not saw_exp_digit { return (false, u64(0)) }
+        if exp_neg { exp10 -= exp_acc } else { exp10 += exp_acc }
+    }
+    if i != n { return (false, u64(0)) }
+
+    // Strip trailing zeros from digits to keep big-int small.
+    while not digits.is_empty() and digits[digits.len - 1] == 0 and not truncated_nonzero {
+        let _ = digits.pop()
+        exp10 += 1
+    }
+    if digits.is_empty() {
+        return (true, ieee_zero(is_f32, neg))
+    }
+
+    // Fast overflow / underflow bounds check before building huge powers of 5.
+    let top_exp10 = exp10 + digits.len - 1
+    let max_dec_exp: i64 = if is_f32 { 45 } else { 315 }
+    let min_dec_exp: i64 = if is_f32 { -55 } else { -335 }
+    if top_exp10 > max_dec_exp { return (true, ieee_inf(is_f32, neg)) }
+    if top_exp10 < min_dec_exp { return (true, ieee_zero(is_f32, neg)) }
+
+    // Build exact decimal significand as BigUInt (process in 9-digit chunks).
+    let mut num: [u64] = []
+    let mut idx: i64 = 0
+    while idx < digits.len {
+        let mut chunk: u64 = 0
+        let mut mul: u64 = 1
+        let mut k: i64 = 0
+        while k < 9 and idx < digits.len {
+            chunk = chunk * u64(10) + u64(digits[idx])
+            mul = mul * u64(10)
+            idx += 1
+            k += 1
+        }
+        big_mul_small(num, mul)
+        big_add_small(num, chunk)
+    }
+    if truncated_nonzero {
+        // Append a tiny sticky digit 1 (adds 10^-1 effectively).
+        big_mul_small(num, u64(10))
+        big_add_small(num, u64(1))
+        exp10 -= 1
+    }
+
+    // Value is (num / den) * 2^exp2 where num/den = num * 5^exp10.
+    let mut den: [u64] = [u64(1)]
+    let mut exp2 = exp10
+    if exp10 > 0 {
+        big_mul_pow5(num, exp10)
+    } else if exp10 < 0 {
+        big_mul_pow5(den, 0 - exp10)
+    }
+
+    // Normalize num / den into [1, 2) by shifting by binary exponent diff.
+    let prec: i64 = if is_f32 { 24 } else { 53 }
+    let bl_n = big_bit_len(num)
+    let bl_d = big_bit_len(den)
+    let mut e_bin = bl_n - bl_d
+    if e_bin > 0 {
+        den = big_shl(den, e_bin)
+    } else if e_bin < 0 {
+        num = big_shl(num, 0 - e_bin)
+    }
+    if big_cmp(num, den) < 0 {
+        num = big_shl(num, 1)
+        e_bin -= 1
+    }
+    // Now 1 <= num/den < 2, and exact value is (num/den) * 2^(exp2 + e_bin).
+    let steps = prec + 2
+    let mut q: u64 = 0
+    let mut s: i64 = 0
+    while s < steps {
+        q = q << 1
+        if big_cmp(num, den) >= 0 {
+            num = big_sub(num, den)
+            q = q | u64(1)
+        }
+        num = big_shl(num, 1)
+        s += 1
+    }
+    return (true, pack_round(is_f32, neg, (exp2 + e_bin) - (steps - 1), q, not big_is_zero(num)))
+}
+
+pub fn parse_f64_literal(raw: str) -> (bool, u64) { return parse_ieee_impl(false, raw, true) }
+pub fn parse_f32_literal(raw: str) -> (bool, u64) { return parse_ieee_impl(true, raw, true) }
+pub fn parse_f64_str(raw: str) -> (bool, u64) { return parse_ieee_impl(false, raw, false) }
+
+// --- Exact Dragon4 shortest decimal digits for finite positive f64 ---
+
+struct DecDigits {
+    digits: [i64]
+    exp10: i64  // Scientific exponent of digits[0] (value = d0.d1d2... * 10^exp10)
+}
+
+fn dragon4_f64(bits: u64) -> DecDigits {
+    let raw_exp = i64((bits & F64_EXP_MASK) >> 52)
+    let frac = bits & F64_FRAC_MASK
+    let m: u64 = if raw_exp == 0 { frac } else { F64_IMPLIED | frac }
+    let e: i64 = if raw_exp == 0 { -1074 } else { raw_exp - 1075 }
+    let low_equal = raw_exp > 1 and frac == u64(0)
+    let accept_bounds = (m & u64(1)) == u64(0)
+
+    let mut r = big_from_u64(m)
+    let mut s = big_from_u64(u64(1))
+    let mut m_plus = big_from_u64(u64(1))
+    let mut m_minus = big_from_u64(u64(1))
+
+    if e >= 0 {
+        if low_equal {
+            r = big_shl(r, e + 2)
+            s = big_shl(s, 2)
+            m_plus = big_shl(m_plus, e + 1)
+            m_minus = big_shl(m_minus, e)
+        } else {
+            r = big_shl(r, e + 1)
+            s = big_shl(s, 1)
+            m_plus = big_shl(m_plus, e)
+            m_minus = big_shl(m_minus, e)
+        }
+    } else {
+        if low_equal {
+            r = big_shl(r, 2)
+            s = big_shl(s, 2 - e)
+            m_plus = big_shl(m_plus, 1)
+        } else {
+            r = big_shl(r, 1)
+            s = big_shl(s, 1 - e)
+        }
+    }
+
+    // Estimate k = ceil(log10(v)) using floor((e + bit_len(m) - 1) * log10(2)).
+    let bin_exp = e + bit_len_u64(m) - 1
+    let mut k: i64 = if bin_exp >= 0 {
+        (bin_exp * 30103) / 100000
+    } else {
+        0 - (((0 - bin_exp) * 30103 + 99999) / 100000)
+    }
+
+    if k > 0 {
+        s = big_mul_pow10(s, k)
+    } else if k < 0 {
+        let p = 0 - k
+        r = big_mul_pow10(r, p)
+        m_plus = big_mul_pow10(m_plus, p)
+        m_minus = big_mul_pow10(m_minus, p)
+    }
+
+    // Adjust k so that (r + m_plus) < s (or <= s when !accept_bounds) and >= s/10.
+    let mut adj_up = true
+    while adj_up {
+        let rp = big_add(r, m_plus)
+        let cmp = big_cmp(rp, s)
+        let too_big = if accept_bounds { cmp >= 0 } else { cmp > 0 }
+        if too_big {
+            big_mul_small(s, u64(10))
+            k += 1
+        } else {
+            adj_up = false
+        }
+    }
+    let mut adj_dn = true
+    while adj_dn {
+        let rp10 = big_add(r, m_plus)
+        let mut scaled = rp10
+        big_mul_small(scaled, u64(10))
+        let cmp = big_cmp(scaled, s)
+        let too_small = if accept_bounds { cmp < 0 } else { cmp <= 0 }
+        if too_small {
+            big_mul_small(r, u64(10))
+            big_mul_small(m_plus, u64(10))
+            big_mul_small(m_minus, u64(10))
+            k -= 1
+        } else {
+            adj_dn = false
+        }
+    }
+
+    let mut out_digits: [i64] = []
+    let mut running = true
+    while running {
+        big_mul_small(r, u64(10))
+        big_mul_small(m_plus, u64(10))
+        big_mul_small(m_minus, u64(10))
+
+        let mut d: i64 = 0
+        while big_cmp(r, s) >= 0 {
+            r = big_sub(r, s)
+            d += 1
+        }
+
+        let cmp_lo = big_cmp(r, m_minus)
+        let low = if accept_bounds { cmp_lo <= 0 } else { cmp_lo < 0 }
+        let rp = big_add(r, m_plus)
+        let cmp_hi = big_cmp(rp, s)
+        let high = if accept_bounds { cmp_hi >= 0 } else { cmp_hi > 0 }
+
+        if not low and not high {
+            out_digits.push(d)
+        } else if low and not high {
+            out_digits.push(d)
+            running = false
+        } else if high and not low {
+            out_digits.push(d + 1)
+            running = false
+        } else {
+            let r2 = big_shl(r, 1)
+            let cmp_mid = big_cmp(r2, s)
+            if cmp_mid < 0 {
+                out_digits.push(d)
+            } else if cmp_mid > 0 {
+                out_digits.push(d + 1)
+            } else if (d & 1) == 0 {
+                out_digits.push(d)
+            } else {
+                out_digits.push(d + 1)
+            }
+            running = false
+        }
+    }
+
+    return DecDigits { digits: out_digits, exp10: k - 1 }
+}
+
+fn digits_to_str(ds: [i64], start: i64, end: i64) -> str {
+    let dmap = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+    let mut parts: [str] = []
+    let mut i = start
+    while i < end {
+        parts.push(dmap[ds[i]])
+        i += 1
+    }
+    return parts.join("")
+}
+
+// Shortest decimal representation matching Rust f64::to_string() (no scientific notation).
+pub fn format_f64_shortest(bits: u64) -> str {
+    if f64_is_nan(bits) { return "NaN" }
+    let neg = f64_is_neg(bits)
+    if f64_is_inf(bits) { return if neg { "-inf" } else { "inf" } }
+    if f64_is_zero(bits) { return if neg { "-0" } else { "0" } }
+
+    let dd = dragon4_f64(bits)
+    let sign = if neg { "-" } else { "" }
+    let n = dd.digits.len
+    let int_digits = dd.exp10 + 1
+    if int_digits <= 0 {
+        return sign + "0." + "0".repeat(0 - int_digits) + digits_to_str(dd.digits, 0, n)
+    }
+    if int_digits >= n {
+        return sign + digits_to_str(dd.digits, 0, n) + "0".repeat(int_digits - n)
+    }
+    return sign + digits_to_str(dd.digits, 0, int_digits) + "." + digits_to_str(dd.digits, int_digits, n)
+}
+
+pub fn format_f32_shortest(bits: u64) -> str {
+    return format_f64_shortest(f32_to_f64(bits))
+}
+
+// Exact round-half-to-even fixed decimal representation of |bits| (with optional '-' sign).
+pub fn format_f64_fixed(bits: u64, digits: i64, keep_neg_zero: bool) -> str {
+    if f64_is_nan(bits) { return "NaN" }
+    let neg = f64_is_neg(bits)
+    if f64_is_inf(bits) { return if neg { "-inf" } else { "inf" } }
+    let p = if digits < 0 { 0 } else { digits }
+    if f64_is_zero(bits) {
+        let sign = if neg and keep_neg_zero { "-" } else { "" }
+        if p == 0 { return sign + "0" }
+        return sign + "0." + "0".repeat(p)
+    }
+
+    let raw_exp = i64((bits & F64_EXP_MASK) >> 52)
+    let frac = bits & F64_FRAC_MASK
+    let m: u64 = if raw_exp == 0 { frac } else { F64_IMPLIED | frac }
+    let e: i64 = if raw_exp == 0 { -1074 } else { raw_exp - 1075 }
+
+    // Value * 10^p = (m * 2^e) * 10^p = num / den.
+    let mut num = big_from_u64(m)
+    let mut den = big_from_u64(u64(1))
+    let total_pow2 = e + p
+    if p > 0 { big_mul_pow5(num, p) }
+    if total_pow2 >= 0 {
+        num = big_shl(num, total_pow2)
+    } else {
+        den = big_shl(den, 0 - total_pow2)
+    }
+
+    let (q0, r) = big_div_rem(num, den)
+    let mut q = q0
+    let r2 = big_shl(r, 1)
+    let cmp = big_cmp(r2, den)
+    let q_odd = not q.is_empty() and (q[0] & u64(1)) != u64(0)
+    if cmp > 0 or (cmp == 0 and q_odd) {
+        big_add_small(q, u64(1))
+    }
+
+    let raw_dec = big_to_dec(q)
+    let sign = if neg { "-" } else { "" }
+    if p == 0 { return sign + raw_dec }
+    if raw_dec.len <= p {
+        return sign + "0." + "0".repeat(p - raw_dec.len) + raw_dec
+    }
+    let split = raw_dec.len - p
+    return sign + raw_dec.slice(0, split) + "." + raw_dec.slice(split, raw_dec.len)
+}
+
+// Scientific notation of |bits| (magnitude only; caller applies sign, matching avocet_fmt_f64).
+// prec < 0: shortest digits (`1.2345e3`, `0e0`). prec >= 0: fixed fractional digits (`1.23e3`, `0.00e0`).
+pub fn format_f64_sci_mag(bits: u64, prec: i64) -> str {
+    if f64_is_nan(bits) { return "NaN" }
+    if f64_is_inf(bits) { return "inf" }
+    if f64_is_zero(bits) {
+        if prec <= 0 { return "0e0" }
+        return "0." + "0".repeat(prec) + "e0"
+    }
+
+    if prec < 0 {
+        let dd = dragon4_f64(bits)
+        let n = dd.digits.len
+        let exp_s = dd.exp10.to_str()
+        if n == 1 {
+            return digits_to_str(dd.digits, 0, 1) + "e" + exp_s
+        }
+        return digits_to_str(dd.digits, 0, 1) + "." + digits_to_str(dd.digits, 1, n) + "e" + exp_s
+    }
+
+    // Exact rounding to (prec + 1) significant digits using BigUInt.
+    let raw_exp = i64((bits & F64_EXP_MASK) >> 52)
+    let frac = bits & F64_FRAC_MASK
+    let m: u64 = if raw_exp == 0 { frac } else { F64_IMPLIED | frac }
+    let e: i64 = if raw_exp == 0 { -1074 } else { raw_exp - 1075 }
+
+    // Find floor(log10(v)) using bin_exp estimate and exact comparison.
+    let bin_exp = e + bit_len_u64(m) - 1
+    let mut k: i64 = if bin_exp >= 0 {
+        (bin_exp * 30103) / 100000
+    } else {
+        0 - (((0 - bin_exp) * 30103 + 99999) / 100000)
+    }
+
+    // Compute v / 10^k = num / den and adjust k so 1 <= num/den < 10.
+    let mut num = big_from_u64(m)
+    let mut den = big_from_u64(u64(1))
+    if e >= 0 { num = big_shl(num, e) } else { den = big_shl(den, 0 - e) }
+    if k > 0 { den = big_mul_pow10(den, k) }
+    else if k < 0 { num = big_mul_pow10(num, 0 - k) }
+
+    while big_cmp(num, den) < 0 {
+        big_mul_small(num, u64(10))
+        k -= 1
+    }
+    let mut sci_adj = true
+    while sci_adj {
+        let mut den10 = den
+        big_mul_small(den10, u64(10))
+        if big_cmp(num, den10) >= 0 {
+            den = den10
+            k += 1
+        } else {
+            sci_adj = false
+        }
+    }
+
+    // Scale by 10^prec, divide and round half-to-even.
+    if prec > 0 { num = big_mul_pow10(num, prec) }
+    let (q0, r) = big_div_rem(num, den)
+    let mut q = q0
+    let r2 = big_shl(r, 1)
+    let cmp = big_cmp(r2, den)
+    let q_odd = not q.is_empty() and (q[0] & u64(1)) != u64(0)
+    if cmp > 0 or (cmp == 0 and q_odd) {
+        big_add_small(q, u64(1))
+    }
+
+    let mut raw_dec = big_to_dec(q)
+    if raw_dec.len > prec + 1 {
+        // Carried from 9.99... to 10.00...: drop last '0' and bump exponent.
+        raw_dec = raw_dec.slice(0, prec + 1)
+        k += 1
+    }
+    let exp_s = k.to_str()
+    if prec == 0 {
+        return raw_dec + "e" + exp_s
+    }
+    return raw_dec.slice(0, 1) + "." + raw_dec.slice(1, raw_dec.len) + "e" + exp_s
+}
+
+test "ieee754 basic f64 arithmetic, special values, and shortest formatting" {
+    let (ok0, z) = parse_f64_literal("0.0")
+    assert ok0 and z == F64_POS_ZERO
+    let nz = f64_neg(z)
+    assert nz == F64_NEG_ZERO
+    assert f64_eq(z, nz)
+    assert format_f64_shortest(z) == "0"
+    assert format_f64_shortest(nz) == "-0"
+
+    let (ok1, p1) = parse_f64_literal("0.1")
+    let (ok2, p2) = parse_f64_literal("0.2")
+    assert ok1 and ok2
+    let p12 = f64_add(p1, p2)
+    assert format_f64_shortest(p12) == "0.30000000000000004"
+
+    let nan = f64_div(z, z)
+    assert f64_is_nan(nan)
+    assert not f64_eq(nan, nan)
+    assert not f64_lt(nan, p1) and not f64_le(nan, p1) and not f64_gt(nan, p1) and not f64_ge(nan, p1)
+    assert format_f64_shortest(nan) == "NaN"
+
+    let (_, one) = parse_f64_literal("1.0")
+    let pinf = f64_div(one, z)
+    let ninf = f64_div(f64_neg(one), z)
+    assert f64_is_inf(pinf) and not f64_is_neg(pinf)
+    assert f64_is_inf(ninf) and f64_is_neg(ninf)
+    assert format_f64_shortest(pinf) == "inf"
+    assert format_f64_shortest(ninf) == "-inf"
+    assert f64_is_nan(f64_add(pinf, ninf))
+    assert f64_is_nan(f64_mul(z, pinf))
+
+    // abs, min, max, sqrt
+    assert f64_gt(f64_div(one, f64_abs(nz)), z)
+    assert f64_is_nan(f64_min(nan, one))
+    assert f64_is_nan(f64_max(one, nan))
+    assert f64_lt(f64_div(one, f64_min(z, nz)), z)
+    assert f64_gt(f64_div(one, f64_max(nz, z)), z)
+
+    let (_, two) = parse_f64_literal("2.0")
+    let (_, four) = parse_f64_literal("4.0")
+    assert f64_eq(f64_sqrt(four), two)
+    assert f64_is_nan(f64_sqrt(f64_neg(one)))
+    assert f64_sqrt(nz) == F64_NEG_ZERO
+}
+
+test "ieee754 f32 precision, subnormals, and int conversions" {
+    let (ok, f32_p1) = parse_f32_literal("0.1")
+    assert ok
+    assert format_f32_shortest(f32_p1) == "0.10000000149011612"
+
+    // u64::MAX -> f64 rounds up to 2^64 (exact: 18446744073709551616, shortest: 18446744073709552000)
+    let umax_f = u64_to_f64(U64_MAX)
+    assert format_f64_shortest(umax_f) == "18446744073709552000"
+    assert format_f64_fixed(umax_f, 0, true) == "18446744073709551616"
+    let (ok_u, _) = f64_to_u64_checked(umax_f)
+    assert not ok_u
+
+    let (ok_nz, v_nz) = f64_to_u64_checked(F64_NEG_ZERO)
+    assert ok_nz and v_nz == u64(0)
+    let (ok_n1, _) = f64_to_u64_checked(i64_to_f64(-1))
+    assert not ok_n1
+    let (ok_nan, _) = f64_to_u64_checked(F64_QNAN)
+    assert not ok_nan
+
+    // Subnormal f64: 5e-324 (smallest positive subnormal = 2^-1074)
+    let (ok_sub, sub) = parse_f64_literal("5e-324")
+    assert ok_sub and sub == u64(1)
+    assert format_f64_shortest(f64_add(sub, sub)) == format_f64_shortest(u64(2))
+}
+
+test "ieee754 fixed and scientific formatting match Rust/pinned" {
+    let (_, v125) = parse_f64_literal("1.25")
+    let (_, v135) = parse_f64_literal("1.35")
+    let (_, v25) = parse_f64_literal("2.5")
+    let (_, v35) = parse_f64_literal("3.5")
+    assert format_f64_fixed(v125, 1, true) == "1.2"
+    assert format_f64_fixed(v135, 1, true) == "1.4"
+    assert format_f64_fixed(v25, 0, true) == "2"
+    assert format_f64_fixed(v35, 0, true) == "4"
+    assert format_f64_fixed(F64_NEG_ZERO, 2, true) == "-0.00"
+    assert format_f64_fixed(F64_NEG_ZERO, 2, false) == "0.00"
+
+    let (_, v1234) = parse_f64_literal("1234.5")
+    let (_, v000123) = parse_f64_literal("0.00123")
+    assert format_f64_sci_mag(v1234, -1) == "1.2345e3"
+    assert format_f64_sci_mag(v1234, 2) == "1.23e3"
+    assert format_f64_sci_mag(v000123, -1) == "1.23e-3"
+    assert format_f64_sci_mag(F64_POS_ZERO, -1) == "0e0"
+
+    let (_, big) = parse_f64_literal("1e20")
+    let (_, sm6) = parse_f64_literal("1e-6")
+    assert format_f64_shortest(big) == "100000000000000000000"
+    assert format_f64_shortest(sm6) == "0.000001"
+}

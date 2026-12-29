@@ -1230,6 +1230,8 @@ fn check_hir_fn_body(c: mut check_env.Checker, fn_id: i64, fn_ast_idx: i64, self
 
     let saved_ret = c.current_ret_ty
     let saved_in_fn = c.in_fn
+    let saved_unreach = c.unreachable_bounds
+    c.unreachable_bounds = false
     let saved_self = c.current_self_ty
     let saved_fn_id = c.current_fn_id
     c.current_ret_ty = f.ret_ty
@@ -1330,6 +1332,7 @@ fn check_hir_fn_body(c: mut check_env.Checker, fn_id: i64, fn_ast_idx: i64, self
     clear_gparams(c)
     c.current_ret_ty = saved_ret
     c.in_fn = saved_in_fn
+    c.unreachable_bounds = saved_unreach
     c.current_self_ty = saved_self
     c.current_fn_id = saved_fn_id
 }
@@ -1341,6 +1344,8 @@ fn check_duplicate_fn_body(c: mut check_env.Checker, fn_ast_idx: i64) {
     let ret_ty = if d.ret_ty >= 0 { check_env.resolve_type_expr(c, d.ret_ty) } else { types.TY_UNIT }
     let saved_ret = c.current_ret_ty
     let saved_in_fn = c.in_fn
+    let saved_unreach = c.unreachable_bounds
+    c.unreachable_bounds = false
     c.current_ret_ty = ret_ty
     c.in_fn = true
     check_env.reset_fn_open_state(c)
@@ -1381,6 +1386,7 @@ fn check_duplicate_fn_body(c: mut check_env.Checker, fn_ast_idx: i64) {
     clear_gparams(c)
     c.current_ret_ty = saved_ret
     c.in_fn = saved_in_fn
+    c.unreachable_bounds = saved_unreach
 }
 
 // --- Public checker entry points ---
