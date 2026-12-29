@@ -30,7 +30,7 @@
 1. **MIR 표현 (`src/mir.avo`):**
    - `StatementKind.StorageLive`와 `StatementKind.StorageDead`를 추가했다. 각 문장은 투영이 없는 비-매개변수 지역 `MirPlace`를 가리키며 `mir_dump`에 `storage_live _k` / `storage_dead _k`로 결정적으로 출력된다.
 2. **어휘 스코프 lowering (`src/lower.avo`):**
-   - `Lowerer`는 평탄한 스택(`scope_starts`, `scope_locals`)으로 블록·`for` 반복 바인딩·인라인 람다 매개변수의 어휘 스코프를 추적한다.
+   - `Lowerer`는 평탄한 스택(`scope_starts`, `scope_places`)으로 블록·`for` 반복 바인딩·인라인 람다 매개변수의 어휘 스코프를 추적한다.
    - `let`·`for`·인라인 람다 바인딩은 우변 평가가 끝난 뒤 `StorageLive` 직후 대입된다.
    - 블록 정상 종료 시 꼬리 식(또는 unit 결과)을 바깥 임시로 구체화한 뒤 선언의 역순으로 `StorageDead`를 방출한다.
    - `for` 바인딩은 본문 블록 진입 시 스코프를 열고 역간선·종료 분기 전에 `StorageDead`로 닫는다.
@@ -41,7 +41,6 @@
    - 초기화 연계(M-04): `StorageLive`/`StorageDead`는 해당 지역의 초기화를 무효화한다.
    - 데이터 흐름 검사(`verify_storage_scopes`):
      - 단일 블록 바인딩은 문장 단위 선형 시뮬레이션으로 즉시 검증한다.
-     - 비순환 단일 `StorageLive`/단일 `StorageDead` 교차 블록 바인딩은 `O(B + E)` 지배자·후지배자 트리(`tin`/`tout`)와 Tarjan SCC로 `O(1)`에 검증한다.
      - 루프·조기 반환 등 일반 다중 블록 바인딩은 64개 지역 단위 RPO 작업 목록 희소 데이터 흐름으로 `{DEAD, LIVE}` 집합을 계산한다.
      - `StorageLive` 이전·`StorageDead` 이후·일부 경로만 닫힌 합류 지점의 접근은 `"use of local outside its live storage scope"`, 활성 중 재시작은 `"storage live on already live local"`, 비활성 종료는 `"storage dead on inactive local"`, `Return` 시 활성 잔류는 `"local storage still live at return"`으로 거부한다.
 4. **소유권·인터프리터 연동 (`src/own.avo`, `src/interp.avo`):**
@@ -58,9 +57,9 @@
    - `CallShared`(호출 값 인자·간접 피호출자 `Borrow`), `CallMutable`(호출 `mut` 위치 인자), `ReborrowMut`(`mut` 매개변수 또는 그 투영을 내부 호출에 다시 `mut`로 전달하는 중첩 재빌림), `EvalBorrow`(대입·투영 인덱스·종결자 평가 중 공유 빌림).
    - 각 항목은 본문·블록·문장·인자 번호·`MirPlace`·루트 지역·`scope_depth`(어휘 스코프 중첩 깊이)·`in_loop`(Tarjan SCC 기반 반복 소속 여부)·`parent_is_mut_param`·`span`을 보존한다.
    - 기존 `CallBorrow` 목록도 함께 유지해 `avo own`이 `call-borrow ...`로 출력한다.
-2. **진단 연결 (`BorrowAnalysis.diagnostics`):**
-   - 각 호출의 `MutPlace` 인자들을 루트 지역별 스탬프 연결 리스트로 묶어 `mir_places_overlap_ctx`로 겹침을 검사한다(단일 블록 상수 전파와 `ConstRef` 상수 본문 해석 포함).
-   - 겹치는 `mut` 빌림이 발견되면 `E2041` `diag.Diagnostic`을 생성하며, `avo own`과 `avo interp --own`(`src/main.avo`)은 이를 `diag.diag_render_all_files`로 출력하고 종료 코드 `1`을 반환한다.
+2. **진단 연결 (`BorrowAnalysis.diagnostics`) 및 변경 지점 (`BorrowAnalysis.mutations`):**
+   - 본문당 한 번 생성한 공유 CFG(`own_alias.MirCfg`)와 프로그램당 한 번 메모화한 `own_alias.ConstBodyCache`를 사용해 `own_alias.check_call_mut_conflicts`로 호출 내 `MutPlace` 겹침(`E2041`)을 검사하고, `own_alias.analyze_body_sharing`으로 힙 변경 지점의 COW 요구(`MutationSite`)를 수집한다([별칭과 공유](aliasing-and-sharing.md)).
+   - `E2041` 진단이 있으면 `avo own`과 `avo interp --own`(`src/main.avo`)이 `diag.diag_render_all_files`로 출력하고 종료 코드 `1`을 반환한다.
    - `src/own.avo`는 같은 호출에서 공유 빌림 루트를 통째로 이동하는 MIR을 내부 오류 `MoveWhileBorrowed`로 계속 거부한다.
 3. **해제 계획 (`ReleasePlan`, Week 14/18 소비용):**
    - `edges: [ReleaseEdge]`: 각 항목은 `(body, from_block, to_block, kind, locals_start, locals_len)`을 가진다. `to_block == -1`은 함수 반환 출구다. `ReleaseEdgeKind`는 `Return`, `ScopeExit`, `LoopBack`(DFS 역간선), `BranchExit` 네 가지다.
@@ -68,12 +67,15 @@
    - `mid_block: [MidBlockRelease]`: 단일 기본 블록 중간에서 닫히는 인라인 블록(`{ let mut m = ... }`)의 `StorageDead` 해제 지점을 `(body, block, statement, local)`로 노출한다.
    - 트랩 없는 정상 종료 간선(`Return`, `Goto`, `Branch`, `Switch`)만 계획에 포함하며 `Trap`/`Unreachable`에는 간선을 생성하지 않는다. Avocet 문법에는 `break`가 없고 `?`는 현재 `E4017`이다(향후 `?` lowering이 조기 `Return`으로 내려가면 기존 `Return` 경로가 그대로 처리한다).
    - `avo own`은 `release-mid ...`와 `release-edge ...`로 계획을 결정적으로 출력한다.
+   - **Week 14 미해결:** 각 조기 반환은 활성 지역의 `StorageDead`를 복제하므로 비용과 MIR 출력은 반환 수 × 활성 지역 수에 비례한다. 공유 정리 블록을 이용한 구조적 해결은 `Drop` 삽입을 결정하는 Week 14에서 다룬다. `exit_cleanup_product`는 실패 판정 없이 시간과 MIR 바이트 수를 관측한다.
 
 ---
 
 ## 4. 후속 주차 경계
 
-- **Week 13 (별칭과 공유):** 일반 별칭 분석과 공유 값 변경 판별(어떤 경로가 유일 소유인지 공유 가능성이 있는지 판단), 분기·호출에 걸친 별칭 전파.
-- **Week 14 (RC와 COW 계약):** `ReleasePlan`을 소비해 실제 `Dup`·`Drop`·`MakeUnique` 문장을 MIR에 삽입하고, 비대칭 분기 `Drop` 보충 및 변환 전후 불변식을 검증한다.
+- **Week 13 (별칭과 공유, 구현 완료):** [별칭과 공유](aliasing-and-sharing.md) 및 `src/own_alias.avo`에 경로 충돌 `E2041`과 비트 병렬 공유·유일성 분석(`MutationSite`)을 구현했다.
+- **Week 14 (RC와 COW 계약):** `ReleasePlan`과 `MutationSite`를 소비해 실제 `Dup`·`Drop`·`MakeUnique` 문장을 MIR에 삽입하고, 비대칭 분기 `Drop` 보충 및 변환 전후 불변식을 검증한다.
 - **Week 18+ / Phase 5–8:** `ReleasePlan`의 C11 코드 생성 연결, `match`/`?`/사용자 메서드 lowering의 빌림·해제 통합, FFI 뷰·태스크 스코프·일급 클로저의 `E2043`/`E2044`/`E6010` 런타임·탈출 검사.
 - **미검증 환경:** Linux에서만 검증했으며 Windows 검증은 미수행이다.
+
+스토리지 마커는 같은 지역의 장소 객체를 공유하며, 각 마커 문장은 자신의 발생 위치를 별도로 보존한다. 구조 검증은 같은 본문과 장소에서 성공한 마커 검증 결과를 재사용하고 실패는 각 문장에 대해 반복 보고한다.

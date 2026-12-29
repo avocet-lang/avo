@@ -21,6 +21,11 @@ const rep = (n, f, sep = "\n") => Array.from({ length: n }, (_, i) => f(i)).join
 const MAIN = "\nfn main() { }\n";
 const body = (n, f, ret = "") => `fn g(x: i64) -> i64 {\n    let mut a = x\n${rep(n, f)}\n    return a${ret}\n}${MAIN}`;
 
+const exitCleanup = (returns, locals, readAll = false) => `fn g(c: i64) -> i64 {\n${rep(locals, (i) => ` let mut a${i} = [${i}]`)}\n for x in 0..2 { for y in 0..2 {\n${rep(returns, (i) => ` if c == ${i} { return a${i % locals}.len() } else { a${i % locals}.push(x + y) }`)}\n } }\n${readAll ? ` let mut total = 0\n${rep(locals, (i) => ` total += a${i}.len()`)}\n return total` : " return a0.len()"}\n}${MAIN}`;
+// Week 14 must address the product of exit count and live locals with shared cleanup blocks.
+const MEASUREMENTS = { exit_cleanup_product: [500, (n) => exitCleanup(n, n)] };
+
+
 // name: [n, source generator]. A generator returns one file or { path: text } with a main.avo.
 const AXES = {
   functions: [2000, (n) => rep(n, (i) => `fn f${i}(a: i64, b: i64) -> i64 { let c = a + b\n return c * 2 }`) + MAIN],
@@ -35,6 +40,9 @@ const AXES = {
   call_borrow_regions: [1000, (n) => `fn f(xs: mut [str], snapshot: [str]) { xs.push(snapshot[0]) }\nfn g() {\n let mut xs = ["x"]\n${rep(n, () => ` f(xs, xs)`)}\n}${MAIN}`],
   many_borrowed_args: [2000, (n) => `fn f(${rep(n, (i) => `a${i}: [str]`, ", ")}) {}\nfn main() { let xs = ["a"] f(${rep(n, () => "xs", ", ")}) }\n`],
   disjoint_mut_borrows: [1000, (n) => `struct P { a: i64, b: i64 }\nfn sw(x: mut i64, y: mut i64) { let t = x\n x = y\n y = t }\nfn g(i: i64, j: i64) {\n let mut ps = [P { a: 1, b: 2 }, P { a: 3, b: 4 }]\n${rep(n, () => ` sw(ps[i].a, ps[j].b)`)}\n}${MAIN}`],
+  many_mut_places: [500, (n) => `fn touch(${rep(n, (i) => `a${i}: mut i64`, ", ")}) { a0 += 1 }\nfn g() {\n${rep(n, (i) => ` let mut x${i} = ${i}`)}\n touch(${rep(n, (i) => `x${i}`, ", ")})\n}${MAIN}`],
+  shared_mutations: [500, (n) => `fn g(c: bool) -> i64 {\n let mut acc: i64 = 0\n${rep(n, (i) => ` let mut a${i} = [${i}, ${i + 1}]\n a${i}[0] = ${i + 2}\n if c { let s${i} = a${i}\n acc += s${i}[0] }\n a${i}[1] = ${i + 3}\n acc += a${i}[1]`)}\n return acc\n}${MAIN}`],
+  cross_block_move_share: [400, (n) => `fn g(c: bool) -> i64 {\n let mut acc: i64 = 0\n${rep(n, (i) => ` let mut u${i} = [${i}]\n let mut v${i} = [${i + 1}]\n if c { let k${i} = u${i}\n acc += k${i}[0] }\n if c { v${i} = u${i} }\n v${i}[0] = ${i + 2}\n acc += v${i}[0]`)}\n return acc\n}${MAIN}`],
   scope_release_edges: [500, (n) => `fn g(xs: [str], flag: bool) -> str {\n${rep(n, (i) => ` { let mut a = ["v${i}"]\n a.push("x")\n if flag { let b = "r${i}"\n return b } }`)}\n return "done"\n}${MAIN}`],
   index_access: [2000, (n) => `fn g(xs: mut [i64], m: mut {i64: i64}) -> i64 {\n    let mut s = xs.len + m.len\n${rep(n, (i) => `    xs[0] = ${i}\n    s += xs[0]\n    m[${i}] = s`)}\n    return s\n}${MAIN}`],
   locals: [4000, (n) => `fn g() -> i64 {\n let v0 = 1\n` + rep(n, (i) => ` let v${i + 1} = v${i} + 1`) + `\n return v${n} }` + MAIN],
@@ -52,6 +60,10 @@ const AXES = {
   float_ops: [2000, (n) => `fn g(x: f64) -> f64 {\n    let mut a = x\n${rep(n, (i) => `    a = (a + ${i}.5).min(${i + 10}.0)`)}\n    return a\n}${MAIN}`],
   list_adapters: [400, (n) => `fn g(xs: [i64]) -> i64 {\n    let mut a: i64 = 0\n${rep(n, (i) => `    a += xs.filter(|x| x > ${i}).count(|x| x > 0)`)}\n    return a\n}${MAIN}`],
   static_bounds: [2000, (n) => `fn g() -> i64 {\n    let xs = [1, 2, 3, 4]\n    let mut a: i64 = 0\n${rep(n, (i) => `    a += xs[${i % 4}]`)}\n    return a\n}${MAIN}`],
+  loop_move_reassign: [1000, (n) => `fn eat(v: [i64]) -> i64 { return v.len() }\nfn main() {\n let mut t = 0\n${rep(n, (i) => ` let mut a${i} = [${i}]`)}\n for r in 0..2 {\n${rep(n, (i) => ` if t % 3 == ${i % 3} { t = t + eat(a${i})\n a${i} = [t] } else { a${(i * 7 + 1) % n}.push(r) }`)}\n }\n${rep(Math.ceil(n / 5), (i) => ` t += a${i * 5}.len()`)}\n println("{t}")\n}`],
+  loop_return_fixed_live: [500, (n) => exitCleanup(n, 40)],
+  loop_live_fixed_returns: [500, (n) => exitCleanup(8, n, true)],
+  branch_chain_moves: [500, (n) => `fn eat(v: [i64]) -> i64 { return v.len() }\nfn g(c: i64) -> i64 {\n let mut t = 0\n${rep(n, (i) => ` let mut a${i} = [${i}]`)}\n${rep(n, (i) => ` if c == ${i} { t += eat(a${i})\n a${i} = [t] } else if c == ${i + n} { a${i}.push(t) } else { t += a${i}.len() }`)}\n return t\n}${MAIN}`],
   own_moves: [2000, (n) => `fn g() -> str {\n    let s0 = "a"\n${rep(n, (i) => `    let s${i + 1} = s${i}`)}\n    return s${n}\n}${MAIN}`],
   own_long_lived: [500, (n) => `fn g(c: i64) -> i64 {\n${rep(n, (i) => ` let v${i} = [c, ${i}]`)}\n let mut a = 0\n${rep(n, (i) => ` if c > ${i} { a = a + 1 } else { a = a - 1 }`)}\n${rep(n, (i) => ` a = a + v${i}[0]`)}\n return a\n}\nfn main() { println("{g(1)}") }\n`],
   own_live_in_loop: [500, (n) => `fn g(c: i64) -> i64 {\n let mut a = 0\n let mut k = 0\n while k < 2 { k = k + 1\n${rep(n, (i) => ` let v${i} = [c, ${i}]\n if c > ${i} { a = a + v${i}[0] } else { a = a - 1 }`)}\n${rep(n, (i) => ` a = a + v${i}[1]`)}\n }\n return a\n}\nfn main() { println("{g(1)}") }\n`],
@@ -101,30 +113,33 @@ const AXES = {
 
 // Axes that must be rejected. The others must pass, or stop only at lowering that is not written yet.
 const REJECTED = { recursive_type: "E4001", type_errors: "E4001", name_errors: "E4002", syntax_errors: "E102" };
-const MUST_SUCCEED = new Set(["nested_mut_reborrow", "nested_scopes", "early_returns", "nested_loop_returns", "call_borrow_regions", "many_borrowed_args", "disjoint_mut_borrows", "scope_release_edges"]);
+const MUST_SUCCEED = new Set(["nested_mut_reborrow", "nested_scopes", "early_returns", "nested_loop_returns", "call_borrow_regions", "many_borrowed_args", "disjoint_mut_borrows", "many_mut_places", "shared_mutations", "cross_block_move_share", "scope_release_edges", "loop_move_reassign", "loop_return_fixed_live", "loop_live_fixed_returns", "branch_chain_moves"]);
+const BOTH_COMMANDS = new Set(["loop_move_reassign", "loop_return_fixed_live", "loop_live_fixed_returns", "branch_chain_moves"]);
 
 function writeAxis(root, axis, n) {
   const dir = path.join(root, `${axis}-${n}`);
   mkdirSync(dir);
-  const made = AXES[axis][1](n);
+  const made = (AXES[axis] || MEASUREMENTS[axis])[1](n);
   for (const [name, text] of Object.entries(typeof made === "string" ? { "main.avo": made } : made)) {
     writeFileSync(path.join(dir, name), text);
   }
   return path.join(dir, "main.avo");
 }
 
-function runOnce(ctx, file) {
-  const args = ["own", toTargetPath(ctx, file)];
+function runOnce(ctx, file, command, countOutput = false) {
+  const args = [command, toTargetPath(ctx, file)];
   const cmd = ctx.useWsl
     ? ["wsl.exe", ["-e", "bash", "-c", 'ulimit -v 8000000; exec "$@"', "_", ctx.targetAvo, ...args]]
     : ctx.targetLinux ? ["bash", ["-c", 'ulimit -v 8000000; exec "$@"', "_", ctx.targetAvo, ...args]] : [ctx.targetAvo, args];
   return new Promise((resolve) => {
     const start = process.hrtime.bigint();
     let err = "";
-    const child = spawn(cmd[0], cmd[1], { cwd: repoRoot, env: ctx.env, stdio: ["ignore", "ignore", "pipe"], timeout: TIMEOUT_S * 1000, killSignal: "SIGKILL" });
+    let bytes = 0;
+    const child = spawn(cmd[0], cmd[1], { cwd: repoRoot, env: ctx.env, stdio: ["ignore", countOutput ? "pipe" : "ignore", "pipe"], timeout: TIMEOUT_S * 1000, killSignal: "SIGKILL" });
+    if (countOutput) child.stdout.on("data", (d) => { bytes += d.length; });
     child.stderr.on("data", (d) => { err += d; });
     child.on("error", (e) => resolve({ time: 0, code: -1, err: String(e) }));
-    child.on("close", (code) => resolve({ time: Number(process.hrtime.bigint() - start) / 1e9, code: code ?? 124, err }));
+    child.on("close", (code) => resolve({ time: Number(process.hrtime.bigint() - start) / 1e9, code: code ?? 124, err, bytes }));
   });
 }
 
@@ -145,8 +160,9 @@ function judge(axis, small, large) {
 
 async function main() {
   const ctx = await createContext(parseCommonArgs(process.argv));
-  const only = process.argv.includes("--only") ? process.argv[process.argv.indexOf("--only") + 1].split(",") : Object.keys(AXES);
-  const unknown = only.filter((axis) => !Object.hasOwn(AXES, axis));
+  const requested = process.argv.includes("--only") ? process.argv[process.argv.indexOf("--only") + 1].split(",") : [...Object.keys(AXES), ...Object.keys(MEASUREMENTS)];
+  const unknown = requested.filter((axis) => !Object.hasOwn(AXES, axis) && !Object.hasOwn(MEASUREMENTS, axis));
+  const only = requested.filter((axis) => Object.hasOwn(AXES, axis));
   if (unknown.length) throw new Error(`unknown axis: ${unknown.join(", ")}`);
   const tmpBase = path.join(repoRoot, ".avocet", "tmp");
   mkdirSync(tmpBase, { recursive: true });
@@ -154,22 +170,39 @@ async function main() {
   const start = Date.now();
   const failures = [];
   try {
-    const items = only.map((axis) => ({ axis, small: writeAxis(root, axis, AXES[axis][0]), large: writeAxis(root, axis, AXES[axis][0] * FACTOR) }));
-    const results = await runPool(items, ctx.jobs, async (item) => ({ small: await runOnce(ctx, item.small), large: await runOnce(ctx, item.large) }));
+    const items = only.flatMap((axis) => {
+      const small = writeAxis(root, axis, AXES[axis][0]);
+      const large = writeAxis(root, axis, AXES[axis][0] * FACTOR);
+      return (BOTH_COMMANDS.has(axis) ? ["mir", "own"] : ["own"]).map((command) => ({ axis, command, small, large }));
+    });
+    const results = await runPool(items, ctx.jobs, async (item) => ({ small: await runOnce(ctx, item.small, item.command), large: await runOnce(ctx, item.large, item.command) }));
     for (let i = 0; i < items.length; i++) {
       let { small, large } = results[i];
       let problem = judge(items[i].axis, small, large);
       // Other work on the machine can distort one measurement. Confirm alone with the best of three.
       for (let k = 0; problem.startsWith("time grew") && k < 2; k++) {
-        const s = await runOnce(ctx, items[i].small);
-        const l = await runOnce(ctx, items[i].large);
+        const s = await runOnce(ctx, items[i].small, items[i].command);
+        const l = await runOnce(ctx, items[i].large, items[i].command);
         if (s.time < small.time) small = s;
         if (l.time < large.time) large = l;
         problem = judge(items[i].axis, small, large);
       }
-      if (problem) failures.push(`${items[i].axis}: ${problem}`);
+      if (problem) failures.push(`${items[i].axis}/${items[i].command}: ${problem}`);
       if (problem || process.argv.includes("--verbose")) {
-        console.log(`${items[i].axis.padEnd(20)} n=${String(AXES[items[i].axis][0]).padEnd(7)} ${small.time.toFixed(3)}s -> ${large.time.toFixed(3)}s  ratio=${(large.time / small.time).toFixed(1)} exit=${large.code}`);
+        console.log(`${(items[i].axis + "/" + items[i].command).padEnd(30)} n=${String(AXES[items[i].axis][0]).padEnd(7)} ${small.time.toFixed(3)}s -> ${large.time.toFixed(3)}s  ratio=${(large.time / small.time).toFixed(1)} exit=${large.code}`);
+      }
+    }
+    for (const name of requested.filter((axis) => Object.hasOwn(MEASUREMENTS, axis))) {
+      const n = MEASUREMENTS[name][0];
+      const small = writeAxis(root, name, n);
+      const large = writeAxis(root, name, n * FACTOR);
+      const ms = await runOnce(ctx, small, "mir", true);
+      const ml = await runOnce(ctx, large, "mir", true);
+      const os = await runOnce(ctx, small, "own");
+      const ol = await runOnce(ctx, large, "own");
+      console.log(`MEASURE ${name}: n=${n}->${n * FACTOR} mir=${ms.time.toFixed(3)}s->${ml.time.toFixed(3)}s own=${os.time.toFixed(3)}s->${ol.time.toFixed(3)}s mir_bytes=${ms.bytes}->${ml.bytes} exits=${ms.code},${ml.code},${os.code},${ol.code}`);
+      for (const result of [ms, ml, os, ol]) {
+        if (result.code !== 0) console.log(`MEASURE ${name}: command failed (exit=${result.code}): ${result.err.slice(0, 200)}`);
       }
     }
   } finally {

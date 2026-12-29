@@ -1,0 +1,26 @@
+// Week 13 runtime parity: chained and negative const indices/keys in disjoint mut calls.
+
+const K0: i64 = 0
+const K0_ALIAS: i64 = K0
+const K1: i64 = 1
+const KN1: i64 = -1
+
+fn sw(a: mut i64, b: mut i64) {
+    let t = a
+    a = b
+    b = t
+}
+
+fn main() {
+    let mut xs = [10, 20, 30]
+    sw(xs[K0_ALIAS], xs[K1])
+
+    let mut m: {i64: i64} = {:}
+    m[0] = 1
+    m[1] = 2
+    m[-1] = 3
+    sw(m[KN1], m[K1])
+    sw(m[K0], m[KN1])
+
+    println("{xs[0]}:{xs[1]}:{xs[2]}|{m[0]}:{m[1]}:{m[-1]}")
+}

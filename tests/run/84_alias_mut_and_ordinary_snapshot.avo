@@ -1,0 +1,46 @@
+// Week 13 runtime parity: ordinary value arguments preserve evaluation-time snapshots
+// when paired with mut arguments referencing the same variable across lists, maps, and structs.
+
+struct Pt {
+    x: i64
+    y: i64
+}
+
+struct Bag {
+    tag: str
+    items: [i64]
+    pt: Pt
+}
+
+fn append_snap(dst: mut [i64], snap: [i64]) {
+    for v in snap {
+        dst.push(v * 10)
+    }
+}
+
+fn merge_bag(dst: mut Bag, snap: Bag) {
+    dst.tag = dst.tag + ":" + snap.tag
+    dst.pt.x += snap.pt.y
+    for v in snap.items {
+        dst.items.push(v + 100)
+    }
+}
+
+fn update_map(m: mut {str: i64}, snap: {str: i64}) {
+    m["a"] = (snap.get("a") ?? 0) + (snap.get("b") ?? 0)
+    m["c"] = snap.len
+}
+
+fn main() {
+    let mut xs = [1, 2]
+    append_snap(xs, xs)
+    xs.push(xs[0])
+
+    let mut b = Bag { tag: "hi", items: [3, 4], pt: Pt { x: 5, y: 6 } }
+    merge_bag(b, b)
+
+    let mut m: {str: i64} = {"a": 10, "b": 20}
+    update_map(m, m)
+
+    println("xs={xs.len}:{xs[2]}:{xs[3]}:{xs[4]}|b={b.tag}:{b.pt.x}:{b.items.len}:{b.items[2]}:{b.items[3]}|m={m["a"]}:{m["b"]}:{m["c"]}")
+}

@@ -113,6 +113,32 @@
           "reason": "The grammar permits an expression in a typed const initializer and the spec requires a compile-time value without excluding an empty list. The generic function is instantiated with a concrete element type; pinned rejects the literal."
         }
       ]
+    },
+    "check/aliasing_spec_soundness.avo": {
+      "extra_avo": [
+        {
+          "diag": "aliasing_spec_soundness.avo:E2041@21:18",
+          "reason": "docs/spec.md §3 rule 3: 0x10 and 16 are equal map keys; Avo normalizes integer radix to reject m[0x10] vs m[16] with E2041 while pinned parses base-10 only and misses the conflict."
+        },
+        {
+          "diag": "aliasing_spec_soundness.avo:E2041@22:19",
+          "reason": "docs/spec.md §3 rule 3: const HEX_A = 0x10 and DEC_B = 16 evaluate to the same key 16; Avo rejects the conflict with E2041 while pinned misses it."
+        }
+      ],
+      "missing_avo": [
+        {
+          "diag": "aliasing_spec_soundness.avo:E2041@25:18",
+          "reason": "docs/spec.md §3 lists bool as a valid map key type; Avo recognizes distinct constant bool keys true and false as disjoint while pinned treats BoolLit indices as dynamic."
+        },
+        {
+          "diag": "aliasing_spec_soundness.avo:E2041@27:20",
+          "reason": "docs/spec.md §3: const BOOL_T = true and BOOL_F = false are distinct constant bool map keys; pinned treats bool const indices as dynamic."
+        },
+        {
+          "diag": "aliasing_spec_soundness.avo:E2041@31:23",
+          "reason": "docs/spec.md §2: const EXPR_ONE = 1 + 0 evaluates to compile-time constant 1 != EXPR_ZERO (0); pinned only folds literal/neg-literal consts in its aliasing table."
+        }
+      ]
     }
   },
   "ui_known_mismatches": {

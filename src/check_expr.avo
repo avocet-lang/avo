@@ -698,10 +698,9 @@ fn check_callable_hir_fn(
         let ah = raw_arg_hirs[ri]
         let (_, coerced) = check_env.expect_compatible(c, concrete_pty, ah, raw_arg_spans[ri], "call argument")
         if pinfo.is_mut {
-            if check_safety.check_hir_place_mutable(c, coerced, raw_arg_spans[ri]) {
-                mut_arg_hirs.push(coerced)
-                mut_arg_spans.push(raw_arg_spans[ri])
-            }
+            let _ = check_safety.check_hir_place_mutable(c, coerced, raw_arg_spans[ri])
+            mut_arg_hirs.push(coerced)
+            mut_arg_spans.push(raw_arg_spans[ri])
         }
         provided[p_k] = coerced
         ri += 1
@@ -1199,20 +1198,34 @@ fn check_method_call(
         }
         tsubst.push(recv_ty)
         let mut arg_hirs: [i64] = []
+        let mut mut_arg_hirs: [i64] = []
+        let mut mut_arg_spans: [source.Span] = []
+        if tm.is_mut_self and recv_hir >= 0 {
+            mut_arg_hirs.push(recv_hir)
+            mut_arg_spans.push(c.hir.exprs[recv_hir].span)
+        }
         let mut k: i64 = 0
         while k < args_len {
             let arg_ast = c.cur_ast.id_pool[args_start + k]
             if k < tm.params_len {
                 let raw_pty = c.hir.trait_method_param_tys[tm.params_start + k]
+                let p_is_mut = c.hir.trait_method_param_muts[tm.params_start + k]
                 let pty = types.type_substitute(c.hir.types, raw_pty, tsubst)
                 let ah = check_expr(c, arg_ast, pty)
-                let (_, coerced) = check_env.expect_compatible(c, pty, ah, c.cur_ast.exprs[arg_ast].span, "method argument")
+                let aspan = c.cur_ast.exprs[arg_ast].span
+                let (_, coerced) = check_env.expect_compatible(c, pty, ah, aspan, "method argument")
+                if p_is_mut {
+                    let _ = check_safety.check_hir_place_mutable(c, coerced, aspan)
+                    mut_arg_hirs.push(coerced)
+                    mut_arg_spans.push(aspan)
+                }
                 arg_hirs.push(coerced)
             } else {
                 arg_hirs.push(check_expr(c, arg_ast, -1))
             }
             k += 1
         }
+        check_safety.check_hir_call_mut_borrows(c, mut_arg_hirs, mut_arg_spans)
         let ret_ty = types.type_substitute(c.hir.types, tm.ret_ty, tsubst)
         let (ls, ll) = hir.hir_push_ids(c.hir, arg_hirs)
         let mut he = hir.hir_make_expr(hir.HirExprKind.CallTrait, ret_ty, call_span)

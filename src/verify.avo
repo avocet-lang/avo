@@ -353,11 +353,14 @@ fn verify_call(p: mir.MirProgram, body: i64, stmt: mir.MirStatement, errors: mut
     }
 }
 
-fn verify_statement(p: mir.MirProgram, body: i64, sid: i64, errors: mut [str]) {
+fn verify_statement(p: mir.MirProgram, body: i64, sid: i64, marker_valid_body: mut [i64], errors: mut [str]) {
             if not valid(sid, p.statements.len) { errors.push("statement out of range") return }
             let stmt = p.statements[sid]
+            let marker = stmt.kind == mir.StatementKind.StorageLive or stmt.kind == mir.StatementKind.StorageDead
+            if marker and valid(stmt.place, p.places.len) and marker_valid_body[stmt.place] == body { return }
+            let prev_errors = errors.len
             place_valid(p, body, stmt.place, errors)
-            if stmt.kind == mir.StatementKind.StorageLive or stmt.kind == mir.StatementKind.StorageDead {
+            if marker {
                 if valid(stmt.place, p.places.len) {
                     let place = p.places[stmt.place]
                     if not place.projections.is_empty() { errors.push("storage marker on projected place") }
@@ -365,6 +368,7 @@ fn verify_statement(p: mir.MirProgram, body: i64, sid: i64, errors: mut [str]) {
                         errors.push("storage marker on parameter")
                     }
                 }
+                if errors.len == prev_errors and valid(stmt.place, p.places.len) { marker_valid_body[stmt.place] = body }
                 return
             }
             if stmt.kind == mir.StatementKind.Drop and valid(stmt.place, p.places.len) {
@@ -388,9 +392,9 @@ fn verify_statement(p: mir.MirProgram, body: i64, sid: i64, errors: mut [str]) {
             }
 }
 
-fn verify_block(p: mir.MirProgram, block: mir.MirBlock, errors: mut [str]) {
+fn verify_block(p: mir.MirProgram, block: mir.MirBlock, marker_valid_body: mut [i64], errors: mut [str]) {
         if not valid(block.body, p.bodies.len) { errors.push("block body out of range") return }
-        for sid in block.statements { verify_statement(p, block.body, sid, errors) }
+        for sid in block.statements { verify_statement(p, block.body, sid, marker_valid_body, errors) }
         if not valid(block.terminator, p.terminators.len) { errors.push("missing terminator") return }
         let term = p.terminators[block.terminator]
         if term.kind == mir.TerminatorKind.Missing { errors.push("missing terminator") }
@@ -529,13 +533,15 @@ fn structural(p: mir.MirProgram) -> [str] {
         }
         pi += 1
     }
+    let mut marker_valid_body: [i64] = []
+    for place in p.places { marker_valid_body.push(-1) }
     let mut bi: i64 = 0
     for block in p.blocks {
         if valid(block.body, p.bodies.len) {
             let b = p.bodies[block.body]
             if not valid_range(b.blocks_start, b.blocks_len, p.blocks.len) or bi < b.blocks_start or bi - b.blocks_start >= b.blocks_len { errors.push("block outside body range") }
         }
-        verify_block(p, block, errors)
+        verify_block(p, block, marker_valid_body, errors)
         bi += 1
     }
     return errors
@@ -681,47 +687,8 @@ fn dataflow_body(p: mir.MirProgram, body_id: i64, errors: mut [str]) {
     let width = body.locals_len
     let bcount = body.blocks_len
     if bcount == 0 or width == 0 { return }
-    let entry_rel = body.entry - body.blocks_start
-    let mut reachable: [bool] = []
-    let mut heads: [i64] = []
-    let mut succ_heads: [i64] = []
-    let mut i: i64 = 0
-    while i < bcount {
-        reachable.push(false)
-        heads.push(-1)
-        succ_heads.push(-1)
-        i += 1
-    }
-    let mut pred_from: [i64] = []
-    let mut pred_next: [i64] = []
-    let mut succ_to: [i64] = []
-    let mut succ_next: [i64] = []
-    i = 0
-    while i < bcount {
-        for target in successors(p, body.blocks_start + i) {
-            let dest = target - body.blocks_start
-            pred_from.push(i)
-            pred_next.push(heads[dest])
-            heads[dest] = pred_from.len - 1
-            succ_to.push(dest)
-            succ_next.push(succ_heads[i])
-            succ_heads[i] = succ_to.len - 1
-        }
-        i += 1
-    }
-    let mut queue: [i64] = [entry_rel]
-    reachable[entry_rel] = true
-    let mut pos: i64 = 0
-    while pos < queue.len {
-        let bi = queue[pos]
-        let mut edge = succ_heads[bi]
-        while edge >= 0 {
-            let dest = succ_to[edge]
-            if not reachable[dest] { reachable[dest] = true queue.push(dest) }
-            edge = succ_next[edge]
-        }
-        pos += 1
-    }
+    let cfg = build_mir_cfg(p, body_id)
+    let entry_rel = cfg.entry_rel
     let mut scan = InitScan {
         body: body,
         cur_block: 0,
@@ -739,7 +706,7 @@ fn dataflow_body(p: mir.MirProgram, body_id: i64, errors: mut [str]) {
         kill_block: [],
         kill_next: [],
     }
-    i = 0
+    let mut i: i64 = 0
     while i < width {
         scan.local_stamp.push(-1)
         scan.local_state.push(0)
@@ -751,113 +718,163 @@ fn dataflow_body(p: mir.MirProgram, body_id: i64, errors: mut [str]) {
     }
     i = 0
     while i < bcount {
-        if reachable[i] {
+        if cfg.reachable[i] {
             scan.cur_block = i
             scan_block_init(p, scan, p.blocks[body.blocks_start + i], errors)
         }
         i += 1
     }
-    // Search backwards from upward-exposed reads in batches of 64 locals.
+    // Search backwards from upward-exposed reads in batches of up to 256 locals (4 x 64-bit words).
     // A whole-local initialization stops a path; a move/drop or the original
     // uninitialized entry witnesses an error. Event lists come from the scan.
     let mut candidates: [i64] = []
     let mut v: i64 = 0
     while v < width {
-        if scan.var_use_head[v] >= 0 { candidates.push(v) }
+        if scan.var_use_head[v] >= 0 {
+            let is_param = p.locals[body.locals_start + v].origin == mir.LocalOrigin.Param
+            if not (is_param and scan.var_kill_head[v] < 0) {
+                candidates.push(v)
+            }
+        }
         v += 1
     }
     let mut need: [u64] = []
     let mut gen_bits: [u64] = []
     let mut kill_bits: [u64] = []
-    let mut queued: [bool] = []
     let mut active_stamp: [i64] = []
-    i = 0
-    while i < bcount {
-        need.push(0) gen_bits.push(0) kill_bits.push(0)
-        queued.push(false) active_stamp.push(0)
-        i += 1
+    let wshift = if candidates.len > 256 { 3 } else if candidates.len > 128 { 2 } else if candidates.len > 64 { 1 } else { 0 }
+    let max_batch = 64 << wshift
+    if not candidates.is_empty() {
+        let total_words = bcount << wshift
+        i = 0
+        while i < total_words {
+            need.push(0) gen_bits.push(0) kill_bits.push(0)
+            i += 1
+        }
+        i = 0
+        while i < bcount {
+            active_stamp.push(0)
+            i += 1
+        }
     }
+    let mut wl = rpo_work_new(cfg.rpo.len)
     let all: u64 = 18446744073709551615
+    let one: u64 = 1
     let mut base: i64 = 0
     let mut batch: i64 = 0
+    let mut entry_uninit: [u64] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let mut failed: [u64] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let mut rem: [u64] = [0, 0, 0, 0, 0, 0, 0, 0]
     while base < candidates.len {
         batch += 1
+        let mut batch_count = candidates.len - base
+        if batch_count > max_batch { batch_count = max_batch }
+        let words = (batch_count + 63) >> 6
         let mut active: [i64] = []
-        let mut work: [i64] = []
-        let mut entry_uninit: u64 = 0
+        let mut k: i64 = 0
+        while k < words { entry_uninit[k] = 0 failed[k] = 0 k += 1 }
         let mut n: i64 = 0
-        while n < 64 and base + n < candidates.len {
+        while n < batch_count {
             v = candidates[base + n]
-            let one: u64 = 1
-            let bit = one << n
+            let w = n >> 6
+            let bit = one << (n & 63)
             if p.locals[body.locals_start + v].origin != mir.LocalOrigin.Param {
-                entry_uninit = entry_uninit | bit
+                entry_uninit[w] = entry_uninit[w] | bit
             }
             let mut e = scan.var_gen_head[v]
             while e >= 0 {
                 let block = scan.gen_block[e]
                 if active_stamp[block] != batch { active_stamp[block] = batch active.push(block) }
-                gen_bits[block] = gen_bits[block] | bit
+                let idx = (block << wshift) + w
+                gen_bits[idx] = gen_bits[idx] | bit
                 e = scan.gen_next[e]
             }
             e = scan.var_kill_head[v]
             while e >= 0 {
                 let block = scan.kill_block[e]
                 if active_stamp[block] != batch { active_stamp[block] = batch active.push(block) }
-                kill_bits[block] = kill_bits[block] | bit
+                let idx = (block << wshift) + w
+                kill_bits[idx] = kill_bits[idx] | bit
                 e = scan.kill_next[e]
             }
             e = scan.var_use_head[v]
             while e >= 0 {
                 let block = scan.use_block[e]
                 if active_stamp[block] != batch { active_stamp[block] = batch active.push(block) }
-                need[block] = need[block] | bit
-                if not queued[block] { queued[block] = true work.push(block) }
+                let idx = (block << wshift) + w
+                need[idx] = need[idx] | bit
+                rpo_work_push(wl, cfg.rpo_index[block])
                 e = scan.use_next[e]
             }
             n += 1
         }
-        let mut failed: u64 = 0
-        while not work.is_empty() {
-            let cur = work[work.len - 1]
-            let _ = work.pop()
-            queued[cur] = false
-            let demand = need[cur] & (failed ^ all)
-            if cur == entry_rel { failed = failed | (demand & entry_uninit) }
-            let remaining = demand & (failed ^ all)
-            if remaining != 0 {
-                let mut edge = heads[cur]
+        while wl.count > 0 {
+            let cur = cfg.rpo[rpo_work_pop_rev(wl)]
+            let coff = cur << wshift
+            let mut any_rem: u64 = 0
+            k = 0
+            while k < words {
+                let fk = failed[k]
+                let demand = need[coff + k] & (fk ^ all)
+                let fk2 = if cur == entry_rel { fk | (demand & entry_uninit[k]) } else { fk }
+                failed[k] = fk2
+                let rk = demand & (fk2 ^ all)
+                rem[k] = rk
+                any_rem = any_rem | rk
+                k += 1
+            }
+            if any_rem != 0 {
+                let mut edge = cfg.pred_head[cur]
                 while edge >= 0 {
-                    let pred = pred_from[edge]
-                    if reachable[pred] {
-                        failed = failed | (remaining & kill_bits[pred])
-                        let propagate = remaining & ((gen_bits[pred] | kill_bits[pred] | failed) ^ all)
-                        if propagate != 0 {
-                            let previous = need[pred]
-                            let next = previous | propagate
-                            if previous != next {
-                                if active_stamp[pred] != batch { active_stamp[pred] = batch active.push(pred) }
-                                need[pred] = next
-                                if not queued[pred] { queued[pred] = true work.push(pred) }
+                    let pred = cfg.pred_from[edge]
+                    if cfg.reachable[pred] {
+                        let poff = pred << wshift
+                        let mut changed = false
+                        k = 0
+                        while k < words {
+                            let rk = rem[k]
+                            if rk != 0 {
+                                let pk = poff + k
+                                let kk = kill_bits[pk]
+                                let fk = failed[k] | (rk & kk)
+                                failed[k] = fk
+                                let propagate = rk & ((gen_bits[pk] | kk | fk) ^ all)
+                                if propagate != 0 {
+                                    let prev = need[pk]
+                                    let next = prev | propagate
+                                    if prev != next {
+                                        need[pk] = next
+                                        changed = true
+                                    }
+                                }
                             }
+                            k += 1
+                        }
+                        if changed {
+                            if active_stamp[pred] != batch { active_stamp[pred] = batch active.push(pred) }
+                            rpo_work_push(wl, cfg.rpo_index[pred])
                         }
                     }
-                    edge = pred_next[edge]
+                    edge = cfg.pred_next[edge]
                 }
             }
         }
         n = 0
-        while n < 64 and base + n < candidates.len {
-            let one: u64 = 1
-            if (failed & (one << n)) != 0 { errors.push("read of uninitialized place") }
+        while n < batch_count {
+            if (failed[n >> 6] & (one << (n & 63))) != 0 { errors.push("read of uninitialized place") }
             n += 1
         }
         for block in active {
-            need[block] = 0 gen_bits[block] = 0 kill_bits[block] = 0
+            let boff = block << wshift
+            k = 0
+            while k < words {
+                need[boff + k] = 0 gen_bits[boff + k] = 0 kill_bits[boff + k] = 0
+                k += 1
+            }
         }
-        base += 64
+        base += batch_count
     }
-    verify_storage_scopes(p, body_id, reachable, heads, pred_from, pred_next, succ_heads, succ_to, succ_next, errors)
+    verify_storage_scopes(p, cfg, errors)
 }
 
 // --- Storage scope (StorageLive / StorageDead) linear-time verifier ---
@@ -869,28 +886,43 @@ struct ScopeTouch {
     first_block: [i64]
     multi_block: [bool]
     touch_stamp: [i64]
+    touch_id: [i64]
     touch_head: [i64]
+    block_touch_head: [i64]
+    touch_var: [i64]
     touch_block: [i64]
     touch_next: [i64]
+    touch_next_block: [i64]
+    touch_exit_mark: [i64]
+    touch_in_l: [bool]
+    touch_in_d: [bool]
 }
 
-fn scope_touch_local(st: mut ScopeTouch, v: i64) {
+fn scope_touch_local(st: mut ScopeTouch, v: i64) -> i64 {
     if st.touch_stamp[v] != st.cur_block {
         st.touch_stamp[v] = st.cur_block
         let id = st.touch_block.len
+        st.touch_id[v] = id
+        st.touch_var.push(v)
         st.touch_block.push(st.cur_block)
         st.touch_next.push(st.touch_head[v])
         st.touch_head[v] = id
+        st.touch_next_block.push(st.block_touch_head[st.cur_block])
+        st.block_touch_head[st.cur_block] = id
+        st.touch_exit_mark.push(0)
+        st.touch_in_l.push(false)
+        st.touch_in_d.push(true)
     }
     let fb = st.first_block[v]
     if fb == -1 { st.first_block[v] = st.cur_block }
     else if fb != st.cur_block { st.multi_block[v] = true }
+    return st.touch_id[v]
 }
 
 fn scope_touch_place(p: mir.MirProgram, st: mut ScopeTouch, pid: i64, depth: i64) {
     if depth > p.operands.len + p.projections.len { return }
     let place = p.places[pid]
-    scope_touch_local(st, place.local - st.locals_start)
+    let _ = scope_touch_local(st, place.local - st.locals_start)
     for prid in place.projections {
         let proj = p.projections[prid]
         if proj.kind == mir.ProjectionKind.ListIndex or proj.kind == mir.ProjectionKind.MapKey {
@@ -987,91 +1019,134 @@ fn scope_sim_block(
     }
 }
 
-// --- RPO, Dominator / Post-Dominator trees, and SCC loop membership (all O(B + E)) ---
+// --- Shared 2-level bitset RPO worklist (O(1) push/pop, zero heap sifting) ---
 
-fn scope_work_before(rpo_index: [i64], a: i64, b: i64) -> bool {
-    return rpo_index[a] < rpo_index[b]
+pub fn ctz64(x_in: u64) -> i64 {
+    let mut x = x_in
+    let mut n: i64 = 0
+    if (x & 4294967295) == 0 { n += 32 x = x >> 32 }
+    if (x & 65535) == 0 { n += 16 x = x >> 16 }
+    if (x & 255) == 0 { n += 8 x = x >> 8 }
+    if (x & 15) == 0 { n += 4 x = x >> 4 }
+    if (x & 3) == 0 { n += 2 x = x >> 2 }
+    if (x & 1) == 0 { n += 1 }
+    return n
 }
 
-fn scope_work_push(rpo_index: [i64], heap: mut [i64], block: i64) {
-    heap.push(block)
-    let mut i = heap.len - 1
-    while i > 0 {
-        let parent = (i - 1) / 2
-        if not scope_work_before(rpo_index, heap[i], heap[parent]) { return }
-        let tmp = heap[parent]
-        heap[parent] = heap[i]
-        heap[i] = tmp
-        i = parent
-    }
+pub fn msb64(x_in: u64) -> i64 {
+    let mut x = x_in
+    let mut n: i64 = 0
+    if (x >> 32) != 0 { n += 32 x = x >> 32 }
+    if (x >> 16) != 0 { n += 16 x = x >> 16 }
+    if (x >> 8) != 0 { n += 8 x = x >> 8 }
+    if (x >> 4) != 0 { n += 4 x = x >> 4 }
+    if (x >> 2) != 0 { n += 2 x = x >> 2 }
+    if (x >> 1) != 0 { n += 1 }
+    return n
 }
 
-fn scope_work_pop(rpo_index: [i64], heap: mut [i64]) -> i64 {
-    let result = heap[0]
-    let last = heap[heap.len - 1]
-    let _ = heap.pop()
-    if heap.is_empty() { return result }
-    heap[0] = last
+pub struct RpoWorklist {
+    pub lvl0: [u64]
+    pub lvl1: [u64]
+    pub count: i64
+    pub fwd_w1: i64
+    pub rev_w1: i64
+}
+
+pub fn rpo_work_new(rpo_len: i64) -> RpoWorklist {
+    let w0_len = if rpo_len <= 0 { 1 } else { (rpo_len + 63) / 64 }
+    let w1_len = (w0_len + 63) / 64
+    let mut lvl0: [u64] = []
+    let mut lvl1: [u64] = []
     let mut i: i64 = 0
-    let mut done = false
-    while not done {
-        let left = i * 2 + 1
-        if left >= heap.len { done = true }
-        else {
-            let right = left + 1
-            let mut child = left
-            if right < heap.len and scope_work_before(rpo_index, heap[right], heap[left]) { child = right }
-            if not scope_work_before(rpo_index, heap[child], heap[i]) { done = true }
-            else {
-                let tmp = heap[i]
-                heap[i] = heap[child]
-                heap[child] = tmp
-                i = child
-            }
+    while i < w0_len { lvl0.push(0) i += 1 }
+    i = 0
+    while i < w1_len { lvl1.push(0) i += 1 }
+    return RpoWorklist { lvl0: lvl0, lvl1: lvl1, count: 0, fwd_w1: w1_len, rev_w1: -1 }
+}
+
+pub fn rpo_work_push(wl: mut RpoWorklist, ri: i64) {
+    if ri < 0 { return }
+    let w0 = ri >> 6
+    let one: u64 = 1
+    let b0 = one << (ri & 63)
+    let prev = wl.lvl0[w0]
+    if (prev & b0) == 0 {
+        wl.lvl0[w0] = prev | b0
+        wl.count += 1
+        if prev == 0 {
+            let w1 = w0 >> 6
+            wl.lvl1[w1] = wl.lvl1[w1] | (one << (w0 & 63))
+            if w1 < wl.fwd_w1 { wl.fwd_w1 = w1 }
+            if w1 > wl.rev_w1 { wl.rev_w1 = w1 }
         }
     }
-    return result
 }
 
-fn dom_intersect(idom: [i64], rpo_index: [i64], a_in: i64, b_in: i64) -> i64 {
-    let mut a = a_in
-    let mut b = b_in
-    while a != b {
-        while rpo_index[a] > rpo_index[b] { a = idom[a] }
-        while rpo_index[b] > rpo_index[a] { b = idom[b] }
+pub fn rpo_work_pop_fwd(wl: mut RpoWorklist) -> i64 {
+    if wl.count == 0 { return -1 }
+    let mut w1 = wl.fwd_w1
+    while wl.lvl1[w1] == 0 { w1 += 1 }
+    wl.fwd_w1 = w1
+    let v1 = wl.lvl1[w1]
+    let pos1 = ctz64(v1)
+    let w0 = (w1 << 6) + pos1
+    let v0 = wl.lvl0[w0]
+    let pos0 = ctz64(v0)
+    let next0 = v0 & (v0 - 1)
+    wl.lvl0[w0] = next0
+    wl.count -= 1
+    if next0 == 0 {
+        wl.lvl1[w1] = v1 & (v1 - 1)
     }
-    return a
+    if wl.count == 0 {
+        wl.fwd_w1 = wl.lvl1.len
+        wl.rev_w1 = -1
+    }
+    return (w0 << 6) + pos0
 }
 
-// Computes dominator tree DFS tin/tout for an arbitrary directed graph with single root `root`
-// (vertices 0..n-1). Returns (tin, tout) where node `u` dominates `v` iff tin[u] >= 0 and
-// tin[u] <= tin[v] and tout[v] <= tout[u].
-fn compute_dom_intervals(
+pub fn rpo_work_pop_rev(wl: mut RpoWorklist) -> i64 {
+    if wl.count == 0 { return -1 }
+    let mut w1 = wl.rev_w1
+    while wl.lvl1[w1] == 0 { w1 -= 1 }
+    wl.rev_w1 = w1
+    let v1 = wl.lvl1[w1]
+    let pos1 = msb64(v1)
+    let w0 = (w1 << 6) + pos1
+    let v0 = wl.lvl0[w0]
+    let pos0 = msb64(v0)
+    let one: u64 = 1
+    let next0 = v0 ^ (one << pos0)
+    wl.lvl0[w0] = next0
+    wl.count -= 1
+    if next0 == 0 {
+        wl.lvl1[w1] = v1 ^ (one << pos1)
+    }
+    if wl.count == 0 {
+        wl.fwd_w1 = wl.lvl1.len
+        wl.rev_w1 = -1
+    }
+    return (w0 << 6) + pos0
+}
+
+fn compute_rpo(
     n: i64,
     root: i64,
     succ_head: [i64],
     succ_to: [i64],
     succ_next: [i64],
-    pred_head: [i64],
-    pred_from: [i64],
-    pred_next: [i64],
-) -> ([i64], [i64], [i64]) {
+) -> ([i64], [i64]) {
     let mut rpo: [i64] = []
     let mut rpo_index: [i64] = []
     let mut seen: [bool] = []
-    let mut tin: [i64] = []
-    let mut tout: [i64] = []
     let mut i: i64 = 0
     while i < n {
         rpo_index.push(-1)
         seen.push(false)
-        tin.push(-1)
-        tout.push(-1)
         i += 1
     }
-    if n == 0 or root < 0 or root >= n { return (tin, tout, rpo_index) }
-
-    // Iterative DFS postorder -> RPO
+    if n <= 0 or root < 0 or root >= n { return (rpo, rpo_index) }
     let mut stk: [i64] = [root]
     let mut edg: [i64] = [succ_head[root]]
     let mut post: [i64] = []
@@ -1100,181 +1175,142 @@ fn compute_dom_intervals(
         rpo.push(b)
         j -= 1
     }
-
-    // Cooper-Harvey-Kennedy iterative dominators
-    let mut idom: [i64] = []
-    i = 0
-    while i < n { idom.push(-1) i += 1 }
-    idom[root] = root
-    let mut changed = true
-    while changed {
-        changed = false
-        let mut ri: i64 = 1
-        while ri < rpo.len {
-            let b = rpo[ri]
-            let mut new_idom: i64 = -1
-            let mut pe = pred_head[b]
-            while pe >= 0 {
-                let pr = pred_from[pe]
-                if idom[pr] >= 0 {
-                    if new_idom < 0 { new_idom = pr }
-                    else { new_idom = dom_intersect(idom, rpo_index, pr, new_idom) }
-                }
-                pe = pred_next[pe]
-            }
-            if new_idom >= 0 and idom[b] != new_idom {
-                idom[b] = new_idom
-                changed = true
-            }
-            ri += 1
-        }
-    }
-
-    // Build dominator tree children adjacency list and compute DFS tin/tout.
-    let mut child_head: [i64] = []
-    i = 0
-    while i < n { child_head.push(-1) i += 1 }
-    let mut child_to: [i64] = []
-    let mut child_next: [i64] = []
-    for b in rpo {
-        if b != root and idom[b] >= 0 {
-            let par = idom[b]
-            let idx = child_to.len
-            child_to.push(b)
-            child_next.push(child_head[par])
-            child_head[par] = idx
-        }
-    }
-    let mut timer: i64 = 0
-    let mut dstk: [i64] = [root]
-    let mut dedg: [i64] = [child_head[root]]
-    tin[root] = timer
-    timer += 1
-    while not dstk.is_empty() {
-        let top = dstk.len - 1
-        let e = dedg[top]
-        if e < 0 {
-            tout[dstk[top]] = timer
-            timer += 1
-            let _ = dstk.pop()
-            let _ = dedg.pop()
-        } else {
-            dedg[top] = child_next[e]
-            let ch = child_to[e]
-            tin[ch] = timer
-            timer += 1
-            dstk.push(ch)
-            dedg.push(child_head[ch])
-        }
-    }
-    return (tin, tout, rpo_index)
+    return (rpo, rpo_index)
 }
 
-fn compute_in_loop(
-    bcount: i64,
-    reachable: [bool],
-    succ_head: [i64],
-    succ_to: [i64],
-    succ_next: [i64],
-) -> [bool] {
-    let mut in_loop: [bool] = []
-    let mut disc: [i64] = []
-    let mut low: [i64] = []
-    let mut on_stk: [bool] = []
+// --- Shared CFG and RPO builder (reused by verify, own, own_alias, own_borrow) ---
+
+pub struct MirCfg {
+    pub body_id: i64
+    pub bcount: i64
+    pub blocks_start: i64
+    pub locals_start: i64
+    pub w: i64
+    pub entry_rel: i64
+    pub succ_head: [i64]
+    pub succ_to: [i64]
+    pub succ_next: [i64]
+    pub pred_head: [i64]
+    pub pred_from: [i64]
+    pub pred_next: [i64]
+    pub pred_count_reach: [i64]
+    pub reachable: [bool]
+    pub rpo: [i64]
+    pub rpo_index: [i64]
+    pub return_blocks: [i64]
+}
+
+fn mir_cfg_add_edge(cfg: mut MirCfg, from: i64, to: i64) {
+    let se = cfg.succ_to.len
+    cfg.succ_to.push(to)
+    cfg.succ_next.push(cfg.succ_head[from])
+    cfg.succ_head[from] = se
+
+    let pe = cfg.pred_from.len
+    cfg.pred_from.push(from)
+    cfg.pred_next.push(cfg.pred_head[to])
+    cfg.pred_head[to] = pe
+}
+
+pub fn build_mir_cfg(p: mir.MirProgram, body_id: i64) -> MirCfg {
+    let body = p.bodies[body_id]
+    let bcount = body.blocks_len
+    let entry_rel = body.entry - body.blocks_start
+    let mut cfg = MirCfg {
+        body_id: body_id,
+        bcount: bcount,
+        blocks_start: body.blocks_start,
+        locals_start: body.locals_start,
+        w: body.locals_len,
+        entry_rel: entry_rel,
+        succ_head: [],
+        succ_to: [],
+        succ_next: [],
+        pred_head: [],
+        pred_from: [],
+        pred_next: [],
+        pred_count_reach: [],
+        reachable: [],
+        rpo: [],
+        rpo_index: [],
+        return_blocks: [],
+    }
     let mut i: i64 = 0
     while i < bcount {
-        in_loop.push(false)
-        disc.push(-1)
-        low.push(0)
-        on_stk.push(false)
+        cfg.succ_head.push(-1)
+        cfg.pred_head.push(-1)
+        cfg.pred_count_reach.push(0)
+        cfg.reachable.push(false)
+        cfg.rpo_index.push(-1)
         i += 1
     }
-    let mut tstk: [i64] = []
-    let mut dv: [i64] = []
-    let mut de: [i64] = []
-    let mut timer: i64 = 0
-    let mut start: i64 = 0
-    while start < bcount {
-        if reachable[start] and disc[start] < 0 {
-            disc[start] = timer low[start] = timer timer += 1
-            tstk.push(start) on_stk[start] = true
-            dv.push(start) de.push(succ_head[start])
-            while not dv.is_empty() {
-                let top = dv.len - 1
-                let u = dv[top]
-                let e = de[top]
-                if e >= 0 {
-                    de[top] = succ_next[e]
-                    let w = succ_to[e]
-                    if w == u { in_loop[u] = true }
-                    if disc[w] < 0 {
-                        disc[w] = timer low[w] = timer timer += 1
-                        tstk.push(w) on_stk[w] = true
-                        dv.push(w) de.push(succ_head[w])
-                    } else if on_stk[w] and disc[w] < low[u] {
-                        low[u] = disc[w]
-                    }
-                } else {
-                    let _ = dv.pop()
-                    let _ = de.pop()
-                    if not dv.is_empty() {
-                        let par = dv[dv.len - 1]
-                        if low[u] < low[par] { low[par] = low[u] }
-                    }
-                    if low[u] == disc[u] {
-                        let mut members: [i64] = []
-                        let mut done = false
-                        while not done {
-                            let m = tstk[tstk.len - 1]
-                            let _ = tstk.pop()
-                            on_stk[m] = false
-                            members.push(m)
-                            if m == u { done = true }
-                        }
-                        if members.len >= 2 {
-                            for m in members { in_loop[m] = true }
-                        }
-                    }
-                }
-            }
-        }
-        start += 1
+    if bcount == 0 or entry_rel < 0 or entry_rel >= bcount {
+        return cfg
     }
-    return in_loop
-}
-
-fn strictly_dom(tin: [i64], tout: [i64], a: i64, b: i64) -> bool {
-    return a != b and tin[a] >= 0 and tin[b] >= 0 and tin[a] < tin[b] and tout[b] <= tout[a]
+    i = 0
+    while i < bcount {
+        let block = p.blocks[body.blocks_start + i]
+        let term = p.terminators[block.terminator]
+        if term.kind == mir.TerminatorKind.Goto {
+            mir_cfg_add_edge(cfg, i, term.target0 - body.blocks_start)
+        } else if term.kind == mir.TerminatorKind.Branch {
+            mir_cfg_add_edge(cfg, i, term.target1 - body.blocks_start)
+            mir_cfg_add_edge(cfg, i, term.target0 - body.blocks_start)
+        } else if term.kind == mir.TerminatorKind.Switch {
+            let mut ci = term.cases.len - 1
+            while ci >= 0 {
+                let sc = p.switch_cases[term.cases[ci]]
+                mir_cfg_add_edge(cfg, i, sc.target - body.blocks_start)
+                ci -= 1
+            }
+            mir_cfg_add_edge(cfg, i, term.target0 - body.blocks_start)
+        }
+        i += 1
+    }
+    let (rpo, rpo_index) = compute_rpo(bcount, entry_rel, cfg.succ_head, cfg.succ_to, cfg.succ_next)
+    cfg.rpo = rpo
+    cfg.rpo_index = rpo_index
+    for b in cfg.rpo {
+        cfg.reachable[b] = true
+        if p.terminators[p.blocks[body.blocks_start + b].terminator].kind == mir.TerminatorKind.Return {
+            cfg.return_blocks.push(b)
+        }
+    }
+    for b in cfg.rpo {
+        let mut se = cfg.succ_head[b]
+        while se >= 0 {
+            let dst = cfg.succ_to[se]
+            cfg.pred_count_reach[dst] += 1
+            se = cfg.succ_next[se]
+        }
+    }
+    return cfg
 }
 
 fn verify_storage_scopes(
     p: mir.MirProgram,
-    body_id: i64,
-    reachable: [bool],
-    pred_head: [i64],
-    pred_from: [i64],
-    pred_next: [i64],
-    succ_head: [i64],
-    succ_to: [i64],
-    succ_next: [i64],
+    cfg: MirCfg,
     errors: mut [str],
 ) {
-    let body = p.bodies[body_id]
-    let width = body.locals_len
-    let bcount = body.blocks_len
+    let body = p.bodies[cfg.body_id]
+    let width = cfg.w
+    let bcount = cfg.bcount
+    let entry_rel = cfg.entry_rel
     if width == 0 or bcount == 0 { return }
 
     // Quick scan to detect whether any storage markers exist in reachable blocks.
     let mut has_any = false
     let mut b: i64 = 0
-    while b < bcount {
-        if reachable[b] {
+    while b < bcount and not has_any {
+        if cfg.reachable[b] {
             let block = p.blocks[body.blocks_start + b]
-            for sid in block.statements {
-                let k = p.statements[sid].kind
+            let mut si: i64 = 0
+            while si < block.statements.len and not has_any {
+                let k = p.statements[block.statements[si]].kind
                 if k == mir.StatementKind.StorageLive or k == mir.StatementKind.StorageDead {
                     has_any = true
                 }
+                si += 1
             }
         }
         b += 1
@@ -1288,31 +1324,32 @@ fn verify_storage_scopes(
         first_block: [],
         multi_block: [],
         touch_stamp: [],
+        touch_id: [],
         touch_head: [],
+        block_touch_head: [],
+        touch_var: [],
         touch_block: [],
         touch_next: [],
+        touch_next_block: [],
+        touch_exit_mark: [],
+        touch_in_l: [],
+        touch_in_d: [],
     }
-    let mut live_block: [i64] = []
-    let mut live_count: [i64] = []
-    let mut dead_block: [i64] = []
-    let mut dead_count: [i64] = []
     let mut v: i64 = 0
     while v < width {
         st.has_marker.push(false)
         st.first_block.push(-1)
         st.multi_block.push(false)
         st.touch_stamp.push(-1)
+        st.touch_id.push(-1)
         st.touch_head.push(-1)
-        live_block.push(-1)
-        live_count.push(0)
-        dead_block.push(-1)
-        dead_count.push(0)
         v += 1
     }
-    let mut return_blocks: [i64] = []
+    b = 0
+    while b < bcount { st.block_touch_head.push(-1) b += 1 }
     b = 0
     while b < bcount {
-        if reachable[b] {
+        if cfg.reachable[b] {
             st.cur_block = b
             let block = p.blocks[body.blocks_start + b]
             for sid in block.statements {
@@ -1320,15 +1357,13 @@ fn verify_storage_scopes(
                 if stmt.kind == mir.StatementKind.StorageLive {
                     let lv = p.places[stmt.place].local - body.locals_start
                     st.has_marker[lv] = true
-                    live_block[lv] = b
-                    live_count[lv] += 1
-                    scope_touch_local(st, lv)
+                    let tid = scope_touch_local(st, lv)
+                    st.touch_exit_mark[tid] = 1
                 } else if stmt.kind == mir.StatementKind.StorageDead {
                     let lv = p.places[stmt.place].local - body.locals_start
                     st.has_marker[lv] = true
-                    dead_block[lv] = b
-                    dead_count[lv] += 1
-                    scope_touch_local(st, lv)
+                    let tid = scope_touch_local(st, lv)
+                    st.touch_exit_mark[tid] = 2
                 } else if stmt.kind == mir.StatementKind.Assign {
                     let rv = p.values[stmt.value]
                     for oid in rv.operands { scope_touch_operand(p, st, oid, 0) }
@@ -1348,18 +1383,17 @@ fn verify_storage_scopes(
             }
             let term = p.terminators[block.terminator]
             if term.operand != mir.NO_ID { scope_touch_operand(p, st, term.operand, 0) }
-            if term.kind == mir.TerminatorKind.Return { return_blocks.push(b) }
         }
         b += 1
     }
 
-    // Partition marked locals into single-block fast-path and cross-block candidates.
+    // Partition marked locals into single-block and cross-block candidates.
     let mut block_single_head: [i64] = []
     b = 0
     while b < bcount { block_single_head.push(-1) b += 1 }
     let mut single_var: [i64] = []
     let mut single_next: [i64] = []
-    let mut cross_raw: [i64] = []
+    let mut cross: [i64] = []
     v = 0
     while v < width {
         if st.has_marker[v] {
@@ -1370,7 +1404,7 @@ fn verify_storage_scopes(
                 single_next.push(block_single_head[fb])
                 block_single_head[fb] = id
             } else {
-                cross_raw.push(v)
+                cross.push(v)
             }
         }
         v += 1
@@ -1388,7 +1422,7 @@ fn verify_storage_scopes(
     }
     let mut cur_filter: i64 = 0
 
-    // Fast path 1: simulate single-block marked locals in O(statements).
+    // Simulate single-block marked locals in O(statements).
     b = 0
     while b < bcount {
         if block_single_head[b] >= 0 {
@@ -1412,7 +1446,7 @@ fn verify_storage_scopes(
                     if term_is_ret {
                         errors.push("local storage still live at return")
                     } else if errors.len == prev_errs {
-                        cross_raw.push(sv)
+                        cross.push(sv)
                     }
                 }
                 cur = single_next[cur]
@@ -1420,285 +1454,290 @@ fn verify_storage_scopes(
         }
         b += 1
     }
-    if cross_raw.is_empty() { return }
-
-    // Compute O(B + E) dominator tree, post-dominator tree, and SCC loop membership once for the body.
-    let entry_rel = body.entry - body.blocks_start
-    let (dom_tin, dom_tout, rpo_index) = compute_dom_intervals(bcount, entry_rel, succ_head, succ_to, succ_next, pred_head, pred_from, pred_next)
-    let in_loop = compute_in_loop(bcount, reachable, succ_head, succ_to, succ_next)
-
-    // Reverse CFG with virtual EXIT node `bcount` connected to all reachable Return blocks.
-    let vexit = bcount
-    let mut r_succ_head: [i64] = []
-    let mut r_pred_head: [i64] = []
-    b = 0
-    while b <= bcount {
-        r_succ_head.push(-1)
-        r_pred_head.push(-1)
-        b += 1
-    }
-    let mut r_succ_to: [i64] = []
-    let mut r_succ_next: [i64] = []
-    let mut r_pred_from: [i64] = []
-    let mut r_pred_next: [i64] = []
-    for rb in return_blocks {
-        let e1 = r_succ_to.len
-        r_succ_to.push(rb) r_succ_next.push(r_succ_head[vexit]) r_succ_head[vexit] = e1
-        let e2 = r_pred_from.len
-        r_pred_from.push(vexit) r_pred_next.push(r_pred_head[rb]) r_pred_head[rb] = e2
-    }
-    b = 0
-    while b < bcount {
-        if reachable[b] {
-            let mut se = succ_head[b]
-            while se >= 0 {
-                let dst = succ_to[se]
-                let e1 = r_succ_to.len
-                r_succ_to.push(b) r_succ_next.push(r_succ_head[dst]) r_succ_head[dst] = e1
-                let e2 = r_pred_from.len
-                r_pred_from.push(dst) r_pred_next.push(r_pred_head[b]) r_pred_head[b] = e2
-                se = succ_next[se]
-            }
-        }
-        b += 1
-    }
-    let (pdom_tin, pdom_tout, _) = compute_dom_intervals(bcount + 1, vexit, r_succ_head, r_succ_to, r_succ_next, r_pred_head, r_pred_from, r_pred_next)
-
-    // Fast path 2: O(1) dominator/post-dominator verification for acyclic single-Live / single-Dead locals.
-    let mut fast_l_head: [i64] = []
-    let mut fast_d_head: [i64] = []
-    b = 0
-    while b < bcount { fast_l_head.push(-1) fast_d_head.push(-1) b += 1 }
-    let mut fast_var: [i64] = []
-    let mut fast_next: [i64] = []
-    let mut cross: [i64] = []
-
-    for cv in cross_raw {
-        let lb = live_block[cv]
-        let db = dead_block[cv]
-        let mut fast_ok = false
-        if live_count[cv] == 1 and dead_count[cv] == 1 and lb >= 0 and db >= 0 and lb != db
-            and not in_loop[lb] and not in_loop[db]
-            and strictly_dom(dom_tin, dom_tout, lb, db)
-            and strictly_dom(pdom_tin, pdom_tout, db, lb)
-        {
-            fast_ok = true
-            let mut te = st.touch_head[cv]
-            while te >= 0 and fast_ok {
-                let tb = st.touch_block[te]
-                if tb != lb and tb != db {
-                    if not strictly_dom(dom_tin, dom_tout, lb, tb) or not strictly_dom(pdom_tin, pdom_tout, db, tb) {
-                        fast_ok = false
-                    }
-                }
-                te = st.touch_next[te]
-            }
-        }
-        if fast_ok {
-            let i1 = fast_var.len
-            fast_var.push(cv) fast_next.push(fast_l_head[lb]) fast_l_head[lb] = i1
-            let i2 = fast_var.len
-            fast_var.push(cv) fast_next.push(fast_d_head[db]) fast_d_head[db] = i2
-        } else {
-            cross.push(cv)
-        }
-    }
-
-    // Verify intra-block statement order at L (starting DEAD) and D (starting LIVE) for fast-path locals.
-    b = 0
-    while b < bcount {
-        if fast_l_head[b] >= 0 {
-            cur_filter += 1
-            let mut cur = fast_l_head[b]
-            while cur >= 0 {
-                let fv = fast_var[cur]
-                filter_stamp[fv] = cur_filter
-                d_state[fv] = true
-                l_state[fv] = false
-                cur = fast_next[cur]
-            }
-            scope_sim_block(p, body.locals_start, p.blocks[body.blocks_start + b], filter_stamp, cur_filter, d_state, l_state, errors)
-        }
-        if fast_d_head[b] >= 0 {
-            cur_filter += 1
-            let mut cur = fast_d_head[b]
-            while cur >= 0 {
-                let fv = fast_var[cur]
-                filter_stamp[fv] = cur_filter
-                d_state[fv] = false
-                l_state[fv] = true
-                cur = fast_next[cur]
-            }
-            scope_sim_block(p, body.locals_start, p.blocks[body.blocks_start + b], filter_stamp, cur_filter, d_state, l_state, errors)
-        }
-        b += 1
-    }
     if cross.is_empty() { return }
 
-    // Cross-block sparse RPO-worklist bit-parallel forward dataflow (64 locals per batch).
+    // Cross-block sparse RPO-worklist bit-parallel forward dataflow (up to 512 locals = 8 x 64-bit words per batch).
     let mut is_return: [bool] = []
+    let mut active_stamp: [i64] = []
+    b = 0
+    while b < bcount {
+        is_return.push(false)
+        active_stamp.push(0)
+        b += 1
+    }
+    for rb in cfg.return_blocks { is_return[rb] = true }
+    let wshift = if cross.len > 256 { 3 } else if cross.len > 128 { 2 } else if cross.len > 64 { 1 } else { 0 }
+    let max_batch = 64 << wshift
+    let total_words = bcount << wshift
     let mut in_d: [u64] = []
     let mut in_l: [u64] = []
     let mut out_d: [u64] = []
     let mut out_l: [u64] = []
     let mut gen_l: [u64] = []
     let mut gen_d: [u64] = []
-    let mut touched_mask: [u64] = []
-    let mut queued: [bool] = []
-    let mut active_stamp: [i64] = []
-    b = 0
-    while b < bcount {
-        is_return.push(false)
+    let mut wi: i64 = 0
+    while wi < total_words {
         in_d.push(0) in_l.push(0) out_d.push(0) out_l.push(0)
-        gen_l.push(0) gen_d.push(0) touched_mask.push(0)
-        queued.push(false) active_stamp.push(0)
-        b += 1
+        gen_l.push(0) gen_d.push(0)
+        wi += 1
     }
-    for rb in return_blocks { is_return[rb] = true }
+    let mut is_cross: [bool] = []
+    v = 0
+    while v < width { is_cross.push(false) v += 1 }
+    for cv in cross { is_cross[cv] = true }
+
+    let mut wl = rpo_work_new(cfg.rpo.len)
     let all: u64 = 18446744073709551615
+    let one: u64 = 1
     let mut batch_id: i64 = 0
     let mut base: i64 = 0
+    let mut yl_buf: [u64] = [0, 0, 0, 0, 0, 0, 0, 0]
     while base < cross.len {
         batch_id += 1
         let mut batch_count = cross.len - base
-        if batch_count > 64 { batch_count = 64 }
+        if batch_count > max_batch { batch_count = max_batch }
+        let words = (batch_count + 63) >> 6
         let mut active: [i64] = []
-        let mut touched_blocks: [i64] = []
-        cur_filter += 1
         let mut n: i64 = 0
         while n < batch_count {
             let cv = cross[base + n]
-            let one: u64 = 1
-            let bit = one << n
-            filter_stamp[cv] = cur_filter
+            let w = n >> 6
+            let bit = one << (n & 63)
             let mut te = st.touch_head[cv]
             while te >= 0 {
                 let tb = st.touch_block[te]
                 if active_stamp[tb] != batch_id { active_stamp[tb] = batch_id active.push(tb) }
-                if touched_mask[tb] == 0 { touched_blocks.push(tb) }
-                touched_mask[tb] = touched_mask[tb] | bit
+                let em = st.touch_exit_mark[te]
+                let idx = (tb << wshift) + w
+                if em == 1 { gen_l[idx] = gen_l[idx] | bit }
+                else if em == 2 { gen_d[idx] = gen_d[idx] | bit }
                 te = st.touch_next[te]
             }
             n += 1
         }
-        for tb in touched_blocks {
-            let block = p.blocks[body.blocks_start + tb]
-            for sid in block.statements {
-                let stmt = p.statements[sid]
-                if stmt.kind == mir.StatementKind.StorageLive or stmt.kind == mir.StatementKind.StorageDead {
-                    let lv = p.places[stmt.place].local - body.locals_start
-                    if filter_stamp[lv] == cur_filter {
-                        let mut k: i64 = 0
-                        while k < batch_count and cross[base + k] != lv { k += 1 }
-                        if k < batch_count {
-                            let one: u64 = 1
-                            let bit = one << k
-                            if stmt.kind == mir.StatementKind.StorageLive {
-                                gen_l[tb] = gen_l[tb] | bit
-                                gen_d[tb] = gen_d[tb] & (bit ^ all)
-                            } else {
-                                gen_d[tb] = gen_d[tb] | bit
-                                gen_l[tb] = gen_l[tb] & (bit ^ all)
-                            }
-                        }
-                    }
-                }
-            }
-        }
         // Pass A: sparse RPO-ordered forward LIVE propagation.
-        let mut work: [i64] = []
-        for tb in touched_blocks {
-            if gen_l[tb] != 0 and not queued[tb] {
-                queued[tb] = true
-                scope_work_push(rpo_index, work, tb)
-            }
+        for tb in active {
+            let toff = tb << wshift
+            let mut any_g: u64 = 0
+            let mut k: i64 = 0
+            while k < words { any_g = any_g | gen_l[toff + k] k += 1 }
+            if any_g != 0 { rpo_work_push(wl, cfg.rpo_index[tb]) }
         }
-        while not work.is_empty() {
-            let cur = scope_work_pop(rpo_index, work)
-            queued[cur] = false
-            let yl = (in_l[cur] & (gen_d[cur] ^ all)) | gen_l[cur]
-            if yl != out_l[cur] {
-                out_l[cur] = yl
-                let mut se = succ_head[cur]
+        while wl.count > 0 {
+            let cur = cfg.rpo[rpo_work_pop_fwd(wl)]
+            let coff = cur << wshift
+            let mut out_changed = false
+            let mut k: i64 = 0
+            while k < words {
+                let ck = coff + k
+                let yl = (in_l[ck] & (gen_d[ck] ^ all)) | gen_l[ck]
+                yl_buf[k] = yl
+                if yl != out_l[ck] {
+                    out_l[ck] = yl
+                    out_changed = true
+                }
+                k += 1
+            }
+            if out_changed {
+                let mut se = cfg.succ_head[cur]
                 while se >= 0 {
-                    let succ = succ_to[se]
-                    let add = yl & (in_l[succ] ^ all)
-                    if add != 0 {
-                        if active_stamp[succ] != batch_id { active_stamp[succ] = batch_id active.push(succ) }
-                        in_l[succ] = in_l[succ] | add
-                        if not queued[succ] { queued[succ] = true scope_work_push(rpo_index, work, succ) }
+                    let succ = cfg.succ_to[se]
+                    let soff = succ << wshift
+                    let mut pushed = false
+                    k = 0
+                    while k < words {
+                        let sk = soff + k
+                        let add = yl_buf[k] & (in_l[sk] ^ all)
+                        if add != 0 {
+                            in_l[sk] = in_l[sk] | add
+                            pushed = true
+                        }
+                        k += 1
                     }
-                    se = succ_next[se]
+                    if pushed {
+                        if active_stamp[succ] != batch_id { active_stamp[succ] = batch_id active.push(succ) }
+                        rpo_work_push(wl, cfg.rpo_index[succ])
+                    }
+                    se = cfg.succ_next[se]
                 }
             }
         }
         for cur in active {
-            if is_return[cur] and out_l[cur] != 0 {
-                n = 0
-                while n < batch_count {
-                    let one: u64 = 1
-                    if (out_l[cur] & (one << n)) != 0 {
-                        errors.push("local storage still live at return")
+            if is_return[cur] {
+                let coff = cur << wshift
+                let mut any_o: u64 = 0
+                let mut k: i64 = 0
+                while k < words { any_o = any_o | out_l[coff + k] k += 1 }
+                if any_o != 0 {
+                    n = 0
+                    while n < batch_count {
+                        if (out_l[coff + (n >> 6)] & (one << (n & 63))) != 0 {
+                            errors.push("local storage still live at return")
+                        }
+                        n += 1
                     }
-                    n += 1
                 }
             }
         }
         // Pass B: sparse RPO-ordered forward DEAD propagation strictly inside LIVE blocks.
+        let mut any_d_seeded = false
         for cur in active {
-            if in_l[cur] != 0 {
-                let mut seed_d: u64 = if cur == entry_rel { in_l[cur] } else { 0 }
-                let mut pe = pred_head[cur]
-                while pe >= 0 {
-                    let pred = pred_from[pe]
-                    if reachable[pred] {
-                        seed_d = seed_d | (in_l[cur] & (out_l[pred] ^ all))
+            if cur == entry_rel or cfg.pred_count_reach[cur] >= 2 {
+                let coff = cur << wshift
+                let mut any_in: u64 = 0
+                let mut k: i64 = 0
+                while k < words { any_in = any_in | in_l[coff + k] k += 1 }
+                if any_in != 0 {
+                    let mut seeded = false
+                    k = 0
+                    while k < words {
+                        let ck = coff + k
+                        let cur_il = in_l[ck]
+                        if cur_il != 0 {
+                            let mut seed_d: u64 = if cur == entry_rel { cur_il } else { 0 }
+                            let mut pe = cfg.pred_head[cur]
+                            while pe >= 0 {
+                                let pred = cfg.pred_from[pe]
+                                if cfg.reachable[pred] {
+                                    seed_d = seed_d | (cur_il & (out_l[(pred << wshift) + k] ^ all))
+                                }
+                                pe = cfg.pred_next[pe]
+                            }
+                            if seed_d != 0 {
+                                in_d[ck] = seed_d
+                                seeded = true
+                            }
+                        }
+                        k += 1
                     }
-                    pe = pred_next[pe]
-                }
-                if seed_d != 0 {
-                    in_d[cur] = seed_d
-                    if not queued[cur] { queued[cur] = true scope_work_push(rpo_index, work, cur) }
+                    if seeded { any_d_seeded = true rpo_work_push(wl, cfg.rpo_index[cur]) }
                 }
             }
         }
-        while not work.is_empty() {
-            let cur = scope_work_pop(rpo_index, work)
-            queued[cur] = false
-            let yd = (in_d[cur] & (gen_l[cur] ^ all)) & out_l[cur]
-            if yd != out_d[cur] {
-                out_d[cur] = yd
-                let mut se = succ_head[cur]
+        while wl.count > 0 {
+            let cur = cfg.rpo[rpo_work_pop_fwd(wl)]
+            let coff = cur << wshift
+            let mut out_changed = false
+            let mut k: i64 = 0
+            while k < words {
+                let ck = coff + k
+                let yd = (in_d[ck] & (gen_l[ck] ^ all)) & out_l[ck]
+                yl_buf[k] = yd
+                if yd != out_d[ck] {
+                    out_d[ck] = yd
+                    out_changed = true
+                }
+                k += 1
+            }
+            if out_changed {
+                let mut se = cfg.succ_head[cur]
                 while se >= 0 {
-                    let succ = succ_to[se]
-                    let add = yd & in_l[succ] & (in_d[succ] ^ all)
-                    if add != 0 {
-                        in_d[succ] = in_d[succ] | add
-                        if not queued[succ] { queued[succ] = true scope_work_push(rpo_index, work, succ) }
+                    let succ = cfg.succ_to[se]
+                    let soff = succ << wshift
+                    let mut pushed = false
+                    k = 0
+                    while k < words {
+                        let sk = soff + k
+                        let add = yl_buf[k] & in_l[sk] & (in_d[sk] ^ all)
+                        if add != 0 {
+                            in_d[sk] = in_d[sk] | add
+                            pushed = true
+                        }
+                        k += 1
                     }
-                    se = succ_next[se]
+                    if pushed { rpo_work_push(wl, cfg.rpo_index[succ]) }
+                    se = cfg.succ_next[se]
                 }
             }
         }
-        for tb in touched_blocks {
-            n = 0
-            while n < batch_count {
-                let cv = cross[base + n]
-                let one: u64 = 1
-                let bit = one << n
-                let is_live = (in_l[tb] & bit) != 0
-                l_state[cv] = is_live
-                d_state[cv] = (not is_live) or ((in_d[tb] & bit) != 0)
-                n += 1
+        // Store entry states on touch nodes so each block is simulated once across all batches.
+        n = 0
+        while n < batch_count {
+            let cv = cross[base + n]
+            let w = n >> 6
+            let bit = one << (n & 63)
+            let mut te = st.touch_head[cv]
+            while te >= 0 {
+                let tb = st.touch_block[te]
+                let idx = (tb << wshift) + w
+                let is_live = (in_l[idx] & bit) != 0
+                st.touch_in_l[te] = is_live
+                st.touch_in_d[te] = (not is_live) or ((in_d[idx] & bit) != 0)
+                te = st.touch_next[te]
             }
-            scope_sim_block(p, body.locals_start, p.blocks[body.blocks_start + tb], filter_stamp, cur_filter, d_state, l_state, errors)
+            n += 1
         }
         for cur in active {
-            in_d[cur] = 0 in_l[cur] = 0 out_d[cur] = 0 out_l[cur] = 0
-            gen_l[cur] = 0 gen_d[cur] = 0 touched_mask[cur] = 0
+            let coff = cur << wshift
+            let mut k: i64 = 0
+            while k < words {
+                in_l[coff + k] = 0 out_l[coff + k] = 0
+                gen_l[coff + k] = 0 gen_d[coff + k] = 0
+                if any_d_seeded { in_d[coff + k] = 0 out_d[coff + k] = 0 }
+                k += 1
+            }
         }
         base += batch_count
     }
+
+    // Single intra-block simulation pass over reachable blocks touched by cross-block locals.
+    b = 0
+    while b < bcount {
+        if cfg.reachable[b] and st.block_touch_head[b] >= 0 {
+            cur_filter += 1
+            let mut any_in_block = false
+            let mut tid = st.block_touch_head[b]
+            while tid >= 0 {
+                let tv = st.touch_var[tid]
+                if is_cross[tv] {
+                    filter_stamp[tv] = cur_filter
+                    l_state[tv] = st.touch_in_l[tid]
+                    d_state[tv] = st.touch_in_d[tid]
+                    any_in_block = true
+                }
+                tid = st.touch_next_block[tid]
+            }
+            if any_in_block {
+                scope_sim_block(p, body.locals_start, p.blocks[body.blocks_start + b], filter_stamp, cur_filter, d_state, l_state, errors)
+            }
+        }
+        b += 1
+    }
+}
+
+pub fn verify_structural(p: mir.MirProgram) -> [str] {
+    return structural(p)
+}
+
+// Post-own verification: `own.check_body` has already verified 4-bit initialization and move
+// soundness (strictly stronger than M-04), so verify all operand entries and M-06 storage scopes.
+pub fn verify_post_own(p: mir.MirProgram) -> [str] {
+    let mut errors: [str] = []
+    let op_len = p.operands.len
+    let pl_len = p.places.len
+    let mut oid: i64 = 0
+    while oid < op_len {
+        let op = p.operands[oid]
+        if op.kind != mir.OperandKind.Constant {
+            if not valid(op.place, pl_len) {
+                errors.push("operand place out of range")
+            } else if op.kind == mir.OperandKind.Move and not p.places[op.place].projections.is_empty() {
+                errors.push("move out of projected place")
+            }
+        }
+        oid += 1
+    }
+    if not errors.is_empty() { return errors }
+    let mut i: i64 = 0
+    while i < p.bodies.len {
+        let body = p.bodies[i]
+        if body.blocks_len > 0 and body.locals_len > 0 {
+            let cfg = build_mir_cfg(p, i)
+            verify_storage_scopes(p, cfg, errors)
+        }
+        i += 1
+    }
+    return errors
 }
 
 pub fn verify(p: mir.MirProgram) -> [str] {
@@ -2328,4 +2367,104 @@ test "M-06 verifier rejects out-of-scope use before live, after dead, across bra
     let bad_sl = mir.add_statement(p4, mir.MirStatement { kind: mir.StatementKind.StorageLive, place: 0, value: -1, call: -1, span: s })
     p4.blocks[0].statements = [bad_sl]
     assert verify(p4).contains("storage marker on parameter")
+}
+
+test "M-06 loop-nesting single-range fast path accepts valid loop scopes and rejects loop hazards" {
+    let s = source.span_point(0, 0)
+    // 1. Valid multi-block scope inside a loop: bb0(H) -> bb1(live+init) -> bb2(use+dead) -> bb0, bb0 -> bb3(ret)
+    let mut p1 = test_program()
+    let sl1 = mir.add_statement(p1, mir.MirStatement { kind: mir.StatementKind.StorageLive, place: 0, value: -1, call: -1, span: s })
+    let sd1 = mir.add_statement(p1, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: 0, value: -1, call: -1, span: s })
+    let c1 = mir.add_operand(p1, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.Bool, reference_id: -1, bool_value: true, ty: types.TY_BOOL, place: -1, text: "true", span: s })
+    let br1 = mir.add_terminator(p1, mir.MirTerminator { kind: mir.TerminatorKind.Branch, operand: c1, target0: 1, target1: 3, text: "", trap_code: "", cases: [], span: s })
+    let go2 = mir.add_terminator(p1, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: 2, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    let go0 = mir.add_terminator(p1, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: 0, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    let ret1 = mir.add_terminator(p1, mir.MirTerminator { kind: mir.TerminatorKind.Return, operand: -1, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    p1.blocks[0].statements = []
+    p1.blocks[0].terminator = br1
+    mir.add_block(p1, mir.MirBlock { body: 0, statements: [sl1, 0], terminator: go2, span: s })
+    mir.add_block(p1, mir.MirBlock { body: 0, statements: [1, sd1], terminator: go0, span: s })
+    mir.add_block(p1, mir.MirBlock { body: 0, statements: [], terminator: ret1, span: s })
+    assert verify(p1).is_empty()
+
+    // 2. Self-loop on live block (bb1 -> bb1 | bb2 -> ret): db post-dominates lb, must catch double StorageLive.
+    let mut p2 = test_program()
+    let sl2 = mir.add_statement(p2, mir.MirStatement { kind: mir.StatementKind.StorageLive, place: 0, value: -1, call: -1, span: s })
+    let sd2 = mir.add_statement(p2, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: 0, value: -1, call: -1, span: s })
+    let c2 = mir.add_operand(p2, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.Bool, reference_id: -1, bool_value: true, ty: types.TY_BOOL, place: -1, text: "true", span: s })
+    let go1_2 = mir.add_terminator(p2, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: 1, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    let br_self = mir.add_terminator(p2, mir.MirTerminator { kind: mir.TerminatorKind.Branch, operand: c2, target0: 1, target1: 2, text: "", trap_code: "", cases: [], span: s })
+    p2.blocks[0].statements = []
+    p2.blocks[0].terminator = go1_2
+    mir.add_block(p2, mir.MirBlock { body: 0, statements: [sl2, 0], terminator: br_self, span: s })
+    mir.add_block(p2, mir.MirBlock { body: 0, statements: [1, sd2], terminator: 0, span: s })
+    assert verify(p2).contains("storage live on already live local")
+
+    // 3. Double StorageDead inside an inner loop (bb0 live -> bb1 inner loop dead -> bb1 | bb2 ret).
+    let mut p3 = test_program()
+    let sl3 = mir.add_statement(p3, mir.MirStatement { kind: mir.StatementKind.StorageLive, place: 0, value: -1, call: -1, span: s })
+    let sd3 = mir.add_statement(p3, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: 0, value: -1, call: -1, span: s })
+    let c3 = mir.add_operand(p3, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.Bool, reference_id: -1, bool_value: true, ty: types.TY_BOOL, place: -1, text: "true", span: s })
+    let go1_3 = mir.add_terminator(p3, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: 1, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    let br_dead = mir.add_terminator(p3, mir.MirTerminator { kind: mir.TerminatorKind.Branch, operand: c3, target0: 1, target1: 2, text: "", trap_code: "", cases: [], span: s })
+    p3.blocks[0].statements = [sl3, 0]
+    p3.blocks[0].terminator = go1_3
+    mir.add_block(p3, mir.MirBlock { body: 0, statements: [sd3], terminator: br_dead, span: s })
+    mir.add_block(p3, mir.MirBlock { body: 0, statements: [], terminator: 0, span: s })
+    assert verify(p3).contains("storage dead on inactive local")
+
+    // 4. Use after StorageDead before loop back-edge (bb0(H) -> bb1(live) -> bb2(dead) -> bb3(use) -> bb0, bb0 -> bb4(ret)).
+    let mut p4 = test_program()
+    let sl4 = mir.add_statement(p4, mir.MirStatement { kind: mir.StatementKind.StorageLive, place: 0, value: -1, call: -1, span: s })
+    let sd4 = mir.add_statement(p4, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: 0, value: -1, call: -1, span: s })
+    let c4 = mir.add_operand(p4, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.Bool, reference_id: -1, bool_value: true, ty: types.TY_BOOL, place: -1, text: "true", span: s })
+    let br4 = mir.add_terminator(p4, mir.MirTerminator { kind: mir.TerminatorKind.Branch, operand: c4, target0: 1, target1: 4, text: "", trap_code: "", cases: [], span: s })
+    let g2_4 = mir.add_terminator(p4, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: 2, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    let g3_4 = mir.add_terminator(p4, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: 3, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    let g0_4 = mir.add_terminator(p4, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: 0, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    let ret4 = mir.add_terminator(p4, mir.MirTerminator { kind: mir.TerminatorKind.Return, operand: -1, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    p4.blocks[0].statements = []
+    p4.blocks[0].terminator = br4
+    mir.add_block(p4, mir.MirBlock { body: 0, statements: [sl4, 0], terminator: g2_4, span: s })
+    mir.add_block(p4, mir.MirBlock { body: 0, statements: [sd4], terminator: g3_4, span: s })
+    mir.add_block(p4, mir.MirBlock { body: 0, statements: [1], terminator: g0_4, span: s })
+    mir.add_block(p4, mir.MirBlock { body: 0, statements: [], terminator: ret4, span: s })
+    let e4 = verify(p4)
+    assert e4.contains("use of local outside its live storage scope")
+    assert e4.contains("read of uninitialized place")
+
+    // 5. Valid outer-loop local spanning across an inner loop:
+    // bb0(H1) -> bb1(live+init) -> bb2(H2) -> bb3(use) -> bb2, bb2 -> bb4(dead) -> bb0, bb0 -> bb5(ret)
+    let mut p5 = test_program()
+    let sl5 = mir.add_statement(p5, mir.MirStatement { kind: mir.StatementKind.StorageLive, place: 0, value: -1, call: -1, span: s })
+    let sd5 = mir.add_statement(p5, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: 0, value: -1, call: -1, span: s })
+    let c5 = mir.add_operand(p5, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.Bool, reference_id: -1, bool_value: true, ty: types.TY_BOOL, place: -1, text: "true", span: s })
+    let br_h1 = mir.add_terminator(p5, mir.MirTerminator { kind: mir.TerminatorKind.Branch, operand: c5, target0: 1, target1: 5, text: "", trap_code: "", cases: [], span: s })
+    let g_h2 = mir.add_terminator(p5, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: 2, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    let br_h2 = mir.add_terminator(p5, mir.MirTerminator { kind: mir.TerminatorKind.Branch, operand: c5, target0: 3, target1: 4, text: "", trap_code: "", cases: [], span: s })
+    let g_h1 = mir.add_terminator(p5, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: 0, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    let ret5 = mir.add_terminator(p5, mir.MirTerminator { kind: mir.TerminatorKind.Return, operand: -1, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    p5.blocks[0].statements = []
+    p5.blocks[0].terminator = br_h1
+    mir.add_block(p5, mir.MirBlock { body: 0, statements: [sl5, 0], terminator: g_h2, span: s })
+    mir.add_block(p5, mir.MirBlock { body: 0, statements: [], terminator: br_h2, span: s })
+    mir.add_block(p5, mir.MirBlock { body: 0, statements: [1], terminator: g_h2, span: s })
+    mir.add_block(p5, mir.MirBlock { body: 0, statements: [sd5], terminator: g_h1, span: s })
+    mir.add_block(p5, mir.MirBlock { body: 0, statements: [], terminator: ret5, span: s })
+    assert verify(p5).is_empty()
+}
+
+
+test "structural marker cache preserves repeated invalid diagnostics" {
+    let s = source.span_point(0, 0)
+    let mut p = test_program()
+    p.locals[0].origin = mir.LocalOrigin.Param
+    p.bodies[0].param_count = 1
+    let live = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.StorageLive, place: 0, value: -1, call: -1, span: s })
+    let dead = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: 0, value: -1, call: -1, span: s })
+    p.blocks[0].statements = [live, dead]
+    let errors = verify_structural(p)
+    assert errors.len == 2
+    assert errors[0] == "storage marker on parameter"
+    assert errors[1] == "storage marker on parameter"
 }

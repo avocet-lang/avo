@@ -15,6 +15,7 @@ use mir
 use verify
 use lower
 use own
+use own_alias
 use own_borrow
 use own_test
 use interp
@@ -201,7 +202,7 @@ pub fn run_own_file(path: str) -> i32 {
         io.eprintln(diag.diag_render_all_files(res.hir.sources, lowered.diagnostics))
         return 1
     }
-    let errors = verify.verify(lowered.program)
+    let errors = verify.verify_structural(lowered.program)
     if not errors.is_empty() {
         for error in errors { io.eprintln("internal compiler error: MIR verification: {error}") }
         return 1
@@ -211,7 +212,7 @@ pub fn run_own_file(path: str) -> i32 {
         for oe in own_errors { io.eprintln("internal compiler error: MIR ownership: {own.format_error(oe)}") }
         return 1
     }
-    let post_errors = verify.verify(lowered.program)
+    let post_errors = verify.verify_post_own(lowered.program)
     if not post_errors.is_empty() {
         for error in post_errors { io.eprintln("internal compiler error: MIR verification (post-own): {error}") }
         return 1
@@ -223,6 +224,7 @@ pub fn run_own_file(path: str) -> i32 {
     }
     println(mir.mir_dump(lowered.program))
     if not borrow.call_borrows.is_empty() { println(own_borrow.dump_call_borrows(lowered.program, borrow.call_borrows)) }
+    if not borrow.mutations.is_empty() { println(own_alias.dump_mutations(lowered.program, borrow.mutations)) }
     let rel_dump = own_borrow.dump_release_plan(lowered.program, borrow.release_plan)
     if not rel_dump.is_empty() { println(rel_dump) }
     return 0
@@ -263,18 +265,18 @@ pub fn run_interp_file(path: str, run_tests: bool, run_own: bool) -> i32 {
         io.eprintln(diag.diag_render_all_files(res.hir.sources, lowered.diagnostics))
         return 1
     }
-    let errors = verify.verify(lowered.program)
-    if not errors.is_empty() {
-        for error in errors { io.eprintln("internal compiler error: MIR verification: {error}") }
-        return 1
-    }
     if run_own {
+        let pre_errors = verify.verify_structural(lowered.program)
+        if not pre_errors.is_empty() {
+            for error in pre_errors { io.eprintln("internal compiler error: MIR verification: {error}") }
+            return 1
+        }
         let (_, own_errors) = own.analyze_and_check(lowered.program)
         if not own_errors.is_empty() {
             for oe in own_errors { io.eprintln("internal compiler error: MIR ownership: {own.format_error(oe)}") }
             return 1
         }
-        let post_errors = verify.verify(lowered.program)
+        let post_errors = verify.verify_post_own(lowered.program)
         if not post_errors.is_empty() {
             for error in post_errors { io.eprintln("internal compiler error: MIR verification (post-own): {error}") }
             return 1
@@ -282,6 +284,12 @@ pub fn run_interp_file(path: str, run_tests: bool, run_own: bool) -> i32 {
         let borrow = own_borrow.analyze_program(lowered.program)
         if not borrow.diagnostics.is_empty() {
             io.eprintln(diag.diag_render_all_files(res.hir.sources, diag.diag_sort_by_files(res.hir.sources, borrow.diagnostics)))
+            return 1
+        }
+    } else {
+        let errors = verify.verify(lowered.program)
+        if not errors.is_empty() {
+            for error in errors { io.eprintln("internal compiler error: MIR verification: {error}") }
             return 1
         }
     }

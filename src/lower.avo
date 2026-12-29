@@ -38,7 +38,7 @@ struct Lowerer {
     subst: [i64]
     ended: bool
     scope_starts: [i64]
-    scope_locals: [i64]
+    scope_places: [i64]
 }
 
 fn fn_key(id: i64, args: [i64]) -> str {
@@ -146,24 +146,22 @@ fn emit_stmt(c: mut Lowerer, stmt: mir.MirStatement) {
 }
 
 fn open_scope(c: mut Lowerer) {
-    c.scope_starts.push(c.scope_locals.len)
-}
-
-fn emit_storage_marker(c: mut Lowerer, kind: mir.StatementKind, mir_local: i64, span: source.Span) {
-    let ty = c.p.locals[mir_local].ty
-    let pl = place_local(c, mir_local, ty, span)
-    emit_stmt(c, mir.MirStatement { kind: kind, place: pl, value: -1, call: -1, span: span })
+    c.scope_starts.push(c.scope_places.len)
 }
 
 fn register_scope_local(c: mut Lowerer, mir_local: i64, span: source.Span) {
-    emit_storage_marker(c, mir.StatementKind.StorageLive, mir_local, span)
-    c.scope_locals.push(mir_local)
+    let ty = c.p.locals[mir_local].ty
+    let pl = place_local(c, mir_local, ty, span)
+    emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.StorageLive, place: pl, value: -1, call: -1, span: span })
+    c.scope_places.push(pl)
 }
 
 fn emit_storage_dead_from(c: mut Lowerer, start_idx: i64, span: source.Span) {
-    let mut i = c.scope_locals.len - 1
+    let mut i = c.scope_places.len - 1
     while i >= start_idx {
-        emit_storage_marker(c, mir.StatementKind.StorageDead, c.scope_locals[i], span)
+        // Storage marker identity is the local; the statement retains this occurrence's span.
+        let pl = c.scope_places[i]
+        emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: pl, value: -1, call: -1, span: span })
         i -= 1
     }
 }
@@ -174,8 +172,8 @@ fn close_scope(c: mut Lowerer, span: source.Span) {
     if not c.ended {
         emit_storage_dead_from(c, start, span)
     }
-    while c.scope_locals.len > start {
-        let _ = c.scope_locals.pop()
+    while c.scope_places.len > start {
+        let _ = c.scope_places.pop()
     }
 }
 
@@ -1957,7 +1955,7 @@ fn lower_plan(c: mut Lowerer, id: i64) {
     c.ended = false
     c.pending_statements = []
     c.scope_starts = []
-    c.scope_locals = []
+    c.scope_places = []
     c.hir_locals_start = 0
     c.hir_locals_len = 0
     let mut b = c.p.bodies[id]
@@ -2062,7 +2060,7 @@ fn reject_const_cycles(c: mut Lowerer) {
 }
 
 pub fn lower(h: hir.HirProgram) -> LowerResult {
-    let mut c = Lowerer { h: h, p: mir.mir_new(h.types), diagnostics: [], reported: {:}, plans: [], fn_bodies: {:}, const_bodies: {:}, definitions: {:}, body: -1, block: -1, pending_statements: [], hir_locals_start: 0, hir_locals_len: 0, mir_locals_start: 0, subst: [], ended: false, scope_starts: [], scope_locals: [] }
+    let mut c = Lowerer { h: h, p: mir.mir_new(h.types), diagnostics: [], reported: {:}, plans: [], fn_bodies: {:}, const_bodies: {:}, definitions: {:}, body: -1, block: -1, pending_statements: [], hir_locals_start: 0, hir_locals_len: 0, mir_locals_start: 0, subst: [], ended: false, scope_starts: [], scope_places: [] }
     mir.copy_hir_definitions(c.p, h)
     let mut i: i64 = 0
     for definition in c.p.definitions { c.definitions[definition.ty] = i i += 1 }
@@ -2438,4 +2436,32 @@ test "lower diverging return expression and dead statements cleanly" {
     let result = lower(checked.hir)
     assert result.diagnostics.is_empty()
     assert verify.verify(result.program).is_empty()
+}
+
+test "scope marker places are shared without losing statement locations" {
+    let input = source.source_new(0, "test.avo", "fn f(c: bool) \{ let a = [1] if c \{ return \} \}\nfn main() \{\}\n")
+    let checked = check.check_source(input)
+    assert checked.diagnostics.is_empty()
+    let result = lower(checked.hir)
+    assert result.diagnostics.is_empty()
+    assert verify.verify(result.program).is_empty()
+    let mut marker_place: i64 = -1
+    let mut first_dead_start: i64 = -1
+    let mut dead_count: i64 = 0
+    for stmt in result.program.statements {
+        if stmt.kind == mir.StatementKind.StorageLive or stmt.kind == mir.StatementKind.StorageDead {
+            let place = result.program.places[stmt.place]
+            let local = result.program.locals[place.local]
+            if local.name == "a" {
+                if marker_place < 0 { marker_place = stmt.place }
+                assert stmt.place == marker_place
+                if stmt.kind == mir.StatementKind.StorageDead {
+                    if first_dead_start < 0 { first_dead_start = stmt.span.start }
+                    else { assert stmt.span.start != first_dead_start }
+                    dead_count += 1
+                }
+            }
+        }
+    }
+    assert marker_place >= 0 and dead_count == 2
 }

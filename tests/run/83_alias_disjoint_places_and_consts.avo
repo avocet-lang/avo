@@ -1,0 +1,76 @@
+// Week 13 runtime parity: disjoint mutable access across nested structs, tuples, lists,
+// 2D grids, maps, const indices, dynamic index + distinct fields, and nested calls.
+
+struct Pt {
+    x: i64
+    y: i64
+}
+
+struct Rect {
+    tl: Pt
+    br: Pt
+}
+
+const FIRST_IDX: i64 = 0
+const SECOND_IDX: i64 = 1
+const KEY_A: str = "a"
+const KEY_B: str = "b"
+
+fn sw(a: mut i64, b: mut i64) {
+    let t = a
+    a = b
+    b = t
+}
+
+fn sw_pt(a: mut Pt, b: mut Pt) {
+    let t = a
+    a = b
+    b = t
+}
+
+fn bump(x: mut i64) -> i64 {
+    x += 1
+    return x
+}
+
+fn run_case(i: i64, j: i64) {
+    let mut pt = Pt { x: 1, y: 2 }
+    sw(pt.x, pt.y)
+
+    let mut r = Rect { tl: Pt { x: 10, y: 20 }, br: Pt { x: 30, y: 40 } }
+    sw_pt(r.tl, r.br)
+    sw(r.tl.x, r.br.x)
+
+    let mut t = ((1, 2), (3, 4))
+    sw((t.0).0, (t.0).1)
+    sw((t.0).0, (t.1).0)
+
+    let mut xs = [100, 200, 300]
+    sw(xs[0], xs[1])
+    sw(xs[FIRST_IDX], xs[SECOND_IDX])
+
+    let mut ps = [Pt { x: 1, y: 2 }, Pt { x: 3, y: 4 }]
+    sw(ps[i].x, ps[j].y)
+
+    let mut grid = [[1, 2], [3, 4]]
+    sw(grid[0][i], grid[1][j])
+
+    let mut ms: {str: Pt} = {"a": Pt { x: 5, y: 6 }, "b": Pt { x: 7, y: 8 }}
+    sw(ms[KEY_A].x, ms[KEY_B].x)
+    sw(ms["a"].x, ms["a"].y)
+
+    let mut mi: {i64: i64} = {:}
+    mi[-1] = 11
+    mi[1] = 22
+    sw(mi[-1], mi[1])
+
+    let mut idx = 0
+    sw(idx, xs[bump(idx)])
+
+    println("{pt.x}:{pt.y}|{r.tl.x}:{r.tl.y}:{r.br.x}:{r.br.y}|{(t.0).0}:{(t.0).1}:{(t.1).0}|ps={ps[0].x},{ps[0].y},{ps[1].x},{ps[1].y}|g={grid[0][0]},{grid[0][1]},{grid[1][0]},{grid[1][1]}|m={ms["a"].x},{ms["a"].y},{ms["b"].x}|mi={mi[-1]},{mi[1]}|idx={idx}:{xs[1]}")
+}
+
+fn main() {
+    run_case(0, 1)
+    run_case(0, 0)
+}

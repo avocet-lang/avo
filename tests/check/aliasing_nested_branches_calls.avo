@@ -1,0 +1,230 @@
+// Week 13 E2041 place-conflict matrix across nested access, branches, loops, match,
+// tuples, maps, mutating method receivers, trait-bound methods, and nested calls.
+
+struct Pt {
+    x: i64
+    y: i64
+}
+
+struct Rect {
+    tl: Pt
+    br: Pt
+}
+
+struct Scene {
+    primary: Rect
+    secondary: Rect
+}
+
+trait Mixer {
+    fn mix(mut self, a: mut i64, b: mut i64)
+}
+
+impl Pt {
+    fn absorb(mut self, v: mut i64) {
+        self.x += v
+    }
+
+    fn add_with_snap(mut self, a: mut i64, snap: i64) {
+        self.x += a + snap
+    }
+}
+
+impl Mixer for Pt {
+    fn mix(mut self, a: mut i64, b: mut i64) {
+        self.x += a + b
+    }
+}
+
+enum Mode {
+    Left
+    Right
+}
+
+const IDX_ZERO: i64 = 0
+const IDX_ZERO_ALIAS: i64 = IDX_ZERO
+const IDX_ONE: i64 = 1
+const NEG_ONE: i64 = -1
+const KEY_A: str = "a"
+const KEY_B: str = "b"
+
+fn sw(a: mut i64, b: mut i64) {
+    let t = a
+    a = b
+    b = t
+}
+
+fn sw_pt(a: mut Pt, b: mut Pt) {
+    let t = a
+    a = b
+    b = t
+}
+
+fn sw_tuple(a: mut (i64, i64), b: mut i64) {
+    a.0 += b
+}
+
+fn touch_pt_field(p: mut Pt, c: mut i64) {
+    p.x += c
+}
+
+fn touch_field_pt(c: mut i64, p: mut Pt) {
+    c += p.y
+}
+
+fn touch_scene(s: mut Scene, c: mut i64) {
+    s.primary.tl.x += c
+}
+
+fn tri(a: mut i64, b: mut i64, c: mut i64) {
+    a += 1
+    b += 2
+    c += 3
+}
+
+fn bump(x: mut i64) -> i64 {
+    x += 1
+    return x
+}
+
+fn take_mut_and_val(a: mut [i64], b: [i64]) {
+    a.push(b.len)
+}
+
+fn trait_run<T: Mixer>(v: mut T, a: mut i64, b: mut i64) {
+    v.mix(a, b)
+    v.mix(a, a)
+}
+
+fn accepted_cases(cond: bool, mode: Mode, i: i64, j: i64, k1: str, k2: str) {
+    let mut s = Scene {
+        primary: Rect { tl: Pt { x: 1, y: 2 }, br: Pt { x: 3, y: 4 } },
+        secondary: Rect { tl: Pt { x: 5, y: 6 }, br: Pt { x: 7, y: 8 } },
+    }
+    sw(s.primary.tl.x, s.primary.tl.y)
+    sw(s.primary.tl.x, s.secondary.tl.x)
+    sw_pt(s.primary.tl, s.primary.br)
+    s.primary.tl.absorb(s.primary.br.x)
+    s.primary.tl.add_with_snap(s.secondary.tl.x, s.primary.tl.x)
+
+    let mut t = ((1, 2), (3, 4))
+    sw((t.0).0, (t.0).1)
+    sw((t.0).0, (t.1).0)
+    sw_tuple(t.0, (t.1).1)
+
+    let mut xs = [10, 20, 30]
+    sw(xs[0], xs[1])
+    sw(xs[IDX_ZERO], xs[IDX_ONE])
+    take_mut_and_val(xs, xs)
+    xs.push(xs[0])
+
+    let mut grid = [[1, 2], [3, 4]]
+    sw(grid[0][i], grid[1][j])
+
+    let mut ps = [Pt { x: 1, y: 2 }, Pt { x: 3, y: 4 }]
+    sw(ps[i].x, ps[j].y)
+    sw(ps[0].x, ps[1].x)
+
+    let mut m: {str: Pt} = {"a": Pt { x: 1, y: 2 }, "b": Pt { x: 3, y: 4 }}
+    sw(m["a"].x, m["a"].y)
+    sw(m["a"].x, m["b"].x)
+    sw(m[KEY_A].x, m[KEY_B].x)
+    sw(m[k1].x, m[k2].y)
+    sw(m["a"].x, m[k1].y)
+
+    let mut mi: {i64: i64} = {:}
+    mi[-1] = 1
+    mi[1] = 2
+    sw(mi[-1], mi[1])
+    sw(mi[NEG_ONE], mi[IDX_ONE])
+
+    let mut lm: [{str: (i64, i64)}] = [{"k": (1, 2)}]
+    sw(lm[i]["k"].0, lm[j]["k"].1)
+    sw(lm[0][k1].0, lm[1][k2].0)
+
+    let mut x = 1
+    sw(x, xs[bump(x)])
+    sw(xs[bump(s.primary.tl.x)], s.primary.tl.x)
+
+    if cond {
+        sw(xs[0], xs[1])
+    } else {
+        sw(ps[i].x, ps[j].y)
+    }
+
+    match mode {
+        Mode.Left => sw(s.primary.tl.x, s.primary.tl.y)
+        Mode.Right => sw((t.0).0, (t.1).0)
+    }
+
+    let mut k = 0
+    while k < 2 {
+        sw(xs[0], xs[1])
+        k += 1
+    }
+}
+
+fn rejected_cases(cond: bool, mode: Mode, i: i64, j: i64, k1: str, k2: str) {
+    let mut x = 1
+    sw(x, x)
+    tri(x, x, x)
+
+    let mut p = Pt { x: 1, y: 2 }
+    touch_pt_field(p, p.x)
+    touch_field_pt(p.y, p)
+    p.absorb(p.x)
+    p.mix(p.x, p.y)
+
+    let mut s = Scene {
+        primary: Rect { tl: Pt { x: 1, y: 2 }, br: Pt { x: 3, y: 4 } },
+        secondary: Rect { tl: Pt { x: 5, y: 6 }, br: Pt { x: 7, y: 8 } },
+    }
+    touch_scene(s, s.primary.tl.x)
+
+    let mut t = ((1, 2), (3, 4))
+    sw((t.0).0, (t.0).0)
+    sw_tuple(t.0, (t.0).1)
+
+    let mut xs = [10, 20, 30]
+    sw(xs[IDX_ZERO], xs[IDX_ZERO_ALIAS])
+    sw(xs[i], xs[j])
+    sw(xs[0], xs[bump(x)])
+    sw(xs[bump(xs[0])], xs[0])
+    let idx = 0
+    sw(xs[idx], xs[1])
+
+    let mut grid = [[1, 2], [3, 4]]
+    sw(grid[0][i], grid[0][j])
+
+    let mut m: {str: Pt} = {"a": Pt { x: 1, y: 2 }}
+    sw(m[k1].x, m[k2].x)
+    sw(m["a"].x, m[k1].x)
+    sw(m[KEY_A].x, m["a"].x)
+
+    let mut mi: {i64: i64} = {:}
+    sw(mi[-1], mi[NEG_ONE])
+    sw(mi[-0], mi[0])
+
+    let mut lm: [{str: (i64, i64)}] = [{"k": (1, 2)}]
+    sw(lm[i]["k"].0, lm[j]["k"].0)
+
+    if cond {
+        sw(xs[0], xs[0])
+    } else {
+        sw(xs[i], xs[j])
+    }
+
+    match mode {
+        Mode.Left => sw(p.x, p.x)
+        Mode.Right => sw(p.y, p.y)
+    }
+
+    for idx2 in 0..2 {
+        sw(xs[idx2], xs[0])
+    }
+
+    let imm = 1
+    sw(imm, imm)
+    let imm_pt = Pt { x: 1, y: 2 }
+    imm_pt.absorb(imm_pt.x)
+}

@@ -1,0 +1,140 @@
+// Week 13 E2041 boundary cases: string escape/multiline keys, parenthesized places/indices,
+// local consts, generic impl<T> mut self, trait Self clash, default parameters, shadowing,
+// and nested expression contexts (if/struct/list/tuple/interp/assert/coalesce/and/lambda/return).
+
+struct Pt {
+    x: i64
+    y: i64
+}
+
+struct Box<T> {
+    val: T
+    other: T
+}
+
+trait SelfClash {
+    fn clash(mut self, rhs: mut Self)
+}
+
+impl<T> Box<T> {
+    fn swap_with(mut self, rhs: mut Box<T>) {
+        let t = self.val
+        self.val = rhs.val
+        rhs.val = t
+    }
+
+    fn swap_field(mut self, v: mut T) {
+        let t = self.val
+        self.val = v
+        v = t
+    }
+}
+
+impl SelfClash for Pt {
+    fn clash(mut self, rhs: mut Pt) {
+        self.x += rhs.x
+    }
+}
+
+const ESC_A: str = "\x41"
+const ESC_U: str = "\u{41}"
+const PLAIN_A: str = "A"
+
+fn sw(a: mut i64, b: mut i64, delta: i64 = 0) {
+    let t = a + delta
+    a = b
+    b = t
+}
+
+fn sw_ret(a: mut i64, b: mut i64) -> i64 {
+    let t = a
+    a = b
+    b = t
+    return a
+}
+
+fn run_trait_clash<X: SelfClash>(a: mut X, b: mut X) {
+    a.clash(b)
+    a.clash(a)
+}
+
+fn check_boundaries(xs_in: [i64], opt: i64?) -> i64 {
+    // 1. String escapes and multiline string map keys
+    let mut ms: {str: i64} = {:}
+    sw(ms["\x41"], ms["A"])
+    sw(ms["\u{41}"], ms["A"])
+    sw(ms[ESC_A], ms[PLAIN_A])
+    sw(ms[ESC_U], ms[PLAIN_A])
+    sw(ms["\n"], ms["\\n"])
+    sw(ms["\n"], ms["\n"])
+    sw(ms["""A"""], ms["A"])
+    sw(ms["""A"""], ms["B"])
+
+    // 2. Parenthesized indices and places
+    let mut xs = [1, 2, 3]
+    sw(xs[(0)], xs[(1)])
+    sw(xs[(0)], xs[0])
+    let mut p = Pt { x: 1, y: 2 }
+    sw(((p).x), (p.y))
+    sw(((p).x), (p.x))
+
+    // 3. Local const folding
+    const LK0: i64 = 0
+    const LK1: i64 = 1
+    sw(xs[LK0], xs[LK1])
+    sw(xs[LK0], xs[LK0])
+
+    // 4. Generic impl<T> mut self
+    let mut b1 = Box { val: 1, other: 2 }
+    let mut b2 = Box { val: 3, other: 4 }
+    b1.swap_with(b2)
+    b1.swap_with(b1)
+    b1.swap_field(b1.val)
+    b1.swap_field(b2.val)
+
+    // 5. Shadowing and default parameters
+    let mut x = 1
+    {
+        let mut x = 2
+        sw(x, x)
+    }
+    sw(x, x)
+
+    // 6. Nested expression contexts
+    let mut y = 2
+    if sw_ret(x, x) > 0 {
+        let _pt = Pt { x: sw_ret(y, y), y: sw_ret(x, y) }
+        let _list = [sw_ret(x, x), sw_ret(x, y)]
+        let _tup = (sw_ret(x, x), sw_ret(x, y))
+        let _s = "v={sw_ret(x, x)}"
+        assert sw_ret(y, y) >= 0
+        let _c = opt ?? sw_ret(x, x)
+        let _and = x > 0 and sw_ret(y, y) > 0
+    }
+    let _mapped = xs_in.map(|k| sw_ret(x, x) + k)
+    return sw_ret(x, x)
+}
+
+struct DeepRoot {
+    grid: [{str: (Pt, i64)}]
+}
+
+fn quad(a: mut i64, b: mut i64, c: mut i64, d: mut i64) {}
+fn quad_pt(a: mut i64, b: mut i64, c: mut i64, d: mut Pt) {}
+fn touch_pt(a: mut Pt, b: mut i64) {}
+
+fn check_deep_and_quad(i: i64, j: i64, k: str) {
+    let mut p = Pt { x: 1, y: 2 }
+    quad_pt(p.x, p.y, p.x, p)
+
+    let mut xs = [1, 2, 3]
+    quad(xs[0], xs[i], xs[1], xs[0])
+
+    let mut r = DeepRoot { grid: [{"a": (Pt { x: 1, y: 2 }, 3)}] }
+    sw(r.grid[0]["a"].0.x, r.grid[0]["a"].0.y)
+    sw(r.grid[0]["a"].0.x, r.grid[0]["a"].1)
+    sw(r.grid[i][k].0.x, r.grid[j][k].0.y)
+    sw(r.grid[i][k].0.x, r.grid[j][k].0.x)
+    touch_pt(r.grid[0]["a"].0, r.grid[0]["a"].0.y)
+    touch_pt(r.grid[0]["a"].0, r.grid[0]["a"].1)
+}

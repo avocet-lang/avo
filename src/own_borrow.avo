@@ -8,6 +8,7 @@ use ast
 use mir
 use verify
 use own
+use own_alias
 
 // --- Public borrow region, conflict diagnostic, and release plan types ---
 
@@ -77,350 +78,11 @@ pub struct BorrowAnalysis {
     pub call_borrows: [CallBorrow]
     pub diagnostics: [diag.Diagnostic]
     pub release_plan: ReleasePlan
-}
-
-// --- CFG, loop membership (iterative Tarjan SCC), and back-edge detection ---
-
-struct BorrowCfg {
-    body_id: i64
-    bcount: i64
-    blocks_start: i64
-    locals_start: i64
-    w: i64
-    entry_rel: i64
-    succ_head: [i64]
-    succ_to: [i64]
-    succ_next: [i64]
-    succ_is_back: [bool]
-    pred_head: [i64]
-    pred_from: [i64]
-    pred_next: [i64]
-    reachable: [bool]
-    in_loop: [bool]
-    rpo: [i64]
-    rpo_index: [i64]
-    return_blocks: [i64]
-}
-
-fn add_edge(cfg: mut BorrowCfg, from: i64, to: i64) {
-    let se = cfg.succ_to.len
-    cfg.succ_to.push(to)
-    cfg.succ_next.push(cfg.succ_head[from])
-    cfg.succ_is_back.push(false)
-    cfg.succ_head[from] = se
-
-    let pe = cfg.pred_from.len
-    cfg.pred_from.push(from)
-    cfg.pred_next.push(cfg.pred_head[to])
-    cfg.pred_head[to] = pe
-}
-
-fn build_borrow_cfg(p: mir.MirProgram, body_id: i64) -> BorrowCfg {
-    let body = p.bodies[body_id]
-    let bcount = body.blocks_len
-    let entry_rel = body.entry - body.blocks_start
-    let mut cfg = BorrowCfg {
-        body_id: body_id,
-        bcount: bcount,
-        blocks_start: body.blocks_start,
-        locals_start: body.locals_start,
-        w: body.locals_len,
-        entry_rel: entry_rel,
-        succ_head: [],
-        succ_to: [],
-        succ_next: [],
-        succ_is_back: [],
-        pred_head: [],
-        pred_from: [],
-        pred_next: [],
-        reachable: [],
-        in_loop: [],
-        rpo: [],
-        rpo_index: [],
-        return_blocks: [],
-    }
-    let mut i: i64 = 0
-    while i < bcount {
-        cfg.succ_head.push(-1)
-        cfg.pred_head.push(-1)
-        cfg.reachable.push(false)
-        cfg.in_loop.push(false)
-        cfg.rpo_index.push(-1)
-        i += 1
-    }
-    if bcount == 0 {
-        return cfg
-    }
-    // Add outgoing edges in reverse order so linked-list traversal visits in natural target order.
-    i = 0
-    while i < bcount {
-        let block = p.blocks[body.blocks_start + i]
-        let term = p.terminators[block.terminator]
-        if term.kind == mir.TerminatorKind.Goto {
-            add_edge(cfg, i, term.target0 - body.blocks_start)
-        } else if term.kind == mir.TerminatorKind.Branch {
-            add_edge(cfg, i, term.target1 - body.blocks_start)
-            add_edge(cfg, i, term.target0 - body.blocks_start)
-        } else if term.kind == mir.TerminatorKind.Switch {
-            let mut ci = term.cases.len - 1
-            while ci >= 0 {
-                let sc = p.switch_cases[term.cases[ci]]
-                add_edge(cfg, i, sc.target - body.blocks_start)
-                ci -= 1
-            }
-            add_edge(cfg, i, term.target0 - body.blocks_start)
-        }
-        i += 1
-    }
-
-    // BFS reachability and Return block collection.
-    let mut q: [i64] = [entry_rel]
-    cfg.reachable[entry_rel] = true
-    let mut pos: i64 = 0
-    while pos < q.len {
-        let cur = q[pos]
-        pos += 1
-        let blk = p.blocks[body.blocks_start + cur]
-        if p.terminators[blk.terminator].kind == mir.TerminatorKind.Return {
-            cfg.return_blocks.push(cur)
-        }
-        let mut e = cfg.succ_head[cur]
-        while e >= 0 {
-            let dest = cfg.succ_to[e]
-            if not cfg.reachable[dest] {
-                cfg.reachable[dest] = true
-                q.push(dest)
-            }
-            e = cfg.succ_next[e]
-        }
-    }
-
-    // Iterative DFS from entry_rel: compute RPO and mark DFS back-edges in O(B + E).
-    let mut color: [i64] = []
-    i = 0
-    while i < bcount { color.push(0) i += 1 }
-    let mut stack: [i64] = [entry_rel]
-    let mut edges: [i64] = [cfg.succ_head[entry_rel]]
-    let mut post: [i64] = []
-    color[entry_rel] = 1
-    while not stack.is_empty() {
-        let top = stack.len - 1
-        let e = edges[top]
-        if e < 0 {
-            let done_b = stack[top]
-            color[done_b] = 2
-            post.push(done_b)
-            let _ = stack.pop()
-            let _ = edges.pop()
-        } else {
-            edges[top] = cfg.succ_next[e]
-            let dest = cfg.succ_to[e]
-            if color[dest] == 0 {
-                color[dest] = 1
-                stack.push(dest)
-                edges.push(cfg.succ_head[dest])
-            } else if color[dest] == 1 {
-                cfg.succ_is_back[e] = true
-            }
-        }
-    }
-    let mut j = post.len - 1
-    while j >= 0 {
-        let b = post[j]
-        cfg.rpo_index[b] = cfg.rpo.len
-        cfg.rpo.push(b)
-        j -= 1
-    }
-
-    // Iterative Tarjan SCC to compute exact loop membership (in_loop[b]) in O(B + E).
-    let mut disc: [i64] = []
-    let mut low: [i64] = []
-    let mut on_tarjan: [bool] = []
-    i = 0
-    while i < bcount {
-        disc.push(-1)
-        low.push(0)
-        on_tarjan.push(false)
-        i += 1
-    }
-    let mut tarjan_stack: [i64] = []
-    let mut dfs_v: [i64] = []
-    let mut dfs_e: [i64] = []
-    let mut timer: i64 = 0
-
-    let mut start: i64 = 0
-    while start < bcount {
-        if cfg.reachable[start] and disc[start] < 0 {
-            disc[start] = timer
-            low[start] = timer
-            timer += 1
-            tarjan_stack.push(start)
-            on_tarjan[start] = true
-            dfs_v.push(start)
-            dfs_e.push(cfg.succ_head[start])
-
-            while not dfs_v.is_empty() {
-                let top = dfs_v.len - 1
-                let u = dfs_v[top]
-                let e = dfs_e[top]
-                if e >= 0 {
-                    dfs_e[top] = cfg.succ_next[e]
-                    let w = cfg.succ_to[e]
-                    if w == u {
-                        cfg.in_loop[u] = true
-                    }
-                    if disc[w] < 0 {
-                        disc[w] = timer
-                        low[w] = timer
-                        timer += 1
-                        tarjan_stack.push(w)
-                        on_tarjan[w] = true
-                        dfs_v.push(w)
-                        dfs_e.push(cfg.succ_head[w])
-                    } else if on_tarjan[w] and disc[w] < low[u] {
-                        low[u] = disc[w]
-                    }
-                } else {
-                    let _ = dfs_v.pop()
-                    let _ = dfs_e.pop()
-                    if not dfs_v.is_empty() {
-                        let parent = dfs_v[dfs_v.len - 1]
-                        if low[u] < low[parent] { low[parent] = low[u] }
-                    }
-                    if low[u] == disc[u] {
-                        let mut members: [i64] = []
-                        let mut done = false
-                        while not done {
-                            let m = tarjan_stack[tarjan_stack.len - 1]
-                            let _ = tarjan_stack.pop()
-                            on_tarjan[m] = false
-                            members.push(m)
-                            if m == u { done = true }
-                        }
-                        if members.len >= 2 {
-                            for m in members { cfg.in_loop[m] = true }
-                        }
-                    }
-                }
-            }
-        }
-        start += 1
-    }
-    return cfg
-}
-
-// --- Place overlap check for MIR places (supporting constant-origin index/key resolution) ---
-
-fn const_operand_key(
-    p: mir.MirProgram,
-    oid: i64,
-    locals_start: i64,
-    const_stamp: [i64],
-    const_key: [str],
-    cur_stamp: i64,
-) -> (bool, str) {
-    if oid < 0 or oid >= p.operands.len {
-        return (false, "")
-    }
-    let op = p.operands[oid]
-    if op.kind == mir.OperandKind.Constant {
-        if op.constant_kind == mir.ConstantKind.Int {
-            return (true, "i:{op.text}")
-        }
-        if op.constant_kind == mir.ConstantKind.Bool {
-            let b = if op.bool_value { "1" } else { "0" }
-            return (true, "b:{b}")
-        }
-        if op.constant_kind == mir.ConstantKind.String {
-            return (true, "s:{op.text}")
-        }
-        if op.constant_kind == mir.ConstantKind.ConstRef and op.reference_id >= 0 and op.reference_id < p.bodies.len {
-            let cb = p.bodies[op.reference_id]
-            if cb.kind == mir.BodyKind.ConstInitializer and cb.blocks_len == 1 {
-                let blk = p.blocks[cb.entry]
-                let term = p.terminators[blk.terminator]
-                if term.kind == mir.TerminatorKind.Return and term.operand >= 0 {
-                    let rop = p.operands[term.operand]
-                    if rop.kind == mir.OperandKind.Constant {
-                        return const_operand_key(p, term.operand, locals_start, const_stamp, const_key, cur_stamp)
-                    }
-                    if blk.statements.len == 1 {
-                        let st = p.statements[blk.statements[0]]
-                        if st.kind == mir.StatementKind.Assign {
-                            let rv = p.values[st.value]
-                            if rv.kind == mir.RvalueKind.Use and rv.operands.len == 1 {
-                                let dst = p.places[st.place]
-                                let rpl = p.places[rop.place]
-                                if dst.projections.is_empty() and rpl.projections.is_empty() and dst.local == rpl.local {
-                                    return const_operand_key(p, rv.operands[0], locals_start, const_stamp, const_key, cur_stamp)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        return (false, "")
-    }
-    let pl = p.places[op.place]
-    if pl.projections.is_empty() {
-        let rel = pl.local - locals_start
-        if rel >= 0 and rel < const_stamp.len and const_stamp[rel] == cur_stamp {
-            return (true, const_key[rel])
-        }
-    }
-    return (false, "")
-}
-
-// Returns (overlaps, via_dynamic_index).
-fn mir_places_overlap_ctx(
-    p: mir.MirProgram,
-    place_a: i64,
-    place_b: i64,
-    locals_start: i64,
-    const_stamp: [i64],
-    const_key: [str],
-    cur_stamp: i64,
-) -> (bool, bool) {
-    let pa = p.places[place_a]
-    let pb = p.places[place_b]
-    if pa.local != pb.local {
-        return (false, false)
-    }
-    let len_a = pa.projections.len
-    let len_b = pb.projections.len
-    let min_len = if len_a < len_b { len_a } else { len_b }
-    let mut saw_dynamic = false
-    let mut k: i64 = 0
-    while k < min_len {
-        let ra = p.projections[pa.projections[k]]
-        let rb = p.projections[pb.projections[k]]
-        if ra.kind != rb.kind {
-            return (false, false)
-        }
-        if ra.kind == mir.ProjectionKind.Field or ra.kind == mir.ProjectionKind.TupleIndex {
-            if ra.index != rb.index {
-                return (false, false)
-            }
-        } else if ra.kind == mir.ProjectionKind.ListIndex or ra.kind == mir.ProjectionKind.MapKey {
-            let (ha, ka) = const_operand_key(p, ra.index, locals_start, const_stamp, const_key, cur_stamp)
-            let (hb, kb) = const_operand_key(p, rb.index, locals_start, const_stamp, const_key, cur_stamp)
-            if ha and hb {
-                if ka != kb {
-                    return (false, false)
-                }
-            } else {
-                saw_dynamic = true
-            }
-        }
-        k += 1
-    }
-    return (true, saw_dynamic)
+    pub mutations: [own_alias.MutationSite]
 }
 
 pub fn places_overlap(p: mir.MirProgram, place_a: i64, place_b: i64) -> bool {
-    let (ov, _) = mir_places_overlap_ctx(p, place_a, place_b, 0, [], [], -1)
-    return ov
+    return own_alias.places_overlap(p, place_a, place_b)
 }
 
 // --- Borrow region collection & E2041 diagnostic pass per body ---
@@ -478,7 +140,7 @@ fn record_eval_operand_borrow(
     record_eval_place_borrows(p, body_id, block_id, sid, op.place, depth, in_loop, regions)
 }
 
-fn compute_scope_depths(p: mir.MirProgram, cfg: BorrowCfg) -> [i64] {
+fn compute_scope_depths(p: mir.MirProgram, cfg: own_alias.MirCfg) -> [i64] {
     let mut entry_depth: [i64] = []
     let mut seen: [bool] = []
     let mut delta: [i64] = []
@@ -523,7 +185,8 @@ fn compute_scope_depths(p: mir.MirProgram, cfg: BorrowCfg) -> [i64] {
 
 fn collect_body_borrows(
     p: mir.MirProgram,
-    cfg: BorrowCfg,
+    cfg: own_alias.MirCfg,
+    ccache: own_alias.ConstBodyCache,
     regions: mut [BorrowRegion],
     calls_out: mut [CallBorrow],
     diags: mut [diag.Diagnostic],
@@ -570,23 +233,7 @@ fn collect_body_borrows(
                         record_eval_operand_borrow(p, cfg.body_id, block_id, sid, oid, cur_depth, in_loop, regions)
                     }
                     record_eval_place_borrows(p, cfg.body_id, block_id, sid, st.place, cur_depth, in_loop, regions)
-                    let dst = p.places[st.place]
-                    let dv = dst.local - cfg.locals_start
-                    if dst.projections.is_empty() {
-                        if rv.kind == mir.RvalueKind.Use and rv.operands.len == 1 {
-                            let (hc, ck) = const_operand_key(p, rv.operands[0], cfg.locals_start, const_stamp, const_key, block_stamp)
-                            if hc {
-                                const_stamp[dv] = block_stamp
-                                const_key[dv] = ck
-                            } else {
-                                const_stamp[dv] = 0
-                            }
-                        } else {
-                            const_stamp[dv] = 0
-                        }
-                    } else {
-                        const_stamp[dv] = 0
-                    }
+                    own_alias.update_temp_const_for_assign(p, ccache, st, cfg.locals_start, const_stamp, const_key, block_stamp)
                 } else if st.kind == mir.StatementKind.Call {
                     let call = p.calls[st.call]
                     if call.callee_kind == mir.CalleeKind.Indirect {
@@ -670,42 +317,7 @@ fn collect_body_borrows(
                     // Check overlapping mutable borrows in this call (E2041).
                     if mut_places.len >= 2 {
                         call_check_stamp += 1
-                        let mut node_idx: [i64] = []
-                        let mut node_next: [i64] = []
-                        let mut j: i64 = 0
-                        while j < mut_places.len {
-                            let pj = mut_places[j]
-                            let rv = p.places[pj].local - cfg.locals_start
-                            let mut cur = if call_root_stamp[rv] == call_check_stamp { call_root_head[rv] } else { -1 }
-                            let mut conflict_place: i64 = -1
-                            let mut conflict_dyn = false
-                            while cur >= 0 {
-                                let pi = mut_places[node_idx[cur]]
-                                let (ov, is_dyn) = mir_places_overlap_ctx(p, pi, pj, cfg.locals_start, const_stamp, const_key, block_stamp)
-                                if ov {
-                                    conflict_place = pi
-                                    conflict_dyn = is_dyn
-                                }
-                                cur = node_next[cur]
-                            }
-                            if conflict_place >= 0 {
-                                let first_s = mir.format_place(p, conflict_place)
-                                let second_s = mir.format_place(p, pj)
-                                let msg = if conflict_dyn {
-                                    "Potentially overlapping mutable borrow of '{first_s}' and '{second_s}' via dynamic index in the same call."
-                                } else {
-                                    "Overlapping mutable borrow of '{first_s}' and '{second_s}' in the same call."
-                                }
-                                diags.push(diag.diag_error("E2041", msg, mut_spans[j], "conflicting mutable borrow"))
-                            }
-                            let nid = node_idx.len
-                            node_idx.push(j)
-                            let prev_h = if call_root_stamp[rv] == call_check_stamp { call_root_head[rv] } else { -1 }
-                            node_next.push(prev_h)
-                            call_root_stamp[rv] = call_check_stamp
-                            call_root_head[rv] = nid
-                            j += 1
-                        }
+                        own_alias.check_call_mut_conflicts(p, ccache, cfg.locals_start, mut_places, mut_spans, const_stamp, const_key, block_stamp, call_root_stamp, call_root_head, call_check_stamp, diags)
                     }
 
                     // Clear constant origins for mutated arguments and call destination.
@@ -874,52 +486,7 @@ fn sort_i64_desc(arr: [i64]) -> [i64] {
     return out
 }
 
-fn rel_work_before(rpo_index: [i64], a: i64, b: i64, reverse: bool) -> bool {
-    if reverse { return rpo_index[a] > rpo_index[b] }
-    return rpo_index[a] < rpo_index[b]
-}
-
-fn rel_work_push(rpo_index: [i64], heap: mut [i64], block: i64, reverse: bool) {
-    heap.push(block)
-    let mut i = heap.len - 1
-    while i > 0 {
-        let parent = (i - 1) / 2
-        if not rel_work_before(rpo_index, heap[i], heap[parent], reverse) { return }
-        let tmp = heap[parent]
-        heap[parent] = heap[i]
-        heap[i] = tmp
-        i = parent
-    }
-}
-
-fn rel_work_pop(rpo_index: [i64], heap: mut [i64], reverse: bool) -> i64 {
-    let result = heap[0]
-    let last = heap[heap.len - 1]
-    let _ = heap.pop()
-    if heap.is_empty() { return result }
-    heap[0] = last
-    let mut i: i64 = 0
-    let mut done = false
-    while not done {
-        let left = i * 2 + 1
-        if left >= heap.len { done = true }
-        else {
-            let right = left + 1
-            let mut child = left
-            if right < heap.len and rel_work_before(rpo_index, heap[right], heap[left], reverse) { child = right }
-            if not rel_work_before(rpo_index, heap[child], heap[i], reverse) { done = true }
-            else {
-                let tmp = heap[i]
-                heap[i] = heap[child]
-                heap[child] = tmp
-                i = child
-            }
-        }
-    }
-    return result
-}
-
-fn plan_body_releases(p: mir.MirProgram, cfg: BorrowCfg, plan: mut ReleasePlan) {
+fn plan_body_releases(p: mir.MirProgram, cfg: own_alias.MirCfg, plan: mut ReleasePlan) {
     if cfg.bcount == 0 or cfg.w == 0 { return }
 
     let mut rt = RelTouch {
@@ -1039,6 +606,13 @@ fn plan_body_releases(p: mir.MirProgram, cfg: BorrowCfg, plan: mut ReleasePlan) 
     let mut extra_next: [i64] = []
 
     if not cross.is_empty() {
+        let mut any_nonmarked_global = false
+        for cv in cross {
+            if not rt.has_marker[cv] { any_nonmarked_global = true }
+        }
+        let wshift = if cross.len > 256 { 3 } else if cross.len > 128 { 2 } else if cross.len > 64 { 1 } else { 0 }
+        let max_batch = 64 << wshift
+        let total_words = cfg.bcount << wshift
         let mut in_o: [u64] = []
         let mut out_o: [u64] = []
         let mut in_no: [u64] = []
@@ -1050,45 +624,61 @@ fn plan_body_releases(p: mir.MirProgram, cfg: BorrowCfg, plan: mut ReleasePlan) 
         let mut live_out: [u64] = []
         let mut ue_gen: [u64] = []
         let mut def_kill: [u64] = []
-        let mut queued: [bool] = []
         let mut active_stamp: [i64] = []
-        b = 0
-        while b < cfg.bcount {
+        let mut wi: i64 = 0
+        while wi < total_words {
             in_o.push(0) out_o.push(0) in_no.push(0) out_no.push(0)
             go.push(0) gm.push(0) gu.push(0)
-            live_in.push(0) live_out.push(0) ue_gen.push(0) def_kill.push(0)
-            queued.push(false) active_stamp.push(0)
-            b += 1
+            wi += 1
         }
+        if any_nonmarked_global {
+            wi = 0
+            while wi < total_words {
+                live_in.push(0) live_out.push(0) ue_gen.push(0) def_kill.push(0)
+                wi += 1
+            }
+        }
+        b = 0
+        while b < cfg.bcount { active_stamp.push(0) b += 1 }
 
+        let mut wl = verify.rpo_work_new(cfg.rpo.len)
         let all: u64 = 18446744073709551615
+        let one: u64 = 1
         let mut batch_id: i64 = 0
         let mut base: i64 = 0
+        let mut nonmarked_mask: [u64] = [0, 0, 0, 0, 0, 0, 0, 0]
+        let mut marked_mask: [u64] = [0, 0, 0, 0, 0, 0, 0, 0]
+        let mut ybuf: [u64] = [0, 0, 0, 0, 0, 0, 0, 0]
+        let mut dbuf: [u64] = [0, 0, 0, 0, 0, 0, 0, 0]
         while base < cross.len {
             batch_id += 1
             let mut batch_count = cross.len - base
-            if batch_count > 64 { batch_count = 64 }
+            if batch_count > max_batch { batch_count = max_batch }
+            let words = (batch_count + 63) >> 6
             let mut active: [i64] = []
-            let mut nonmarked_mask: u64 = 0
-            let mut marked_mask: u64 = 0
+            let mut k: i64 = 0
+            while k < words { nonmarked_mask[k] = 0 marked_mask[k] = 0 k += 1 }
+            let mut any_nonmarked = false
             let mut n: i64 = 0
             while n < batch_count {
                 let cv = cross[base + n]
-                let one: u64 = 1
-                let bit = one << n
+                let w = n >> 6
+                let bit = one << (n & 63)
                 if rt.has_marker[cv] {
-                    marked_mask = marked_mask | bit
+                    marked_mask[w] = marked_mask[w] | bit
                 } else {
-                    nonmarked_mask = nonmarked_mask | bit
+                    nonmarked_mask[w] = nonmarked_mask[w] | bit
+                    any_nonmarked = true
                 }
                 let mut t = rt.var_touch_head[cv]
                 while t >= 0 {
                     let tb = rt.touch_block[t]
                     if active_stamp[tb] != batch_id { active_stamp[tb] = batch_id active.push(tb) }
                     if rt.touch_has_mod[t] {
-                        if rt.touch_exit_state[t] == own.STATE_OWNED { go[tb] = go[tb] | bit }
-                        else if rt.touch_exit_state[t] == own.STATE_MOVED { gm[tb] = gm[tb] | bit }
-                        else { gu[tb] = gu[tb] | bit }
+                        let idx = (tb << wshift) + w
+                        if rt.touch_exit_state[t] == own.STATE_OWNED { go[idx] = go[idx] | bit }
+                        else if rt.touch_exit_state[t] == own.STATE_MOVED { gm[idx] = gm[idx] | bit }
+                        else { gu[idx] = gu[idx] | bit }
                     }
                     t = rt.touch_next_var[t]
                 }
@@ -1097,14 +687,16 @@ fn plan_body_releases(p: mir.MirProgram, cfg: BorrowCfg, plan: mut ReleasePlan) 
                     while ue >= 0 {
                         let ub = rt.ue_block[ue]
                         if active_stamp[ub] != batch_id { active_stamp[ub] = batch_id active.push(ub) }
-                        ue_gen[ub] = ue_gen[ub] | bit
+                        let idx = (ub << wshift) + w
+                        ue_gen[idx] = ue_gen[idx] | bit
                         ue = rt.ue_next[ue]
                     }
                     let mut de = rt.def_head[cv]
                     while de >= 0 {
                         let db = rt.def_block[de]
                         if active_stamp[db] != batch_id { active_stamp[db] = batch_id active.push(db) }
-                        def_kill[db] = def_kill[db] | bit
+                        let idx = (db << wshift) + w
+                        def_kill[idx] = def_kill[idx] | bit
                         de = rt.def_next[de]
                     }
                 }
@@ -1112,29 +704,49 @@ fn plan_body_releases(p: mir.MirProgram, cfg: BorrowCfg, plan: mut ReleasePlan) 
             }
 
             // Step A: Sparse reverse-RPO backward liveness for non-marked OwnedHeap temps.
-            let mut work: [i64] = []
-            if nonmarked_mask != 0 {
+            if any_nonmarked {
                 for ab in active {
-                    if ue_gen[ab] != 0 and not queued[ab] {
-                        queued[ab] = true
-                        rel_work_push(cfg.rpo_index, work, ab, true)
-                    }
+                    let aoff = ab << wshift
+                    let mut any_u: u64 = 0
+                    k = 0
+                    while k < words { any_u = any_u | ue_gen[aoff + k] k += 1 }
+                    if any_u != 0 { verify.rpo_work_push(wl, cfg.rpo_index[ab]) }
                 }
-                while not work.is_empty() {
-                    let cur = rel_work_pop(cfg.rpo_index, work, true)
-                    queued[cur] = false
-                    let li = (ue_gen[cur] | (live_out[cur] & (def_kill[cur] ^ all))) & nonmarked_mask
-                    if li != live_in[cur] {
-                        live_in[cur] = li
+                while wl.count > 0 {
+                    let cur = cfg.rpo[verify.rpo_work_pop_rev(wl)]
+                    let coff = cur << wshift
+                    let mut in_changed = false
+                    k = 0
+                    while k < words {
+                        let ck = coff + k
+                        let li = (ue_gen[ck] | (live_out[ck] & (def_kill[ck] ^ all))) & nonmarked_mask[k]
+                        ybuf[k] = li
+                        if li != live_in[ck] {
+                            live_in[ck] = li
+                            in_changed = true
+                        }
+                        k += 1
+                    }
+                    if in_changed {
                         let mut pe = cfg.pred_head[cur]
                         while pe >= 0 {
                             let pred = cfg.pred_from[pe]
                             if cfg.reachable[pred] {
-                                let add = li & (live_out[pred] ^ all)
-                                if add != 0 {
+                                let poff = pred << wshift
+                                let mut pushed = false
+                                k = 0
+                                while k < words {
+                                    let pk = poff + k
+                                    let add = ybuf[k] & (live_out[pk] ^ all)
+                                    if add != 0 {
+                                        live_out[pk] = live_out[pk] | add
+                                        pushed = true
+                                    }
+                                    k += 1
+                                }
+                                if pushed {
                                     if active_stamp[pred] != batch_id { active_stamp[pred] = batch_id active.push(pred) }
-                                    live_out[pred] = live_out[pred] | add
-                                    if not queued[pred] { queued[pred] = true rel_work_push(cfg.rpo_index, work, pred, true) }
+                                    verify.rpo_work_push(wl, cfg.rpo_index[pred])
                                 }
                             }
                             pe = cfg.pred_next[pe]
@@ -1145,26 +757,59 @@ fn plan_body_releases(p: mir.MirProgram, cfg: BorrowCfg, plan: mut ReleasePlan) 
 
             // Step B: Sparse RPO forward OWNED propagation seeded only at definition blocks (go[ab] != 0).
             for ab in active {
-                if go[ab] != 0 and not queued[ab] {
-                    queued[ab] = true
-                    rel_work_push(cfg.rpo_index, work, ab, false)
-                }
+                let aoff = ab << wshift
+                let mut any_g: u64 = 0
+                k = 0
+                while k < words { any_g = any_g | go[aoff + k] k += 1 }
+                if any_g != 0 { verify.rpo_work_push(wl, cfg.rpo_index[ab]) }
             }
-            while not work.is_empty() {
-                let cur = rel_work_pop(cfg.rpo_index, work, false)
-                queued[cur] = false
-                let yo = (in_o[cur] & ((gm[cur] | gu[cur]) ^ all)) | go[cur]
-                if yo != out_o[cur] {
-                    out_o[cur] = yo
+            while wl.count > 0 {
+                let cur = cfg.rpo[verify.rpo_work_pop_fwd(wl)]
+                let coff = cur << wshift
+                let mut out_changed = false
+                k = 0
+                while k < words {
+                    let ck = coff + k
+                    let yo = (in_o[ck] & ((gm[ck] | gu[ck]) ^ all)) | go[ck]
+                    ybuf[k] = yo
+                    if yo != out_o[ck] {
+                        out_o[ck] = yo
+                        out_changed = true
+                    }
+                    k += 1
+                }
+                if out_changed {
                     let mut se = cfg.succ_head[cur]
                     while se >= 0 {
                         let succ = cfg.succ_to[se]
-                        let prop = yo & (marked_mask | live_in[succ])
-                        let add = prop & (in_o[succ] ^ all)
-                        if add != 0 {
+                        let soff = succ << wshift
+                        let mut pushed = false
+                        k = 0
+                        if any_nonmarked {
+                            while k < words {
+                                let sk = soff + k
+                                let prop = ybuf[k] & (marked_mask[k] | live_in[sk])
+                                let add = prop & (in_o[sk] ^ all)
+                                if add != 0 {
+                                    in_o[sk] = in_o[sk] | add
+                                    pushed = true
+                                }
+                                k += 1
+                            }
+                        } else {
+                            while k < words {
+                                let sk = soff + k
+                                let add = ybuf[k] & (in_o[sk] ^ all)
+                                if add != 0 {
+                                    in_o[sk] = in_o[sk] | add
+                                    pushed = true
+                                }
+                                k += 1
+                            }
+                        }
+                        if pushed {
                             if active_stamp[succ] != batch_id { active_stamp[succ] = batch_id active.push(succ) }
-                            in_o[succ] = in_o[succ] | add
-                            if not queued[succ] { queued[succ] = true rel_work_push(cfg.rpo_index, work, succ, false) }
+                            verify.rpo_work_push(wl, cfg.rpo_index[succ])
                         }
                         se = cfg.succ_next[se]
                     }
@@ -1172,37 +817,68 @@ fn plan_body_releases(p: mir.MirProgram, cfg: BorrowCfg, plan: mut ReleasePlan) 
             }
 
             // Step C: Sparse RPO forward NOT-OWNED propagation strictly inside OWNED blocks.
+            let mut any_no_seeded = false
             for cur in active {
-                if in_o[cur] != 0 {
-                    let mut seed_no: u64 = if cur == cfg.entry_rel { in_o[cur] } else { 0 }
-                    let mut pe = cfg.pred_head[cur]
-                    while pe >= 0 {
-                        let pred = cfg.pred_from[pe]
-                        if cfg.reachable[pred] {
-                            seed_no = seed_no | (in_o[cur] & (out_o[pred] ^ all))
+                let p0 = cfg.pred_head[cur]
+                if cur == cfg.entry_rel or (p0 >= 0 and cfg.pred_next[p0] >= 0) {
+                    let coff = cur << wshift
+                    let mut seeded = false
+                    k = 0
+                    while k < words {
+                        let ck = coff + k
+                        let cur_io = in_o[ck]
+                        if cur_io != 0 {
+                            let mut seed_no: u64 = if cur == cfg.entry_rel { cur_io } else { 0 }
+                            let mut pe = p0
+                            while pe >= 0 {
+                                let pred = cfg.pred_from[pe]
+                                if cfg.reachable[pred] {
+                                    seed_no = seed_no | (cur_io & (out_o[(pred << wshift) + k] ^ all))
+                                }
+                                pe = cfg.pred_next[pe]
+                            }
+                            if seed_no != 0 {
+                                in_no[ck] = seed_no
+                                seeded = true
+                            }
                         }
-                        pe = cfg.pred_next[pe]
+                        k += 1
                     }
-                    if seed_no != 0 {
-                        in_no[cur] = seed_no
-                        if not queued[cur] { queued[cur] = true rel_work_push(cfg.rpo_index, work, cur, false) }
-                    }
+                    if seeded { any_no_seeded = true verify.rpo_work_push(wl, cfg.rpo_index[cur]) }
                 }
             }
-            while not work.is_empty() {
-                let cur = rel_work_pop(cfg.rpo_index, work, false)
-                queued[cur] = false
-                let yno = (in_no[cur] & (go[cur] ^ all)) & out_o[cur]
-                if yno != out_no[cur] {
-                    out_no[cur] = yno
+            while wl.count > 0 {
+                let cur = cfg.rpo[verify.rpo_work_pop_fwd(wl)]
+                let coff = cur << wshift
+                let mut out_changed = false
+                k = 0
+                while k < words {
+                    let ck = coff + k
+                    let yno = (in_no[ck] & (go[ck] ^ all)) & out_o[ck]
+                    ybuf[k] = yno
+                    if yno != out_no[ck] {
+                        out_no[ck] = yno
+                        out_changed = true
+                    }
+                    k += 1
+                }
+                if out_changed {
                     let mut se = cfg.succ_head[cur]
                     while se >= 0 {
                         let succ = cfg.succ_to[se]
-                        let add = yno & in_o[succ] & (in_no[succ] ^ all)
-                        if add != 0 {
-                            in_no[succ] = in_no[succ] | add
-                            if not queued[succ] { queued[succ] = true rel_work_push(cfg.rpo_index, work, succ, false) }
+                        let soff = succ << wshift
+                        let mut pushed = false
+                        k = 0
+                        while k < words {
+                            let sk = soff + k
+                            let add = ybuf[k] & in_o[sk] & (in_no[sk] ^ all)
+                            if add != 0 {
+                                in_no[sk] = in_no[sk] | add
+                                pushed = true
+                            }
+                            k += 1
                         }
+                        if pushed { verify.rpo_work_push(wl, cfg.rpo_index[succ]) }
                         se = cfg.succ_next[se]
                     }
                 }
@@ -1212,12 +888,12 @@ fn plan_body_releases(p: mir.MirProgram, cfg: BorrowCfg, plan: mut ReleasePlan) 
             n = 0
             while n < batch_count {
                 let cv = cross[base + n]
-                let one: u64 = 1
-                let bit = one << n
+                let w = n >> 6
+                let bit = one << (n & 63)
                 let mut t = rt.var_touch_head[cv]
                 while t >= 0 {
-                    let tb = rt.touch_block[t]
-                    let is_def_owned = (in_o[tb] & bit) != 0 and (in_no[tb] & bit) == 0
+                    let idx = (rt.touch_block[t] << wshift) + w
+                    let is_def_owned = (in_o[idx] & bit) != 0 and (in_no[idx] & bit) == 0
                     rt.touch_in_state[t] = if is_def_owned { own.STATE_OWNED } else { own.STATE_UNINIT }
                     t = rt.touch_next_var[t]
                 }
@@ -1225,18 +901,33 @@ fn plan_body_releases(p: mir.MirProgram, cfg: BorrowCfg, plan: mut ReleasePlan) 
             }
 
             // Materialize exact non-marked temp deaths on CFG edges and Return exits.
-            if nonmarked_mask != 0 {
+            if any_nonmarked {
                 for cur in active {
-                    let def_owned_out = out_o[cur] & (out_no[cur] ^ all) & nonmarked_mask
-                    if def_owned_out != 0 {
+                    let coff = cur << wshift
+                    let mut any_def: u64 = 0
+                    k = 0
+                    while k < words {
+                        let ck = coff + k
+                        let dk = out_o[ck] & (out_no[ck] ^ all) & nonmarked_mask[k]
+                        ybuf[k] = dk
+                        any_def = any_def | dk
+                        k += 1
+                    }
+                    if any_def != 0 {
                         let term_kind = p.terminators[p.blocks[cfg.blocks_start + cur].terminator].kind
                         if term_kind == mir.TerminatorKind.Return {
-                            let ret_mask = def_owned_out & (def_kill[cur] | live_in[cur])
-                            if ret_mask != 0 {
+                            let mut any_ret: u64 = 0
+                            k = 0
+                            while k < words {
+                                let ck = coff + k
+                                ybuf[k] = ybuf[k] & (def_kill[ck] | live_in[ck])
+                                any_ret = any_ret | ybuf[k]
+                                k += 1
+                            }
+                            if any_ret != 0 {
                                 n = 0
                                 while n < batch_count {
-                                    let one: u64 = 1
-                                    if (ret_mask & (one << n)) != 0 {
+                                    if (ybuf[n >> 6] & (one << (n & 63))) != 0 {
                                         let nid = extra_local.len
                                         extra_local.push(cfg.locals_start + cross[base + n])
                                         extra_next.push(ret_extra_head[cur])
@@ -1249,15 +940,24 @@ fn plan_body_releases(p: mir.MirProgram, cfg: BorrowCfg, plan: mut ReleasePlan) 
                             let mut se = cfg.succ_head[cur]
                             while se >= 0 {
                                 let succ = cfg.succ_to[se]
-                                let death_mask = def_owned_out & (
-                                    (live_out[cur] & (live_in[succ] ^ all))
-                                    | ((live_out[cur] ^ all) & (def_kill[cur] | live_in[cur]))
-                                )
-                                if death_mask != 0 {
+                                let soff = succ << wshift
+                                let mut any_death: u64 = 0
+                                k = 0
+                                while k < words {
+                                    let ck = coff + k
+                                    let sk = soff + k
+                                    let dm = ybuf[k] & (
+                                        (live_out[ck] & (live_in[sk] ^ all))
+                                        | ((live_out[ck] ^ all) & (def_kill[ck] | live_in[ck]))
+                                    )
+                                    dbuf[k] = dm
+                                    any_death = any_death | dm
+                                    k += 1
+                                }
+                                if any_death != 0 {
                                     n = 0
                                     while n < batch_count {
-                                        let one: u64 = 1
-                                        if (death_mask & (one << n)) != 0 {
+                                        if (dbuf[n >> 6] & (one << (n & 63))) != 0 {
                                             let nid = extra_local.len
                                             extra_local.push(cfg.locals_start + cross[base + n])
                                             extra_next.push(edge_extra_head[se])
@@ -1274,9 +974,16 @@ fn plan_body_releases(p: mir.MirProgram, cfg: BorrowCfg, plan: mut ReleasePlan) 
             }
 
             for cur in active {
-                in_o[cur] = 0 out_o[cur] = 0 in_no[cur] = 0 out_no[cur] = 0
-                go[cur] = 0 gm[cur] = 0 gu[cur] = 0
-                live_in[cur] = 0 live_out[cur] = 0 ue_gen[cur] = 0 def_kill[cur] = 0
+                let coff = cur << wshift
+                k = 0
+                while k < words {
+                    let ck = coff + k
+                    in_o[ck] = 0 out_o[ck] = 0
+                    go[ck] = 0 gm[ck] = 0 gu[ck] = 0
+                    if any_no_seeded { in_no[ck] = 0 out_no[ck] = 0 }
+                    if any_nonmarked { live_in[ck] = 0 live_out[ck] = 0 ue_gen[ck] = 0 def_kill[ck] = 0 }
+                    k += 1
+                }
             }
             base += batch_count
         }
@@ -1450,12 +1157,15 @@ pub fn analyze_program(p: mir.MirProgram) -> BorrowAnalysis {
     let mut calls_out: [CallBorrow] = []
     let mut diags: [diag.Diagnostic] = []
     let mut plan = ReleasePlan { edges: [], edge_locals: [], mid_block: [] }
+    let mut mutations: [own_alias.MutationSite] = []
+    let ccache = own_alias.build_const_body_cache(p)
 
     let mut bid: i64 = 0
     while bid < p.bodies.len {
-        let cfg = build_borrow_cfg(p, bid)
-        collect_body_borrows(p, cfg, regions, calls_out, diags)
+        let cfg = own_alias.build_mir_cfg(p, bid)
+        collect_body_borrows(p, cfg, ccache, regions, calls_out, diags)
         plan_body_releases(p, cfg, plan)
+        own_alias.analyze_body_sharing(p, cfg, mutations)
         bid += 1
     }
     return BorrowAnalysis {
@@ -1463,6 +1173,7 @@ pub fn analyze_program(p: mir.MirProgram) -> BorrowAnalysis {
         call_borrows: calls_out,
         diagnostics: diags,
         release_plan: plan,
+        mutations: mutations,
     }
 }
 

@@ -384,6 +384,7 @@ pub struct HirProgram {
     pub traits: [HirTrait]
     pub trait_methods: [HirTraitMethod]
     pub trait_method_param_tys: [i64]
+    pub trait_method_param_muts: [bool]
     pub impls: [HirImpl]
     pub mono_instances: [HirMonoInstance]
     pub consts: [HirConst]
@@ -418,6 +419,7 @@ pub fn hir_program_new(sources: [source.SourceFile], tt: types.TypeTable) -> Hir
         traits: [],
         trait_methods: [],
         trait_method_param_tys: [],
+        trait_method_param_muts: [],
         impls: [],
         mono_instances: [],
         consts: [],
@@ -680,6 +682,9 @@ pub fn hir_verify(h: HirProgram) -> [str] {
         tri += 1
     }
     let mut tmi: i64 = 0
+    if h.trait_method_param_muts.len != h.trait_method_param_tys.len {
+        errs.push("H-02: trait_method_param_muts length mismatch ({h.trait_method_param_muts.len} != {h.trait_method_param_tys.len})")
+    }
     while tmi < h.trait_methods.len {
         let tm = h.trait_methods[tmi]
         check_concrete_ty(h.types, tm.ret_ty, "trait_method#{tmi}.ret '{tm.name}'", errs)

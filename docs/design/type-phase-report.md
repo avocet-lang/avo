@@ -16,7 +16,7 @@ Week 04–07에 걸쳐 평탄한 배열 기반의 L1–L4 프런트엔드와 SC-
 | **L3 의미 분석** | `src/loader.avo`, `src/check_env.avo`, `src/check_attr.avo`, `src/check_std.avo`, `src/check_gen.avo`, `src/check_safety.avo`, `src/check_pat.avo`, `src/check_expr.avo`, `src/check.avo` | 다중 모듈 적재·`pub` 가시성(`E4011`/`E4028`), 제네릭 함수·구조체·열거형·`impl`·메서드 자체 타입 매개변수, 인자→기대 타입 추론(`E4001`), 트레이트·바운드(`E4014`)·누락(`E4010`)·`Display`, 제네릭 동등성 의무 검증, `mut`/`mut self` 가변성(`E2042`), 스코프 제한 저장 금지(`E2044`/`E6010`), 선언 속성(`E4020`–`E4024`, `W4025`–`W4026`), 중첩 패턴 완전성(`E4012`/`W4013`), `const` 정적 평가(`E4007`/`E3020`/`E3021`/`E3024`) |
 | **L4 HIR** | `src/hir.avo` | 평탄 배열 `HirProgram`, `CoerceSome`/`Cast`/호출 대상·필드/기본값 구체화, 사용 지점 구체 타입 인자(`targs_start`/`targs_len`), `HirTrait`/`HirImpl`, 단형화 인스턴스 테이블(`HirMonoInstance`)과 재귀 깊이 제한(`MAX_MONO_DEPTH = 64`), 불변식 검증기(`hir_verify` H-01–H-11), 결정적 텍스트 덤프(`avo hir`) |
 
-모든 모듈은 RFC-0001의 5,000줄 제한을 준수한다(최대 모듈 `src/check_expr.avo` 4,520줄; 전체 22개 모듈).
+모든 모듈은 RFC-0001의 5,000줄 제한을 준수한다(현재 최대 모듈 `src/check_expr.avo` 3,799줄; 전체 37개 모듈).
 
 ---
 

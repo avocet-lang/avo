@@ -1,0 +1,65 @@
+struct Pt {
+    x: i64
+    y: i64
+}
+
+struct Rect {
+    tl: Pt
+    br: Pt
+}
+
+fn id_list(xs: [i64]) -> [i64] {
+    return xs
+}
+
+fn mutate_param(xs: mut [i64]) {
+    xs.push(99)
+    xs = [1, 2]
+    xs[0] = 7
+}
+
+fn work(cond: bool) -> i64 {
+    // 1. Unique root depth-1 mutation -> skip-root-cow; after copy -> check-cow-path; post-COW -> skip-root-cow.
+    let mut a = [1, 2, 3]
+    a[0] = 10
+    let b = a
+    a[1] = 20
+    a[2] = 30
+
+    // 2. Branch-only sharing propagates to join block.
+    let mut br = [5, 6]
+    if cond {
+        let snap = br
+        let _ = snap.len
+    }
+    br[0] = 7
+
+    // 3. Unshared loop mutation stays unique; loop back-edge sharing propagates to header.
+    let mut ul = [1, 2]
+    let mut sl = [3, 4]
+    let mut i = 0
+    while i < 2 {
+        ul[0] = i
+        sl[0] = i
+        let kept = sl
+        let _ = kept.len
+        i += 1
+    }
+
+    // 4. Nested depth-2 projection always requires check-cow-path even on unique root.
+    let mut r = Rect { tl: Pt { x: 1, y: 2 }, br: Pt { x: 3, y: 4 } }
+    r.tl.x = 9
+
+    // 5. Fresh list push is unique; after call copy/escape it requires check-cow-path.
+    let mut u = [1, 2]
+    u.push(3)
+    let alias_u = id_list(u)
+    u.push(alias_u.len)
+
+    mutate_param(u)
+    return a[0] + b[0] + br[0] + ul[0] + sl[0] + r.tl.x + u[0]
+}
+
+fn main() {
+    println("{work(true)}:{work(false)}")
+}

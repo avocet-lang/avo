@@ -447,6 +447,7 @@ fn term_name(k: TerminatorKind) -> str {
 }
 
 fn quote(s: str) -> str {
+    if s.is_empty() { return "\"\"" }
     let mut parts: [str] = []
     for ch in s.chars() {
         if ch == "\\" { parts.push("\\\\") }
@@ -522,14 +523,28 @@ fn format_spec(p: MirProgram, id: i64) -> str {
 }
 
 pub fn mir_dump(p: MirProgram) -> str {
+    let mut ty_names: [str] = []
+    let mut ti: i64 = 0
+    while ti < p.types.entries.len {
+        ty_names.push(types.type_display(p.types, ti))
+        ti += 1
+    }
     let mut lines: [str] = []
+    let mut storage_live_lines: [str] = []
+    let mut storage_dead_lines: [str] = []
+    for local in p.locals {
+        storage_live_lines.push("")
+        storage_dead_lines.push("")
+    }
     let mut i: i64 = 0
     for b in p.bodies {
-        lines.push("body #{i} {b.name} -> {types.type_display(p.types, b.ret_ty)} entry=bb{b.entry}")
+        let ret_name = if b.ret_ty >= 0 and b.ret_ty < ty_names.len { ty_names[b.ret_ty] } else { types.type_display(p.types, b.ret_ty) }
+        lines.push("body #{i} {b.name} -> {ret_name} entry=bb{b.entry}")
         let mut j: i64 = b.locals_start
         while j < b.locals_start + b.locals_len {
             let local = p.locals[j]
-            lines.push("  local _{j} {local.name}: {types.type_display(p.types, local.ty)} ({origin_name(local.origin)})")
+            let lty_name = if local.ty >= 0 and local.ty < ty_names.len { ty_names[local.ty] } else { types.type_display(p.types, local.ty) }
+            lines.push("  local _{j} {local.name}: {lty_name} ({origin_name(local.origin)})")
             j += 1
         }
         j = b.blocks_start
@@ -538,17 +553,35 @@ pub fn mir_dump(p: MirProgram) -> str {
             lines.push("  bb{j}:")
             for si in block.statements {
                 let st = p.statements[si]
-                let dest = format_place(p, st.place)
-                if st.kind == StatementKind.Assign {
-                    let v = p.values[st.value]
-                    let mut args: [str] = []
-                    for oi in v.operands { args.push(format_operand(p, oi)) }
-                    let joined = args.join(", ")
-                    let mut indices: [str] = []
-                    for index in v.indices {
-                        if v.kind == RvalueKind.Interpolate { indices.push(format_spec(p, index)) } else { indices.push("{index}") }
+                let place = p.places[st.place]
+                if (st.kind == StatementKind.StorageLive or st.kind == StatementKind.StorageDead) and place.projections.is_empty() and place.local >= 0 and place.local < p.locals.len {
+                    let local = place.local
+                    if st.kind == StatementKind.StorageLive {
+                        if storage_live_lines[local].is_empty() { storage_live_lines[local] = "    storage_live _{local}" }
+                        lines.push(storage_live_lines[local])
+                    } else {
+                        if storage_dead_lines[local].is_empty() { storage_dead_lines[local] = "    storage_dead _{local}" }
+                        lines.push(storage_dead_lines[local])
                     }
-                    let indexes = indices.join(",")
+                } else if st.kind == StatementKind.Assign {
+                    let dest = format_place(p, st.place)
+                    let v = p.values[st.value]
+                    let mut joined = ""
+                    if v.operands.len == 1 {
+                        joined = format_operand(p, v.operands[0])
+                    } else if v.operands.len > 1 {
+                        let mut args: [str] = []
+                        for oi in v.operands { args.push(format_operand(p, oi)) }
+                        joined = args.join(", ")
+                    }
+                    let mut indexes = ""
+                    if not v.indices.is_empty() {
+                        let mut indices: [str] = []
+                        for index in v.indices {
+                            if v.kind == RvalueKind.Interpolate { indices.push(format_spec(p, index)) } else { indices.push("{index}") }
+                        }
+                        indexes = indices.join(",")
+                    }
                     let mut detail = ""
                     if v.kind == RvalueKind.Unary { detail = ast.unary_op_str(v.unary_op) }
                     if v.kind == RvalueKind.Binary { detail = ast.binary_op_str(v.binary_op) }
@@ -556,6 +589,7 @@ pub fn mir_dump(p: MirProgram) -> str {
                     if v.kind == RvalueKind.Struct or v.kind == RvalueKind.Enum { detail = "def={v.definition},variant={v.variant}" }
                     lines.push("    {stmt_name(st.kind)} {dest} = {value_name(v.kind)}[{detail};{indexes}]({joined})")
                 } else if st.kind == StatementKind.Call {
+                    let dest = format_place(p, st.place)
                     let call = p.calls[st.call]
                     let mut args: [str] = []
                     for ai in call.args {
@@ -566,13 +600,16 @@ pub fn mir_dump(p: MirProgram) -> str {
                     let joined = args.join(", ")
                     let callee = if call.callee_kind == CalleeKind.Builtin or call.callee_kind == CalleeKind.Std { p.callable_defs[call.callee].id } else { call.callee }
                     lines.push("    call {dest} = {callee_name(call.callee_kind)}#{callee}({joined})")
-                } else { lines.push("    {stmt_name(st.kind)} {dest}") }
+                } else { lines.push("    {stmt_name(st.kind)} {format_place(p, st.place)}") }
             }
             if block.terminator < 0 { lines.push("    <missing terminator>") } else {
                 let t = p.terminators[block.terminator]
-                let mut cases: [str] = []
-                for ci in t.cases { let c = p.switch_cases[ci] cases.push("{format_operand(p, c.constant)}:bb{c.target}") }
-                let cs = cases.join(",")
+                let mut cs = ""
+                if not t.cases.is_empty() {
+                    let mut cases: [str] = []
+                    for ci in t.cases { let c = p.switch_cases[ci] cases.push("{format_operand(p, c.constant)}:bb{c.target}") }
+                    cs = cases.join(",")
+                }
                 let operand = if t.operand >= 0 { format_operand(p, t.operand) } else { "-" }
                 lines.push("    {term_name(t.kind)} operand={operand} targets={t.target0},{t.target1} cases=[{cs}] code={quote(t.trap_code)} message={quote(t.text)}")
             }

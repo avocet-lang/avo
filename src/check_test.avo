@@ -335,3 +335,26 @@ test "overlapping mutable borrows report E2041 while disjoint fields and distinc
     let res = check.check_source(source.source_new(0, "e2041.avo", lines.join("\n") + "\n"))
     assert count_diag_code(res.diagnostics, "E2041") == 7
 }
+
+test "E2041 covers trait-bound mut methods, immutable dual diagnostics, and hex/dec normalization" {
+    let lines = [
+        "trait Mixer \{ fn mix(mut self, a: mut i64, b: mut i64) \}",
+        "struct S \{ x: i64, y: i64 \}",
+        "impl Mixer for S \{ fn mix(mut self, a: mut i64, b: mut i64) \{ self.x += a + b \} \}",
+        "fn sw(a: mut i64, b: mut i64) \{ let t = a a = b b = t \}",
+        "fn run<T: Mixer>(v: mut T, n: mut i64, m: mut i64) \{",
+        "    v.mix(n, m)",
+        "    v.mix(n, n)",
+        "\}",
+        "fn bad() \{",
+        "    let imm = 1",
+        "    sw(imm, imm)",
+        "    let mut mp: \{i64: i64\} = \{:\}",
+        "    sw(mp[0x10], mp[16])",
+        "    sw(mp[0x10], mp[17])",
+        "\}",
+    ]
+    let res = check.check_source(source.source_new(0, "e2041_extra.avo", lines.join("\n") + "\n"))
+    assert count_diag_code(res.diagnostics, "E2041") == 3
+    assert count_diag_code(res.diagnostics, "E2042") == 2
+}

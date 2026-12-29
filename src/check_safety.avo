@@ -1048,6 +1048,20 @@ struct HirPlacePath {
     display: str
 }
 
+fn escape_key_display(s: str) -> str {
+    let mut parts: [str] = []
+    for ch in s.chars() {
+        if ch == "\\" { parts.push("\\\\") }
+        else if ch == "\"" { parts.push("\\\"") }
+        else if ch == "\n" { parts.push("\\n") }
+        else if ch == "\r" { parts.push("\\r") }
+        else if ch == "\t" { parts.push("\\t") }
+        else if ch == "\0" { parts.push("\\0") }
+        else { parts.push(ch) }
+    }
+    return parts.join("")
+}
+
 fn extract_hir_index_const(c: check_env.Checker, expr_id: i64) -> (bool, str, str) {
     if expr_id < 0 or expr_id >= c.hir.exprs.len {
         return (false, "", "*")
@@ -1080,7 +1094,8 @@ fn extract_hir_index_const(c: check_env.Checker, expr_id: i64) -> (bool, str, st
         return (true, "b:{disp}", disp)
     }
     if e.kind == hir.HirExprKind.StringLit {
-        return (true, "s:{e.text}", "\"{e.text}\"")
+        let disp = escape_key_display(e.text)
+        return (true, "s:{e.text}", "\"{disp}\"")
     }
     if e.kind == hir.HirExprKind.ConstRef {
         match c.const_vals.get(e.sym_id) {
@@ -1095,7 +1110,8 @@ fn extract_hir_index_const(c: check_env.Checker, expr_id: i64) -> (bool, str, st
                     return (true, "b:{disp}", disp)
                 }
                 if cv.kind == check_env.ConstValKind.Str {
-                    return (true, "s:{cv.text}", "\"{cv.text}\"")
+                    let disp = escape_key_display(cv.text)
+                    return (true, "s:{cv.text}", "\"{disp}\"")
                 }
             }
             none => {}

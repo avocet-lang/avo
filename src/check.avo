@@ -612,6 +612,7 @@ fn collect_module_signatures(c: mut check_env.Checker, mod_id: i64) {
                         } else {
                             let pty = check_env.resolve_type_expr(c, p.ty)
                             c.hir.trait_method_param_tys.push(pty)
+                            c.hir.trait_method_param_muts.push(p.is_mut)
                             p_len += 1
                         }
                         pi += 1
@@ -1069,12 +1070,10 @@ fn collect_module_impls(c: mut check_env.Checker, mod_id: i64) {
     }
 }
 
-// Pass 2: check const bodies, struct/enum defaults & invariants, free fn bodies, impl method bodies, and test blocks.
-fn check_module_bodies(c: mut check_env.Checker, mod_id: i64) {
+// Pass 2a: evaluate top-level const initializers for a module before any bodies run.
+fn check_module_consts(c: mut check_env.Checker, mod_id: i64) {
     check_env.set_current_module(c, mod_id)
     let a = c.cur_ast
-
-    // 2a. Top-level const initializers first.
     let mut idx: i64 = 0
     while idx < a.items.len {
         let item = a.items[idx]
@@ -1091,9 +1090,15 @@ fn check_module_bodies(c: mut check_env.Checker, mod_id: i64) {
         }
         idx += 1
     }
+}
+
+// Pass 2b: check struct/enum defaults & invariants, free fn bodies, impl method bodies, and test blocks.
+fn check_module_bodies(c: mut check_env.Checker, mod_id: i64) {
+    check_env.set_current_module(c, mod_id)
+    let a = c.cur_ast
 
     // 2b. Struct field defaults & invariants, enum struct-variant defaults.
-    idx = 0
+    let mut idx: i64 = 0
     while idx < a.items.len {
         let item = a.items[idx]
         if item.kind == ast.ItemKind.Struct {
@@ -1467,7 +1472,15 @@ pub fn check_loaded_program(loaded: loader.LoadedProgram) -> check_env.CheckResu
         mi += 1
     }
 
-    // Pass 2: check bodies across all modules.
+    // Pass 2a: evaluate top-level const initializers across all modules (dependencies first so
+    // cross-module const references like `lib.K0` are available to dependents and aliasing checks).
+    mi = c.prog.modules.len - 1
+    while mi >= 0 {
+        check_module_consts(c, mi)
+        mi -= 1
+    }
+
+    // Pass 2b: check bodies across all modules.
     mi = 0
     while mi < c.prog.modules.len {
         let te_start = c.hir.tests.len

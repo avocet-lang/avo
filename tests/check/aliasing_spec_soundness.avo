@@ -1,0 +1,33 @@
+// Soundness & spec consistency cases where Avo improves on pinned's constant index table:
+// 1. Hex/decimal integer key normalization (`0x10 == 16`) must reject `m[0x10]` vs `m[16]`.
+// 2. Boolean map keys (`{bool: i64}`) distinguish `true` vs `false`.
+// 3. Compile-time `const` arithmetic (`const B = 1 + 0`) folds to its constant value `1`.
+
+fn sw(a: mut i64, b: mut i64) {
+    let t = a
+    a = b
+    b = t
+}
+
+const HEX_A: i64 = 0x10
+const DEC_B: i64 = 16
+const EXPR_ZERO: i64 = 0
+const EXPR_ONE: i64 = 1 + 0
+const BOOL_T: bool = true
+const BOOL_F: bool = false
+
+fn check_soundness() {
+    let mut mi: {i64: i64} = {:}
+    sw(mi[0x10], mi[16])
+    sw(mi[HEX_A], mi[DEC_B])
+
+    let mut mb: {bool: i64} = {true: 1, false: 2}
+    sw(mb[true], mb[false])
+    sw(mb[true], mb[true])
+    sw(mb[BOOL_T], mb[BOOL_F])
+    sw(mb[BOOL_T], mb[BOOL_T])
+
+    let mut xs = [1, 2, 3]
+    sw(xs[EXPR_ZERO], xs[EXPR_ONE])
+    sw(xs[EXPR_ONE], xs[1])
+}

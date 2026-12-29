@@ -1,0 +1,9 @@
+use aliasing_const_mod
+
+fn main() {
+    let mut xs = [10, 20, 30]
+    aliasing_const_mod.sw(xs[aliasing_const_mod.K0], xs[aliasing_const_mod.K1])
+    aliasing_const_mod.sw(xs[aliasing_const_mod.K0], xs[aliasing_const_mod.K0_ALIAS])
+    let mut x = 1
+    aliasing_const_mod.sw(x, x)
+}

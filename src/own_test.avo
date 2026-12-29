@@ -10,6 +10,7 @@ use check
 use lower
 use verify
 use own
+use own_alias
 use own_borrow
 use interp
 use interp_val
@@ -364,4 +365,232 @@ test "release plan preserves reverse declaration order and excludes traps, scala
         }
     }
     assert found_order
+}
+
+test "shared-value mutation analysis classifies unique, branch-shared, loop-shared, self-ref COW, and nested paths" {
+    let lines = [
+        "struct Node \{ val: i64, next: [Node] \}",
+        "struct Holder \{ items: [i64] \}",
+        "fn push_on_param(xs: mut [i64]) \{",
+        "    xs.push(1)",
+        "    xs = [9]",
+        "    xs.push(2)",
+        "\}",
+        "fn main() \{",
+        "    // Unique depth-1 write, then copy-shared, then unique post-COW",
+        "    let mut a = [1, 2]",
+        "    a[0] = 10",
+        "    let b = a",
+        "    a[1] = 20",
+        "    a[0] = 30",
+        "    // Self-referential COW must classify as MayShare/CheckCowPath",
+        "    let mut n = Node \{ val: 1, next: [] \}",
+        "    n.next = [n]",
+        "    // Nested container method on unique root still needs CheckCowPath (depth=1)",
+        "    let mut h = Holder \{ items: [5] \}",
+        "    h.items.push(6)",
+        "    // Loop back-edge sharing vs unshared loop",
+        "    let mut ul = [0]",
+        "    let mut sl = [0]",
+        "    let mut i = 0",
+        "    while i < 2 \{",
+        "        ul[0] = i",
+        "        sl[0] = i",
+        "        let alias = sl",
+        "        let _ = alias.len",
+        "        i += 1",
+        "    \}",
+        "    // pop on shared list keeps MayShare (no-op on empty may not clone)",
+        "    let mut pm = [1, 2]",
+        "    let pcopy = pm",
+        "    let _ = pm.pop()",
+        "    pm[0] = 9",
+        "    push_on_param(pm)",
+        "    println(\"\{a[0]\}:\{b[0]\}:\{n.next[0].val\}:\{h.items.len\}:\{ul[0]\}:\{sl[0]\}:\{pm[0]\}:\{pcopy[0]\}\")",
+        "\}",
+    ]
+    let src = lines.join("\n") + "\n"
+    let mut p = lower_source(src)
+    let (_, errs) = own.analyze_and_check(p)
+    assert errs.is_empty()
+    assert verify.verify(p).is_empty()
+    let analysis = own_borrow.analyze_program(p)
+    assert analysis.diagnostics.is_empty()
+
+    let mut a_cows: [own_alias.CowRequirement] = []
+    let mut saw_self_ref_cow = false
+    let mut saw_nested_push_cow = false
+    let mut saw_ul_skip = false
+    let mut saw_sl_check = false
+    let mut saw_pm_after_pop_check = false
+    let mut saw_param_first_check = false
+    let mut saw_param_after_reinit_skip = false
+    let mut param_count: i64 = 0
+
+    for m in analysis.mutations {
+        let lname = p.locals[m.root_local].name
+        if lname == "a" { a_cows.push(m.cow) }
+        if lname == "n" and m.cow == own_alias.CowRequirement.CheckCowPath and m.root_state_before == own_alias.ShareState.MayShare {
+            saw_self_ref_cow = true
+        }
+        if lname == "h" and m.kind == own_alias.MutationKind.MutBuiltinMethod and m.projection_depth == 1 and m.cow == own_alias.CowRequirement.CheckCowPath {
+            saw_nested_push_cow = true
+        }
+        if lname == "ul" and m.cow == own_alias.CowRequirement.SkipRootCow { saw_ul_skip = true }
+        if lname == "sl" and m.cow == own_alias.CowRequirement.CheckCowPath { saw_sl_check = true }
+        if lname == "pm" and m.kind == own_alias.MutationKind.ProjectedAssign and m.cow == own_alias.CowRequirement.CheckCowPath {
+            saw_pm_after_pop_check = true
+        }
+        if lname == "xs" {
+            if param_count == 0 and m.cow == own_alias.CowRequirement.CheckCowPath { saw_param_first_check = true }
+            if param_count == 1 and m.cow == own_alias.CowRequirement.SkipRootCow { saw_param_after_reinit_skip = true }
+            param_count += 1
+        }
+    }
+
+    assert a_cows.len == 3
+    let ac0 = a_cows[0]
+    let ac1 = a_cows[1]
+    let ac2 = a_cows[2]
+    assert ac0 == own_alias.CowRequirement.SkipRootCow
+    assert ac1 == own_alias.CowRequirement.CheckCowPath
+    assert ac2 == own_alias.CowRequirement.SkipRootCow
+    assert saw_self_ref_cow
+    assert saw_nested_push_cow
+    assert saw_ul_skip
+    assert saw_sl_check
+    assert saw_pm_after_pop_check
+    assert saw_param_first_check
+    assert saw_param_after_reinit_skip
+
+    let _ = verify_before_after_interp(src, "30:10:1:2:1:1:9:1\n", "")
+}
+
+test "MIR const-body folding, last-use Move uniqueness, compound assign, for-snapshot COW, and both-branch fresh reinit" {
+    let lines = [
+        "const C1: i64 = 1",
+        "const CN1: i64 = -C1",
+        "const C2: i64 = 1 + 1",
+        "fn sw(x: mut i64, y: mut i64) \{ let t = x x = y y = t \}",
+        "fn run(cond: bool) -> str \{",
+        "    // 1. Multi-statement const initializers (-C1, 1+1) resolve cleanly in MIR E2041",
+        "    let mut m: \{i64: i64\} = \{:\}",
+        "    m[1] = 10",
+        "    m[-1] = 20",
+        "    m[2] = 30",
+        "    sw(m[C1], m[CN1])",
+        "    sw(m[C1], m[C2])",
+        "    // 2. Last-use Move transfers Unique state; compound assign keeps Unique",
+        "    let a = [5, 6]",
+        "    let mut moved_u = a",
+        "    moved_u[0] += 1",
+        "    // 3. Both-branch fresh reinit kills prior MayShare at join",
+        "    let mut reinit = [1]",
+        "    let saved = reinit",
+        "    if cond \{ reinit = [2] \} else \{ reinit = [3] \}",
+        "    reinit[0] = 9",
+        "    // 4. Mutating a list while iterating its snapshot must require COW",
+        "    let mut fl = [1, 2]",
+        "    for v in fl \{ fl.push(v + 10) \}",
+        "    return \"\{m[1]\}:\{m[-1]\}:\{m[2]\}|\{moved_u[0]\}|\{reinit[0]\}:\{saved[0]\}|\{fl.len\}\"",
+        "\}",
+        "fn main() \{ println(\"\{run(true)\}/\{run(false)\}\") \}",
+    ]
+    let src = lines.join("\n") + "\n"
+    let mut p = lower_source(src)
+    let (_, errs) = own.analyze_and_check(p)
+    assert errs.is_empty()
+    assert verify.verify(p).is_empty()
+    let analysis = own_borrow.analyze_program(p)
+    assert analysis.diagnostics.is_empty()
+
+    let mut saw_moved_u_skip = false
+    let mut saw_reinit_skip = false
+    let mut saw_fl_check = false
+    for m in analysis.mutations {
+        let lname = p.locals[m.root_local].name
+        if lname == "moved_u" and m.cow == own_alias.CowRequirement.SkipRootCow { saw_moved_u_skip = true }
+        if lname == "reinit" and m.cow == own_alias.CowRequirement.SkipRootCow { saw_reinit_skip = true }
+        if lname == "fl" and m.cow == own_alias.CowRequirement.CheckCowPath { saw_fl_check = true }
+    }
+    assert saw_moved_u_skip
+    assert saw_reinit_skip
+    assert saw_fl_check
+
+    let _ = verify_before_after_interp(src, "30:10:20|6|9:1|4/30:10:20|6|9:1|4\n", "")
+}
+
+test "branch COW join precision and projected MutCallArg uniqueness classification" {
+    let lines = [
+        "fn sw(a: mut i64, b: mut i64) \{ let t = a a = b b = t \}",
+        "fn work(cond: bool) -> i64 \{",
+        "    // One-branch COW leaves join MayShare -> check-cow-path",
+        "    let mut one_br = [5, 6]",
+        "    let one_snap = one_br",
+        "    if cond \{ one_br[0] = 50 \}",
+        "    one_br[1] = 60",
+        "    // Both-branch COW makes join Unique -> skip-root-cow",
+        "    let mut both_br = [7, 8]",
+        "    let both_snap = both_br",
+        "    if cond \{ both_br[0] = 70 \} else \{ both_br[0] = 71 \}",
+        "    both_br[1] = 80",
+        "    // Projected MutCallArg on unique vs shared container",
+        "    let mut uxs = [10, 20]",
+        "    sw(uxs[0], uxs[1])",
+        "    let mut sxs = [30, 40]",
+        "    let sxsnap = sxs",
+        "    sw(sxs[0], sxs[1])",
+        "    return one_br[1] + one_snap[0] + both_br[1] + both_snap[0] + uxs[0] + sxs[0] + sxsnap[0]",
+        "\}",
+        "fn main() \{ println(\"\{work(true)\}:\{work(false)\}\") \}",
+    ]
+    let src = lines.join("\n") + "\n"
+    let mut p = lower_source(src)
+    let (_, errs) = own.analyze_and_check(p)
+    assert errs.is_empty()
+    assert verify.verify(p).is_empty()
+    let analysis = own_borrow.analyze_program(p)
+    assert analysis.diagnostics.is_empty()
+
+    let mut one_cows: [own_alias.CowRequirement] = []
+    let mut both_cows: [own_alias.CowRequirement] = []
+    let mut uxs_skip: i64 = 0
+    let mut sxs_check: i64 = 0
+    for m in analysis.mutations {
+        let lname = p.locals[m.root_local].name
+        if lname == "one_br" { one_cows.push(m.cow) }
+        if lname == "both_br" { both_cows.push(m.cow) }
+        if lname == "uxs" and m.kind == own_alias.MutationKind.MutCallArg and m.cow == own_alias.CowRequirement.SkipRootCow { uxs_skip += 1 }
+        if lname == "sxs" and m.kind == own_alias.MutationKind.MutCallArg and m.cow == own_alias.CowRequirement.CheckCowPath { sxs_check += 1 }
+    }
+    assert one_cows.len == 2
+    let oc0 = one_cows[0]
+    let oc1 = one_cows[1]
+    assert oc0 == own_alias.CowRequirement.CheckCowPath and oc1 == own_alias.CowRequirement.CheckCowPath
+    assert both_cows.len == 3
+    let bc0 = both_cows[0]
+    let bc1 = both_cows[1]
+    let bc2 = both_cows[2]
+    assert bc0 == own_alias.CowRequirement.CheckCowPath
+    assert bc1 == own_alias.CowRequirement.CheckCowPath
+    assert bc2 == own_alias.CowRequirement.SkipRootCow
+    assert uxs_skip == 2 and sxs_check == 2
+
+    let _ = verify_before_after_interp(src, "242:242\n", "")
+}
+
+test "ownership demand follows branches and loop back edges" {
+    let lines = [
+        "fn choose(flag: bool) -> i64 \{",
+        "    let mut x = 2",
+        "    let mut i = 0",
+        "    while i < 3 \{",
+        "        if flag \{ x += i \} else \{ x = 10 \}",
+        "        i += 1",
+        "    \}",
+        "    return x",
+        "\}",
+        "fn main() \{ println(\"\{choose(true)\}:\{choose(false)\}\") \}",
+    ]
+    let _ = verify_before_after_interp(lines.join("\n"), "5:10\n", "")
 }

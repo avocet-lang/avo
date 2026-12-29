@@ -1,0 +1,9 @@
+pub const K0: i64 = 0
+pub const K1: i64 = 1
+pub const K0_ALIAS: i64 = K0
+
+pub fn sw(a: mut i64, b: mut i64) {
+    let t = a
+    a = b
+    b = t
+}

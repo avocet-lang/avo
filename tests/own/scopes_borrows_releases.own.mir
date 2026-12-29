@@ -122,6 +122,8 @@ call-borrow body#1 bb4 stmt#34 arg#0 mut _6
 call-borrow body#1 bb4 stmt#34 arg#1 shared _29
 call-borrow body#2 bb7 stmt#43 arg#0 mut _32
 call-borrow body#2 bb7 stmt#51 arg#0 shared _43
+mutation-site body#0 bb0 stmt#3 mut-builtin depth=0 root=may-share cow=check-cow-path _0
+mutation-site body#1 bb1 stmt#12 mut-builtin depth=0 root=unique cow=skip-root-cow _9
 release-mid body#1 bb1 stmt#13 _9
 release-edge body#0 bb0->return [return] [_2]
 release-edge body#1 bb2->bb4 [branch-exit] [_16]

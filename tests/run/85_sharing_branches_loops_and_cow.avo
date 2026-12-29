@@ -1,0 +1,73 @@
+// Week 13 runtime parity: COW isolation across unique mutations, copy-shared mutations,
+// post-COW mutations, branch/loop sharing, self-referential updates, pop/remove, and mut params.
+
+struct Node {
+    val: i64
+    next: [Node]
+}
+
+struct Holder {
+    items: [i64]
+}
+
+fn push_then_replace(xs: mut [i64]) {
+    xs.push(99)
+    xs = [7, 8]
+    xs[0] = 77
+}
+
+fn run_sharing(cond: bool) -> str {
+    let mut a = [1, 2, 3]
+    a[0] = 10
+    let b = a
+    a[1] = 20
+    a[2] = 30
+
+    let mut br = [5, 6]
+    let mut br_snap: [i64] = []
+    if cond {
+        br_snap = br
+    }
+    br[0] = 55
+
+    let mut ul = [0, 0]
+    let mut sl = [0, 0]
+    let mut sl_saved: [i64] = []
+    let mut i = 0
+    while i < 3 {
+        ul[0] += i
+        sl[0] += i
+        sl_saved = sl
+        i += 1
+    }
+
+    let mut n = Node { val: 1, next: [] }
+    n.next = [n]
+    n.val = 2
+
+    let mut h = Holder { items: [10, 20] }
+    let h_items_copy = h.items
+    h.items.push(30)
+
+    let mut loop_xs = [1, 2]
+    for v in loop_xs {
+        loop_xs.push(v + 10)
+    }
+
+    let mut pm = [4, 5]
+    let pm_copy = pm
+    let popped = pm.pop() ?? -1
+    pm[0] = 44
+
+    let mut mp = [1, 2]
+    let mp_copy = mp
+    push_then_replace(mp)
+
+    let br_s0 = if br_snap.is_empty() { -1 } else { br_snap[0] }
+    return "{a[0]},{a[1]},{a[2]}|{b[0]},{b[1]},{b[2]}|{br[0]}:{br_s0}|{ul[0]}:{sl[0]}:{sl_saved[0]}|{n.val}:{n.next[0].val}|{h.items.len}:{h_items_copy.len}|lx={loop_xs.len}:{loop_xs[2]}:{loop_xs[3]}|pm={popped}:{pm[0]}:{pm_copy.len}:{pm_copy[0]}|mp={mp[0]}:{mp[1]}:{mp_copy[0]}"
+}
+
+fn main() {
+    println(run_sharing(true))
+    println(run_sharing(false))
+}

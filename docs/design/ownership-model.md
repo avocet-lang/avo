@@ -1,6 +1,6 @@
 # SC-03 소유권 모델 설계: 분류, 값 이전과 제어 흐름 합류 상태
 
-- **상태**: 채택 (Week 11 기준 L6 소유권 분류·이동 표시·상태 검증 계약; 빌림/생명주기·배타적 별칭 `E2041`·`Dup`/`Drop`/`MakeUnique` 삽입은 Week 12–14에서 이 계약 위에서 확장)
+- **상태**: 채택 (L6 소유권 분류·이동 표시·상태 검증 계약; [빌림과 생명주기](borrow-and-lifetime.md)·[별칭과 공유](aliasing-and-sharing.md)로 확장 완료, `Dup`/`Drop`/`MakeUnique` 삽입은 Week 14 예정)
 - **작성일**: 2026-12-29
 - **관련 문서**: [RFC-0001](../rfcs/0001-compiler-architecture.md), [언어 명세 §3·§5](../spec.md), [타입 모델](type-model.md), [값 의미론 설계](value-semantics.md), [MIR 설계](mir.md), [Week 11 계획](../weekplan/weekplan-11.md)
 - **구현 모듈**: `src/types.avo`, `src/mir.avo`, `src/own.avo`, `src/own_test.avo`, `src/interp.avo`, `src/main.avo`
@@ -59,9 +59,9 @@ MIR 계층의 `OperandKind.Move`는 언어 표면 규칙을 바꾸는 기능이 
 | 범주 | 항목 | 성격 | 진단 코드 / 처리 |
 | --- | --- | --- | --- |
 | 불변 위치 변경 | `let` 바인딩·불변 매개변수·상수·임시값·`Id<T>` 읽기 전용 필드 변경 | **사용자 가시적 오류** | `E2042` (`src/check_safety.avo` 구현 완료) |
-| 배타적 가변 별칭 위반 | 단일 호출에서 겹치는 경로를 두 `mut` 매개변수에 전달 (`f(p, p.x)`, `swap(xs[i], xs[j])`) | **사용자 가시적 오류** | `E2041` (`src/check_safety.avo`·`src/own_borrow.avo` 구현 완료; [빌림과 생명주기](borrow-and-lifetime.md)) |
-| 빌림 탈출 | 빌린 참조가 호출·뷰 수명 밖으로 나감 | **사용자 가시적 오류** | `E2043` (Phase 3 Week 12 / Phase 6 예정) |
-| 스코프 제한 타입 위반 | `TaskHandle`/`TaskScope`(`E2044`), `ffi.View`/`ffi.PinGuard`(`E6010`)의 컨테이너 저장·스코프 탈출. 예외적으로 `ffi.PinGuard<T>` 단독 반환은 호출자로 소유권 이전(명세 §3 규칙 8) | **사용자 가시적 오류** | `E2044` / `E6010` (저장 제한 구현 완료; 선형 자원 이전·뷰 수명은 Week 12 / Phase 6 예정) |
+| 배타적 가변 별칭 위반 | 단일 호출에서 겹치는 경로를 두 `mut` 매개변수에 전달 (`f(p, p.x)`, `swap(xs[i], xs[j])`) | **사용자 가시적 오류** | `E2041` (`src/check_safety.avo`·`src/own_alias.avo` 구현 완료; [별칭과 공유](aliasing-and-sharing.md)) |
+| 빌림 탈출 | 빌린 참조가 호출·뷰 수명 밖으로 나감 | **사용자 가시적 오류** | `E2043` (Phase 6·8 예정) |
+| 스코프 제한 타입 위반 | `TaskHandle`/`TaskScope`(`E2044`), `ffi.View`/`ffi.PinGuard`(`E6010`)의 컨테이너 저장·스코프 탈출. 예외적으로 `ffi.PinGuard<T>` 단독 반환은 호출자로 소유권 이전(명세 §3 규칙 8) | **사용자 가시적 오류** | `E2044` / `E6010` (저장 제한 구현 완료; FFI 뷰/태스크 런타임 수명은 Phase 6·8 예정) |
 | 일반 값의 이동 후 사용 | MIR `Move` 이후 동일 지역을 `Copy`/`Borrow`/투영 쓰기/`mut` 인자/`Dup`/`MakeUnique`로 접근 | **컴파일러 내부 불변식 위반(ICE)** | `own.OwnErrorKind.UseAfterMove` |
 | 이중 이동·이중 해제 | 이미 `Moved` 상태인 지역을 다시 `Move`하거나 `Drop` | **컴파일러 내부 불변식 위반(ICE)** | `own.OwnErrorKind.DoubleMove`, `DoubleDrop` |
 | 합류 상태 불일치 | 도달 가능한 CFG 합류 지점에 한 경로는 `Owned`/`Borrowed`, 다른 경로는 `Moved`로 진입 | **컴파일러 내부 불변식 위반(ICE)** | `own.OwnErrorKind.InconsistentJoin` |
@@ -217,7 +217,7 @@ Week 14에서 `Drop` 삽입이 추가되면 `else` 분기 끝에 `Drop(x)`가 �
 
 ## 6. 비트 병렬 분석과 남은 한계
 
-소유권 분석은 본문마다 CFG의 도달 가능성, 간선 및 역후위 순서를 한 번 구해 표시와 상태 검사에서 공유한다. 블록별 지역 사용·정의 이벤트를 한 번 모은 뒤 블록 경계를 통과하는 지역을 최대 64개씩 묶는다. 생존 분석은 워드 단위 역방향 고정점을 계산하고 실제 사용 블록에만 결과를 기록한다. 상태 검사는 미초기화·소유·빌림·이동을 각각 한 워드로 표현하며 역후위 우선 작업 목록으로 고정점을 구한다. 이동하지 않는 값은 사용 전 정의를 통과하지 않는 역방향 영역에 한해 상태를 전파한다.
+소유권 분석은 본문마다 CFG의 도달 가능성, 간선 및 역후위 순서를 한 번 구해 표시와 상태 검사에서 공유한다. 블록별 지역 사용·정의 이벤트를 한 번 모은 뒤 블록 경계를 통과하는 지역을 최대 64개씩 묶는다. 생존 분석은 워드 단위 역방향 고정점을 계산하고 실제 사용 블록에만 결과를 기록한다. 이동 없는 지역의 소유 상태도 입력 상태가 필요한 읽기에서 역방향 수요를 구해 그 경로에만 전파한다. 상태 검사는 미초기화·소유·빌림·이동을 각각 한 워드로 표현하며 역후위 우선 작업 목록으로 고정점을 구한다. 이동하지 않는 값은 사용 전 정의를 통과하지 않는 역방향 영역에 한해 상태를 전파한다.
 
 표시 단계의 합류 검사는 먼저 소유 상태가 도달할 수 있는 합류점을 찾고, 그 합류점까지 도달할 수 있는 영역에서만 이동 상태를 전파한다. 이전 검사가 놓친 합류를 발견해 `escape_borrowed_call_args.avo`와 `std_core_collections.avo`에서는 이동 하나가 복사로 바뀌었다. 이는 소유·이동 상태가 만나는 내부 불변식을 지키지만 기존 덤프와 바이트 단위 동일성 조건은 충족하지 않는다. 오류가 여러 합류점에 있을 때 이전 검사와 첫 보고 위치가 항상 같은지도 아직 검증되지 않았다.
 
@@ -230,6 +230,8 @@ Week 14에서 `Drop` 삽입이 추가되면 `else` 분기 끝에 `Drop(x)`가 �
 | 주차 | 책임 | Week 11과의 연결 |
 | --- | --- | --- |
 | **Week 11 (본 문서)** | 소유권 분류, `Copy`/`Move`/`Borrow` 표시, 4비트 합류 상태 격자 및 이동 불변식 검사 | `src/own.avo`의 `classify_type`, `classify_local`, `mark_program`, `check_program` |
-| **Week 12** | 빌림 생명주기, 스코프 종료 시점, `E2043` 및 스코프 제한 자원(`ffi.View`, `ffi.PinGuard`, `TaskHandle`) 수명 검사 | `LocalOwnClass.BorrowedParam`, `TypeOwnClass.ScopeBound`, `OperandKind.Borrow` 활용 |
-| **Week 13** | 별칭과 배타적 가변 접근 분석(`E2041`), 공유 값 갱신 경로 판별 | `LocalOwnClass.MutPlace`와 `MirPlace` 경로 겹침 분석 연결 |
-| **Week 14** | `Dup`·`Drop`·`MakeUnique` 삽입, 비대칭 분기 `Drop` 보충, RC/COW 변환 전후 불변식 검증 | `Copy`→`Dup`, `Move`→무복사 이전, `Borrow`→RC 무증감, 죽는 `Owned`→`Drop` |
+| **Week 12 (구현 완료)** | `StorageLive`/`StorageDead` 스코프 마커(M-06), 빌림 영역(`BorrowRegion`), 종료 간선별 해제 계획(`ReleasePlan`) ([빌림과 생명주기](borrow-and-lifetime.md)) | `LocalOwnClass.BorrowedParam`, `TypeOwnClass.ScopeBound`, `OperandKind.Borrow` 활용 |
+| **Week 13 (구현 완료)** | HIR·MIR 배타적 가변 접근 분석(`E2041`), 공유·유일성 분석(`ShareState`) 및 변경 지점 COW 분류(`MutationSite`) ([별칭과 공유](aliasing-and-sharing.md)) | `LocalOwnClass.MutPlace`·`MirPlace` 경로 겹침 및 `src/own_alias.avo` 연결 |
+| **Week 14 (예정)** | `Dup`·`Drop`·`MakeUnique` 삽입, 비대칭 분기 `Drop` 보충, RC/COW 변환 전후 불변식 검증 | `Copy`→`Dup`, `Move`→무복사 이전, `Borrow`→RC 무증감, 죽는 `Owned`→`Drop` |
+
+조기 반환 정리의 출력 크기와 Week 14 공유 정리 블록 과제는 [빌림과 생명주기](borrow-and-lifetime.md)의 해제 계획에 기록한다. 소유권 표시·검사 내부에서는 CFG를 공유하지만 검증 및 빌림 분석과는 아직 별도 CFG를 생성한다.

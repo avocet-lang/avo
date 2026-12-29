@@ -128,6 +128,8 @@ async function main() {
   let totalMoves = 0;
   let totalBorrows = 0;
   let totalCopies = 0;
+  let totalSkipCow = 0;
+  let totalCheckCow = 0;
 
   for (const item of golden) {
     const first = batch1[at++];
@@ -164,6 +166,8 @@ async function main() {
     totalMoves += (out1.match(/move\(/g) || []).length;
     totalBorrows += (out1.match(/borrow\(/g) || []).length;
     totalCopies += (out1.match(/copy\(/g) || []).length;
+    totalSkipCow += (out1.match(/cow=skip-root-cow/g) || []).length;
+    totalCheckCow += (out1.match(/cow=check-cow-path/g) || []).length;
     if ([null, 124, 137].includes(rb.code) || [null, 124, 137].includes(ra.code) || rb.code !== ra.code || normLf(rb.stdout) !== normLf(ra.stdout) || normLf(rb.stderr) !== normLf(ra.stderr)) {
       errors.push(
         `${rel}: interp before/after --own mismatch (code=${rb.code} vs ${ra.code}, stdout=${JSON.stringify(normLf(rb.stdout).slice(0, 120))} vs ${JSON.stringify(normLf(ra.stdout).slice(0, 120))})`
@@ -250,14 +254,17 @@ async function main() {
   if (totalMoves === 0 || totalBorrows === 0 || totalCopies === 0) {
     errors.push(`expected nonzero move/borrow/copy marks across tests/run (moves=${totalMoves}, borrows=${totalBorrows}, copies=${totalCopies})`);
   }
+  if (totalSkipCow === 0 || totalCheckCow === 0) {
+    errors.push(`expected nonzero skip-root-cow and check-cow-path mutation sites across tests/run (skip=${totalSkipCow}, check=${totalCheckCow})`);
+  }
 
   console.log(`mode: ${ctx.useWsl ? "wsl-linux" : ctx.targetLinux ? "native-linux" : "windows"}; jobs=${ctx.jobs}`);
-  console.log(`golden: ${golden.length}/${golden.length}; tests/run before/after: ${runMatched}/${runFiles.length} (move=${totalMoves}, borrow=${totalBorrows}, copy=${totalCopies})`);
+  console.log(`golden: ${golden.length}/${golden.length}; tests/run before/after: ${runMatched}/${runFiles.length} (move=${totalMoves}, borrow=${totalBorrows}, copy=${totalCopies}, skip_cow=${totalSkipCow}, check_cow=${totalCheckCow})`);
   console.log(`sweep: lowered=${loweredSweep.length}, unsupported=${sweepUnsupported}, rejected=${sweepRejected}, pass_interp_equiv=${passInterpMatched}/${passInterpCandidates.length}`);
   for (const e of errors) console.log(`FAIL ${e}`);
   const ok = errors.length === 0;
   console.log(
-    `SUMMARY: ${ok ? "PASS" : "FAIL"} check-own (golden=${golden.length}, run_equiv=${runMatched}/${runFiles.length}, sweep_lowered=${loweredSweep.length}, pass_equiv=${passInterpMatched}/${passInterpCandidates.length}, moves=${totalMoves}, borrows=${totalBorrows}, errors=${errors.length}, ${Date.now() - start} ms)`
+    `SUMMARY: ${ok ? "PASS" : "FAIL"} check-own (golden=${golden.length}, run_equiv=${runMatched}/${runFiles.length}, sweep_lowered=${loweredSweep.length}, pass_equiv=${passInterpMatched}/${passInterpCandidates.length}, moves=${totalMoves}, borrows=${totalBorrows}, skip_cow=${totalSkipCow}, check_cow=${totalCheckCow}, errors=${errors.length}, ${Date.now() - start} ms)`
   );
   if (!ok) process.exitCode = 1;
 }
