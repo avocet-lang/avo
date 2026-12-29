@@ -9,7 +9,7 @@ Avo는 Avocet 언어로 작성하는 Avocet 컴파일러 프로젝트입니다. 
 
 ## 현재 상태
 
-Phase 1을 마쳤으며 Week 07까지 완료했습니다. Week 07부터의 결과는 Linux에서만 검증했습니다. 현재 구현된 범위는 다음과 같습니다.
+Phase 2 진행 중이며 Week 08까지 완료했습니다. Week 07부터의 결과는 Linux에서만 검증했습니다. 현재 구현된 범위는 다음과 같습니다.
 
 - `src/source.avo`, `src/diag.avo`: 바이트 오프셋 기반 소스 위치, 줄·열(1-based Unicode scalar) 매핑, 진단 구조와 결정적 텍스트 출력
 - `src/token.avo`, `src/lexer.avo`: Avocet 전체 어휘 문법(식별자·키워드·수치 리터럴·이스케이프·삼중 문자열·보간 중첩·중첩 블록/문서 주석·shebang·연산자·어휘 진단)을 처리하는 선형 시간 렉서
@@ -17,9 +17,10 @@ Phase 1을 마쳤으며 Week 07까지 완료했습니다. Week 07부터의 결�
 - `src/ast.avo`, `src/parser*.avo`: 전체 문법의 파서와 평탄한 배열 AST, 구문 진단과 오류 복구
 - `src/loader.avo`, `src/check*.avo`: 다중 모듈 적재, 이름·타입 분석, 제네릭·트레잇·`impl`, 가변성과 패턴 완전성 검사
 - `src/hir.avo`: 타입이 확정된 HIR과 불변식 검증기
-- `src/main.avo`: `avo lex|parse|check|hir <file>` CLI
+- `src/mir.avo`, `src/lower.avo`, `src/verify.avo`: 값 생성과 초기화의 HIR → MIR 변환과 MIR 검증기
+- `src/main.avo`: `avo lex|parse|check|hir|mir <file>` CLI
 
-계약, `defer`, 비동기, FFI는 `E4017`로 거부합니다. 프로그램을 실행하거나 빌드하는 기능은 없으며 MIR, 소유권 분석, C11 코드 생성과 셀프 호스팅은 아직 구현되지 않았습니다. `Avocet.toml`의 패키지 버전은 컴파일러 기능의 완성을 뜻하지 않습니다.
+계약, `defer`, 비동기, FFI는 `E4017`로 거부합니다. 프로그램을 실행하거나 빌드하는 기능은 없으며 소유권 분석, C11 코드 생성과 셀프 호스팅은 아직 구현되지 않았습니다. `Avocet.toml`의 패키지 버전은 컴파일러 기능의 완성을 뜻하지 않습니다.
 
 ## 시작하기
 

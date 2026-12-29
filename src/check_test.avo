@@ -251,3 +251,27 @@ test "monomorphization depth limit shortens deeply nested type display" {
     }
     assert found_short
 }
+
+test "unsupported foreign imports do not produce alias cascades" {
+    let src = source.source_new(0, "foreign.avo", "use py \"math\" as math\nfn root(x: f64) -> Result<f64, PyError> \{ return math.sqrt(x) \}\nfn main() \{ unrelated() \}\n")
+    let res = check.check_source(src)
+    assert has_diag_code(res.diagnostics, "E4017")
+    assert count_diag_code(res.diagnostics, "E4002") == 1
+    for d in res.diagnostics {
+        if d.code == "E4002" { assert d.message.contains("unrelated") }
+    }
+}
+
+test "known unsupported FFI view method is not an unknown method" {
+    let src = source.source_new(0, "view.avo", "fn f(v: ffi.View<str>) \{ let x = v.to_owned() \}\n")
+    let res = check.check_source(src)
+    assert has_diag_code(res.diagnostics, "E4017")
+    assert not has_diag_code(res.diagnostics, "E4008")
+}
+
+test "user defined PyError remains a valid local type" {
+    let src = source.source_new(0, "local.avo", "struct PyError \{ code: i64 \}\nfn main() \{ let x = PyError \{ code: 1 \} \}\n")
+    let res = check.check_source(src)
+    assert res.diagnostics.is_empty()
+    assert res.verify_errors.is_empty()
+}

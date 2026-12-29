@@ -15,6 +15,7 @@ Windows host, PowerShell:
 RULES
 
 - Avo source may use only the self-build subset in RFC-0001 (no user generics, traits, impl methods, closures, defer, floats arithmetic, contracts in src/). Put inline `test` blocks in the module they test; large suites go in src/<module>_test.avo style modules reachable from main only if needed.
+- A module over 3,000 lines is a signal to review its structure, not a reason to split it mechanically. Split only where a separate responsibility exists, the result fits the module structure of RFC-0001 without import cycles, and the code becomes easier to maintain. If splitting would scatter one rule over several files, keep it together and record why. 5,000 lines stays the hard limit (AGENTS.md).
 - No stubs, fake results, tests weakened to pass, or special-casing of test inputs. Unsupported language features must be rejected with a diagnostic (E4017), never silently accepted.
 - Do not run any git command that changes state (no commit, stash, checkout, reset, clean). Do not create worktrees. Do not touch docs/spec.md, docs/research/, .avocet/week03-*, weekplan checkboxes, or files outside the repo. Scratch files go in .avocet/tmp/.
 - On the Linux host, run the Linux checks yourself, including gcc and ASan/UBSan; Windows cannot be run there, so report it as unverified. On the Windows host, WSL is blocked in your sandbox and the reviewer runs Linux. Keep everything portable to both.

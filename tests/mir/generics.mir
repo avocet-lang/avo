@@ -1,0 +1,43 @@
+body #0 main -> () entry=bb0
+  local _0 a: Box<i64> (binding)
+  local _1 b: Box<i64> (binding)
+  local _2 c: Box<str> (binding)
+  local _3 : [i64] (temp)
+  local _4 : Box<i64> (temp)
+  local _5 : i64 (temp)
+  local _6 : Box<i64> (temp)
+  local _7 : str (temp)
+  local _8 : Box<str> (temp)
+  local _9 : () (temp)
+  bb0:
+    assign _3 = list[;]()
+    assign _4 = struct[def=7,variant=-1;0](copy(_3))
+    assign _0 = use[;](copy(_4))
+    assign _5 = use[;](const(42))
+    call _6 = body#1(copy(_5))
+    assign _1 = use[;](copy(_6))
+    assign _7 = use[;](str("str"))
+    call _8 = body#2(copy(_7))
+    assign _2 = use[;](copy(_8))
+    assign _9 = use[;](unit)
+    return operand=- targets=-1,-1 cases=[] code="" message=""
+body #1 wrap -> Box<i64> entry=bb1
+  local _10 v: i64 (param)
+  local _11 : i64 (temp)
+  local _12 : [i64] (temp)
+  local _13 : Box<i64> (temp)
+  bb1:
+    assign _11 = use[;](copy(_10))
+    assign _12 = list[;0](copy(_11))
+    assign _13 = struct[def=7,variant=-1;0](copy(_12))
+    return operand=copy(_13) targets=-1,-1 cases=[] code="" message=""
+body #2 wrap -> Box<str> entry=bb2
+  local _14 v: str (param)
+  local _15 : str (temp)
+  local _16 : [str] (temp)
+  local _17 : Box<str> (temp)
+  bb2:
+    assign _15 = use[;](copy(_14))
+    assign _16 = list[;0](copy(_15))
+    assign _17 = struct[def=8,variant=-1;0](copy(_16))
+    return operand=copy(_17) targets=-1,-1 cases=[] code="" message=""

@@ -3,7 +3,7 @@
 - **상태**: 채택 (Week 06 구현 계약; 제네릭 단형화·트레이트·FFI·비동기 전체는 후속 주차에서 확장)
 - **작성일**: 2026-12-29
 - **관련 문서**: [RFC-0001](../rfcs/0001-compiler-architecture.md), [타입 모델](type-model.md), [타입 호환성과 변환](type-compatibility.md), [언어 명세](../spec.md), [Week 06 계획](../weekplan/weekplan-06.md)
-- **구현 모듈**: `src/types.avo`, `src/hir.avo`, `src/loader.avo`, `src/check_env.avo`, `src/check_std.avo`, `src/check_pat.avo`, `src/check_expr.avo`, `src/check.avo`
+- **구현 모듈**: `src/types.avo`, `src/hir.avo`, `src/loader.avo`, `src/check_env.avo`, `src/check_std.avo`, `src/check_pat.avo`, `src/check_const.avo`, `src/check_place.avo`, `src/check_flow.avo`, `src/check_expr.avo`, `src/check.avo`
 
 ## 1. 목적과 범위
 
@@ -95,7 +95,7 @@ HirProgram
 └── id_pool: [i64]              // 가변 길이 자식 ID 슬라이스 풀
 ```
 
-모든 `HirExpr`은 `(kind, ty, sym_id, span)`을 필수로 가지며, 모든 `HirStmt`, `HirPat`, `HirBlock`도 소스 위치(`span`, 파일 ID 포함)를 보존한다.
+모든 `HirExpr`은 `(kind, ty, sym_id, span)`을 필수로 가지며, 모든 `HirStmt`, `HirPat`, `HirBlock`도 소스 위치(`span`, 파일 ID 포함)를 보존한다. `HirConst.owner_fn`은 함수 안의 상수가 속한 함수 ID이며 최상위 또는 테스트 상수는 `-1`이다. 이 정보로 제네릭 함수의 각 구체 인스턴스에 해당하는 상수 초기화 본체를 만든다.
 
 ### 4.2 HIR 경계의 명시적 변환과 정규화 (Desugaring)
 
@@ -104,7 +104,7 @@ AST와 달리 HIR은 다음 의미를 모두 명시적 노드로 고정한다.
 1. **`CoerceSome` 명시화:** `T -> T?` 암묵적 주입이 일어나는 모든 지점에 `HirExprKind.CoerceSome` 노드를 삽입한다.
 2. **명시적 수치 변환 분리 (`Cast`):** `i64(x)`, `f32(n)` 등은 일반 함수 호출이 아닌 `HirExprKind.Cast`로 구분한다.
 3. **호출 대상 정규화:**
-   - `CallFn`: 정적으로 해석된 사용자 함수 호출(`sym_id`, `fn_idx`)
+   - `CallFn`: 정적으로 해석된 사용자 함수 호출(`sym_id`, `fn_idx`). 일반 함수의 이름 붙인 인자는 기준 구현처럼 `E4003`으로 거부한다. HIR 인자 배열은 매개변수 순서이며, 외부에서 만든 이름 붙인 호출 HIR은 lowering에서 `E4017`로 거부한다.
    - `CallStd`: 내장 표준 라이브러리 함수 호출(`module.fn`)
    - `CallMethod`: 내장 메서드 호출(`str`, `[T]`, `{K: V}`, 수치, `Option`, `Result`, `Duration`/`Instant`)
    - `CallIndirect`: `fn(...)` 값(함수 참조·변수·필드·람다)을 통한 간접 호출

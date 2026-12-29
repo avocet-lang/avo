@@ -1,0 +1,60 @@
+// Definite divergence of typed HIR.
+use types
+use hir
+
+pub fn hir_expr_diverges(h: hir.HirProgram, expr_id: i64) -> bool {
+    if expr_id < 0 or expr_id >= h.exprs.len {
+        return false
+    }
+    let e = h.exprs[expr_id]
+    if e.ty == types.TY_NEVER {
+        return true
+    }
+    if e.kind == hir.HirExprKind.Return {
+        return true
+    }
+    if e.kind == hir.HirExprKind.CallStd and e.text == "std.process.exit" {
+        return true
+    }
+    if e.kind == hir.HirExprKind.Block {
+        return hir_block_diverges(h, e.node0)
+    }
+    if e.kind == hir.HirExprKind.If and e.node2 >= 0 {
+        return hir_block_diverges(h, e.node1) and hir_expr_diverges(h, e.node2)
+    }
+    if e.kind == hir.HirExprKind.Match and e.list0_len > 0 {
+        let mut i: i64 = 0
+        while i < e.list0_len {
+            let arm = h.match_arms[e.list0_start + i]
+            if not hir_expr_diverges(h, arm.body_expr) {
+                return false
+            }
+            i += 1
+        }
+        return true
+    }
+    return false
+}
+
+pub fn hir_block_diverges(h: hir.HirProgram, blk_id: i64) -> bool {
+    if blk_id < 0 or blk_id >= h.blocks.len {
+        return false
+    }
+    let blk = h.blocks[blk_id]
+    let mut i: i64 = 0
+    while i < blk.stmts_len {
+        let st = h.stmts[h.id_pool[blk.stmts_start + i]]
+        if st.kind == hir.HirStmtKind.Return {
+            return true
+        }
+        if st.kind == hir.HirStmtKind.Expr and hir_expr_diverges(h, st.node0) {
+            return true
+        }
+        i += 1
+    }
+    if blk.tail_expr >= 0 {
+        return hir_expr_diverges(h, blk.tail_expr)
+    }
+    return false
+}
+

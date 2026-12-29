@@ -1,0 +1,21 @@
+body #0 main -> () entry=bb0
+  local _0 p: modules.shapes.Point (binding)
+  local _1 : i64 (temp)
+  local _2 : i64 (temp)
+  local _3 : modules.shapes.Point (temp)
+  local _4 : modules.shapes.Point (temp)
+  local _5 : () (temp)
+  bb0:
+    assign _1 = use[;](const(7))
+    assign _2 = use[;](const(2))
+    assign _3 = struct[def=7,variant=-1;0,1](copy(_1), copy(_2))
+    call _4 = body#1(copy(_3))
+    assign _0 = use[;](copy(_4))
+    assign _5 = use[;](unit)
+    return operand=- targets=-1,-1 cases=[] code="" message=""
+body #1 identity -> modules.shapes.Point entry=bb1
+  local _6 p: modules.shapes.Point (param)
+  local _7 : modules.shapes.Point (temp)
+  bb1:
+    assign _7 = use[;](copy(_6))
+    return operand=copy(_7) targets=-1,-1 cases=[] code="" message=""

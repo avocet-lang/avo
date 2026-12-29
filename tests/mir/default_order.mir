@@ -1,0 +1,31 @@
+body #0 mark -> i64 entry=bb0
+  local _0 n: i64 (param)
+  local _1 : i64 (temp)
+  local _2 : () (temp)
+  local _3 : i64 (temp)
+  bb0:
+    assign _1 = use[;](copy(_0))
+    call _2 = builtin#1(copy(_1))
+    assign _3 = use[;](copy(_0))
+    return operand=copy(_3) targets=-1,-1 cases=[] code="" message=""
+body #1 main -> () entry=bb1
+  local _4 item: S (binding)
+  local _5 : i64 (temp)
+  local _6 : i64 (temp)
+  local _7 : i64 (temp)
+  local _8 : i64 (temp)
+  local _9 : i64 (temp)
+  local _10 : i64 (temp)
+  local _11 : S (temp)
+  local _12 : () (temp)
+  bb1:
+    assign _5 = use[;](const(3))
+    call _6 = body#0(copy(_5))
+    assign _7 = use[;](const(4))
+    call _8 = body#0(copy(_7))
+    assign _9 = use[;](const(1))
+    call _10 = body#0(copy(_9))
+    assign _11 = struct[def=7,variant=-1;2,1,0](copy(_6), copy(_8), copy(_10))
+    assign _4 = use[;](copy(_11))
+    assign _12 = use[;](unit)
+    return operand=- targets=-1,-1 cases=[] code="" message=""

@@ -1,0 +1,2 @@
+fn f(a: i64, b: i64) { }
+fn main() { f(b: 2, a: 1) }

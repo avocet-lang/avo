@@ -1,0 +1,2 @@
+const SELF: i64 = SELF
+fn main() { }

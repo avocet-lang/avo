@@ -78,70 +78,51 @@ pub fn diag_render(src: source.SourceFile, d: Diagnostic) -> str {
     return lines.join("\n")
 }
 
-pub fn diag_sort(diags: [Diagnostic]) -> [Diagnostic] {
-    // Stable insertion sort by (file_id, span.start) to match reference source-order reporting.
-    let mut out: [Diagnostic] = []
-    for d in diags {
-        out.push(d)
-    }
-    let mut i: i64 = 1
-    while i < out.len {
-        let key = out[i]
-        let mut j = i - 1
-        let mut shifting = true
-        while shifting and j >= 0 {
-            let cur = out[j]
-            let after = cur.span.file_id > key.span.file_id
-                or (cur.span.file_id == key.span.file_id and cur.span.start > key.span.start)
-            if after {
-                out[j + 1] = cur
-                j -= 1
-            } else {
-                shifting = false
-            }
-        }
-        out[j + 1] = key
-        i += 1
-    }
-    return out
-}
-
 fn diag_file_name(sources: [source.SourceFile], fid: i64) -> str {
-    if fid >= 0 and fid < sources.len {
-        return sources[fid].name
-    }
+    if fid >= 0 and fid < sources.len { return sources[fid].name }
     return ""
 }
 
-// Stable insertion sort matching reference avocet-diag (ai_json.rs):
-// orders by (file_name, byte_offset), preserving emission order at identical positions.
-pub fn diag_sort_by_files(sources: [source.SourceFile], diags: [Diagnostic]) -> [Diagnostic] {
-    let mut out: [Diagnostic] = []
-    for d in diags {
-        out.push(d)
-    }
-    let mut i: i64 = 1
-    while i < out.len {
-        let key = out[i]
-        let key_file = diag_file_name(sources, key.span.file_id)
-        let mut j = i - 1
-        let mut shifting = true
-        while shifting and j >= 0 {
-            let cur = out[j]
-            let cur_file = diag_file_name(sources, cur.span.file_id)
-            let after = cur_file > key_file
-                or (cur_file == key_file and cur.span.start > key.span.start)
-            if after {
-                out[j + 1] = cur
-                j -= 1
-            } else {
-                shifting = false
+fn diag_before_or_equal(a: Diagnostic, b: Diagnostic, sources: [source.SourceFile], by_file_name: bool) -> bool {
+    if by_file_name {
+        let af = diag_file_name(sources, a.span.file_id)
+        let bf = diag_file_name(sources, b.span.file_id)
+        if af != bf { return af < bf }
+    } else if a.span.file_id != b.span.file_id { return a.span.file_id < b.span.file_id }
+    return a.span.start <= b.span.start
+}
+
+fn diag_merge_sort(diags: [Diagnostic], sources: [source.SourceFile], by_file_name: bool) -> [Diagnostic] {
+    let mut input = diags
+    let mut width: i64 = 1
+    while width < input.len {
+        let mut output: [Diagnostic] = []
+        let mut start: i64 = 0
+        while start < input.len {
+            let middle = if width < input.len - start { start + width } else { input.len }
+            let end = if width < input.len - middle { middle + width } else { input.len }
+            let mut left = start
+            let mut right = middle
+            while left < middle and right < end {
+                if diag_before_or_equal(input[left], input[right], sources, by_file_name) { output.push(input[left]) left += 1 }
+                else { output.push(input[right]) right += 1 }
             }
+            while left < middle { output.push(input[left]) left += 1 }
+            while right < end { output.push(input[right]) right += 1 }
+            start = end
         }
-        out[j + 1] = key
-        i += 1
+        input = output
+        if width > input.len / 2 { width = input.len } else { width *= 2 }
     }
-    return out
+    return input
+}
+
+pub fn diag_sort(diags: [Diagnostic]) -> [Diagnostic] {
+    return diag_merge_sort(diags, [], false)
+}
+
+pub fn diag_sort_by_files(sources: [source.SourceFile], diags: [Diagnostic]) -> [Diagnostic] {
+    return diag_merge_sort(diags, sources, true)
 }
 
 pub fn diag_render_all(src: source.SourceFile, diags: [Diagnostic]) -> str {
@@ -211,4 +192,26 @@ test "diag_sort_by_files orders multi-level files and preserves same-offset stab
     assert r1.span.file_id == 1
     assert r2.span.file_id == 0 and r2.code == "E4001"
     assert r3.span.file_id == 0 and r3.code == "E2042"
+}
+
+test "diagnostic sort handles reverse input and preserves ties" {
+    let mut input: [Diagnostic] = []
+    let mut i: i64 = 512
+    while i > 0 {
+        i -= 1
+        input.push(diag_error("E4001", "first", source.span_point(0, i), "first"))
+        input.push(diag_error("E4002", "second", source.span_point(0, i), "second"))
+    }
+    let result = diag_sort(input)
+    assert result.len == 1024
+    i = 0
+    while i < 512 {
+        let a = result[i * 2]
+        let b = result[i * 2 + 1]
+        assert a.span.start == i
+        assert b.span.start == i
+        assert a.label == "first"
+        assert b.label == "second"
+        i += 1
+    }
 }

@@ -762,6 +762,7 @@ fn is_unsupported_std_type(full: str) -> bool {
         or full == "std.db.Transaction"
         or full == "View"
         or full == "MutRef"
+        or full == "PyError"
 }
 
 fn instantiate_named_struct(

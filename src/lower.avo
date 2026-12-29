@@ -1,0 +1,919 @@
+// HIR to MIR lowering. Each expression is evaluated into a typed temporary.
+use source
+use types
+use ast
+use hir
+use mir
+use diag
+use check
+use verify
+
+pub struct LowerResult {
+    pub program: mir.MirProgram
+    pub diagnostics: [diag.Diagnostic]
+}
+
+struct BodyPlan {
+    kind: mir.BodyKind
+    hir_id: i64
+    instance_id: i64
+    subst: [i64]
+}
+
+struct Lowerer {
+    h: hir.HirProgram
+    p: mir.MirProgram
+    diagnostics: [diag.Diagnostic]
+    reported: {str: bool}
+    plans: [BodyPlan]
+    fn_bodies: {str: i64}
+    const_bodies: {str: i64}
+    definitions: {i64: i64}
+    body: i64
+    block: i64
+    pending_statements: [i64]
+    hir_locals_start: i64
+    hir_locals_len: i64
+    mir_locals_start: i64
+    subst: [i64]
+    ended: bool
+}
+
+fn fn_key(id: i64, args: [i64]) -> str {
+    let mut parts: [str] = ["{id}"]
+    for a in args { parts.push("{a}") }
+    return parts.join(":")
+}
+
+fn substituted(c: mut Lowerer, ty: i64) -> i64 {
+    return types.type_substitute(c.p.types, ty, c.subst)
+}
+
+fn unsupported(c: mut Lowerer, what: str, span: source.Span) {
+    let key = "{span.file_id}:{span.start}:{span.end}:{what}"
+    if not c.reported.contains(key) {
+        c.reported[key] = true
+        c.diagnostics.push(diag.diag_error("E4017", "MIR lowering does not support {what}.", span, "unsupported construct"))
+    }
+}
+
+fn body_new(kind: mir.BodyKind, name: str, ret: i64, module: i64, instance: i64, count: i64, signature: i64, span: source.Span) -> mir.MirBody {
+    return mir.MirBody { signature: signature, kind: kind, instance_id: instance, module_id: module, file_id: span.file_id, param_count: count, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: name, ret_ty: ret, entry: -1, span: span }
+}
+
+fn plan_function(c: mut Lowerer, id: i64, instance: i64, args: [i64]) {
+    let f = c.h.fns[id]
+    let mut params: [i64] = []
+    let mut modes: [bool] = []
+    let mut i: i64 = 0
+    while i < f.params_len {
+        let param = c.h.fn_params[f.params_start + i]
+        params.push(types.type_substitute(c.p.types, param.ty, args))
+        modes.push(param.is_mut)
+        i += 1
+    }
+    let ret = types.type_substitute(c.p.types, f.ret_ty, args)
+    let sig_ty = types.type_fn(c.p.types, params, ret)
+    let sig = mir.add_signature(c.p, mir.MirSignature { ty: sig_ty, mut_params: modes })
+    let body = mir.add_body(c.p, body_new(mir.BodyKind.Function, f.name, ret, f.module_id, instance, f.params_len, sig, f.span))
+    c.plans.push(BodyPlan { kind: mir.BodyKind.Function, hir_id: id, instance_id: instance, subst: args })
+    c.fn_bodies[fn_key(id, args)] = body
+    if instance >= 0 { c.p.instance_bodies[instance] = body }
+}
+
+fn plan_const(c: mut Lowerer, co: hir.HirConst, args: [i64], instance: i64) {
+    let ty = types.type_substitute(c.p.types, co.ty, args)
+    let body = mir.add_body(c.p, body_new(mir.BodyKind.ConstInitializer, co.name, ty, co.module_id, instance, 0, -1, co.span))
+    c.const_bodies[fn_key(co.id, args)] = body
+    c.plans.push(BodyPlan { kind: mir.BodyKind.ConstInitializer, hir_id: co.id, instance_id: instance, subst: args })
+}
+
+fn init_plans(c: mut Lowerer) {
+    for _ in c.h.mono_instances { c.p.instance_bodies.push(-1) }
+    let mut i: i64 = 0
+    while i < c.h.fns.len {
+        let f = c.h.fns[i]
+        if f.gparams_count == 0 and f.impl_gparams_count == 0 { plan_function(c, i, -1, []) }
+        i += 1
+    }
+    for inst in c.h.mono_instances {
+        if inst.kind == hir.HirMonoKind.Fn {
+            let mut args: [i64] = []
+            i = 0
+            while i < inst.targs_len { args.push(c.h.id_pool[inst.targs_start + i]) i += 1 }
+            plan_function(c, inst.def_id, inst.id, args)
+        }
+    }
+    let function_count = c.plans.len
+    let mut const_heads: [i64] = []
+    let mut const_next: [i64] = []
+    for _ in c.h.fns { const_heads.push(-1) }
+    for co in c.h.consts {
+        if co.owner_fn >= 0 {
+            const_next.push(const_heads[co.owner_fn])
+            const_heads[co.owner_fn] = co.id
+        } else {
+            const_next.push(-1)
+            plan_const(c, co, [], -1)
+        }
+    }
+    i = 0
+    while i < function_count {
+        let plan = c.plans[i]
+        let mut const_id = const_heads[plan.hir_id]
+        while const_id >= 0 {
+            let co = c.h.consts[const_id]
+            plan_const(c, co, plan.subst, plan.instance_id)
+            const_id = const_next[const_id]
+        }
+        i += 1
+    }
+    for t in c.h.tests {
+        mir.add_body(c.p, body_new(mir.BodyKind.Test, t.name, types.TY_UNIT, t.module_id, -1, 0, -1, t.span))
+        c.plans.push(BodyPlan { kind: mir.BodyKind.Test, hir_id: t.id, instance_id: -1, subst: [] })
+    }
+}
+
+fn add_block(c: mut Lowerer, span: source.Span) -> i64 {
+    return mir.add_block(c.p, mir.MirBlock { body: c.body, statements: [], terminator: -1, span: span })
+}
+
+fn emit_stmt(c: mut Lowerer, stmt: mir.MirStatement) {
+    let id = mir.add_statement(c.p, stmt)
+    c.pending_statements.push(id)
+}
+
+fn terminate(c: mut Lowerer, kind: mir.TerminatorKind, op: i64, span: source.Span) {
+    let term = mir.add_terminator(c.p, mir.MirTerminator { kind: kind, operand: op, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: span })
+    let mut block = c.p.blocks[c.block]
+    block.statements = c.pending_statements
+    block.terminator = term
+    c.p.blocks[c.block] = block
+    c.pending_statements = []
+    c.ended = true
+}
+
+fn place_local(c: mut Lowerer, local: i64, ty: i64, span: source.Span) -> i64 {
+    return mir.add_place(c.p, mir.MirPlace { local: local, projections: [], ty: ty, span: span })
+}
+
+fn temp(c: mut Lowerer, ty: i64, span: source.Span) -> i64 {
+    let id = mir.add_local(c.p, mir.MirLocal { body: c.body, name: "", ty: ty, origin: mir.LocalOrigin.Temp, is_mut: false, span: span })
+    return place_local(c, id, ty, span)
+}
+
+fn operand_place(c: mut Lowerer, place: i64, span: source.Span) -> i64 {
+    let p = c.p.places[place]
+    return mir.add_operand(c.p, mir.MirOperand { kind: mir.OperandKind.Copy, constant_kind: mir.ConstantKind.Unit, reference_id: -1, bool_value: false, ty: p.ty, place: place, text: "", span: span })
+}
+
+fn constant(c: mut Lowerer, kind: mir.ConstantKind, ty: i64, text: str, flag: bool, ref_id: i64, span: source.Span) -> i64 {
+    return mir.add_operand(c.p, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: kind, reference_id: ref_id, bool_value: flag, ty: ty, place: -1, text: text, span: span })
+}
+
+fn make_value(kind: mir.RvalueKind, ty: i64, args: [i64], span: source.Span) -> mir.MirRvalue {
+    return mir.MirRvalue { kind: kind, ty: ty, operands: args, indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: span }
+}
+
+fn assign(c: mut Lowerer, dest: i64, value: mir.MirRvalue) {
+    let id = mir.add_value(c.p, value)
+    emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.Assign, place: dest, value: id, call: -1, span: value.span })
+}
+
+fn materialize(c: mut Lowerer, value: mir.MirRvalue) -> i64 {
+    let dest = temp(c, value.ty, value.span)
+    assign(c, dest, value)
+    return operand_place(c, dest, value.span)
+}
+
+fn materialize_operand(c: mut Lowerer, op: i64, span: source.Span) -> i64 {
+    if op < 0 { return -1 }
+    let o = c.p.operands[op]
+    return materialize(c, make_value(mir.RvalueKind.Use, o.ty, [op], span))
+}
+
+fn local_place(c: mut Lowerer, hir_id: i64, ty: i64, span: source.Span) -> i64 {
+    if hir_id < c.hir_locals_start or hir_id >= c.hir_locals_start + c.hir_locals_len {
+        unsupported(c, "local reference outside its body", span)
+        return -1
+    }
+    return place_local(c, c.mir_locals_start + hir_id - c.hir_locals_start, ty, span)
+}
+
+fn def_id(c: Lowerer, ty: i64) -> i64 {
+    match c.definitions.get(ty) { Some(id) => return id none => return -1 }
+}
+
+fn projection(c: mut Lowerer, base: i64, kind: mir.ProjectionKind, index: i64, ty: i64, definition: i64, variant: i64, span: source.Span) -> i64 {
+    let b = c.p.places[base]
+    let pr = mir.add_projection(c.p, mir.MirProjection { kind: kind, index: index, variant: variant, definition: definition, ty: ty, span: span })
+    let mut items = b.projections
+    items.push(pr)
+    return mir.add_place(c.p, mir.MirPlace { local: b.local, projections: items, ty: ty, span: span })
+}
+
+fn lower_expr(c: mut Lowerer, id: i64) -> i64 {
+    let e = c.h.exprs[id]
+    let ty = substituted(c, e.ty)
+    if types.type_contains_param(c.p.types, ty) or types.type_contains_error(c.p.types, ty) {
+        unsupported(c, "expression with unresolved type", e.span)
+        scan_expr(c, id)
+        return -1
+    }
+    if e.kind == hir.HirExprKind.IntLit { return materialize_operand(c, constant(c, mir.ConstantKind.Int, ty, e.text, false, -1, e.span), e.span) }
+    if e.kind == hir.HirExprKind.FloatLit { return materialize_operand(c, constant(c, mir.ConstantKind.Float, ty, e.text, false, -1, e.span), e.span) }
+    if e.kind == hir.HirExprKind.StringLit { return materialize_operand(c, constant(c, mir.ConstantKind.String, ty, e.text, false, -1, e.span), e.span) }
+    if e.kind == hir.HirExprKind.BoolLit { return materialize_operand(c, constant(c, mir.ConstantKind.Bool, ty, "", e.flag, -1, e.span), e.span) }
+    if e.kind == hir.HirExprKind.UnitLit { return materialize_operand(c, constant(c, mir.ConstantKind.Unit, ty, "", false, -1, e.span), e.span) }
+    if e.kind == hir.HirExprKind.NoneLit { return materialize_operand(c, constant(c, mir.ConstantKind.None, ty, "", false, -1, e.span), e.span) }
+    if e.kind == hir.HirExprKind.ConstRef {
+        let co = c.h.consts[e.extra_id]
+        let args = if co.owner_fn >= 0 { c.subst } else { [] }
+        let body = match c.const_bodies.get(fn_key(e.extra_id, args)) { Some(id) => id none => -1 }
+        if body < 0 { unsupported(c, "unavailable constant instance", e.span) return -1 }
+        return materialize_operand(c, constant(c, mir.ConstantKind.ConstRef, ty, "", false, body, e.span), e.span)
+    }
+    if e.kind == hir.HirExprKind.Local {
+        let place = local_place(c, e.sym_id, ty, e.span)
+        if place < 0 { return -1 }
+        return materialize_operand(c, operand_place(c, place, e.span), e.span)
+    }
+    if e.kind == hir.HirExprKind.Field or e.kind == hir.HirExprKind.TupleIndex {
+        let base = lower_expr(c, e.node0)
+        if base < 0 { return -1 }
+        let op = c.p.operands[base]
+        let original = c.p.places[op.place]
+        let kind = if e.kind == hir.HirExprKind.Field { mir.ProjectionKind.Field } else { mir.ProjectionKind.TupleIndex }
+        let definition = if e.kind == hir.HirExprKind.Field { def_id(c, original.ty) } else { -1 }
+        if kind == mir.ProjectionKind.Field and definition < 0 { unsupported(c, "field of unsupported aggregate", e.span) return -1 }
+        let place = projection(c, op.place, kind, e.extra_id, ty, definition, -1, e.span)
+        return materialize_operand(c, operand_place(c, place, e.span), e.span)
+    }
+    if e.kind == hir.HirExprKind.Some or e.kind == hir.HirExprKind.CoerceSome or e.kind == hir.HirExprKind.Ok or e.kind == hir.HirExprKind.Err or e.kind == hir.HirExprKind.Cast or e.kind == hir.HirExprKind.Unary {
+        if e.kind == hir.HirExprKind.Unary and e.uop == ast.UnaryOp.Await { scan_expr(c, id) return -1 }
+        let operand = lower_expr(c, e.node0)
+        if operand < 0 { return -1 }
+        let mut kind = mir.RvalueKind.Some
+        if e.kind == hir.HirExprKind.Ok { kind = mir.RvalueKind.Ok }
+        if e.kind == hir.HirExprKind.Err { kind = mir.RvalueKind.Err }
+        if e.kind == hir.HirExprKind.Cast { kind = mir.RvalueKind.Cast }
+        if e.kind == hir.HirExprKind.Unary { kind = mir.RvalueKind.Unary }
+        let mut value = make_value(kind, ty, [operand], e.span)
+        value.unary_op = e.uop
+        value.checked = true
+        return materialize(c, value)
+    }
+    if e.kind == hir.HirExprKind.Binary {
+        if e.bop == ast.BinaryOp.And or e.bop == ast.BinaryOp.Or or e.bop == ast.BinaryOp.Coalesce { scan_expr(c, id) return -1 }
+        let a = lower_expr(c, e.node0)
+        if c.ended { scan_expr(c, id) return -1 }
+        let b = lower_expr(c, e.node1)
+        if a < 0 or b < 0 { return -1 }
+        let mut value = make_value(mir.RvalueKind.Binary, ty, [a, b], e.span)
+        value.binary_op = e.bop
+        value.checked = true
+        return materialize(c, value)
+    }
+    return lower_composite(c, id, e, ty)
+}
+
+fn lower_composite(c: mut Lowerer, id: i64, e: hir.HirExpr, ty: i64) -> i64 {
+    if e.kind == hir.HirExprKind.Block { return lower_block(c, e.node0) }
+    if e.kind == hir.HirExprKind.CallFn { return lower_call(c, id, e, ty) }
+    if e.kind == hir.HirExprKind.CallPrint { return lower_print(c, e) }
+    if e.kind == hir.HirExprKind.StringInterp {
+        let mut args: [i64] = []
+        let mut indices: [i64] = []
+        let mut ok = true
+        let mut i: i64 = 0
+        while i < e.list0_len {
+            let part = c.h.string_parts[e.list0_start + i]
+            if part.is_expr {
+                let v = lower_expr(c, part.expr_id)
+                if c.ended { scan_expr(c, id) return -1 }
+                let format = parse_format(c, part.format_spec, part.span)
+                if v < 0 or format < 0 { ok = false } else { args.push(v) indices.push(format) }
+            } else {
+                let v = materialize_operand(c, constant(c, mir.ConstantKind.String, types.TY_STR, part.text, false, -1, part.span), part.span)
+                args.push(v)
+                indices.push(-1)
+            }
+            i += 1
+        }
+        if not ok { return -1 }
+        let mut val = make_value(mir.RvalueKind.Interpolate, ty, args, e.span)
+        val.indices = indices
+        return materialize(c, val)
+    }
+    let is_seq = e.kind == hir.HirExprKind.ListLit or e.kind == hir.HirExprKind.TupleLit or e.kind == hir.HirExprKind.EnumTuple
+    let is_struct = e.kind == hir.HirExprKind.StructLit or e.kind == hir.HirExprKind.EnumStruct
+    if is_seq or is_struct or e.kind == hir.HirExprKind.MapLit or e.kind == hir.HirExprKind.EnumUnit {
+        let mut args: [i64] = []
+        let mut indices: [i64] = []
+        let mut ok = true
+        let mut i: i64 = 0
+        while i < e.list0_len {
+            if is_seq {
+                let child = c.h.id_pool[e.list0_start + i]
+                let op = lower_expr(c, child)
+                if c.ended { scan_expr(c, id) return -1 }
+                if op < 0 { ok = false } else { args.push(op) indices.push(i) }
+            } else if is_struct {
+                let field = c.h.struct_inits[e.list0_start + i]
+                let op = lower_expr(c, field.val_expr)
+                if c.ended { scan_expr(c, id) return -1 }
+                if op < 0 { ok = false } else { args.push(op) indices.push(field.field_idx) }
+            } else if e.kind == hir.HirExprKind.MapLit {
+                let entry = c.h.map_entries[e.list0_start + i]
+                let key = lower_expr(c, entry.key_expr)
+                if c.ended { scan_expr(c, id) return -1 }
+                let value = lower_expr(c, entry.val_expr)
+                if c.ended { scan_expr(c, id) return -1 }
+                if key < 0 or value < 0 { ok = false } else { args.push(key) args.push(value) }
+            }
+            i += 1
+        }
+        if not ok { return -1 }
+        let mut kind = mir.RvalueKind.Tuple
+        if e.kind == hir.HirExprKind.ListLit { kind = mir.RvalueKind.List }
+        if e.kind == hir.HirExprKind.MapLit { kind = mir.RvalueKind.Map }
+        if e.kind == hir.HirExprKind.StructLit { kind = mir.RvalueKind.Struct }
+        if e.kind == hir.HirExprKind.EnumTuple or e.kind == hir.HirExprKind.EnumUnit or e.kind == hir.HirExprKind.EnumStruct { kind = mir.RvalueKind.Enum }
+        let mut value = make_value(kind, ty, args, e.span)
+        value.indices = indices
+        if kind == mir.RvalueKind.Struct or kind == mir.RvalueKind.Enum {
+            value.definition = def_id(c, ty)
+            value.variant = e.node0
+            if value.definition < 0 { unsupported(c, "aggregate without a concrete definition", e.span) return -1 }
+        }
+        return materialize(c, value)
+    }
+    scan_expr(c, id)
+    return -1
+}
+
+fn expr_name(k: hir.HirExprKind) -> str {
+    match k {
+        hir.HirExprKind.FnRef => return "function reference"
+        hir.HirExprKind.Coalesce => return "coalescing"
+        hir.HirExprKind.Try => return "try expression"
+        hir.HirExprKind.CallStd => return "standard library call"
+        hir.HirExprKind.CallMethod => return "method call"
+        hir.HirExprKind.CallTrait => return "trait call"
+        hir.HirExprKind.CallIndirect => return "indirect call"
+        hir.HirExprKind.Len => return "length"
+        hir.HirExprKind.Index => return "index expression"
+        hir.HirExprKind.If => return "if expression"
+        hir.HirExprKind.Match => return "match expression"
+        hir.HirExprKind.Lambda => return "lambda"
+        hir.HirExprKind.Return => return "return expression"
+        hir.HirExprKind.Error => return "error expression"
+        _ => return "expression"
+    }
+}
+
+fn lower_call(c: mut Lowerer, id: i64, e: hir.HirExpr, ty: i64) -> i64 {
+    if e.flag {
+        unsupported(c, "named function arguments", e.span)
+        let mut index: i64 = 0
+        while index < e.list0_len { scan_expr(c, c.h.id_pool[e.list0_start + index]) index += 1 }
+        return -1
+    }
+    let mut args: [i64] = []
+    let mut valid = true
+    let f = c.h.fns[e.extra_id]
+    let mut i: i64 = 0
+    while i < e.list0_len {
+        let child = c.h.id_pool[e.list0_start + i]
+        let op = lower_expr(c, child)
+        if c.ended { scan_expr(c, id) return -1 }
+        if op < 0 { valid = false } else {
+            args.push(mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: op, span: c.h.exprs[child].span }))
+        }
+        if i < f.params_len {
+            let param = c.h.fn_params[f.params_start + i]
+            if param.is_mut { unsupported(c, "mut call argument", c.h.exprs[child].span) valid = false }
+        }
+        i += 1
+    }
+    let mut targs: [i64] = []
+    i = 0
+    while i < e.targs_len {
+        targs.push(substituted(c, c.h.id_pool[e.targs_start + i]))
+        i += 1
+    }
+    let key = fn_key(e.extra_id, targs)
+    let body = match c.fn_bodies.get(key) { Some(id) => id none => -1 }
+    if body < 0 { unsupported(c, "unavailable function instance", e.span) return -1 }
+    if not valid { return -1 }
+    let dest = temp(c, ty, e.span)
+    let b = c.p.bodies[body]
+    let call = mir.add_call(c.p, mir.MirCall { signature: b.signature, callee_kind: mir.CalleeKind.DirectBody, callee: body, args: args, span: e.span })
+    emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.Call, place: dest, value: -1, call: call, span: e.span })
+    return operand_place(c, dest, e.span)
+}
+
+fn lower_print(c: mut Lowerer, e: hir.HirExpr) -> i64 {
+    let op = lower_expr(c, e.node0)
+    if op < 0 { return -1 }
+    let operand = c.p.operands[op]
+    let sig_ty = types.type_fn(c.p.types, [operand.ty], types.TY_UNIT)
+    let sig = mir.add_signature(c.p, mir.MirSignature { ty: sig_ty, mut_params: [false] })
+    let builtin_id = if e.flag { 1 } else { 0 }
+    let builtin = mir.add_callable_def(c.p, mir.MirCallableDef { kind: mir.CalleeKind.Builtin, id: builtin_id, signature: sig })
+    let arg = mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: op, span: e.span })
+    let call = mir.add_call(c.p, mir.MirCall { signature: sig, callee_kind: mir.CalleeKind.Builtin, callee: builtin, args: [arg], span: e.span })
+    let dest = temp(c, types.TY_UNIT, e.span)
+    emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.Call, place: dest, value: -1, call: call, span: e.span })
+    return operand_place(c, dest, e.span)
+}
+
+fn lower_pattern(c: mut Lowerer, pat_id: i64, op: i64) {
+    let pat = c.h.pats[pat_id]
+    if pat.kind == hir.HirPatKind.Wildcard { return }
+    if pat.kind == hir.HirPatKind.Binding {
+        let ty = substituted(c, pat.ty)
+        let dest = local_place(c, pat.local_id, ty, pat.span)
+        if dest >= 0 { assign(c, dest, make_value(mir.RvalueKind.Use, ty, [op], pat.span)) }
+        return
+    }
+    if pat.kind == hir.HirPatKind.Tuple {
+        let operand = c.p.operands[op]
+        let mut i: i64 = 0
+        while i < pat.list_len {
+            let child_id = c.h.id_pool[pat.list_start + i]
+            let child = c.h.pats[child_id]
+            if child.kind != hir.HirPatKind.Wildcard {
+                let ty = substituted(c, child.ty)
+                let place = projection(c, operand.place, mir.ProjectionKind.TupleIndex, i, ty, -1, -1, child.span)
+                let item = materialize_operand(c, operand_place(c, place, child.span), child.span)
+                lower_pattern(c, child_id, item)
+            }
+            i += 1
+        }
+        return
+    }
+    scan_pattern(c, pat_id)
+}
+
+fn stmt_name(kind: hir.HirStmtKind) -> str {
+    match kind {
+        hir.HirStmtKind.Assert => return "assert statement"
+        hir.HirStmtKind.While => return "while statement"
+        hir.HirStmtKind.ForRange => return "range for statement"
+        hir.HirStmtKind.ForList => return "list for statement"
+        hir.HirStmtKind.ForMap => return "map for statement"
+        hir.HirStmtKind.ForStr => return "string for statement"
+        hir.HirStmtKind.Assign => return "assignment statement"
+        _ => return "statement"
+    }
+}
+
+fn lower_stmt(c: mut Lowerer, id: i64) {
+    let st = c.h.stmts[id]
+    if st.kind == hir.HirStmtKind.Let {
+        let op = lower_expr(c, st.node1)
+        if op >= 0 { lower_pattern(c, st.node0, op) } else { scan_pattern(c, st.node0) }
+    } else if st.kind == hir.HirStmtKind.Const {
+        // Local const initializers have their own constant bodies.
+    } else if st.kind == hir.HirStmtKind.Return {
+        let op = if st.node0 >= 0 { lower_expr(c, st.node0) } else { -1 }
+        let b = c.p.bodies[c.body]
+        if b.ret_ty == types.TY_UNIT { terminate(c, mir.TerminatorKind.Return, -1, st.span) }
+        else if op >= 0 { terminate(c, mir.TerminatorKind.Return, op, st.span) }
+    } else if st.kind == hir.HirStmtKind.Expr {
+        let _ = lower_expr(c, st.node0)
+    } else { scan_stmt(c, id) }
+}
+
+fn lower_block(c: mut Lowerer, id: i64) -> i64 {
+    let block = c.h.blocks[id]
+    let mut i: i64 = 0
+    while i < block.stmts_len {
+        if c.ended { c.block = add_block(c, block.span) c.ended = false }
+        lower_stmt(c, c.h.id_pool[block.stmts_start + i])
+        i += 1
+    }
+    if block.tail_expr >= 0 {
+        if c.ended { c.block = add_block(c, block.span) c.ended = false }
+        return lower_expr(c, block.tail_expr)
+    }
+    if c.ended { return -1 }
+    return materialize_operand(c, constant(c, mir.ConstantKind.Unit, types.TY_UNIT, "", false, -1, block.span), block.span)
+}
+
+fn lower_plan(c: mut Lowerer, id: i64) {
+    let plan = c.plans[id]
+    c.body = id
+    c.subst = plan.subst
+    c.ended = false
+    c.pending_statements = []
+    c.hir_locals_start = 0
+    c.hir_locals_len = 0
+    let mut b = c.p.bodies[id]
+    c.block = add_block(c, b.span)
+    b = c.p.bodies[id]
+    b.entry = c.block
+    c.p.bodies[id] = b
+    let mut block_id: i64 = -1
+    let mut expr_id: i64 = -1
+    if plan.kind == mir.BodyKind.Function {
+        let f = c.h.fns[plan.hir_id]
+        c.hir_locals_start = f.locals_start
+        c.hir_locals_len = f.locals_len
+        block_id = f.body_block
+    } else if plan.kind == mir.BodyKind.Test {
+        let t = c.h.tests[plan.hir_id]
+        c.hir_locals_start = t.locals_start
+        c.hir_locals_len = t.locals_len
+        block_id = t.body_block
+    } else {
+        let co = c.h.consts[plan.hir_id]
+        expr_id = co.init_expr
+    }
+    c.mir_locals_start = c.p.locals.len
+    let mut i: i64 = 0
+    while i < c.hir_locals_len {
+        let local = c.h.locals[c.hir_locals_start + i]
+        let origin = if i < b.param_count { mir.LocalOrigin.Param } else { mir.LocalOrigin.Binding }
+        let ty = substituted(c, local.ty)
+        mir.add_local(c.p, mir.MirLocal { body: id, name: local.name, ty: ty, origin: origin, is_mut: local.is_mut, span: local.span })
+        i += 1
+    }
+    let op = if block_id >= 0 { lower_block(c, block_id) } else { lower_expr(c, expr_id) }
+    if not c.ended {
+        if b.ret_ty == types.TY_UNIT { terminate(c, mir.TerminatorKind.Return, -1, b.span) }
+        else if op >= 0 { terminate(c, mir.TerminatorKind.Return, op, b.span) }
+    }
+}
+
+fn reject_const_cycles(c: mut Lowerer) {
+    let mut heads: [i64] = []
+    let mut indegree: [i64] = []
+    for _ in c.p.bodies { heads.push(-1) indegree.push(0) }
+    let mut edge_to: [i64] = []
+    let mut edge_next: [i64] = []
+    let mut id: i64 = 0
+    while id < c.p.bodies.len {
+        let body = c.p.bodies[id]
+        if body.kind == mir.BodyKind.ConstInitializer {
+            let mut bi = body.blocks_start
+            while bi < body.blocks_start + body.blocks_len {
+                let block = c.p.blocks[bi]
+                for sid in block.statements {
+                    let stmt = c.p.statements[sid]
+                    if stmt.kind == mir.StatementKind.Assign {
+                        let value = c.p.values[stmt.value]
+                        for oid in value.operands {
+                            let op = c.p.operands[oid]
+                            if op.kind == mir.OperandKind.Constant and op.constant_kind == mir.ConstantKind.ConstRef {
+                                let dependency = op.reference_id
+                                if dependency >= 0 and dependency < c.p.bodies.len {
+                                    edge_to.push(id)
+                                    edge_next.push(heads[dependency])
+                                    heads[dependency] = edge_to.len - 1
+                                    indegree[id] += 1
+                                }
+                            }
+                        }
+                    }
+                }
+                bi += 1
+            }
+        }
+        id += 1
+    }
+    let mut queue: [i64] = []
+    id = 0
+    while id < c.p.bodies.len {
+        let body = c.p.bodies[id]
+        if body.kind == mir.BodyKind.ConstInitializer and indegree[id] == 0 { queue.push(id) }
+        id += 1
+    }
+    let mut pos: i64 = 0
+    while pos < queue.len {
+        let current = queue[pos]
+        let mut edge = heads[current]
+        while edge >= 0 {
+            let dependent = edge_to[edge]
+            indegree[dependent] -= 1
+            if indegree[dependent] == 0 { queue.push(dependent) }
+            edge = edge_next[edge]
+        }
+        pos += 1
+    }
+    id = 0
+    while id < c.p.bodies.len {
+        let body = c.p.bodies[id]
+        if body.kind == mir.BodyKind.ConstInitializer and indegree[id] > 0 { unsupported(c, "cyclic constant initializer", body.span) }
+        id += 1
+    }
+}
+
+pub fn lower(h: hir.HirProgram) -> LowerResult {
+    let mut c = Lowerer { h: h, p: mir.mir_new(h.types), diagnostics: [], reported: {:}, plans: [], fn_bodies: {:}, const_bodies: {:}, definitions: {:}, body: -1, block: -1, pending_statements: [], hir_locals_start: 0, hir_locals_len: 0, mir_locals_start: 0, subst: [], ended: false }
+    mir.copy_hir_definitions(c.p, h)
+    let mut i: i64 = 0
+    for definition in c.p.definitions { c.definitions[definition.ty] = i i += 1 }
+    init_plans(c)
+    i = 0
+    while i < c.plans.len { lower_plan(c, i) i += 1 }
+    reject_const_cycles(c)
+    return LowerResult { program: c.p, diagnostics: diag.diag_sort_by_files(h.sources, c.diagnostics) }
+}
+
+fn digit(ch: str) -> i64 {
+    match ch { "0" => 0 "1" => 1 "2" => 2 "3" => 3 "4" => 4 "5" => 5 "6" => 6 "7" => 7 "8" => 8 "9" => 9 _ => -1 }
+}
+
+fn align(ch: str) -> mir.FormatAlign {
+    match ch { "<" => mir.FormatAlign.Left ">" => mir.FormatAlign.Right "^" => mir.FormatAlign.Center _ => mir.FormatAlign.Default }
+}
+
+fn parse_format(c: mut Lowerer, spec: str, span: source.Span) -> i64 {
+    let mut fmt = mir.MirFormat { fill: "", align: mir.FormatAlign.Default, sign: false, zero: false, width_start: 0, width_len: 0, precision_start: 0, precision_len: 0, kind: mir.FormatKind.Default }
+    let chars = spec.chars()
+    let mut i: i64 = 0
+    if i + 1 < chars.len and align(chars[i + 1]) != mir.FormatAlign.Default {
+        fmt.fill = chars[i]
+        fmt.align = align(chars[i + 1])
+        i += 2
+    } else if i < chars.len and align(chars[i]) != mir.FormatAlign.Default {
+        fmt.align = align(chars[i])
+        i += 1
+    }
+    if i < chars.len and chars[i] == "+" { fmt.sign = true i += 1 }
+    if i < chars.len and chars[i] == "0" { fmt.zero = true i += 1 }
+    fmt.width_start = c.p.format_digits.len
+    while i < chars.len and digit(chars[i]) >= 0 {
+        c.p.format_digits.push(digit(chars[i]))
+        fmt.width_len += 1
+        i += 1
+    }
+    fmt.precision_start = c.p.format_digits.len
+    if i < chars.len and chars[i] == "." {
+        i += 1
+        while i < chars.len and digit(chars[i]) >= 0 {
+            c.p.format_digits.push(digit(chars[i]))
+            fmt.precision_len += 1
+            i += 1
+        }
+    }
+    if i < chars.len {
+        match chars[i] {
+            "x" => { fmt.kind = mir.FormatKind.LowerHex }
+            "X" => { fmt.kind = mir.FormatKind.UpperHex }
+            "b" => { fmt.kind = mir.FormatKind.Binary }
+            "o" => { fmt.kind = mir.FormatKind.Octal }
+            "e" => { fmt.kind = mir.FormatKind.Scientific }
+            _ => { unsupported(c, "format type", span) return -1 }
+        }
+    }
+    return mir.add_format(c.p, fmt)
+}
+
+test "lower simple binding into exact MIR" {
+    let input = source.source_new(0, "test.avo", "fn main() \{ let x = 1 \}\n")
+    let checked = check.check_source(input)
+    assert checked.diagnostics.is_empty()
+    assert checked.verify_errors.is_empty()
+    let result = lower(checked.hir)
+    assert result.diagnostics.is_empty()
+    assert verify.verify(result.program).is_empty()
+    let expected = "body #0 main -> () entry=bb0\n  local _0 x: i64 (binding)\n  local _1 : i64 (temp)\n  local _2 : () (temp)\n  bb0:\n    assign _1 = use[;](const(1))\n    assign _0 = use[;](copy(_1))\n    assign _2 = use[;](unit)\n    return operand=- targets=-1,-1 cases=[] code=\"\" message=\"\""
+    assert mir.mir_dump(result.program) == expected
+}
+
+test "lower explicit fields before default into exact MIR" {
+    let input = source.source_new(0, "test.avo", "struct S \{ a: i64 = 1, b: i64 \}\nfn main() \{ let s = S \{ b: 2 \} \}\n")
+    let checked = check.check_source(input)
+    assert checked.diagnostics.is_empty()
+    assert checked.verify_errors.is_empty()
+    let result = lower(checked.hir)
+    assert result.diagnostics.is_empty()
+    assert verify.verify(result.program).is_empty()
+    let expected = "body #0 main -> () entry=bb0\n  local _0 s: S (binding)\n  local _1 : i64 (temp)\n  local _2 : i64 (temp)\n  local _3 : S (temp)\n  local _4 : () (temp)\n  bb0:\n    assign _1 = use[;](const(2))\n    assign _2 = use[;](const(1))\n    assign _3 = struct[def=7,variant=-1;1,0](copy(_1), copy(_2))\n    assign _0 = use[;](copy(_3))\n    assign _4 = use[;](unit)\n    return operand=- targets=-1,-1 cases=[] code=\"\" message=\"\""
+    assert mir.mir_dump(result.program) == expected
+}
+
+test "lower rejects a while with E4017" {
+    let input = source.source_new(0, "test.avo", "fn main() \{ while true \{ \} \}\n")
+    let checked = check.check_source(input)
+    assert checked.diagnostics.is_empty()
+    let result = lower(checked.hir)
+    assert result.diagnostics.len == 1
+    let d = result.diagnostics[0]
+    assert d.code == "E4017"
+    assert d.message.contains("while")
+}
+
+fn scan_pattern(c: mut Lowerer, id: i64) {
+    if id < 0 { return }
+    let p = c.h.pats[id]
+    if p.kind == hir.HirPatKind.Binding or p.kind == hir.HirPatKind.Wildcard { return }
+    if p.kind != hir.HirPatKind.Tuple { unsupported(c, "destructuring pattern", p.span) }
+    if p.kind == hir.HirPatKind.Tuple or p.kind == hir.HirPatKind.EnumTuple {
+        let mut i: i64 = 0
+        while i < p.list_len { scan_pattern(c, c.h.id_pool[p.list_start + i]) i += 1 }
+    } else if p.kind == hir.HirPatKind.EnumStruct {
+        let mut i: i64 = 0
+        while i < p.list_len {
+            let field = c.h.field_pats[p.list_start + i]
+            scan_pattern(c, field.pat_id)
+            i += 1
+        }
+    } else if p.kind == hir.HirPatKind.Some or p.kind == hir.HirPatKind.Ok or p.kind == hir.HirPatKind.Err { scan_pattern(c, p.node0) }
+}
+
+fn scan_expr(c: mut Lowerer, id: i64) {
+    if id < 0 { return }
+    let e = c.h.exprs[id]
+    let k = e.kind
+    if k == hir.HirExprKind.FnRef or k == hir.HirExprKind.Coalesce or k == hir.HirExprKind.Try
+        or k == hir.HirExprKind.CallStd or k == hir.HirExprKind.CallMethod or k == hir.HirExprKind.CallTrait
+        or k == hir.HirExprKind.CallIndirect or k == hir.HirExprKind.Len or k == hir.HirExprKind.Index
+        or k == hir.HirExprKind.If or k == hir.HirExprKind.Match or k == hir.HirExprKind.Lambda or k == hir.HirExprKind.Return or k == hir.HirExprKind.Error {
+        unsupported(c, expr_name(k), e.span)
+    }
+    if k == hir.HirExprKind.CallFn and e.flag { unsupported(c, "named function arguments", e.span) }
+    if k == hir.HirExprKind.Unary and e.uop == ast.UnaryOp.Await { unsupported(c, "await", e.span) }
+    if k == hir.HirExprKind.Binary and (e.bop == ast.BinaryOp.And or e.bop == ast.BinaryOp.Or or e.bop == ast.BinaryOp.Coalesce) { unsupported(c, "short-circuit binary expression", e.span) }
+    if k == hir.HirExprKind.ListLit or k == hir.HirExprKind.TupleLit or k == hir.HirExprKind.EnumTuple or k == hir.HirExprKind.CallFn or k == hir.HirExprKind.CallStd or k == hir.HirExprKind.CallMethod or k == hir.HirExprKind.CallTrait or k == hir.HirExprKind.CallIndirect {
+        if k == hir.HirExprKind.CallMethod or k == hir.HirExprKind.CallTrait or k == hir.HirExprKind.CallIndirect { scan_expr(c, e.node0) }
+        let mut i: i64 = 0
+        while i < e.list0_len {
+            let child = c.h.id_pool[e.list0_start + i]
+            if k == hir.HirExprKind.CallFn {
+                let f = c.h.fns[e.extra_id]
+                if i < f.params_len {
+                    let param = c.h.fn_params[f.params_start + i]
+                    if param.is_mut { unsupported(c, "mut call argument", c.h.exprs[child].span) }
+                }
+            }
+            scan_expr(c, child)
+            i += 1
+        }
+    } else if k == hir.HirExprKind.StructLit or k == hir.HirExprKind.EnumStruct {
+        let mut i: i64 = 0
+        while i < e.list0_len { let f = c.h.struct_inits[e.list0_start + i] scan_expr(c, f.val_expr) i += 1 }
+    } else if k == hir.HirExprKind.MapLit {
+        let mut i: i64 = 0
+        while i < e.list0_len { let entry = c.h.map_entries[e.list0_start + i] scan_expr(c, entry.key_expr) scan_expr(c, entry.val_expr) i += 1 }
+    } else if k == hir.HirExprKind.StringInterp {
+        let mut i: i64 = 0
+        while i < e.list0_len { let part = c.h.string_parts[e.list0_start + i] if part.is_expr { scan_expr(c, part.expr_id) } i += 1 }
+    } else if k == hir.HirExprKind.If {
+        scan_expr(c, e.node0)
+        scan_block(c, e.node1)
+        scan_expr(c, e.node2)
+    } else if k == hir.HirExprKind.Match {
+        scan_expr(c, e.node0)
+        let mut i: i64 = 0
+        while i < e.list0_len {
+            let arm = c.h.match_arms[e.list0_start + i]
+            scan_pattern(c, arm.pat_id)
+            scan_expr(c, arm.guard_expr)
+            scan_expr(c, arm.body_expr)
+            i += 1
+        }
+    } else if k == hir.HirExprKind.Block { scan_block(c, e.node0) }
+    else if k == hir.HirExprKind.Binary or k == hir.HirExprKind.Coalesce or k == hir.HirExprKind.Index {
+        scan_expr(c, e.node0)
+        scan_expr(c, e.node1)
+    } else if k == hir.HirExprKind.Some or k == hir.HirExprKind.Ok or k == hir.HirExprKind.Err or k == hir.HirExprKind.CoerceSome or k == hir.HirExprKind.Cast or k == hir.HirExprKind.Unary or k == hir.HirExprKind.Try or k == hir.HirExprKind.Field or k == hir.HirExprKind.TupleIndex or k == hir.HirExprKind.Len or k == hir.HirExprKind.CallPrint or k == hir.HirExprKind.Return or k == hir.HirExprKind.Lambda { scan_expr(c, e.node0) }
+}
+
+fn scan_stmt(c: mut Lowerer, id: i64) {
+    let s = c.h.stmts[id]
+    if s.kind == hir.HirStmtKind.Let { scan_pattern(c, s.node0) scan_expr(c, s.node1) }
+    else if s.kind == hir.HirStmtKind.Const { }
+    else if s.kind == hir.HirStmtKind.Return or s.kind == hir.HirStmtKind.Expr { scan_expr(c, s.node0) }
+    else if s.kind == hir.HirStmtKind.While {
+        unsupported(c, stmt_name(s.kind), s.span)
+        scan_expr(c, s.node0)
+        scan_block(c, s.node1)
+    } else if s.kind == hir.HirStmtKind.ForRange {
+        unsupported(c, stmt_name(s.kind), s.span)
+        scan_pattern(c, s.node0)
+        scan_expr(c, s.node1)
+        scan_expr(c, s.node2)
+        scan_expr(c, s.node3)
+        scan_block(c, s.extra_id)
+    } else if s.kind == hir.HirStmtKind.ForList or s.kind == hir.HirStmtKind.ForMap or s.kind == hir.HirStmtKind.ForStr {
+        unsupported(c, stmt_name(s.kind), s.span)
+        scan_pattern(c, s.node0)
+        scan_expr(c, s.node1)
+        scan_block(c, s.extra_id)
+    } else {
+        unsupported(c, stmt_name(s.kind), s.span)
+        scan_expr(c, s.node0)
+        scan_expr(c, s.node1)
+    }
+}
+
+fn scan_block(c: mut Lowerer, id: i64) {
+    if id < 0 { return }
+    let block = c.h.blocks[id]
+    let mut i: i64 = 0
+    while i < block.stmts_len { scan_stmt(c, c.h.id_pool[block.stmts_start + i]) i += 1 }
+    scan_expr(c, block.tail_expr)
+}
+
+test "ordinary named arguments are rejected by the checker" {
+    let input = source.source_new(0, "test.avo", "fn f(a: i64, b: i64) \{ \}\nfn main() \{ f(b: 2, a: 1) \}\n")
+    let checked = check.check_source(input)
+    assert checked.diagnostics.len == 2
+    let first = checked.diagnostics[0]
+    let second = checked.diagnostics[1]
+    assert first.code == "E4003"
+    assert second.code == "E4003"
+}
+
+test "lower makes one function body for each concrete instance" {
+    let input = source.source_new(0, "test.avo", "fn id<T>(v: T) -> T \{ return v \}\nfn main() \{ let a = id(1) let b = id(\"x\") \}\n")
+    let checked = check.check_source(input)
+    assert checked.diagnostics.is_empty()
+    let result = lower(checked.hir)
+    assert result.diagnostics.is_empty()
+    assert verify.verify(result.program).is_empty()
+    assert result.program.bodies.len == 3
+    let first = result.program.bodies[1]
+    let second = result.program.bodies[2]
+    assert first.ret_ty == types.TY_I64
+    assert second.ret_ty == types.TY_STR
+}
+
+test "lower retains typed string format settings" {
+    let input = source.source_new(0, "test.avo", "fn main() \{ let n = 12 println(\"n=\{n:0>8x\}\") \}\n")
+    let checked = check.check_source(input)
+    assert checked.diagnostics.is_empty()
+    let result = lower(checked.hir)
+    assert result.diagnostics.is_empty()
+    assert verify.verify(result.program).is_empty()
+    assert result.program.formats.len == 1
+    let fmt = result.program.formats[0]
+    assert fmt.fill == "0"
+    assert fmt.align == mir.FormatAlign.Right
+    assert fmt.width_len == 1
+    let width = result.program.format_digits[fmt.width_start]
+    assert width == 8
+    assert fmt.kind == mir.FormatKind.LowerHex
+}
+
+test "lower reports nested unsupported constructs separately" {
+    let input = source.source_new(0, "test.avo", "fn main() \{ let mut i = 0 while i < 3 \{ i += 1 \} \}\n")
+    let checked = check.check_source(input)
+    assert checked.diagnostics.is_empty()
+    let result = lower(checked.hir)
+    assert result.diagnostics.len == 2
+    let first = result.diagnostics[0]
+    let second = result.diagnostics[1]
+    assert first.code == "E4017"
+    assert first.message.contains("while")
+    assert second.code == "E4017"
+    assert second.message.contains("assignment")
+}
+
+test "lower gives generic function instances their own local const bodies" {
+    let input = source.source_new(0, "test.avo", "fn id<T>(v: T) -> T \{ const K: i64 = 7 let n = K return v \}\nfn main() \{ let a = id(1) let b = id(\"x\") \}\n")
+    let checked = check.check_source(input)
+    assert checked.diagnostics.is_empty()
+    let result = lower(checked.hir)
+    assert result.diagnostics.is_empty()
+    assert verify.verify(result.program).is_empty()
+    assert result.program.bodies.len == 5
+    let a = result.program.bodies[3]
+    let b = result.program.bodies[4]
+    assert a.kind == mir.BodyKind.ConstInitializer
+    assert b.kind == mir.BodyKind.ConstInitializer
+    assert a.ret_ty == types.TY_I64
+    assert b.ret_ty == types.TY_I64
+    assert a.instance_id >= 0
+    assert b.instance_id >= 0
+    assert a.instance_id != b.instance_id
+}
+
+test "lower rejects cyclic constant initializers" {
+    let input = source.source_new(0, "test.avo", "const A: i64 = B\nconst B: i64 = A\nfn main() \{ \}\n")
+    let checked = check.check_source(input)
+    assert checked.diagnostics.is_empty()
+    let result = lower(checked.hir)
+    assert result.diagnostics.len == 2
+    let first = result.diagnostics[0]
+    let second = result.diagnostics[1]
+    assert first.code == "E4017"
+    assert second.code == "E4017"
+    assert first.message.contains("cyclic constant")
+}
+
+test "cyclic constants are reported alongside unrelated unsupported constructs" {
+    let input = source.source_new(0, "test.avo", "const A: i64 = A\nfn main() \{ while true \{ \} \}\n")
+    let checked = check.check_source(input)
+    assert checked.diagnostics.is_empty()
+    let result = lower(checked.hir)
+    assert result.diagnostics.len == 2
+    let first = result.diagnostics[0]
+    let second = result.diagnostics[1]
+    assert first.message.contains("cyclic constant")
+    assert second.message.contains("while")
+}

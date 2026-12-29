@@ -6,6 +6,9 @@ use types
 use ast
 use hir
 use check_env
+use check_const
+use check_place
+use check_flow
 use check_std
 use check_gen
 use check_safety
@@ -36,341 +39,6 @@ fn is_exit_call_ast(c: check_env.Checker, expr_id: i64) -> bool {
         let root = c.cur_ast.exprs[base.node0]
         return root.kind == ast.ExprKind.Ident and root.text == "std"
     }
-    return false
-}
-
-pub fn hir_expr_diverges(h: hir.HirProgram, expr_id: i64) -> bool {
-    if expr_id < 0 or expr_id >= h.exprs.len {
-        return false
-    }
-    let e = h.exprs[expr_id]
-    if e.ty == types.TY_NEVER {
-        return true
-    }
-    if e.kind == hir.HirExprKind.Return {
-        return true
-    }
-    if e.kind == hir.HirExprKind.CallStd and e.text == "std.process.exit" {
-        return true
-    }
-    if e.kind == hir.HirExprKind.Block {
-        return hir_block_diverges(h, e.node0)
-    }
-    if e.kind == hir.HirExprKind.If and e.node2 >= 0 {
-        return hir_block_diverges(h, e.node1) and hir_expr_diverges(h, e.node2)
-    }
-    if e.kind == hir.HirExprKind.Match and e.list0_len > 0 {
-        let mut i: i64 = 0
-        while i < e.list0_len {
-            let arm = h.match_arms[e.list0_start + i]
-            if not hir_expr_diverges(h, arm.body_expr) {
-                return false
-            }
-            i += 1
-        }
-        return true
-    }
-    return false
-}
-
-pub fn hir_block_diverges(h: hir.HirProgram, blk_id: i64) -> bool {
-    if blk_id < 0 or blk_id >= h.blocks.len {
-        return false
-    }
-    let blk = h.blocks[blk_id]
-    let mut i: i64 = 0
-    while i < blk.stmts_len {
-        let st = h.stmts[h.id_pool[blk.stmts_start + i]]
-        if st.kind == hir.HirStmtKind.Return {
-            return true
-        }
-        if st.kind == hir.HirStmtKind.Expr and hir_expr_diverges(h, st.node0) {
-            return true
-        }
-        i += 1
-    }
-    if blk.tail_expr >= 0 {
-        return hir_expr_diverges(h, blk.tail_expr)
-    }
-    return false
-}
-
-// --- Const expression validation (E4007) and static integer checks (E3020/E3021/E3024) ---
-
-pub fn validate_const_hir_expr(c: mut check_env.Checker, expr_id: i64) {
-    if expr_id < 0 or expr_id >= c.hir.exprs.len {
-        return
-    }
-    let e = c.hir.exprs[expr_id]
-    match e.kind {
-        hir.HirExprKind.IntLit => {}
-        hir.HirExprKind.FloatLit => {}
-        hir.HirExprKind.StringLit => {}
-        hir.HirExprKind.BoolLit => {}
-        hir.HirExprKind.NoneLit => {}
-        hir.HirExprKind.UnitLit => {}
-        hir.HirExprKind.ConstRef => {}
-        hir.HirExprKind.Error => {}
-        hir.HirExprKind.CoerceSome => validate_const_hir_expr(c, e.node0)
-        hir.HirExprKind.Cast => validate_const_hir_expr(c, e.node0)
-        hir.HirExprKind.Some => validate_const_hir_expr(c, e.node0)
-        hir.HirExprKind.Ok => validate_const_hir_expr(c, e.node0)
-        hir.HirExprKind.Err => validate_const_hir_expr(c, e.node0)
-        hir.HirExprKind.Unary => {
-            if e.uop == ast.UnaryOp.Await {
-                check_env.emit_error(c, "E4007", "'await' cannot be used inside a compile-time 'const' initializer.", e.span, "non-constant expression")
-            } else {
-                validate_const_hir_expr(c, e.node0)
-            }
-        }
-        hir.HirExprKind.Binary => {
-            validate_const_hir_expr(c, e.node0)
-            validate_const_hir_expr(c, e.node1)
-        }
-        hir.HirExprKind.TupleLit => {
-            let mut i: i64 = 0
-            while i < e.list0_len {
-                validate_const_hir_expr(c, c.hir.id_pool[e.list0_start + i])
-                i += 1
-            }
-        }
-        hir.HirExprKind.ListLit => {
-            let mut i: i64 = 0
-            while i < e.list0_len {
-                validate_const_hir_expr(c, c.hir.id_pool[e.list0_start + i])
-                i += 1
-            }
-        }
-        _ => {
-            check_env.emit_error(
-                c,
-                "E4007",
-                "Initializer of 'const' must be a compile-time constant expression.",
-                e.span,
-                "not a compile-time constant expression",
-            )
-        }
-    }
-}
-
-fn eval_const_int_add(a: check_env.ConstIntVal, b: check_env.ConstIntVal, ty: i64) -> check_env.ConstIntVal {
-    let umax: u64 = 18446744073709551615
-    if a.is_neg == b.is_neg {
-        if a.mag > umax - b.mag {
-            return check_env.const_int_invalid()
-        }
-        return check_env.ConstIntVal { valid: true, is_neg: a.is_neg, mag: a.mag + b.mag, ty: ty }
-    }
-    if a.mag >= b.mag {
-        let diff = a.mag - b.mag
-        return check_env.ConstIntVal { valid: true, is_neg: if diff == u64(0) { false } else { a.is_neg }, mag: diff, ty: ty }
-    }
-    let diff = b.mag - a.mag
-    return check_env.ConstIntVal { valid: true, is_neg: b.is_neg, mag: diff, ty: ty }
-}
-
-fn eval_const_int_sub(a: check_env.ConstIntVal, b: check_env.ConstIntVal, ty: i64) -> check_env.ConstIntVal {
-    let neg_b = check_env.ConstIntVal {
-        valid: b.valid,
-        is_neg: if b.mag == u64(0) { false } else { not b.is_neg },
-        mag: b.mag,
-        ty: b.ty,
-    }
-    return eval_const_int_add(a, neg_b, ty)
-}
-
-pub fn eval_const_hir_int(c: mut check_env.Checker, expr_id: i64) -> check_env.ConstIntVal {
-    if expr_id < 0 or expr_id >= c.hir.exprs.len {
-        return check_env.const_int_invalid()
-    }
-    let e = c.hir.exprs[expr_id]
-    let ty = e.ty
-    if not types.type_is_int(ty) {
-        return check_env.const_int_invalid()
-    }
-    if e.kind == hir.HirExprKind.IntLit {
-        let v = check_env.parse_const_int(e.text, ty)
-        if check_env.const_int_fits_ty(v, ty) {
-            return v
-        }
-        return check_env.const_int_invalid()
-    }
-    if e.kind == hir.HirExprKind.ConstRef {
-        if e.sym_id >= 0 {
-            match c.const_vals.get(e.sym_id) {
-                Some(v) => return v
-                none => return check_env.const_int_invalid()
-            }
-        }
-        return check_env.const_int_invalid()
-    }
-    if e.kind == hir.HirExprKind.Unary and e.uop == ast.UnaryOp.Neg {
-        let ov = eval_const_hir_int(c, e.node0)
-        if not ov.valid {
-            return check_env.const_int_invalid()
-        }
-        let neg = check_env.ConstIntVal {
-            valid: true,
-            is_neg: if ov.mag == u64(0) { false } else { not ov.is_neg },
-            mag: ov.mag,
-            ty: ty,
-        }
-        if not check_env.const_int_fits_ty(neg, ty) {
-            let ts = types.type_display(c.hir.types, ty)
-            check_env.emit_error(c, "E3021", "Integer overflow in constant negation for '{ts}'.", e.span, "integer overflow")
-            return check_env.const_int_invalid()
-        }
-        return neg
-    }
-    if e.kind == hir.HirExprKind.Cast {
-        let av = eval_const_hir_int(c, e.node0)
-        if not av.valid {
-            return check_env.const_int_invalid()
-        }
-        if not check_env.const_int_fits_ty(av, ty) {
-            let ts = types.type_display(c.hir.types, ty)
-            check_env.emit_error(c, "E3021", "Constant integer conversion out of range for '{ts}'.", e.span, "conversion out of range")
-            return check_env.const_int_invalid()
-        }
-        return check_env.ConstIntVal { valid: true, is_neg: av.is_neg, mag: av.mag, ty: ty }
-    }
-    if e.kind == hir.HirExprKind.Binary {
-        let lv = eval_const_hir_int(c, e.node0)
-        let rv = eval_const_hir_int(c, e.node1)
-        if not lv.valid or not rv.valid {
-            return check_env.const_int_invalid()
-        }
-        let umax: u64 = 18446744073709551615
-        if e.bop == ast.BinaryOp.Add {
-            let res = eval_const_int_add(lv, rv, ty)
-            if not check_env.const_int_fits_ty(res, ty) {
-                let ts = types.type_display(c.hir.types, ty)
-                check_env.emit_error(c, "E3021", "Integer overflow in constant addition for '{ts}'.", e.span, "integer overflow")
-                return check_env.const_int_invalid()
-            }
-            return res
-        }
-        if e.bop == ast.BinaryOp.Sub {
-            let res = eval_const_int_sub(lv, rv, ty)
-            if not check_env.const_int_fits_ty(res, ty) {
-                let ts = types.type_display(c.hir.types, ty)
-                check_env.emit_error(c, "E3021", "Integer overflow in constant subtraction for '{ts}'.", e.span, "integer overflow")
-                return check_env.const_int_invalid()
-            }
-            return res
-        }
-        if e.bop == ast.BinaryOp.Mul {
-            let neg = lv.is_neg != rv.is_neg
-            if lv.mag == u64(0) or rv.mag == u64(0) {
-                return check_env.ConstIntVal { valid: true, is_neg: false, mag: u64(0), ty: ty }
-            }
-            if lv.mag > umax / rv.mag {
-                let ts = types.type_display(c.hir.types, ty)
-                check_env.emit_error(c, "E3021", "Integer overflow in constant multiplication for '{ts}'.", e.span, "integer overflow")
-                return check_env.const_int_invalid()
-            }
-            let mag = lv.mag * rv.mag
-            let res = check_env.ConstIntVal { valid: true, is_neg: neg, mag: mag, ty: ty }
-            if not check_env.const_int_fits_ty(res, ty) {
-                let ts = types.type_display(c.hir.types, ty)
-                check_env.emit_error(c, "E3021", "Integer overflow in constant multiplication for '{ts}'.", e.span, "integer overflow")
-                return check_env.const_int_invalid()
-            }
-            return res
-        }
-        if e.bop == ast.BinaryOp.Div or e.bop == ast.BinaryOp.Mod {
-            if rv.mag == u64(0) {
-                check_env.emit_error(c, "E3020", "Division or remainder by zero in constant expression.", e.span, "division by zero")
-                return check_env.const_int_invalid()
-            }
-            if e.bop == ast.BinaryOp.Div {
-                let qmag = lv.mag / rv.mag
-                let qneg = if qmag == u64(0) { false } else { lv.is_neg != rv.is_neg }
-                let res = check_env.ConstIntVal { valid: true, is_neg: qneg, mag: qmag, ty: ty }
-                if not check_env.const_int_fits_ty(res, ty) {
-                    let ts = types.type_display(c.hir.types, ty)
-                    check_env.emit_error(c, "E3021", "Integer overflow in constant division for '{ts}'.", e.span, "integer overflow")
-                    return check_env.const_int_invalid()
-                }
-                return res
-            }
-            let rmag = lv.mag % rv.mag
-            let rneg = if rmag == u64(0) { false } else { lv.is_neg }
-            return check_env.ConstIntVal { valid: true, is_neg: rneg, mag: rmag, ty: ty }
-        }
-        if e.bop == ast.BinaryOp.Shl or e.bop == ast.BinaryOp.Shr {
-            let width = types.type_bit_width(ty) ?? 64
-            if rv.is_neg or rv.mag >= u64(width) {
-                check_env.emit_error(c, "E3024", "Invalid shift count in constant expression.", e.span, "shift count out of range")
-                return check_env.const_int_invalid()
-            }
-            return check_env.const_int_invalid()
-        }
-    }
-    return check_env.const_int_invalid()
-}
-
-// --- Place mutability validation (E2042) ---
-
-fn check_hir_place_mutable(c: mut check_env.Checker, hir_expr_id: i64, report_span: source.Span) -> bool {
-    if hir_expr_id < 0 or hir_expr_id >= c.hir.exprs.len {
-        return false
-    }
-    let e = c.hir.exprs[hir_expr_id]
-    if e.kind == hir.HirExprKind.Error {
-        return true
-    }
-    if e.kind == hir.HirExprKind.Local {
-        let loc = c.hir.locals[e.sym_id]
-        if not loc.is_mut {
-            check_env.emit_error(
-                c,
-                "E2042",
-                "Cannot mutate immutable variable '{loc.name}'; declare it with 'mut' to allow modification.",
-                report_span,
-                "cannot mutate immutable binding",
-            )
-            return false
-        }
-        return true
-    }
-    if e.kind == hir.HirExprKind.ConstRef {
-        check_env.emit_error(
-            c,
-            "E2042",
-            "Cannot mutate constant '{e.text}'.",
-            report_span,
-            "cannot mutate constant",
-        )
-        return false
-    }
-    if e.kind == hir.HirExprKind.Field {
-        let base_ty = if e.node0 >= 0 and e.node0 < c.hir.exprs.len { c.hir.exprs[e.node0].ty } else { types.TY_ERROR }
-        if base_ty >= 0 and base_ty < c.hir.types.entries.len {
-            let be = c.hir.types.entries[base_ty]
-            if be.tag == types.TypeTag.Struct and be.name == "std.arena.Id" {
-                check_env.emit_error(
-                    c,
-                    "E2042",
-                    "Cannot mutate read-only handle field '{e.text}' on 'Id<T>'.",
-                    report_span,
-                    "read-only field",
-                )
-                return false
-            }
-        }
-        return check_hir_place_mutable(c, e.node0, report_span)
-    }
-    if e.kind == hir.HirExprKind.TupleIndex or e.kind == hir.HirExprKind.Index {
-        return check_hir_place_mutable(c, e.node0, report_span)
-    }
-    check_env.emit_error(
-        c,
-        "E2042",
-        "Cannot mutate immutable value or non-place expression.",
-        report_span,
-        "requires a mutable place",
-    )
     return false
 }
 
@@ -976,6 +644,19 @@ fn check_callable_hir_fn(
         ai += 1
     }
 
+    if has_named {
+        let mut i: i64 = 0
+        while i < args_len {
+            let arg = c.cur_ast.exprs[c.cur_ast.id_pool[args_start + i]]
+            if arg.kind == ast.ExprKind.NamedArg {
+                check_env.emit_error(c, "E4003", "Named argument '{arg.text}' is not accepted here.", arg.ident_span, "pass the argument by position")
+                let _ = check_expr(c, arg.node0, -1)
+            } else { let _ = check_expr(c, c.cur_ast.id_pool[args_start + i], -1) }
+            i += 1
+        }
+        return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, call_span))
+    }
+
     // Count required parameters (those without defaults).
     let mut req_count: i64 = 0
     let mut pi: i64 = 0
@@ -1148,7 +829,7 @@ fn check_callable_hir_fn(
         let ah = raw_arg_hirs[ri]
         let (_, coerced) = check_env.expect_compatible(c, concrete_pty, ah, raw_arg_spans[ri], "call argument")
         if pinfo.is_mut {
-            let _ = check_hir_place_mutable(c, ah, raw_arg_spans[ri])
+            let _ = check_place.check_hir_place_mutable(c, ah, raw_arg_spans[ri])
         }
         provided[p_k] = coerced
         ri += 1
@@ -1205,6 +886,7 @@ fn check_callable_hir_fn(
         hir.hir_add_expr(c.hir, he)
     } else {
         let mut he = hir.hir_make_expr(hir.HirExprKind.CallFn, ret_ty, call_span)
+        he.flag = has_named
         he.sym_id = sym_id
         he.extra_id = fn_id
         he.text = fn_name
@@ -1471,7 +1153,7 @@ fn check_method_call(
             check_env.record_api_use_key(c, "fn:" + uml.fn_id.to_str(), method_span)
         }
         if f.is_mut_self {
-            let _ = check_hir_place_mutable(c, recv_hir, c.hir.exprs[recv_hir].span)
+            let _ = check_place.check_hir_place_mutable(c, recv_hir, c.hir.exprs[recv_hir].span)
         }
         return check_callable_hir_fn(
             c,
@@ -1495,7 +1177,7 @@ fn check_method_call(
         let tm = c.hir.trait_methods[tr.methods_start + uml.trait_method_idx]
         check_env.record_api_use_key(c, "trait_method:" + uml.trait_id.to_str() + "." + uml.trait_method_idx.to_str(), method_span)
         if tm.is_mut_self {
-            let _ = check_hir_place_mutable(c, recv_hir, c.hir.exprs[recv_hir].span)
+            let _ = check_place.check_hir_place_mutable(c, recv_hir, c.hir.exprs[recv_hir].span)
         }
         if args_len != tm.params_len {
             check_env.emit_error(
@@ -1551,7 +1233,7 @@ fn check_method_call(
                 check_env.refine_expr_from_expected(c, recv_hir, list_ty)
                 recv_ty = c.hir.exprs[recv_hir].ty
             }
-            let _ = check_hir_place_mutable(c, recv_hir, c.hir.exprs[recv_hir].span)
+            let _ = check_place.check_hir_place_mutable(c, recv_hir, c.hir.exprs[recv_hir].span)
             let (ls, ll) = hir.hir_push_ids(c.hir, [a0])
             let mut he = hir.hir_make_expr(hir.HirExprKind.CallMethod, types.TY_UNIT, call_span)
             he.node0 = recv_hir
@@ -1572,7 +1254,11 @@ fn check_method_call(
         }
         if recv_ty != types.TY_ERROR {
             let ts = types.type_display(c.hir.types, recv_ty)
-            check_env.emit_error(c, "E4008", "Unknown method '{method_name}' on type '{ts}'.", method_span, "unknown method")
+            if check_std.is_unsupported_ffi_method(c, recv_ty, method_name) {
+                check_env.emit_unsupported(c, "FFI method '{ts}.{method_name}'", method_span)
+            } else {
+                check_env.emit_error(c, "E4008", "Unknown method '{method_name}' on type '{ts}'.", method_span, "unknown method")
+            }
         }
         return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, call_span))
     }
@@ -1588,7 +1274,7 @@ fn check_method_call(
     }
 
     if msig.is_mut_recv {
-        let _ = check_hir_place_mutable(c, recv_hir, c.hir.exprs[recv_hir].span)
+        let _ = check_place.check_hir_place_mutable(c, recv_hir, c.hir.exprs[recv_hir].span)
     }
 
     if msig.kind == check_std.MethodKind.Regular {
@@ -1793,7 +1479,7 @@ fn try_desugar_display(c: mut check_env.Checker, val_hir: i64, val_span: source.
         check_env.record_api_use_key(c, "trait_method:" + disp.trait_id.to_str() + "." + disp.trait_method_idx.to_str(), val_span)
     }
     if disp.is_mut_self {
-        let _ = check_hir_place_mutable(c, val_hir, val_span)
+        let _ = check_place.check_hir_place_mutable(c, val_hir, val_span)
     }
     if disp.is_trait_param {
         let mut he = hir.hir_make_expr(hir.HirExprKind.CallTrait, types.TY_STR, val_span)
@@ -4189,10 +3875,10 @@ pub fn check_const_decl_body(c: mut check_env.Checker, const_ast_idx: i64, sym_i
     let decl_ty = c.symbols[sym_id].ty
     let vh = check_expr(c, d.value_expr, decl_ty)
     let (compat, coerced) = check_env.expect_compatible(c, decl_ty, vh, c.cur_ast.exprs[d.value_expr].span, "constant value")
-    validate_const_hir_expr(c, coerced)
+    check_const.validate_const_hir_expr(c, coerced)
     // Only statically evaluate const int when type matched (fixes Week 05 diff #1: `const C: u8 = 1 << 8` -> E4001 only).
     if compat and types.type_is_int(decl_ty) {
-        let cv = eval_const_hir_int(c, coerced)
+        let cv = check_const.eval_const_hir_int(c, coerced)
         if cv.valid {
             c.const_vals[sym_id] = cv
         }
@@ -4291,6 +3977,7 @@ fn check_stmt(c: mut check_env.Checker, stmt_id: i64) -> i64 {
             c.hir.consts.push(hir.HirConst {
                 id: const_hir_id,
                 module_id: c.cur_mod_id,
+                owner_fn: c.current_fn_id,
                 sym_id: sym_id,
                 name: d.name.name,
                 ty: decl_ty,
@@ -4425,7 +4112,7 @@ fn check_stmt(c: mut check_env.Checker, stmt_id: i64) -> i64 {
                     c.hir.exprs[target_hir] = upd
                     target_ty = vt
                 }
-                let _ = check_hir_place_mutable(c, target_hir, s.span)
+                let _ = check_place.check_hir_place_mutable(c, target_hir, s.span)
                 let mut hs = hir.hir_make_stmt(hir.HirStmtKind.Assign, s.span)
                 hs.op = s.op
                 hs.node0 = target_hir
@@ -4474,7 +4161,7 @@ fn check_stmt(c: mut check_env.Checker, stmt_id: i64) -> i64 {
                 }
             }
             // Check mutability after type checks so E4001 precedes E2042 at identical spans (matches reference HIR->MIR order).
-            let _ = check_hir_place_mutable(c, target_hir, s.span)
+            let _ = check_place.check_hir_place_mutable(c, target_hir, s.span)
             let mut hs = hir.hir_make_stmt(hir.HirStmtKind.Assign, s.span)
             hs.op = s.op
             hs.node0 = target_hir
@@ -4511,7 +4198,7 @@ pub fn check_block(c: mut check_env.Checker, blk_ast_id: i64, expect_ty: i64) ->
     check_env.pop_scope(c)
 
     let bid = hir.hir_add_block(c.hir, hstmts, tail_hir, res_ty, blk.span)
-    if blk.tail_expr < 0 and hir_block_diverges(c.hir, bid) {
+    if blk.tail_expr < 0 and check_flow.hir_block_diverges(c.hir, bid) {
         let mut b = c.hir.blocks[bid]
         b.ty = types.TY_NEVER
         c.hir.blocks[bid] = b

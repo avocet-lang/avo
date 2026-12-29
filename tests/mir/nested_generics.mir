@@ -1,0 +1,37 @@
+body #0 main -> () entry=bb0
+  local _0 x: Wrap<Wrap<i64>> (binding)
+  local _1 y: Wrap<Wrap<str>> (binding)
+  local _2 : i64 (temp)
+  local _3 : Wrap<Wrap<i64>> (temp)
+  local _4 : str (temp)
+  local _5 : Wrap<Wrap<str>> (temp)
+  local _6 : () (temp)
+  bb0:
+    assign _2 = use[;](const(42))
+    call _3 = body#1(copy(_2))
+    assign _0 = use[;](copy(_3))
+    assign _4 = use[;](str("text"))
+    call _5 = body#2(copy(_4))
+    assign _1 = use[;](copy(_5))
+    assign _6 = use[;](unit)
+    return operand=- targets=-1,-1 cases=[] code="" message=""
+body #1 nest -> Wrap<Wrap<i64>> entry=bb1
+  local _7 x: i64 (param)
+  local _8 : i64 (temp)
+  local _9 : Wrap<i64> (temp)
+  local _10 : Wrap<Wrap<i64>> (temp)
+  bb1:
+    assign _8 = use[;](copy(_7))
+    assign _9 = struct[def=7,variant=-1;0](copy(_8))
+    assign _10 = struct[def=8,variant=-1;0](copy(_9))
+    return operand=copy(_10) targets=-1,-1 cases=[] code="" message=""
+body #2 nest -> Wrap<Wrap<str>> entry=bb2
+  local _11 x: str (param)
+  local _12 : str (temp)
+  local _13 : Wrap<str> (temp)
+  local _14 : Wrap<Wrap<str>> (temp)
+  bb2:
+    assign _12 = use[;](copy(_11))
+    assign _13 = struct[def=9,variant=-1;0](copy(_12))
+    assign _14 = struct[def=10,variant=-1;0](copy(_13))
+    return operand=copy(_14) targets=-1,-1 cases=[] code="" message=""

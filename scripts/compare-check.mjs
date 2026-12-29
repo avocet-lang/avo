@@ -19,14 +19,17 @@ import {
 } from "./lib.mjs";
 
 function parseRefDiagnosticsSafe(res) {
+  if (res.code === 124 || res.code >= 128) return { valid: false, diagnostics: [] };
   const raw = (res.stdout || res.stderr || "").trim();
-  if (!raw) {
-    return [];
-  }
+  if (!raw) return { valid: false, diagnostics: [] };
   try {
-    return parsePinnedDiagnostics(raw);
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed.diagnostics)) return { valid: false, diagnostics: [] };
+    const diags = parsePinnedDiagnostics(raw);
+    const hasError = diags.some((item) => item.severity === "error");
+    return { valid: (res.code === 0) === !hasError, diagnostics: diags };
   } catch {
-    return [];
+    return { valid: false, diagnostics: [] };
   }
 }
 
@@ -104,10 +107,10 @@ function compareCheckWithIntentionalDiffs(avoRes, avoDiags, refDiags, diffSpec) 
     }
   }
 
-  const refHasError = refDiags.some((d) => d.severity === "error");
   const avoHasError = avoDiags.some((d) => d.severity === "error");
-  const exitOk = (avoHasError ? avoRes.code !== 0 : avoRes.code === 0) &&
-    (refHasError ? avoRes.code !== 0 : true);
+  // The pinned result's exit code is checked separately. An explicitly recorded
+  // missing error can make the two compilers' exits differ legitimately.
+  const exitOk = avoHasError ? avoRes.code !== 0 : avoRes.code === 0;
 
   const exactAfterFilter =
     filteredAvo.length === filteredRef.length &&
@@ -215,7 +218,8 @@ async function main() {
     const avoRes = avoRaw[i];
     const refRes = refRaw[i];
     const avoDiags = parseAvoDiagnostics(avoRes.stderr);
-    const refDiags = parseRefDiagnosticsSafe(refRes);
+    const refParsed = parseRefDiagnosticsSafe(refRes);
+    const refDiags = refParsed.diagnostics;
     const verifyFailed = avoRes.stderr.includes("hir-verify error");
 
     if (e.suite === "check") {
@@ -224,10 +228,11 @@ async function main() {
       for (const s of cmp.staleEntries) {
         staleReasons.push(`${e.label}: ${s}`);
       }
-      const status = verifyFailed ? "mismatch" : cmp.matched ? "match" : "mismatch";
+      const status = verifyFailed || !refParsed.valid ? "mismatch" : cmp.matched ? "match" : "mismatch";
       return {
         ...e,
         status,
+        refFailed: !refParsed.valid,
         verifyFailed,
         hasE4017: avoDiags.some((d) => d.code === "E4017"),
         falseErrorOnSupportedPass: false,
@@ -241,7 +246,7 @@ async function main() {
       };
     }
 
-    const status = verifyFailed ? "mismatch" : classifyUiCase(avoRes, avoDiags, refDiags);
+    const status = verifyFailed || !refParsed.valid ? "mismatch" : classifyUiCase(avoRes, avoDiags, refDiags);
     const hasE4017 = avoDiags.some((d) => d.code === "E4017");
     const refHasError = refDiags.some((d) => d.severity === "error");
     const falseErrorOnSupportedPass =
@@ -249,6 +254,7 @@ async function main() {
     return {
       ...e,
       status,
+      refFailed: !refParsed.valid,
       verifyFailed,
       hasE4017,
       falseErrorOnSupportedPass,
@@ -330,6 +336,7 @@ async function main() {
   }
 
   const checkFailures = results.filter((r) => r.suite === "check" && r.status !== "match");
+  const refFailures = results.filter((r) => r.refFailed);
   const verifyFailures = results.filter((r) => r.verifyFailed);
   const falsePassErrors = results.filter((r) => r.falseErrorOnSupportedPass);
 
@@ -355,6 +362,10 @@ async function main() {
       console.log(`  ${s}`);
     }
   }
+  if (refFailures.length > 0) {
+    console.log("\nPINNED COMPILER FAILURES OR MALFORMED OUTPUT:");
+    for (const r of refFailures) console.log(`  ${r.label}`);
+  }
   if (verifyFailures.length > 0) {
     console.log("\nHIR VERIFIER FAILURES:");
     for (const r of verifyFailures) {
@@ -379,6 +390,7 @@ async function main() {
     unlistedUiMismatches.length === 0 &&
     staleReasons.length === 0 &&
     verifyFailures.length === 0 &&
+    refFailures.length === 0 &&
     falsePassErrors.length === 0;
 
   console.log(

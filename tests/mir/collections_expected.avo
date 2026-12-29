@@ -1,0 +1,7 @@
+struct Store { values: [i64] = [], lookup: {str: [i64]} = {:} }
+fn main() {
+    let empty: [i64] = []
+    let mapping: {str: [i64]} = {:}
+    let maybe: [i64]? = none
+    let store = Store {}
+}

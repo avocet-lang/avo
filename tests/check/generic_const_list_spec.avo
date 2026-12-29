@@ -1,0 +1,2 @@
+fn f<T>(x: T) -> T { const K: [T] = [] return x }
+fn main() { let n = f(1) }

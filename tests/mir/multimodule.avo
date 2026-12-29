@@ -1,0 +1,2 @@
+use modules.shapes
+fn main() { let p = shapes.identity(shapes.Point { x: 7 }) }

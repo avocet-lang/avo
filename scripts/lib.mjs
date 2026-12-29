@@ -48,8 +48,8 @@ export function parseCommonArgs(argv) {
   if (opts.jobs <= 0) {
     const cpuCount = os.cpus().length || 4;
     opts.jobs = useWsl ? Math.min(6, Math.max(2, cpuCount)) : Math.max(2, Math.min(8, cpuCount));
-  } else if (useWsl) {
-    opts.jobs = Math.min(6, opts.jobs);
+  } else {
+    opts.jobs = Math.min(useWsl ? 6 : 8, opts.jobs);
   }
   return { ...opts, useWsl, targetLinux };
 }
@@ -103,14 +103,22 @@ function newestSourceMtimeMs() {
   return latest;
 }
 
-export function runNativeExec(bin, args, env, cwd) {
+export function runNativeExec(bin, args, env, cwd, timeoutMs = 30000) {
+  // The pinned compiler can diverge while instantiating recursive generics.
+  const pinnedLinux = process.platform === "linux" && path.basename(bin) === "avocet";
+  const actualBin = pinnedLinux ? "bash" : bin;
+  const actualArgs = pinnedLinux
+    ? ["-c", 'ulimit -v 8000000; exec timeout "$1" "${@:2}"', "_", `${Math.ceil(timeoutMs / 1000)}s`, bin, ...args]
+    : args;
   return new Promise((resolve) => {
     execFile(
-      bin,
-      args,
-      { env, cwd, encoding: "utf8", maxBuffer: 32 * 1024 * 1024 },
+      actualBin,
+      actualArgs,
+      { env, cwd, encoding: "utf8", maxBuffer: 32 * 1024 * 1024, timeout: timeoutMs + 1000 },
       (err, stdout, stderr) => {
-        const code = err ? (typeof err.code === "number" ? err.code : 1) : 0;
+        const code = err
+          ? (err.killed ? 124 : typeof err.code === "number" ? err.code : err.signal ? 128 + (os.constants.signals[err.signal] || 0) : 1)
+          : 0;
         resolve({ code, stdout: stdout || "", stderr: stderr || "", err });
       },
     );
@@ -120,16 +128,18 @@ export function runNativeExec(bin, args, env, cwd) {
 export function runWslSingle(cmdArgs, wslRtDir, wslCwd) {
   const script = [
     'export PATH="$HOME/.cargo/bin:$PATH"',
+    'ulimit -v 8000000',
     'export AVOCET_RT_DIR="$1"',
     'cd "$2"',
     'shift 2',
-    '"$@"',
+    'timeout 120 "$@"',
   ].join("\n");
   return runNativeExec(
     "wsl.exe",
     ["-e", "bash", "-c", script, "_", wslRtDir, wslCwd, ...cmdArgs],
     process.env,
     repoRoot,
+    121000,
   );
 }
 
@@ -155,25 +165,28 @@ export async function runPool(items, concurrency, fn) {
 
 function runWslChunk(chunkSpecs, wslRtDir, wslCwd) {
   // Runs a batch of commands inside a single wsl.exe bash process.
-  // Stdin lines: idx \t captureStdout(0|1) \t bin \t arg1 \t arg2 ...
+  // Stdin lines: idx \t captureStdout(0|1) \t timeout \t bin \t arg1 ...
   const script = [
     'export PATH="$HOME/.cargo/bin:$PATH"',
+    'ulimit -v 8000000',
     'export AVOCET_RT_DIR="$1"',
     'cd "$2"',
-    'outf=$(mktemp)',
-    'errf=$(mktemp)',
+    'mkdir -p .avocet/tmp',
+    'outf=$(mktemp .avocet/tmp/wsl-batch-out.XXXXXXXX)',
+    'errf=$(mktemp .avocet/tmp/wsl-batch-err.XXXXXXXX)',
     'trap \'rm -f "$outf" "$errf"\' EXIT',
     'while IFS=$\'\\t\' read -r -a parts; do',
-    '  [ "${#parts[@]}" -lt 3 ] && continue',
+    '  [ "${#parts[@]}" -lt 4 ] && continue',
     '  idx="${parts[0]}"',
     '  cap="${parts[1]}"',
-    '  cmd=("${parts[@]:2}")',
+    '  limit="${parts[2]}"',
+    '  cmd=("${parts[@]:3}")',
     '  if [ "$cap" = "1" ]; then',
-    '    "${cmd[@]}" >"$outf" 2>"$errf"',
+    '    timeout "$limit" "${cmd[@]}" >"$outf" 2>"$errf"',
     '    rc=$?',
     '    out_b64=$(base64 < "$outf" | tr -d \'\\r\\n\')',
     '  else',
-    '    "${cmd[@]}" >/dev/null 2>"$errf"',
+    '    timeout "$limit" "${cmd[@]}" >/dev/null 2>"$errf"',
     '    rc=$?',
     '    out_b64=""',
     '  fi',
@@ -224,7 +237,8 @@ function runWslChunk(chunkSpecs, wslRtDir, wslCwd) {
 
     const lines = chunkSpecs.map((spec) => {
       const cap = spec.captureStdout === false ? "0" : "1";
-      return [String(spec.idx), cap, spec.bin, ...spec.args].join("\t");
+      const limit = `${Math.ceil((spec.timeoutMs || 30000) / 1000)}s`;
+      return [String(spec.idx), cap, limit, spec.bin, ...spec.args].join("\t");
     });
     child.stdin.write(lines.join("\n") + "\n");
     child.stdin.end();
@@ -239,7 +253,7 @@ export async function runBatch(ctx, specs) {
   }
   if (!ctx.useWsl) {
     return runPool(specs, ctx.jobs, async (spec) => {
-      const res = await runNativeExec(spec.bin, spec.args, ctx.env, repoRoot);
+      const res = await runNativeExec(spec.bin, spec.args, ctx.env, repoRoot, spec.timeoutMs || 30000);
       if (spec.captureStdout === false) {
         return { code: res.code, stdout: "", stderr: res.stderr };
       }
@@ -317,6 +331,7 @@ export async function createContext(opts) {
             ["build", "-o", defaultAvoHost],
             { ...process.env, AVOCET_RT_DIR: rtDirHost },
             repoRoot,
+            120000,
           );
       if (buildRes.code !== 0) {
         throw new Error(

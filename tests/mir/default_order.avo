@@ -1,0 +1,3 @@
+fn mark(n: i64) -> i64 { println(n) return n }
+struct S { a: i64 = mark(1), b: i64 = mark(2), c: i64 }
+fn main() { let item = S { c: mark(3), b: mark(4) } }

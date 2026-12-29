@@ -1,0 +1,4 @@
+fn main() {
+    let ((a, b), (_, c)) = ((1, "two"), (3, true))
+    let again = (a, (b, c))
+}

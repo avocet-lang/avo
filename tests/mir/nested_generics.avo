@@ -1,0 +1,8 @@
+struct Wrap<T> { value: T }
+fn nest<T>(x: T) -> Wrap<Wrap<T>> {
+    return Wrap { value: Wrap { value: x } }
+}
+fn main() {
+    let x = nest(42)
+    let y = nest("text")
+}

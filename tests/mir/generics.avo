@@ -1,0 +1,7 @@
+struct Box<T> { items: [T] = [] }
+fn wrap<T>(v: T) -> Box<T> { return Box { items: [v] } }
+fn main() {
+    let a: Box<i64> = Box {}
+    let b = wrap(42)
+    let c = wrap("str")
+}

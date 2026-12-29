@@ -1,0 +1,545 @@
+// Flat MIR storage. IDs index the corresponding arrays in MirProgram.
+use source
+use types
+use ast
+use hir
+
+pub const NO_ID: i64 = -1
+
+pub enum BodyKind { Function Test ConstInitializer }
+pub enum AggregateKind { Struct Enum }
+
+pub struct MirAggregateDef {
+    pub kind: AggregateKind
+    pub ty: i64
+    pub fields_start: i64
+    pub fields_len: i64
+    pub variants_start: i64
+    pub variants_len: i64
+}
+
+pub struct MirVariantDef {
+    pub fields_start: i64
+    pub fields_len: i64
+}
+
+pub enum ConstantKind { Int Float Bool String Unit None Function ConstRef }
+pub enum CalleeKind { DirectBody DirectInstance Builtin Std Indirect }
+pub enum CallArgumentKind { Value MutPlace }
+
+pub enum LocalOrigin {
+    Param
+    Binding
+    Temp
+    Return
+}
+
+pub enum ProjectionKind {
+    Field
+    TupleIndex
+    ListIndex
+    MapKey
+    EnumPayload
+    OptionalPayload
+    ResultOkPayload
+    ResultErrPayload
+}
+
+pub enum OperandKind {
+    Constant
+    Copy
+    Move
+}
+
+pub enum RvalueKind {
+    Use
+    Tuple
+    List
+    Map
+    Struct
+    Enum
+    Some
+    None
+    Ok
+    Err
+    Unary
+    Binary
+    Interpolate
+    Discriminant
+    Len
+    Cast
+}
+
+pub enum StatementKind {
+    Assign
+    Dup
+    Drop
+    MakeUnique
+    Call
+}
+
+pub enum TerminatorKind {
+    Missing
+    Return
+    Goto
+    Branch
+    Switch
+    Trap
+    Unreachable
+}
+
+pub struct MirSignature {
+    pub ty: i64
+    pub mut_params: [bool]
+}
+
+pub struct MirCallableDef {
+    pub kind: CalleeKind
+    pub id: i64
+    pub signature: i64
+}
+
+pub struct MirBody {
+    pub signature: i64
+    pub kind: BodyKind
+    pub instance_id: i64
+    pub module_id: i64
+    pub file_id: i64
+    pub param_count: i64
+    pub locals_start: i64
+    pub locals_len: i64
+    pub blocks_start: i64
+    pub blocks_len: i64
+    pub name: str
+    pub ret_ty: i64
+    pub entry: i64
+    pub span: source.Span
+}
+
+pub struct MirLocal {
+    pub body: i64
+    pub name: str
+    pub ty: i64
+    pub origin: LocalOrigin
+    pub is_mut: bool
+    pub span: source.Span
+}
+
+pub struct MirBlock {
+    pub body: i64
+    pub statements: [i64]
+    pub terminator: i64
+    pub span: source.Span
+}
+
+pub struct MirProjection {
+    pub kind: ProjectionKind
+    pub index: i64
+    pub variant: i64
+    pub definition: i64
+    pub ty: i64
+    pub span: source.Span
+}
+
+pub struct MirPlace {
+    pub local: i64
+    pub projections: [i64]
+    pub ty: i64
+    pub span: source.Span
+}
+
+pub struct MirOperand {
+    pub kind: OperandKind
+    pub constant_kind: ConstantKind
+    pub reference_id: i64
+    pub bool_value: bool
+    pub ty: i64
+    pub place: i64
+    pub text: str
+    pub span: source.Span
+}
+
+pub enum FormatAlign { Default Left Right Center }
+pub enum FormatKind { Default LowerHex UpperHex Binary Octal Scientific }
+
+pub struct MirFormat {
+    pub fill: str
+    pub align: FormatAlign
+    pub sign: bool
+    pub zero: bool
+    pub width_start: i64
+    pub width_len: i64
+    pub precision_start: i64
+    pub precision_len: i64
+    pub kind: FormatKind
+}
+
+pub struct MirRvalue {
+    pub kind: RvalueKind
+    pub ty: i64
+    pub operands: [i64]
+    pub indices: [i64]
+    pub unary_op: ast.UnaryOp
+    pub binary_op: ast.BinaryOp
+    pub checked: bool
+    pub definition: i64
+    pub variant: i64
+    pub span: source.Span
+}
+
+pub struct MirCallArgument {
+    pub kind: CallArgumentKind
+    pub id: i64
+    pub span: source.Span
+}
+
+pub struct MirCall {
+    pub signature: i64
+    pub callee_kind: CalleeKind
+    pub callee: i64
+    pub args: [i64]
+    pub span: source.Span
+}
+
+pub struct MirSwitchCase {
+    pub constant: i64
+    pub target: i64
+}
+
+pub struct MirStatement {
+    pub kind: StatementKind
+    pub place: i64
+    pub value: i64
+    pub call: i64
+    pub span: source.Span
+}
+
+pub struct MirTerminator {
+    pub kind: TerminatorKind
+    pub operand: i64
+    pub target0: i64
+    pub target1: i64
+    pub text: str
+    pub trap_code: str
+    pub cases: [i64]
+    pub span: source.Span
+}
+
+pub struct MirProgram {
+    pub types: types.TypeTable
+    pub definitions: [MirAggregateDef]
+    pub variants: [MirVariantDef]
+    pub field_types: [i64]
+    pub bodies: [MirBody]
+    pub locals: [MirLocal]
+    pub blocks: [MirBlock]
+    pub projections: [MirProjection]
+    pub places: [MirPlace]
+    pub operands: [MirOperand]
+    pub values: [MirRvalue]
+    pub formats: [MirFormat]
+    pub format_digits: [i64]
+    pub statements: [MirStatement]
+    pub terminators: [MirTerminator]
+    pub signatures: [MirSignature]
+    pub callable_defs: [MirCallableDef]
+    pub instance_bodies: [i64]
+    pub calls: [MirCall]
+    pub call_arguments: [MirCallArgument]
+    pub switch_cases: [MirSwitchCase]
+}
+
+pub fn mir_new(tt: types.TypeTable) -> MirProgram {
+    return MirProgram { types: tt, definitions: [], variants: [], field_types: [], bodies: [], locals: [], blocks: [], projections: [], places: [], operands: [], values: [], formats: [], format_digits: [], statements: [], terminators: [], signatures: [], callable_defs: [], instance_bodies: [], calls: [], call_arguments: [], switch_cases: [] }
+}
+
+pub fn add_definition(p: mut MirProgram, x: MirAggregateDef) -> i64 { let id = p.definitions.len p.definitions.push(x) return id }
+pub fn add_variant(p: mut MirProgram, x: MirVariantDef) -> i64 { let id = p.variants.len p.variants.push(x) return id }
+pub fn add_body(p: mut MirProgram, x: MirBody) -> i64 { let id = p.bodies.len p.bodies.push(x) return id }
+pub fn add_local(p: mut MirProgram, x: MirLocal) -> i64 {
+    let id = p.locals.len
+    let mut body = p.bodies[x.body]
+    if body.locals_len == 0 { body.locals_start = id }
+    body.locals_len += 1
+    p.bodies[x.body] = body
+    p.locals.push(x)
+    return id
+}
+pub fn add_block(p: mut MirProgram, x: MirBlock) -> i64 {
+    let id = p.blocks.len
+    let mut body = p.bodies[x.body]
+    if body.blocks_len == 0 { body.blocks_start = id }
+    body.blocks_len += 1
+    p.bodies[x.body] = body
+    p.blocks.push(x)
+    return id
+}
+pub fn add_projection(p: mut MirProgram, x: MirProjection) -> i64 { let id = p.projections.len p.projections.push(x) return id }
+pub fn add_place(p: mut MirProgram, x: MirPlace) -> i64 { let id = p.places.len p.places.push(x) return id }
+pub fn add_operand(p: mut MirProgram, x: MirOperand) -> i64 { let id = p.operands.len p.operands.push(x) return id }
+pub fn add_format(p: mut MirProgram, x: MirFormat) -> i64 { let id = p.formats.len p.formats.push(x) return id }
+pub fn add_value(p: mut MirProgram, x: MirRvalue) -> i64 { let id = p.values.len p.values.push(x) return id }
+pub fn add_statement(p: mut MirProgram, x: MirStatement) -> i64 { let id = p.statements.len p.statements.push(x) return id }
+pub fn add_terminator(p: mut MirProgram, x: MirTerminator) -> i64 { let id = p.terminators.len p.terminators.push(x) return id }
+pub fn add_signature(p: mut MirProgram, x: MirSignature) -> i64 { let id = p.signatures.len p.signatures.push(x) return id }
+pub fn add_callable_def(p: mut MirProgram, x: MirCallableDef) -> i64 { let id = p.callable_defs.len p.callable_defs.push(x) return id }
+pub fn add_call(p: mut MirProgram, x: MirCall) -> i64 { let id = p.calls.len p.calls.push(x) return id }
+pub fn add_call_argument(p: mut MirProgram, x: MirCallArgument) -> i64 { let id = p.call_arguments.len p.call_arguments.push(x) return id }
+pub fn add_switch_case(p: mut MirProgram, x: MirSwitchCase) -> i64 { let id = p.switch_cases.len p.switch_cases.push(x) return id }
+
+fn copy_struct_definition(p: mut MirProgram, h: hir.HirProgram, id: i64, args: [i64]) {
+    let st = h.structs[id]
+    let ty = types.type_struct(p.types, st.canonical_name, args)
+    let first = p.field_types.len
+    let mut i: i64 = 0
+    while i < st.fields_len {
+        let field = h.struct_fields[st.fields_start + i]
+        p.field_types.push(types.type_substitute(p.types, field.ty, args))
+        i += 1
+    }
+    add_definition(p, MirAggregateDef { kind: AggregateKind.Struct, ty: ty, fields_start: first, fields_len: st.fields_len, variants_start: 0, variants_len: 0 })
+}
+
+fn copy_enum_definition(p: mut MirProgram, h: hir.HirProgram, id: i64, args: [i64]) {
+    let en = h.enums[id]
+    let ty = types.type_enum(p.types, en.canonical_name, args)
+    let first = p.variants.len
+    let mut i: i64 = 0
+    while i < en.variants_len {
+        let v = h.enum_variants[en.variants_start + i]
+        let fields_start = p.field_types.len
+        let mut j: i64 = 0
+        if v.kind == ast.EnumVariantKind.Tuple {
+            while j < v.payload_len {
+                p.field_types.push(types.type_substitute(p.types, h.variant_payload_tys[v.payload_start + j], args))
+                j += 1
+            }
+        } else if v.kind == ast.EnumVariantKind.Struct {
+            while j < v.fields_len {
+                let f = h.variant_fields[v.fields_start + j]
+                p.field_types.push(types.type_substitute(p.types, f.ty, args))
+                j += 1
+            }
+        }
+        add_variant(p, MirVariantDef { fields_start: fields_start, fields_len: p.field_types.len - fields_start })
+        i += 1
+    }
+    add_definition(p, MirAggregateDef { kind: AggregateKind.Enum, ty: ty, fields_start: 0, fields_len: 0, variants_start: first, variants_len: en.variants_len })
+}
+
+// Called once after HIR has recorded all concrete generic instances.
+pub fn copy_hir_definitions(p: mut MirProgram, h: hir.HirProgram) {
+    let mut i: i64 = 0
+    while i < h.structs.len {
+        let st = h.structs[i]
+        if st.gparams_count == 0 { copy_struct_definition(p, h, i, []) }
+        i += 1
+    }
+    i = 0
+    while i < h.enums.len {
+        let en = h.enums[i]
+        if en.gparams_count == 0 { copy_enum_definition(p, h, i, []) }
+        i += 1
+    }
+    for instance in h.mono_instances {
+        let mut args: [i64] = []
+        i = 0
+        while i < instance.targs_len { args.push(h.id_pool[instance.targs_start + i]) i += 1 }
+        if instance.kind == hir.HirMonoKind.Struct { copy_struct_definition(p, h, instance.def_id, args) }
+        if instance.kind == hir.HirMonoKind.Enum { copy_enum_definition(p, h, instance.def_id, args) }
+    }
+}
+
+fn origin_name(k: LocalOrigin) -> str {
+    match k { LocalOrigin.Param => return "param" LocalOrigin.Binding => return "binding" LocalOrigin.Temp => return "temp" LocalOrigin.Return => return "return" }
+}
+fn projection_name(k: ProjectionKind) -> str {
+    match k { ProjectionKind.Field => return "field" ProjectionKind.TupleIndex => return "tuple" ProjectionKind.ListIndex => return "index" ProjectionKind.MapKey => return "key" ProjectionKind.EnumPayload => return "enum_payload" ProjectionKind.OptionalPayload => return "option_payload" ProjectionKind.ResultOkPayload => return "ok_payload" ProjectionKind.ResultErrPayload => return "err_payload" }
+}
+fn operand_name(k: OperandKind) -> str {
+    match k { OperandKind.Constant => return "const" OperandKind.Copy => return "copy" OperandKind.Move => return "move" }
+}
+fn value_name(k: RvalueKind) -> str {
+    match k {
+        RvalueKind.Use => return "use" RvalueKind.Tuple => return "tuple" RvalueKind.List => return "list" RvalueKind.Map => return "map"
+        RvalueKind.Struct => return "struct" RvalueKind.Enum => return "enum" RvalueKind.Some => return "some" RvalueKind.None => return "none"
+        RvalueKind.Ok => return "ok" RvalueKind.Err => return "err" RvalueKind.Unary => return "unary" RvalueKind.Binary => return "binary"
+        RvalueKind.Interpolate => return "interpolate" RvalueKind.Discriminant => return "discriminant" RvalueKind.Len => return "len" RvalueKind.Cast => return "cast"
+    }
+}
+fn stmt_name(k: StatementKind) -> str {
+    match k { StatementKind.Assign => return "assign" StatementKind.Dup => return "dup" StatementKind.Drop => return "drop" StatementKind.MakeUnique => return "make_unique" StatementKind.Call => return "call" }
+}
+fn term_name(k: TerminatorKind) -> str {
+    match k { TerminatorKind.Missing => return "missing" TerminatorKind.Return => return "return" TerminatorKind.Goto => return "goto" TerminatorKind.Branch => return "branch" TerminatorKind.Switch => return "switch" TerminatorKind.Trap => return "trap" TerminatorKind.Unreachable => return "unreachable" }
+}
+
+fn quote(s: str) -> str {
+    let mut parts: [str] = []
+    for ch in s.chars() {
+        if ch == "\\" { parts.push("\\\\") }
+        else if ch == "\"" { parts.push("\\\"") }
+        else if ch == "\n" { parts.push("\\n") }
+        else if ch == "\r" { parts.push("\\r") }
+        else if ch == "\t" { parts.push("\\t") }
+        else if ch == "\0" { parts.push("\\0") }
+        else { parts.push(ch) }
+    }
+    return "\"" + parts.join("") + "\""
+}
+
+fn format_place(p: MirProgram, id: i64) -> str {
+    let place = p.places[id]
+    let mut result = "_{place.local}"
+    for pi in place.projections {
+        let proj = p.projections[pi]
+        result = "{result}.{projection_name(proj.kind)}({proj.index},variant={proj.variant},def={proj.definition})"
+    }
+    return result
+}
+
+fn format_operand(p: MirProgram, id: i64) -> str {
+    let op = p.operands[id]
+    if op.kind != OperandKind.Constant { return "{operand_name(op.kind)}({format_place(p, op.place)})" }
+    match op.constant_kind {
+        ConstantKind.Int => return "const({op.text})"
+        ConstantKind.Float => return "float({op.text})"
+        ConstantKind.Bool => return "bool({op.bool_value})"
+        ConstantKind.String => return "str({quote(op.text)})"
+        ConstantKind.Unit => return "unit"
+        ConstantKind.None => return "none"
+        ConstantKind.Function => return "function(instance={op.reference_id})"
+        ConstantKind.ConstRef => return "const_body({op.reference_id})"
+    }
+}
+
+fn callee_name(k: CalleeKind) -> str {
+    match k {
+        CalleeKind.DirectBody => return "body"
+        CalleeKind.DirectInstance => return "instance"
+        CalleeKind.Builtin => return "builtin"
+        CalleeKind.Std => return "std"
+        CalleeKind.Indirect => return "indirect"
+    }
+}
+
+fn format_align(k: FormatAlign) -> str {
+    match k { FormatAlign.Default => "default" FormatAlign.Left => "left" FormatAlign.Right => "right" FormatAlign.Center => "center" }
+}
+
+fn format_kind(k: FormatKind) -> str {
+    match k { FormatKind.Default => "default" FormatKind.LowerHex => "x" FormatKind.UpperHex => "X" FormatKind.Binary => "b" FormatKind.Octal => "o" FormatKind.Scientific => "e" }
+}
+
+fn format_spec(p: MirProgram, id: i64) -> str {
+    if id < 0 { return "literal" }
+    let f = p.formats[id]
+    let mut width_digits: [str] = []
+    let mut i: i64 = 0
+    while i < f.width_len { width_digits.push("{p.format_digits[f.width_start + i]}") i += 1 }
+    let mut precision_digits: [str] = []
+    i = 0
+    while i < f.precision_len { precision_digits.push("{p.format_digits[f.precision_start + i]}") i += 1 }
+    let width = if f.width_len == 0 { "-1" } else { width_digits.join("") }
+    let precision = if f.precision_len == 0 { "-1" } else { precision_digits.join("") }
+    return "format(fill={quote(f.fill)},align={format_align(f.align)},sign={f.sign},zero={f.zero},width={width},precision={precision},kind={format_kind(f.kind)})"
+}
+
+pub fn mir_dump(p: MirProgram) -> str {
+    let mut lines: [str] = []
+    let mut i: i64 = 0
+    for b in p.bodies {
+        lines.push("body #{i} {b.name} -> {types.type_display(p.types, b.ret_ty)} entry=bb{b.entry}")
+        let mut j: i64 = b.locals_start
+        while j < b.locals_start + b.locals_len {
+            let local = p.locals[j]
+            lines.push("  local _{j} {local.name}: {types.type_display(p.types, local.ty)} ({origin_name(local.origin)})")
+            j += 1
+        }
+        j = b.blocks_start
+        while j < b.blocks_start + b.blocks_len {
+            let block = p.blocks[j]
+            lines.push("  bb{j}:")
+            for si in block.statements {
+                let st = p.statements[si]
+                let dest = format_place(p, st.place)
+                if st.kind == StatementKind.Assign {
+                    let v = p.values[st.value]
+                    let mut args: [str] = []
+                    for oi in v.operands { args.push(format_operand(p, oi)) }
+                    let joined = args.join(", ")
+                    let mut indices: [str] = []
+                    for index in v.indices {
+                        if v.kind == RvalueKind.Interpolate { indices.push(format_spec(p, index)) } else { indices.push("{index}") }
+                    }
+                    let indexes = indices.join(",")
+                    let mut detail = ""
+                    if v.kind == RvalueKind.Unary { detail = ast.unary_op_str(v.unary_op) }
+                    if v.kind == RvalueKind.Binary { detail = ast.binary_op_str(v.binary_op) }
+                    if v.kind == RvalueKind.Cast { detail = "checked={v.checked}" }
+                    if v.kind == RvalueKind.Struct or v.kind == RvalueKind.Enum { detail = "def={v.definition},variant={v.variant}" }
+                    lines.push("    {stmt_name(st.kind)} {dest} = {value_name(v.kind)}[{detail};{indexes}]({joined})")
+                } else if st.kind == StatementKind.Call {
+                    let call = p.calls[st.call]
+                    let mut args: [str] = []
+                    for ai in call.args {
+                        let arg = p.call_arguments[ai]
+                        if arg.kind == CallArgumentKind.Value { args.push(format_operand(p, arg.id)) }
+                        else { args.push("mut {format_place(p, arg.id)}") }
+                    }
+                    let joined = args.join(", ")
+                    let callee = if call.callee_kind == CalleeKind.Builtin or call.callee_kind == CalleeKind.Std { p.callable_defs[call.callee].id } else { call.callee }
+                    lines.push("    call {dest} = {callee_name(call.callee_kind)}#{callee}({joined})")
+                } else { lines.push("    {stmt_name(st.kind)} {dest}") }
+            }
+            if block.terminator < 0 { lines.push("    <missing terminator>") } else {
+                let t = p.terminators[block.terminator]
+                let mut cases: [str] = []
+                for ci in t.cases { let c = p.switch_cases[ci] cases.push("{format_operand(p, c.constant)}:bb{c.target}") }
+                let cs = cases.join(",")
+                let operand = if t.operand >= 0 { format_operand(p, t.operand) } else { "-" }
+                lines.push("    {term_name(t.kind)} operand={operand} targets={t.target0},{t.target1} cases=[{cs}] code={quote(t.trap_code)} message={quote(t.text)}")
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return lines.join("\n")
+}
+
+test "MIR dump is deterministic and preserves statement order" {
+    let s = source.span_point(0, 0)
+    let mut p = mir_new(types.type_table_new())
+    let body = add_body(p, MirBody { signature: -1, kind: BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "f", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    let local = add_local(p, MirLocal { body: body, name: "x", ty: types.TY_I64, origin: LocalOrigin.Binding, is_mut: false, span: s })
+    let place = add_place(p, MirPlace { local: local, projections: [], ty: types.TY_I64, span: s })
+    let op = add_operand(p, MirOperand { constant_kind: ConstantKind.Int, reference_id: -1, bool_value: false, kind: OperandKind.Constant, ty: types.TY_I64, place: NO_ID, text: "1", span: s })
+    let val = add_value(p, MirRvalue { kind: RvalueKind.Use, ty: types.TY_I64, operands: [op], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let stmt = add_statement(p, MirStatement { call: -1, kind: StatementKind.Assign, place: place, value: val, span: s })
+    let term = add_terminator(p, MirTerminator { trap_code: "", cases: [], kind: TerminatorKind.Return, operand: NO_ID, target0: NO_ID, target1: NO_ID, text: "", span: s })
+    add_block(p, MirBlock { body: body, statements: [stmt], terminator: term, span: s })
+    let expected = "body #0 f -> () entry=bb0\n  local _0 x: i64 (binding)\n  bb0:\n    assign _0 = use[;](const(1))\n    return operand=- targets=-1,-1 cases=[] code=\"\" message=\"\""
+    assert mir_dump(p) == expected
+    assert mir_dump(p) == mir_dump(p)
+}
+
+test "MIR copies concrete aggregate definitions from HIR" {
+    let s = source.span_point(0, 0)
+    let mut tt = types.type_table_new()
+    let param = types.type_param(tt, 0, "T")
+    let generic = types.type_struct(tt, "Box", [param])
+    let mut h = hir.hir_program_new([], tt)
+    h.struct_fields.push(hir.HirStructField { name: "value", ty: param, is_pub: false, default_expr: -1, span: s })
+    h.structs.push(hir.HirStruct { id: 0, module_id: 0, name: "Box", canonical_name: "Box", ty: generic, is_pub: false, gparams_count: 1, fields_start: 0, fields_len: 1, span: s })
+    h.id_pool.push(types.TY_I64)
+    h.mono_instances.push(hir.HirMonoInstance { id: 0, kind: hir.HirMonoKind.Struct, def_id: 0, targs_start: 0, targs_len: 1, origin_span: s })
+    let mut p = mir_new(h.types)
+    copy_hir_definitions(p, h)
+    assert p.definitions.len == 1
+    let d = p.definitions[0]
+    assert d.fields_len == 1
+    assert p.field_types[d.fields_start] == types.TY_I64
+    let entry = p.types.entries[d.ty]
+    assert entry.tag == types.TypeTag.Struct
+    assert p.types.type_args[entry.args_start] == types.TY_I64
+}

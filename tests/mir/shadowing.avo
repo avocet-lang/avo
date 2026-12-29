@@ -1,0 +1,9 @@
+fn main() {
+    let x = 1
+    let y = {
+        let x = "inner"
+        let z = x
+        z
+    }
+    let z = x
+}

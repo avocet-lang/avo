@@ -1,0 +1,12 @@
+enum E { U, T(i64, str), S { x: i64, y: bool = true } }
+const N: i64 = 4
+test "construction" {
+    let a = E.U
+    let b = E.T(N, "x")
+    let c = E.S { x: 2 }
+    let d: i64? = 1
+    let e: i64? = none
+    let f: Result<i64, str> = Ok(2)
+    let g: Result<i64, str> = Err("error")
+}
+fn main() { }

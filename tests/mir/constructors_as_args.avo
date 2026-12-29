@@ -1,0 +1,5 @@
+struct Point { x: i64, y: i64 = 5 }
+fn consume(a: Point, b: (i64, str), c: [Point]) -> i64 { return a.x }
+fn main() {
+    let v = consume(Point { x: 1 }, (2, "s"), [Point { x: 3 }, Point { x: 4, y: 8 }])
+}

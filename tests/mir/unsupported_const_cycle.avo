@@ -1,0 +1,2 @@
+const LOOP: i64 = LOOP
+fn main() { }
