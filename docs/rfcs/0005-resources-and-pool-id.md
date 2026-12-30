@@ -4,7 +4,7 @@
 - **작성일**: 2026-12-30
 - **작성자**: Claude
 - **관련 문서**: [언어 명세](../spec.md), [RFC-0002](0002-value-layout.md), [RFC-0003](0003-runtime-memory.md), [RFC-0004](0004-value-descriptors.md), [RC와 COW](../design/rc-cow.md)
-- **구현 상태**: `defer`와 `Pool`/`Id`는 검사기부터 C 백엔드와 런타임까지 구현됨. 파일과 자식 프로세스의 런타임 함수는 Week 23에서 한다.
+- **구현 상태**: `defer`와 `Pool`/`Id`는 검사기부터 C 백엔드와 런타임까지 구현됨. 파일과 자식 프로세스의 런타임 함수(`runtime/avo_sys.c`, `runtime/avo_os_*.c`)도 구현됨.
 
 ## 문제와 배경
 
@@ -112,7 +112,7 @@ Pool 객체와 슬롯의 배치는 RFC-0002에 있다. 슬롯은 `{u32 generatio
 
 ## 구현 계획
 
-Week 23에서 `std.fs`와 `std.process`가 위의 자원 규칙을 따르는지 시험한다. FFI 핸들과 `W6030`은 Week 28에서 다룬다.
+FFI 핸들과 `W6030`은 Week 28에서 다룬다.
 
 ## 검증 계획과 결과
 
@@ -123,6 +123,7 @@ Week 23에서 `std.fs`와 `std.process`가 위의 자원 규칙을 따르는지 
 | 해제 뒤 접근, 중복 해제, 오래된 `Id`, 다른 pool의 `Id` | `113`, `runtime/tests/pool.c` |
 | 세대의 끝, 슬롯 폐기, 식별 번호 소진, 할당 실패 | `runtime/tests/pool.c`, `interp_val` 인라인 테스트. 끝 값을 넣는 통로는 시험 빌드(`AVO_RT_TEST`)에만 있다. |
 | 임의 연산 20,000회와 단순 모형의 비교 | `runtime/tests/pool.c` |
+| 파일과 자식의 정리. 성공과 오류 뒤에 열린 파일이나 남은 자식이 없는지 확인 | `runtime/tests/system.c` |
 | 기술자를 통한 해제와 복제 | `scripts/check-release.mjs` |
 | 컴파일 시간 | `scripts/check-scale.mjs`의 `many_defers`, `nested_defers`, `pool_updates` |
 

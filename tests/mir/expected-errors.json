@@ -3,7 +3,7 @@
     { "code": "E4017", "line": 1, "column": 1, "message": "cyclic constant initializer" }
   ],
   "unsupported_std_call.avo": [
-    { "code": "E4017", "line": 8, "column": 13, "message": "standard library call" },
-    { "code": "E4017", "line": 9, "column": 12, "message": "method call" }
+    { "code": "E4017", "line": 9, "column": 13, "message": "standard library call" },
+    { "code": "E4017", "line": 10, "column": 13, "message": "standard library call" }
   ]
 }

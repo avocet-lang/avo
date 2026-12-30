@@ -357,6 +357,65 @@ avo_str *avo_f64_to_fixed(double value, int64_t digits); /* 0 to 17 digits, othe
 
 void avo_print(const avo_str *s, bool newline);
 
+/* --- Standard library ------------------------------------------------------------------------ */
+
+/* The contract is in docs/design/closures-and-effects.md. `kind` and `opt` are the descriptors of the result type.
+   Output of `avo_print` becomes visible before any effect of these functions that others can observe. */
+
+/* What `std.env.args` returns: the arguments of `main`, or only this name. */
+void avo_rt_args(int count, char **args);
+void avo_rt_args_fixed(const char *name);
+avo_list *avo_env_args(uint32_t kind);
+avo_tagged *avo_env_var(const avo_str *name, uint32_t opt);
+
+void avo_io_eprint(const avo_str *text, bool newline);
+avo_tagged *avo_io_read_line(uint32_t kind);
+
+_Noreturn void avo_process_exit(int64_t code);
+avo_tagged *avo_process_run(const avo_str *program, const avo_list *args, const avo_tagged *input, int64_t timeout_ms,
+                            int64_t limit, uint32_t kind);
+
+/* Nanoseconds; `now` counts from its first call. */
+int64_t avo_time_now(void);
+int64_t avo_time_unix_ms(void);
+void avo_time_sleep(int64_t ns);
+avo_str *avo_duration_to_str(int64_t ns);
+
+avo_str *avo_path_join(const avo_str *a, const avo_str *b);
+avo_str *avo_path_normalize(const avo_str *path);
+bool avo_path_is_absolute(const avo_str *path);
+avo_tagged *avo_path_parent(const avo_str *path, uint32_t opt);
+avo_tagged *avo_path_file_name(const avo_str *path, uint32_t opt);
+avo_tagged *avo_path_stem(const avo_str *path, uint32_t opt);
+avo_tagged *avo_path_extension(const avo_str *path, uint32_t opt);
+avo_str *avo_path_with_extension(const avo_str *path, const avo_str *extension);
+avo_list *avo_path_components(const avo_str *path, uint32_t kind);
+avo_str *avo_path_to_native(const avo_str *path);
+avo_str *avo_path_separator(void);
+
+avo_tagged *avo_fs_read_text(const avo_str *name, uint32_t kind);
+avo_tagged *avo_fs_read_lines(const avo_str *name, uint32_t kind);
+avo_tagged *avo_fs_read_bytes(const avo_str *name, uint32_t kind);
+avo_tagged *avo_fs_write_text(const avo_str *name, const avo_str *text, uint32_t kind);
+avo_tagged *avo_fs_write_bytes(const avo_str *name, const avo_list *bytes, uint32_t kind);
+avo_tagged *avo_fs_write_new(const avo_str *name, const avo_str *text, uint32_t kind);
+avo_tagged *avo_fs_append_text(const avo_str *name, const avo_str *text, uint32_t kind);
+bool avo_fs_exists(const avo_str *name);
+bool avo_fs_is_file(const avo_str *name);
+bool avo_fs_is_dir(const avo_str *name);
+avo_tagged *avo_fs_file_size(const avo_str *name, uint32_t kind);
+avo_tagged *avo_fs_modified_ms(const avo_str *name, uint32_t kind);
+avo_tagged *avo_fs_create_dir(const avo_str *name, uint32_t kind);
+avo_tagged *avo_fs_list_dir(const avo_str *name, uint32_t kind);
+avo_tagged *avo_fs_copy(const avo_str *from, const avo_str *to, uint32_t kind);
+avo_tagged *avo_fs_rename(const avo_str *from, const avo_str *to, uint32_t kind);
+avo_tagged *avo_fs_rename_new(const avo_str *from, const avo_str *to, uint32_t kind);
+avo_tagged *avo_fs_remove_file(const avo_str *name, uint32_t kind);
+avo_tagged *avo_fs_remove_dir(const avo_str *name, uint32_t kind);
+avo_tagged *avo_fs_remove_dir_all(const avo_str *name, uint32_t kind);
+avo_str *avo_fs_temp_dir(void);
+avo_tagged *avo_fs_current_dir(uint32_t kind);
+
 /* --- Test build ------------------------------------------------------------------------------ */
 
 #ifdef AVO_RT_TEST

@@ -37,7 +37,7 @@
 | `Id<T>`의 `pool_id`·`index`·`generation` | 명세가 정한 논리적 식별성 | 세 필드를 모두 비교한다. 슬롯 주소로 대신하지 않는다. |
 | 맵의 해시·색인·용량 | 순서와 동등성은 명세가 정한다. | 엔트리 배열의 물리적 순서를 드러내지 않는다. |
 
-[`tests/run/108_layout_boundary_values.avo`](../../tests/run/108_layout_boundary_values.avo)는 패딩이 있는 레코드, 태그, 중첩 Optional, `Ok`/`Err`, `()` 리스트와 부동소수점의 관찰 결과를 기준 컴파일러와 비교한다. 지금은 인터프리터의 결과이며, C 백엔드가 생기면 같은 프로그램이 이 배치를 직접 검증한다. `Id<T>`와 맵 순회는 MIR에서 아직 지원하지 않아 실행으로 확인하지 못했다.
+[`tests/run/108_layout_boundary_values.avo`](../../tests/run/108_layout_boundary_values.avo)는 패딩이 있는 레코드, 태그, 중첩 Optional, `Ok`/`Err`, `()` 리스트와 부동소수점의 관찰 결과를 기준 컴파일러와 비교한다. `compare-native.mjs`는 같은 프로그램을 C로 컴파일해 이 배치를 직접 확인한다.
 
 ## 검증
 

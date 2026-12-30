@@ -135,12 +135,15 @@ async function main() {
   const passAvoRes = batch1.slice(runFiles.length * 2);
 
   // Judge tests/run/*.avo
-  const runCounts = { match: 0, knownMismatch: 0, mismatch: 0 };
+  const runCounts = { match: 0, knownMismatch: 0, mismatch: 0, nativeOnly: 0 };
   const seenRunKnown = new Set();
   for (let i = 0; i < runFiles.length; i++) {
     const label = `run/${path.relative(runDir, runFiles[i]).replace(/\\/g, "/")}`;
     const diff = compareRunCase(runAvoRes[i], runRefRes[i]);
-    if (!diff) {
+    if (isPureE4017(runAvoRes[i]) && /MIR interpreter does not support/.test(runAvoRes[i].stderr)) {
+      // compare-native.mjs compares the translated program with pinned.
+      runCounts.nativeOnly++;
+    } else if (!diff) {
       runCounts.match++;
       if (Object.hasOwn(runKnown, label)) {
         errors.push(`STALE ${label}: recorded in run_known_mismatches but now matches pinned`);
@@ -149,8 +152,8 @@ async function main() {
       seenRunKnown.add(label);
       runCounts.knownMismatch++;
       // A program that differs on purpose still has one correct output.
-      const expected = runKnown[label].avo_stdout;
-      if (runAvoRes[i].code !== 0 || normLf(runAvoRes[i].stdout) !== expected) {
+      const { avo_stdout: expected, avo_exit: exit = 0, avo_trap: trap = "" } = runKnown[label];
+      if (runAvoRes[i].code !== exit || normLf(runAvoRes[i].stdout) !== expected || !runAvoRes[i].stderr.startsWith(trap)) {
         errors.push(`FAIL ${label}: known mismatch, but avo printed ${JSON.stringify(normLf(runAvoRes[i].stdout).slice(0, 300))}`);
       }
     } else {
@@ -222,7 +225,7 @@ async function main() {
   for (const err of errors) console.log(err);
   const ok = errors.length === 0;
   console.log(
-    `SUMMARY: ${ok ? "PASS" : "FAIL"} compare-run (run=${runCounts.match}/${runFiles.length}, pass_match=${passCounts.match}, pass_unsupported=${passCounts.unsupported}, known_mismatch=${runCounts.knownMismatch + passCounts.knownMismatch}, mismatch=${runCounts.mismatch + passCounts.mismatch}, errors=${errors.length}, ${elapsed} ms)`,
+    `SUMMARY: ${ok ? "PASS" : "FAIL"} compare-run (run=${runCounts.match}/${runFiles.length}, native_only=${runCounts.nativeOnly}, pass_match=${passCounts.match}, pass_unsupported=${passCounts.unsupported}, known_mismatch=${runCounts.knownMismatch + passCounts.knownMismatch}, mismatch=${runCounts.mismatch + passCounts.mismatch}, errors=${errors.length}, ${elapsed} ms)`,
   );
   if (!ok) process.exitCode = 1;
 }

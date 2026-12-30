@@ -16,9 +16,9 @@ Windows x86-64(LLP64)와 Linux x86-64(LP64)의 레이아웃을 정의한다. 운
 
 ## 제안 내용
 
-두 대상 모두 포인터는 8바이트·정렬 8이다. `bool`과 8·16·32·64비트 정수, `f32`·`f64`의 크기와 정렬은 각각 1, 2, 4, 8바이트이며 C의 고정 폭 타입을 사용한다. `()`는 C11 빈 구조체를 피하기 위해 1바이트를 차지한다. `Id<T>`는 `u64 pool_id`, `u32 index`, `u32 generation`의 16바이트·정렬 8 값이다. `ffi.Ptr<T>`는 헤더 없는 원시 포인터 슬롯이며 가리키는 메모리를 소유하지 않는다. `never`는 값이 없으므로 슬롯도 없다. 미해결 타입과 미지원 대상은 거부한다.
+두 대상 모두 포인터는 8바이트·정렬 8이다. `bool`과 8·16·32·64비트 정수, `f32`·`f64`의 크기와 정렬은 각각 1, 2, 4, 8바이트이며 C의 고정 폭 타입을 사용한다. `()`는 C11 빈 구조체를 피하기 위해 1바이트를 차지한다. `Id<T>`는 `u64 pool_id`, `u32 index`, `u32 generation`의 16바이트·정렬 8 값이다. `ffi.Ptr<T>`는 헤더 없는 원시 포인터 슬롯이며 가리키는 메모리를 소유하지 않는다. `never`는 값이 없으므로 슬롯도 없다. `Duration`과 `Instant`는 나노초 수를 담은 `i64`다([클로저와 외부 효과](../design/closures-and-effects.md#시간)). 미해결 타입과 미지원 대상은 거부한다.
 
-필드가 선언된 표준 라이브러리 레코드(`IoError`, `ProcessOutput`, `Url`, `JsonError`)는 사용자 레코드와 같은 규칙을 따른다. 내부 표현이 아직 정해지지 않은 `Duration`, `Instant`, `TaskHandle<T>`, `TaskScope`, `ffi.View<T>`, `ffi.PinGuard<T>`는 추측해 배치하지 않고 `E4017`로 거부한다.
+필드가 선언된 표준 라이브러리 레코드(`IoError`, `ProcessOutput`, `Url`, `JsonError`)는 사용자 레코드와 같은 규칙을 따른다. 내부 표현이 아직 정해지지 않은 `TaskHandle<T>`, `TaskScope`, `ffi.View<T>`, `ffi.PinGuard<T>`는 추측해 배치하지 않고 `E4017`로 거부한다.
 
 문자열·리스트·맵·레코드·튜플·enum·Optional·Result·클로저·Pool은 8바이트 포인터 슬롯이다. 객체 공통 헤더는 `u64 rc`, `u32 kind`, `u32 flags` 순서로 16바이트·정렬 8이다. 문자열 객체는 헤더 다음 `u64 length`, `u64 capacity`, `u8 *data`; 리스트는 헤더 다음 `u64 length`, `u64 capacity`, `void *data`; 맵은 헤더 다음 `u64 length`, `u64 capacity`, `void *entries`; 클로저는 헤더 다음 코드 포인터, `u64 capture_count`, 캡처 저장소 포인터를 둔다. Pool은 헤더 다음 `u64 pool_id`, `u64 length`, `u64 used`, `u64 capacity`, `u64 vacant`, `u32 first_vacant`, 슬롯 배열 포인터를 두며 72바이트다. Pool 슬롯은 `u32 generation`, `u32 next`, 오프셋 8의 값 슬롯 순서다. 필드의 뜻은 [RFC-0005](0005-resources-and-pool-id.md)가 정한다. 맵 엔트리는 `u64 hash`, 정렬된 키 슬롯과 값 슬롯 순서이며 엔트리 stride는 최종 크기다. 엔트리는 앞에서부터 `length`개가 빈틈없이 놓인다. 같은 버퍼에서 `capacity`개의 엔트리 뒤에 `u32` 해시 색인이 이어진다. 탐사와 재해시는 [RC와 COW](../design/rc-cow.md)의 런타임 계약이 정한다. 클로저 캡처 저장소는 헤더 없이 캡처 순서의 슬롯을 정렬해 배치하며 빈 캡처는 크기 0·정렬 1이다. 각 구체 제네릭 인스턴스의 캡처를 따로 계산한다.
 
@@ -44,7 +44,7 @@ Windows x86-64(LLP64)와 Linux x86-64(LP64)의 레이아웃을 정의한다. 운
 
 ## 미결 사항
 
-`Duration`·`Instant`의 표현, 외부 ABI와 원자적 RC는 후속 RFC에서 정한다.
+외부 ABI와 원자적 RC는 후속 RFC에서 정한다.
 
 ## 논의와 결정 이력
 

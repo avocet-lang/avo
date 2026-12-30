@@ -1,4 +1,5 @@
 // Programs that the specification allows and the baseline compiler rejects.
+use std.time
 trait Display { fn show(self) -> str }
 struct Num { n: i64 }
 impl Num { fn of(n: i64) -> Num { return Num { n: n } } }
@@ -11,4 +12,5 @@ fn main() {
     for 3 in 0..5 { println("three") }
     let next = |s: str| { let n = s.parse_int()? return Some(n + 1) }
     println("{next("5") ?? -1} {next("x") ?? -1}")
+    println([time.ns(1), time.ns(2)].contains(time.ms(0) + time.ns(2)))
 }

@@ -8,6 +8,7 @@ use ast
 use mir
 use verify
 use own
+use std_ops
 
 // --- Public types ---
 
@@ -810,7 +811,8 @@ fn is_unconditional_mut_builtin_id(bid: i64) -> bool {
 }
 
 fn is_fresh_alloc_builtin_id(bid: i64) -> bool {
-    return bid == mir.BUILTIN_NUM_TO_STR
+    return std_ops.is_std(bid)
+        or bid == mir.BUILTIN_NUM_TO_STR
         or bid == mir.BUILTIN_FLOAT_TO_FIXED
         or (bid >= mir.BUILTIN_STR_TRIM and bid <= mir.BUILTIN_STR_SLICE)
         or bid == mir.BUILTIN_STR_PAD_LEFT
@@ -828,7 +830,8 @@ fn is_fresh_alloc_builtin_id(bid: i64) -> bool {
 // Builtins that allocate a new outer collection/string or only inspect inputs without sharing
 // the borrowed container header itself into the return value.
 fn is_non_escaping_builtin_id(bid: i64) -> bool {
-    return bid == mir.BUILTIN_PRINT
+    return std_ops.is_std(bid)
+        or bid == mir.BUILTIN_PRINT
         or bid == mir.BUILTIN_PRINTLN
         or (bid >= mir.BUILTIN_NUM_TO_STR and bid <= mir.BUILTIN_FLOAT_SQRT)
         or (bid >= mir.BUILTIN_STR_IS_EMPTY and bid <= mir.BUILTIN_STR_CHAR_AT)

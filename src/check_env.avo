@@ -1237,12 +1237,9 @@ pub fn effective_numeric_hint(c: Checker, expect_ty: i64) -> i64 {
     }
 }
 
-pub fn is_printable_type(c: Checker, id: i64) -> bool {
+// Whether `print` takes the value.
+pub fn is_printable_type(id: i64) -> bool {
     if id == types.TY_STR or id == types.TY_BOOL or types.type_is_numeric(id) {
-        return true
-    }
-    let e = c.hir.types.entries[id]
-    if e.tag == types.TypeTag.Struct and e.name == "std.time.Duration" {
         return true
     }
     return false

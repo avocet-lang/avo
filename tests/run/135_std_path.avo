@@ -1,0 +1,21 @@
+// std.path works on text only, so the results do not depend on files.
+use std.path
+
+fn show(p: str?) -> str { return match p { Some(s) => "[{s}]" none => "none" } }
+
+fn main() {
+    let samples = [
+        "", ".", "..", "/", "//", "a", "a/", "/a", "/a/", "a/b", "a//b//", "./a", "../a/..", "a/./b/../c", "/../a", "a/../../b",
+        "x.tar.gz", ".hidden", ".hidden.txt", "a.b/c", "dir/name.", "dir/..", "a/b/..", "é/ß.텍스트",
+    ]
+    for p in samples {
+        println("{p}: {path.normalize(p)} {path.is_absolute(p)} {show(path.parent(p))} {show(path.file_name(p))} {show(path.stem(p))} {show(path.extension(p))}")
+        println("  {path.with_extension(p, "md")} {path.with_extension(p, "")} {path.with_extension(p, "..z")} {path.components(p).join("|")}")
+        println("  {path.join(p, "q")} {path.join(p, "/q")} {path.join(p, "")} {path.join("r", p)}")
+    }
+    println(path.join("a///", "b").len)
+    let kept = path.join("", "same")
+    println(kept + path.to_native("x") + path.join("same", ""))
+    let long = path.join("n".repeat(300), "x.y")
+    println("{long.len} {(path.parent(long) ?? "").len} {path.with_extension(long, "zz").len}")
+}

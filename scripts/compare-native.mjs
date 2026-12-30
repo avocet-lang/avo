@@ -2,7 +2,7 @@
 // Runs programs translated by the C backend in several compiler configurations.
 // tests/run and the tests of tests/ui/pass: the same output, exit code, trap and trap position as `avo interp --rc`,
 // which `compare-run.mjs` compares with pinned avocet. The `main` programs of tests/ui/pass run for many steps, so they
-// and tests that exceed the step limit of the interpreter are compared with pinned avocet directly.
+// and programs that the interpreter cannot run to the end are compared with pinned avocet directly.
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import {
@@ -86,7 +86,7 @@ async function main() {
     if (failures.length) throw new Error("the runtime does not compile");
     short.forEach((c, i) => {
       c.interp = interpreted[i];
-      c.long = /Step limit \(\d+\) exceeded/.test(c.interp.stderr);
+      c.long = /Step limit \(\d+\) exceeded|error\[E4017\]: MIR interpreter does not support/.test(c.interp.stderr);
     });
     const ours = path.join(repoRoot, "tests", "run") + path.sep;
     cases.forEach((c, i) => {

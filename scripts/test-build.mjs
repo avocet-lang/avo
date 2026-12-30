@@ -19,6 +19,32 @@ test "good" { assert at([1], 0) == 1 }
 test "bad" { assert at([1], 0) == 2 }
 `;
 
+// Output, errors, input and the exit in the order of the program. The test sees its source file as the program.
+const EFFECTS = `use std.env
+use std.io
+use std.process
+use std.time
+fn ask(question: str) -> str {
+    print(question)
+    return match io.read_line() { Ok(line) => "[{line ?? "end"}]" Err(e) => e.message }
+}
+async fn main() {
+    let args = env.args()
+    print("{args.len} {args[1]}|{args[2]}|")
+    io.eprint("first")
+    println(ask("? ") + ask("? ") + ask("? ") + ask("? "))
+    print("before the child ")
+    let _ = await process.run("sh", ["-c", "echo child >/dev/tty"], none, 1000, 10)
+    io.eprintln("second")
+    print("before the end")
+    process.exit(5)
+}
+test "the program is the source file" {
+    println(env.args().len)
+    assert env.args()[0].ends_with("effects.avo")
+}
+`;
+
 async function main() {
   const start = Date.now();
   const ctx = await createContext(parseCommonArgs(process.argv));
@@ -54,6 +80,7 @@ async function main() {
     mkdirSync(file("elsewhere", "bin"), { recursive: true });
     writeFileSync(file("hello.avo"), HELLO);
     writeFileSync(file("trap.avo"), TRAP);
+    writeFileSync(file("effects.avo"), EFFECTS);
     writeFileSync(file("wrong.avo"), 'fn main() { let x: i64 = "a" }\n');
     writeFileSync(file("library.avo"), "fn helper() -> i64 { return 1 }\n");
     writeFileSync(file("app folder", "src", "main.avo"), "use part\nfn main() { println(part.text()) }\n");
@@ -79,6 +106,12 @@ async function main() {
         check("build the tests", await avo(["build", "--test", target("trap.avo"), "-o", target(`tests${exe}`)]), 0, "", "");
         check("the built tests", await run(target(`tests${exe}`), []), 1, /^test "good" \.\.\. ok\ntest "bad" \.\.\. FAILED\ntest result: FAILED\. 1 passed; 1 failed/, /error\[E3099\]/);
       })(),
+      (async () => {
+        check("build a program with effects", await avo(["build", target("effects.avo")]), 0, "", "");
+        const expected = "3 a b|\u00e9|first? ? ? ? [x][][last][end]\nbefore the child second\nbefore the end";
+        if (ctx.targetLinux) check("the order of effects", await run("sh", ["-c", 'printf "x\\r\\n\\nlast" | "$0" "a b" \u00e9 2>&1', target("effects")]), 5, expected, "");
+      })(),
+      (async () => check("a test with arguments", await avo(["test", target("effects.avo")]), 0, /^1\ntest "the program is the source file" \.\.\. ok/, ""))(),
       (async () => check("run", await avo(["run", target("hello.avo")]), 7, "hello \uac00\n", ""))(),
       (async () => check("run a folder", await avo(["run", target("app folder")]), 0, "from a folder\n", ""))(),
       (async () => check("run with a trap", await avo(["run", target("trap.avo")]), 101, "before\n", /^error\[E3023\]: .*\n --> .*trap\.avo:1:44\n$/))(),

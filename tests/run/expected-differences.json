@@ -5,8 +5,14 @@
       "avo_stdout": "three 0\nzero\nin loop\nend\ns3!\nfour\ntwo,loop,s0,loop,s1,s2,s3,s4\nbody,n4,n3,n2,n1\n1 aAbBcC\n10 abBcC\n20 aAbcC\n30 aAbBc\n2 aAbBcC\n"
     },
     "run/129_specified_beyond_baseline.avo": {
-      "reason": "The specification allows associated functions (section 1 rule 2), printing a type parameter with a `Display` bound, a literal as a loop pattern, and `?` in a closure whose own result is optional. Pinned rejects them with E4002, E4001 and E4017 (docs/design/execution-order.md).",
-      "avo_stdout": "<  #7>\nl\nl\nthree\n6 -1\n"
+      "reason": "The specification allows associated functions (section 1 rule 2), printing a type parameter with a `Display` bound, a literal as a loop pattern, `?` in a closure whose own result is optional, and `contains` for elements with `==` such as durations. Pinned rejects them with E4002, E4001, E4017 and E4014 (docs/design/execution-order.md).",
+      "avo_stdout": "<  #7>\nl\nl\nthree\n6 -1\ntrue\n"
+    },
+    "run/140_trap_duration_overflow.avo": {
+      "reason": "Arithmetic on durations traps on overflow like all other integer arithmetic; pinned wraps to a duration with the wrong sign (docs/design/closures-and-effects.md).",
+      "avo_stdout": "9223372036.854775807s\n",
+      "avo_exit": 101,
+      "avo_trap": "error[E3021]: Integer overflow: the value does not fit in 'i64'."
     }
   },
   "pass_test_known_mismatches": {

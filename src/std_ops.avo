@@ -1,0 +1,141 @@
+// Operations of the standard library that programs reach as built-in calls (docs/design/closures-and-effects.md).
+// One table names them. The ID is the position in the table, so a new operation goes to the end of its part.
+
+// Operations on time values, which the other modules handle one by one.
+pub const TIME_SEC: i64 = 100
+pub const TIME_MS: i64 = 101
+pub const TIME_US: i64 = 102
+pub const TIME_NS: i64 = 103
+pub const TIME_SECS_F64: i64 = 104
+pub const DURATION_AS_NANOS: i64 = 105
+pub const DURATION_AS_MICROS: i64 = 106
+pub const DURATION_AS_MILLIS: i64 = 107
+pub const DURATION_AS_SECS: i64 = 108
+pub const DURATION_AS_SECS_F64: i64 = 109
+pub const DURATION_ADD: i64 = 110
+pub const DURATION_SUB: i64 = 111
+pub const DURATION_MUL: i64 = 112
+pub const DURATION_DIV: i64 = 113
+pub const DURATION_ABS: i64 = 114
+pub const DURATION_TO_STR: i64 = 115
+pub const INSTANT_ELAPSED: i64 = 116
+pub const INSTANT_SINCE: i64 = 117
+pub const INSTANT_PLUS: i64 = 118
+
+// Library functions whose name in the runtime follows from their name in Avocet.
+pub const FIRST_FUNCTION: i64 = 120
+pub const END: i64 = 172
+
+pub const PROCESS_EXIT: i64 = 129
+pub const PROCESS_RUN: i64 = 130
+
+// The name without `std.`, or "" for an ID that no operation has.
+pub fn name_of(id: i64) -> str {
+    return match id {
+        100 => "time.sec"
+        101 => "time.ms"
+        102 => "time.us"
+        103 => "time.ns"
+        104 => "time.secs_f64"
+        105 => "Duration.as_nanos"
+        106 => "Duration.as_micros"
+        107 => "Duration.as_millis"
+        108 => "Duration.as_secs"
+        109 => "Duration.as_secs_f64"
+        110 => "Duration.+"
+        111 => "Duration.-"
+        112 => "Duration.mul"
+        113 => "Duration.div"
+        114 => "Duration.abs"
+        115 => "Duration.to_str"
+        116 => "Instant.elapsed"
+        117 => "Instant.since"
+        118 => "Instant.plus"
+        120 => "time.now"
+        121 => "time.unix_ms"
+        122 => "time.sleep"
+        123 => "env.args"
+        124 => "env.var"
+        125 => "io.eprint"
+        126 => "io.eprintln"
+        127 => "io.read_line"
+        129 => "process.exit"
+        130 => "process.run"
+        135 => "path.join"
+        136 => "path.normalize"
+        137 => "path.is_absolute"
+        138 => "path.parent"
+        139 => "path.file_name"
+        140 => "path.stem"
+        141 => "path.extension"
+        142 => "path.with_extension"
+        143 => "path.components"
+        144 => "path.to_native"
+        145 => "path.separator"
+        150 => "fs.read_text"
+        151 => "fs.read_lines"
+        152 => "fs.read_bytes"
+        153 => "fs.write_text"
+        154 => "fs.write_bytes"
+        155 => "fs.write_new"
+        156 => "fs.append_text"
+        157 => "fs.exists"
+        158 => "fs.is_file"
+        159 => "fs.is_dir"
+        160 => "fs.file_size"
+        161 => "fs.modified_ms"
+        162 => "fs.create_dir"
+        163 => "fs.list_dir"
+        164 => "fs.copy"
+        165 => "fs.rename"
+        166 => "fs.rename_new"
+        167 => "fs.remove_file"
+        168 => "fs.remove_dir"
+        169 => "fs.remove_dir_all"
+        170 => "fs.temp_dir"
+        171 => "fs.current_dir"
+        _ => ""
+    }
+}
+
+// IDs of the library functions by their full name.
+pub fn ids() -> {str: i64} {
+    let mut out: {str: i64} = {:}
+    for id in TIME_SEC..END {
+        let name = name_of(id)
+        if not name.is_empty() { out["std." + name] = id }
+    }
+    return out
+}
+
+pub fn is_std(id: i64) -> bool { return id >= TIME_SEC and id < END }
+
+// The operation that a method call on Duration or Instant means, or -1.
+pub fn method_id(receiver: str, method: str) -> i64 {
+    if receiver != "std.time.Duration" and receiver != "std.time.Instant" { return -1 }
+    let name = "{receiver.slice(9, receiver.len)}.{method}"
+    for id in DURATION_AS_NANOS..INSTANT_PLUS + 1 {
+        if name_of(id) == name { return id }
+    }
+    return -1
+}
+
+test "every operation has one ID" {
+    let all = ids()
+    let mut count = 0
+    for id in 0..300 {
+        let name = name_of(id)
+        if not name.is_empty() {
+            count += 1
+            assert is_std(id) and all["std." + name] == id
+        }
+    }
+    assert count == all.keys().len and count == 62
+    assert all["std.process.exit"] == PROCESS_EXIT and all["std.process.run"] == PROCESS_RUN and all["std.time.now"] == FIRST_FUNCTION
+}
+
+test "methods of time values" {
+    assert method_id("std.time.Duration", "div") == DURATION_DIV
+    assert method_id("std.time.Instant", "plus") == INSTANT_PLUS
+    assert method_id("std.time.Instant", "div") == -1 and method_id("Point", "div") == -1
+}

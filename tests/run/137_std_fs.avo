@@ -1,0 +1,69 @@
+// Every function of std.fs in the normal case and with errors. The texts of the errors come from the system.
+use std.fs
+use std.path
+
+fn text(dir: str, r: Result<str, str>) -> str { return match r { Ok(s) => "ok [{s}]" Err(e) => "err " + e.replace(dir, "D") } }
+fn done(dir: str, r: Result<(), str>) -> str { return match r { Ok(_) => "ok" Err(e) => "err " + e.replace(dir, "D") } }
+fn count(dir: str, r: Result<i64, str>) -> str { return match r { Ok(n) => "ok {n}" Err(e) => "err " + e.replace(dir, "D") } }
+fn names(dir: str, r: Result<[str], str>) -> str {
+    return match r { Ok(xs) => "ok {xs.len} " + xs.join("|") Err(e) => "err " + e.replace(dir, "D") }
+}
+fn bytes(dir: str, r: Result<[u8], str>) -> str {
+    return match r {
+        Ok(xs) => {
+            let mut sum: i64 = 0
+            for x in xs { sum += i64(x) }
+            "ok {xs.len} {sum}"
+        }
+        Err(e) => "err " + e.replace(dir, "D")
+    }
+}
+
+// Several programs can run this test at the same time, so each makes a folder of its own.
+fn own_folder() -> str {
+    for i in 0..10000 {
+        let dir = path.join(fs.temp_dir(), "avo-test-137-{i}")
+        if fs.write_new(dir + ".lock", "") == Ok(()) { return dir }
+    }
+    return ""
+}
+
+fn first_line(file: str) -> Result<str, str> {
+    defer { println("closed") }
+    let lines = fs.read_lines(file)?
+    return Ok(lines[0])
+}
+
+fn main() {
+    let d = own_folder()
+    let f = path.join(d, "f.txt")
+    println(done(d, fs.create_dir(path.join(d, "x/y//z/"))) + " " + done(d, fs.create_dir(d)) + " " + done(d, fs.create_dir("")))
+    println("{fs.is_dir(path.join(d, "x/y/z"))} {fs.exists(f)} {fs.is_file(f)} {fs.is_dir(f)} {fs.exists("a\0b")} {fs.exists("")}")
+    println(text(d, fs.read_text(f)))
+    println(done(d, fs.write_text(f, "one\r\ntwo\n\nlast")) + " " + text(d, fs.read_text(f)))
+    println(done(d, fs.append_text(f, "+é")) + " " + names(d, fs.read_lines(f)) + " " + count(d, fs.file_size(f)))
+    println(done(d, fs.write_new(f, "no")) + " " + done(d, fs.write_new(path.join(d, "new"), "")) + " " + text(d, fs.read_text(path.join(d, "new"))))
+    println(names(d, fs.read_lines(path.join(d, "new"))) + " " + bytes(d, fs.read_bytes(path.join(d, "new"))))
+    println(done(d, fs.write_bytes(f, [255, 0, 1])) + " " + bytes(d, fs.read_bytes(f)) + " " + text(d, fs.read_text(f)))
+    println(names(d, fs.read_lines(f)))
+    println("{fs.exists(f)} {fs.is_file(f)} {fs.is_dir(f)} {(fs.modified_ms(f) ?? 0) > 1700000000000}")
+    println(text(d, first_line(f)) + " " + done(d, fs.write_text(f, "head\nrest")) + " " + text(d, first_line(f)))
+
+    println(count(d, fs.copy(f, path.join(d, "c"))) + " " + text(d, fs.read_text(path.join(d, "c"))) + " " + count(d, fs.copy(d, path.join(d, "e"))))
+    println(count(d, fs.copy(path.join(d, "none"), f)) + " " + count(d, fs.copy(f, path.join(d, "none/x"))))
+    println(done(d, fs.rename(path.join(d, "c"), path.join(d, "new"))) + " " + text(d, fs.read_text(path.join(d, "new"))))
+    println(done(d, fs.rename(path.join(d, "c"), path.join(d, "g"))))
+    println(done(d, fs.rename_new(f, path.join(d, "new"))) + " " + done(d, fs.rename_new(f, path.join(d, "moved"))) + " {fs.exists(f)}")
+    println(names(d, fs.list_dir(d)) + " " + names(d, fs.list_dir(path.join(d, "moved"))) + " " + names(d, fs.list_dir(path.join(d, "x/y/z"))))
+
+    let under = path.join(d, "moved/below")
+    println(text(d, fs.read_text(under)) + " " + done(d, fs.write_text(under, "")) + " " + done(d, fs.create_dir(under)))
+    println(text(d, fs.read_text(d)) + " " + done(d, fs.write_text(d, "")) + " " + done(d, fs.create_dir(path.join(d, "moved"))))
+    println(done(d, fs.write_text("a\0b", "")) + " " + text(d, fs.read_text("")) + " " + count(d, fs.file_size(path.join(d, "none"))) + " " + count(d, fs.modified_ms("")))
+    println(done(d, fs.remove_file(path.join(d, "x"))) + " " + done(d, fs.remove_file(path.join(d, "none"))))
+    println(done(d, fs.remove_dir(path.join(d, "x"))) + " " + done(d, fs.remove_dir(path.join(d, "moved"))) + " " + done(d, fs.remove_dir(path.join(d, "x/y/z"))))
+    println(done(d, fs.remove_dir_all(path.join(d, "moved"))) + " " + done(d, fs.remove_dir_all(path.join(d, "none"))))
+    println(done(d, fs.remove_file(path.join(d, "moved"))) + " " + done(d, fs.remove_dir_all(d)) + " {fs.exists(d)}")
+    println(done(d, fs.remove_file(d + ".lock")))
+    println("{(fs.current_dir() ?? "").len > 0} {fs.is_dir(fs.temp_dir())}")
+}

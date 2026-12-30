@@ -375,7 +375,15 @@ fn write_wanted(e: mut emit_c_core.Emitter) {
 }
 
 fn main_function(e: mut emit_c_core.Emitter, entry: Entry, roots: [i64]) -> [str] {
-    let mut out: [str] = ["int main(void) \{", "    avo_rt_start(avo_descs, avo_desc_count);"]
+    let mut out: [str] = [
+        if entry == Entry.Main { "int main(int argc, char **argv) \{" } else { "int main(void) \{" },
+        "    avo_rt_start(avo_descs, avo_desc_count);",
+    ]
+    if entry == Entry.Main { out.push("    avo_rt_args(argc, argv);") }
+    else if not roots.is_empty() {
+        // To a test, its source file is the program.
+        out.push("    avo_rt_args_fixed({release.c_string(e.sources[e.p.bodies[roots[0]].span.file_id].name)});")
+    }
     let name = if roots.is_empty() { "" } else { emit_c_core.body_name(e, roots[0]) }
     if entry == Entry.Main {
         let has_code = e.p.bodies[roots[0]].ret_ty == types.TY_I32

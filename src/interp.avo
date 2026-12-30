@@ -13,6 +13,8 @@ use verify
 use interp_val
 use interp_ops
 use interp_builtins
+use interp_std
+use std_ops
 
 pub const DEFAULT_STEP_LIMIT: i64 = 50000000
 pub const DEFAULT_CALL_DEPTH_LIMIT: i64 = 100000
@@ -23,12 +25,15 @@ pub enum InterpStatus {
     StepLimit
     CallDepthLimit
     InternalError
+    Exit // `process.exit`
 }
 
 pub struct InterpOptions {
     pub step_limit: i64
     pub call_depth_limit: i64
     pub rc_checked: bool
+    pub program: str // what `env.args` returns
+    pub live_output: bool // print before effects that others can see; without it, `stdout` holds all output
 }
 
 pub fn default_options() -> InterpOptions {
@@ -36,6 +41,8 @@ pub fn default_options() -> InterpOptions {
         step_limit: DEFAULT_STEP_LIMIT,
         call_depth_limit: DEFAULT_CALL_DEPTH_LIMIT,
         rc_checked: false,
+        program: "",
+        live_output: false,
     }
 }
 
@@ -44,6 +51,8 @@ pub fn rc_checked_options() -> InterpOptions {
         step_limit: DEFAULT_STEP_LIMIT,
         call_depth_limit: DEFAULT_CALL_DEPTH_LIMIT,
         rc_checked: true,
+        program: "",
+        live_output: false,
     }
 }
 
@@ -56,6 +65,7 @@ pub struct InterpResult {
     pub trap_span: source.Span
     pub steps: i64
     pub list_cow_copies: i64
+    pub exit_code: i64
 }
 
 enum StepKind {
@@ -124,6 +134,7 @@ struct Interp {
     trap_code: str
     trap_msg: str
     trap_span: source.Span
+    exit_code: i64
 }
 
 fn operand_is_owned_eval(rt: Interp, op_id: i64) -> bool {
@@ -386,6 +397,7 @@ fn interp_new(p: mir.MirProgram, opts: InterpOptions) -> Interp {
         trap_code: "",
         trap_msg: "",
         trap_span: source.span_point(0, 0),
+        exit_code: 0,
     }
     init_const_cache(rt)
     if opts.rc_checked {
@@ -1491,7 +1503,15 @@ fn exec_builtin_call(rt: mut Interp, f_idx: i64, sid: i64, stmt: mir.MirStatemen
         }
     }
 
-    let res = interp_builtins.exec_builtin(rt.arena, rt.p, builtin_id, arg_vals, ret_ty)
+    if rt.opts.live_output and interp_std.shows_output(builtin_id) {
+        print(rt.stdout_parts.join(""))
+        rt.stdout_parts = []
+    }
+    let res = if std_ops.is_std(builtin_id) {
+        interp_std.exec(rt.arena, rt.p.types, rt.opts.program, builtin_id, arg_vals, ret_ty)
+    } else {
+        interp_builtins.exec_builtin(rt.arena, rt.p, builtin_id, arg_vals, ret_ty)
+    }
 
     // Release owned non-receiver args.
     let mut ri: i64 = if has_mut_recv { 1 } else { 0 }
@@ -1556,6 +1576,13 @@ fn exec_call(rt: mut Interp, f_idx: i64, sid: i64, stmt: mir.MirStatement) {
             write_place(rt, base, locals_start, stmt.place, interp_val.val_unit(), stmt.span)
             rt.frames[f_idx].stmt_idx += 1
             release_stmt_kills(rt, base, sid)
+            return
+        }
+        if def.id == std_ops.PROCESS_EXIT {
+            let code = eval_operand(rt, base, locals_start, rt.p.call_arguments[call.args[0]].id)
+            if rt.status != InterpStatus.Ok { return }
+            rt.exit_code = code.i
+            rt.status = InterpStatus.Exit
             return
         }
         exec_builtin_call(rt, f_idx, sid, stmt, call, def.id)
@@ -1994,7 +2021,10 @@ pub fn check_supported(p: mir.MirProgram, sources: [source.SourceFile]) -> [diag
     let mut diags: [diag.Diagnostic] = []
     let mut seen: {str: bool} = {:}
     for call in p.calls {
-        if call.callee_kind != mir.CalleeKind.DirectBody
+        // The interpreter runs without a task runtime, which the host library needs to run a program.
+        if call.callee_kind == mir.CalleeKind.Builtin and p.callable_defs[call.callee].id == std_ops.PROCESS_RUN {
+            diags.push(diag.diag_error("E4017", "MIR interpreter does not support 'std.process.run'.", call.span, "unsupported in interpreter"))
+        } else if call.callee_kind != mir.CalleeKind.DirectBody
             and call.callee_kind != mir.CalleeKind.DirectInstance
             and call.callee_kind != mir.CalleeKind.Builtin
             and call.callee_kind != mir.CalleeKind.Indirect
@@ -2041,6 +2071,7 @@ pub fn run_body(p: mir.MirProgram, body_id: i64, opts: InterpOptions) -> InterpR
         trap_span: rt.trap_span,
         steps: rt.steps,
         list_cow_copies: rt.arena.list_cow_copies,
+        exit_code: rt.exit_code,
     }
 }
 
@@ -2137,12 +2168,12 @@ test "interp traps with exact codes for arithmetic, shifts, bounds, map key, ass
 }
 
 test "interp step limit and call depth limit report clear errors" {
-    let opts_step = InterpOptions { step_limit: 200, call_depth_limit: 64, rc_checked: false }
+    let opts_step = InterpOptions { step_limit: 200, call_depth_limit: 64, rc_checked: false, program: "", live_output: false }
     let r1 = run_src_main("fn main() \{ let mut i = 0 while true \{ i += 1 \} \}\n", opts_step)
     assert r1.status == InterpStatus.StepLimit
     assert r1.trap_msg.contains("Step limit")
 
-    let opts_depth = InterpOptions { step_limit: 100000, call_depth_limit: 16, rc_checked: false }
+    let opts_depth = InterpOptions { step_limit: 100000, call_depth_limit: 16, rc_checked: false, program: "", live_output: false }
     let r2 = run_src_main("fn rec(n: i64) -> i64 \{ return rec(n + 1) \}\nfn main() \{ let _ = rec(0) \}\n", opts_depth)
     assert r2.status == InterpStatus.CallDepthLimit
     assert r2.trap_msg.contains("Call depth limit")

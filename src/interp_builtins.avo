@@ -19,7 +19,7 @@ pub struct BuiltinResult {
     pub internal_err: bool
 }
 
-fn br_ok(v: interp_val.Val) -> BuiltinResult {
+pub fn br_ok(v: interp_val.Val) -> BuiltinResult {
     return BuiltinResult { ok: true, ret_val: v, updated_recv: interp_val.val_uninit(), has_updated_recv: false, trap_code: "", trap_msg: "", internal_err: false }
 }
 
@@ -27,11 +27,11 @@ fn br_ok_mut(recv: interp_val.Val, v: interp_val.Val) -> BuiltinResult {
     return BuiltinResult { ok: true, ret_val: v, updated_recv: recv, has_updated_recv: true, trap_code: "", trap_msg: "", internal_err: false }
 }
 
-fn br_trap(code: str, msg: str) -> BuiltinResult {
+pub fn br_trap(code: str, msg: str) -> BuiltinResult {
     return BuiltinResult { ok: false, ret_val: interp_val.val_uninit(), updated_recv: interp_val.val_uninit(), has_updated_recv: false, trap_code: code, trap_msg: msg, internal_err: false }
 }
 
-fn br_internal(msg: str) -> BuiltinResult {
+pub fn br_internal(msg: str) -> BuiltinResult {
     return BuiltinResult { ok: false, ret_val: interp_val.val_uninit(), updated_recv: interp_val.val_uninit(), has_updated_recv: false, trap_code: "", trap_msg: msg, internal_err: true }
 }
 

@@ -1,0 +1,9 @@
+use std.time
+
+fn add(a: time.Duration, b: time.Duration) -> time.Duration { return a + b }
+
+fn main() {
+    let most = time.ns(9223372036854775807)
+    println("{add(most, time.ns(0))}")
+    println("{add(most, time.ns(1))}")
+}

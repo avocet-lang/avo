@@ -238,10 +238,8 @@ fn check_value(p: mir.MirProgram, body: i64, id: i64, errors: mut [str]) {
             } else if not valid(format, p.formats.len) { errors.push("interpolation format invalid") }
             else if valid(op.ty, p.types.entries.len) {
                 let f = p.formats[format]
-                let t = p.types.entries[op.ty]
                 let numeric = types.type_is_numeric(op.ty)
-                let duration = t.tag == types.TypeTag.Struct and t.name == "std.time.Duration"
-                if not numeric and op.ty != types.TY_BOOL and op.ty != types.TY_STR and not duration { errors.push("interpolation operand is not formattable") }
+                if not numeric and op.ty != types.TY_BOOL and op.ty != types.TY_STR { errors.push("interpolation operand is not formattable") }
                 if (f.sign or f.zero) and not numeric { errors.push("interpolation numeric format mismatch") }
                 if f.precision_len > 0 and (op.ty == types.TY_BOOL or types.type_is_int(op.ty)) { errors.push("interpolation precision mismatch") }
                 if (f.kind == mir.FormatKind.LowerHex or f.kind == mir.FormatKind.UpperHex or f.kind == mir.FormatKind.Binary or f.kind == mir.FormatKind.Octal) and not types.type_is_int(op.ty) { errors.push("interpolation integer format mismatch") }

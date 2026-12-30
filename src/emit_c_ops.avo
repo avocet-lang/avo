@@ -3,6 +3,7 @@ use source
 use types
 use ast
 use mir
+use std_ops
 use release
 use emit_c_core
 
@@ -454,6 +455,44 @@ fn pool_builtin(id: i64, a: [str], v: str, kind: i64, at: str) -> str {
     return ""
 }
 
+// A duration is a number of nanoseconds in i64, so its arithmetic is that of i64.
+fn time_builtin(id: i64, a: [str], at: str) -> str {
+    let unit = match id {
+        100 => "1000000000"
+        101 => "1000000"
+        102 => "1000"
+        106 => "1000"
+        107 => "1000000"
+        108 => "1000000000"
+        _ => ""
+    }
+    if id == std_ops.TIME_NS or id == std_ops.DURATION_AS_NANOS { return a[0] }
+    if id == std_ops.TIME_SECS_F64 { return "avo_i64_saturated({a[0]} * 1e9)" }
+    if id == std_ops.DURATION_AS_SECS_F64 { return "(double){a[0]} / 1e9" }
+    if id <= std_ops.TIME_US { return "avo_mul_i64({a[0]}, INT64_C({unit}), {at})" }
+    if id <= std_ops.DURATION_AS_SECS { return "{a[0]} / INT64_C({unit})" }
+    if id == std_ops.DURATION_ADD or id == std_ops.INSTANT_PLUS { return "avo_add_i64({a[0]}, {a[1]}, {at})" }
+    if id == std_ops.DURATION_SUB or id == std_ops.INSTANT_SINCE { return "avo_sub_i64({a[0]}, {a[1]}, {at})" }
+    if id == std_ops.DURATION_MUL { return "avo_mul_i64({a[0]}, {a[1]}, {at})" }
+    if id == std_ops.DURATION_DIV { return "avo_div_i64({a[0]}, {a[1]}, {at})" }
+    if id == std_ops.DURATION_ABS { return "avo_abs_i64({a[0]}, {at})" }
+    if id == std_ops.DURATION_TO_STR { return "avo_duration_to_str({a[0]})" }
+    if id == std_ops.INSTANT_ELAPSED { return "avo_sub_i64(avo_time_now(), {a[0]}, {at})" }
+    return ""
+}
+
+// The runtime function has the name of the library function. It takes the descriptor of the result after the arguments
+// if it builds a container.
+fn std_builtin(id: i64, a: [str], ret_ty: i64, kind: i64) -> str {
+    let name = std_ops.name_of(id)
+    if name.is_empty() { return "" }
+    if name.starts_with("io.eprint") { return "avo_io_eprint({a[0]}, {name.ends_with("ln")})" }
+    let mut args = a
+    if kind >= 0 and ret_ty != types.TY_STR { args.push("{kind}") }
+    let list = args.join(", ")
+    return "avo_{name.replace(".", "_")}({list})"
+}
+
 // Whether the runtime takes the address of this argument.
 fn by_address(id: i64, argument: i64) -> bool {
     if stored_argument(id) == argument { return true }
@@ -522,8 +561,12 @@ pub fn builtin(e: mut emit_c_core.Emitter, call: mir.MirCall, ret_ty: i64) -> st
         list_builtin(e, id, args, stored, ret_ty, kind, at)
     } else if id < mir.BUILTIN_POOL_NEW {
         map_builtin(e, id, args, stored, ret_ty, kind)
-    } else {
+    } else if id < std_ops.TIME_SEC {
         pool_builtin(id, args, stored, kind, at)
+    } else if id < std_ops.FIRST_FUNCTION {
+        time_builtin(id, args, at)
+    } else {
+        std_builtin(id, args, ret_ty, kind)
     }
     if text.is_empty() { e.errors.push("built-in operation {id} has no C form") }
     return text

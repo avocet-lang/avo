@@ -121,7 +121,7 @@ test "lower retains typed string format settings" {
 }
 
 test "lower reports nested unsupported constructs separately" {
-    let src = "use std.time\nfn main() \{ if true \{ return \} let d = time.ms(3) println(d.as_millis()) \}\n"
+    let src = "use std.url\nuse std.mime\nfn main() \{ if true \{ return \} let u = url.parse(\"a:\") println(mime.from_extension(\"a\") ?? \"\") \}\n"
     let checked = check.check_source(source.source_new(0, "test.avo", src))
     assert checked.diagnostics.is_empty()
     let result = lower.lower(checked.hir)
@@ -129,7 +129,7 @@ test "lower reports nested unsupported constructs separately" {
     let first = result.diagnostics[0]
     let second = result.diagnostics[1]
     assert first.code == "E4017" and first.message.contains("standard library call")
-    assert second.code == "E4017" and second.message.contains("method call")
+    assert second.code == "E4017" and second.message.contains("standard library call") and second.span.start > first.span.start
 }
 
 test "lower gives generic function instances their own local const bodies" {
@@ -165,7 +165,7 @@ test "lower rejects cyclic constant initializers" {
 }
 
 test "cyclic constants are reported alongside unrelated unsupported constructs" {
-    let input = source.source_new(0, "test.avo", "use std.time\nconst A: i64 = A\nfn main() \{ let d = time.ms(3) \}\n")
+    let input = source.source_new(0, "test.avo", "use std.mime\nconst A: i64 = A\nfn main() \{ let d = mime.from_extension(\"a\") \}\n")
     let checked = check.check_source(input)
     assert checked.diagnostics.is_empty()
     let result = lower.lower(checked.hir)

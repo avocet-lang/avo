@@ -1,6 +1,7 @@
 // Runtime value arena with copy semantics, COW sharing, structural equality, and formatting.
 // Strictly uses the RFC-0001 self-build subset (no float arithmetic, no user generics).
 
+use std.time
 use types
 use mir
 use ieee754
@@ -110,6 +111,8 @@ pub struct ValueArena {
 
     // Telemetry for tests verifying COW avoids unnecessary whole-list copies.
     pub list_cow_copies: i64
+
+    pub started: time.Instant // where the clock of the program begins
 }
 
 pub fn arena_new() -> ValueArena {
@@ -161,6 +164,7 @@ pub fn arena_new() -> ValueArena {
         next_gen: 0,
         live_objects: 0,
         list_cow_copies: 0,
+        started: time.now(),
     }
 }
 

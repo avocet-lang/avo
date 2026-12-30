@@ -5,6 +5,7 @@ use ast
 use hir
 use mir
 use diag
+use std_ops
 
 pub struct LowerResult {
     pub program: mir.MirProgram
@@ -44,6 +45,7 @@ struct Lowerer {
     local_map: {i64: i64}
     subst: [i64]
     ended: bool
+    std_ids: {str: i64} // by the full name of the library function
     scope_starts: [i64]
     // Cleanup nodes of the open scopes, outermost first. A node ends the storage of a local
     // (`cleanup_places`) or runs a deferred body (`cleanup_defers`, a HIR expression).
@@ -655,6 +657,9 @@ fn lower_expr(c: mut Lowerer, id: i64) -> i64 {
         if c.ended { scan_expr(c, e.node1) return -1 }
         let b = lower_expr(c, e.node1)
         if c.ended or a < 0 or b < 0 { return -1 }
+        if types.type_is_time(c.p.types, ty) {
+            return call_with_operands(c, if e.bop == ast.BinaryOp.Add { std_ops.DURATION_ADD } else { std_ops.DURATION_SUB }, [a, b], ty, e.span)
+        }
         let mut rv_span = e.span
         if e.bop == ast.BinaryOp.Shl {
             rv_span = find_op_span(c, c.h.exprs[e.node0].span, c.h.exprs[e.node1].span, "<<", e.span)
@@ -679,8 +684,7 @@ fn lower_composite(c: mut Lowerer, id: i64, e: hir.HirExpr, ty: i64) -> i64 {
     if e.kind == hir.HirExprKind.FnRef { return lower_fn_ref(c, e, ty) }
     if e.kind == hir.HirExprKind.Lambda { return lower_closure_lambda(c, id, e, ty) }
     if e.kind == hir.HirExprKind.CallPrint { return lower_print(c, e) }
-    if e.kind == hir.HirExprKind.CallStd and e.text == "std.math.sqrt" { return lower_math_sqrt(c, e, ty) }
-    if is_pool_constructor(e) { return lower_pool_constructor(c, e, ty) }
+    if e.kind == hir.HirExprKind.CallStd { return lower_std_call(c, id, e, ty) }
     if e.kind == hir.HirExprKind.CallMethod { return if e.extra_id >= 0 { lower_direct_call(c, e, ty) } else { lower_builtin_method(c, id, e, ty) } }
     if e.kind == hir.HirExprKind.StringInterp {
         let mut args: [i64] = []
@@ -701,7 +705,12 @@ fn lower_composite(c: mut Lowerer, id: i64, e: hir.HirExpr, ty: i64) -> i64 {
                     return -1
                 }
                 let format = parse_format(c, part.format_spec, part.span)
-                if v < 0 or format < 0 { ok = false } else { args.push(v) indices.push(format) }
+                if v < 0 or format < 0 { ok = false } else {
+                    // The text of a duration follows the format like any other text.
+                    let is_time = types.type_is_time(c.p.types, c.p.operands[v].ty)
+                    args.push(if is_time { call_with_operands(c, std_ops.DURATION_TO_STR, [v], types.TY_STR, part.span) } else { v })
+                    indices.push(format)
+                }
             } else {
                 let v = materialize_operand(c, constant(c, mir.ConstantKind.String, types.TY_STR, part.text, false, -1, part.span), part.span)
                 args.push(v)
@@ -1069,24 +1078,62 @@ fn emit_list_push(c: mut Lowerer, list_place: i64, elem_op: i64, span: source.Sp
     let _ = emit_builtin_call(c, mir.BUILTIN_LIST_PUSH, [list_ty, elem_ty], [true, false], [a0, a1], types.TY_UNIT, span)
 }
 
-fn lower_math_sqrt(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
-    let a0 = lower_expr(c, c.h.id_pool[e.list0_start])
-    if c.ended or a0 < 0 { return -1 }
-    let arg = mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: a0, span: e.span })
-    return emit_builtin_call(c, mir.BUILTIN_FLOAT_SQRT, [ty], [false], [arg], ty, e.span)
+// The operation of a library call, or -1 if this compiler does not translate it.
+fn std_call_id(c: Lowerer, name: str) -> i64 {
+    return match name {
+        "std.math.sqrt" => mir.BUILTIN_FLOAT_SQRT
+        "std.arena.Pool.new" => mir.BUILTIN_POOL_NEW
+        "std.arena.Pool.with_capacity" => mir.BUILTIN_POOL_WITH_CAPACITY
+        _ => c.std_ids.get(name) ?? -1
+    }
 }
 
-// `Pool.new<T>()` and `Pool.with_capacity<T>(n)`.
-fn lower_pool_constructor(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
-    if e.list0_len == 0 { return emit_builtin_call(c, mir.BUILTIN_POOL_NEW, [], [], [], ty, e.span) }
-    let n = lower_expr(c, c.h.id_pool[e.list0_start])
-    if c.ended or n < 0 { return -1 }
-    let arg = mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: n, span: e.span })
-    return emit_builtin_call(c, mir.BUILTIN_POOL_WITH_CAPACITY, [types.TY_I64], [false], [arg], ty, e.span)
+// Lowers `len` expressions from the ID pool as the last arguments of a built-in call. False if the code after them is unreachable or one is unsupported.
+fn lower_builtin_args(c: mut Lowerer, start: i64, len: i64, param_tys: mut [i64], mut_modes: mut [bool], call_args: mut [i64]) -> bool {
+    let mut i: i64 = 0
+    while i < len {
+        let aid = c.h.id_pool[start + i]
+        let aop = lower_expr(c, aid)
+        if c.ended or aop < 0 {
+            let mut rest = i + 1
+            while rest < len { scan_expr(c, c.h.id_pool[start + rest]) rest += 1 }
+            return false
+        }
+        param_tys.push(c.p.operands[aop].ty)
+        mut_modes.push(false)
+        call_args.push(mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: aop, span: c.h.exprs[aid].span }))
+        i += 1
+    }
+    return true
 }
 
-fn is_pool_constructor(e: hir.HirExpr) -> bool {
-    return e.kind == hir.HirExprKind.CallStd and (e.text == "std.arena.Pool.new" or e.text == "std.arena.Pool.with_capacity")
+fn lower_std_call(c: mut Lowerer, id: i64, e: hir.HirExpr, ty: i64) -> i64 {
+    let builtin = std_call_id(c, e.text)
+    if builtin < 0 {
+        scan_expr(c, id)
+        return -1
+    }
+    let mut param_tys: [i64] = []
+    let mut mut_modes: [bool] = []
+    let mut call_args: [i64] = []
+    if not lower_builtin_args(c, e.list0_start, e.list0_len, param_tys, mut_modes, call_args) { return -1 }
+    let result = emit_builtin_call(c, builtin, param_tys, mut_modes, call_args, ty, e.span)
+    if builtin != std_ops.PROCESS_EXIT { return result }
+    terminate(c, mir.TerminatorKind.Unreachable, -1, e.span)
+    return -1
+}
+
+// A built-in call whose arguments are operands that are computed already.
+fn call_with_operands(c: mut Lowerer, builtin: i64, operands: [i64], ty: i64, span: source.Span) -> i64 {
+    let mut param_tys: [i64] = []
+    let mut mut_modes: [bool] = []
+    let mut call_args: [i64] = []
+    for op in operands {
+        param_tys.push(c.p.operands[op].ty)
+        mut_modes.push(false)
+        call_args.push(mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: op, span: span }))
+    }
+    return emit_builtin_call(c, builtin, param_tys, mut_modes, call_args, ty, span)
 }
 
 fn lower_coalesce(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
@@ -1539,6 +1586,7 @@ fn lower_apply_callback(c: mut Lowerer, cb_expr_id: i64, cb_op: i64, arg_ops: [i
 }
 
 fn lookup_regular_builtin_id(c: Lowerer, recv_ty: i64, method: str) -> (i64, bool) {
+    if types.type_is_time(c.p.types, recv_ty) { return (std_ops.method_id(c.p.types.entries[recv_ty].name, method), false) }
     if recv_ty == types.TY_STR {
         if method == "is_empty" { return (mir.BUILTIN_STR_IS_EMPTY, false) }
         if method == "contains" { return (mir.BUILTIN_STR_CONTAINS, false) }
@@ -2209,21 +2257,7 @@ fn lower_builtin_method(c: mut Lowerer, id: i64, e: hir.HirExpr, ty: i64) -> i64
         call_args.push(mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: rop, span: c.h.exprs[e.node0].span }))
     }
 
-    let mut i: i64 = 0
-    while i < e.list0_len {
-        let aid = c.h.id_pool[e.list0_start + i]
-        let aop = lower_expr(c, aid)
-        if c.ended or aop < 0 {
-            let mut rest = i + 1
-            while rest < e.list0_len { scan_expr(c, c.h.id_pool[e.list0_start + rest]) rest += 1 }
-            return -1
-        }
-        param_tys.push(c.p.operands[aop].ty)
-        mut_modes.push(false)
-        call_args.push(mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: aop, span: c.h.exprs[aid].span }))
-        i += 1
-    }
-
+    if not lower_builtin_args(c, e.list0_start, e.list0_len, param_tys, mut_modes, call_args) { return -1 }
     return emit_builtin_call(c, bid, param_tys, mut_modes, call_args, ty, e.span)
 }
 
@@ -2797,7 +2831,7 @@ fn reject_const_cycles(c: mut Lowerer) {
 }
 
 pub fn lower(h: hir.HirProgram) -> LowerResult {
-    let mut c = Lowerer { h: h, p: mir.mir_new(h.types), diagnostics: [], reported: {:}, plans: [], fn_bodies: {:}, const_bodies: {:}, ctor_bodies: {:}, trait_targets: {:}, definitions: {:}, closure_seq: 0, body: -1, block: -1, pending_statements: [], hir_locals_start: 0, hir_locals_len: 0, mir_locals_start: 0, use_local_map: false, local_map: {:}, subst: [], ended: false, scope_starts: [], scope_nodes: [], cleanup_ids: {:}, cleanup_places: [], cleanup_defers: [], cleanup_parents: [], cleanup_blocks: [], return_block: -1, return_place: -1 }
+    let mut c = Lowerer { h: h, p: mir.mir_new(h.types), diagnostics: [], reported: {:}, plans: [], fn_bodies: {:}, const_bodies: {:}, ctor_bodies: {:}, trait_targets: {:}, definitions: {:}, closure_seq: 0, body: -1, block: -1, pending_statements: [], hir_locals_start: 0, hir_locals_len: 0, mir_locals_start: 0, use_local_map: false, local_map: {:}, subst: [], ended: false, std_ids: std_ops.ids(), scope_starts: [], scope_nodes: [], cleanup_ids: {:}, cleanup_places: [], cleanup_defers: [], cleanup_parents: [], cleanup_blocks: [], return_block: -1, return_place: -1 }
     mir.copy_hir_definitions(c.p, h)
     let mut i: i64 = 0
     for definition in c.p.definitions { c.definitions[definition.ty] = i i += 1 }
@@ -2867,7 +2901,7 @@ fn scan_expr(c: mut Lowerer, id: i64) {
     if k == hir.HirExprKind.Lambda and e.extra_id == 1 {
         unsupported(c, "task scope callback", e.span)
     }
-    if k == hir.HirExprKind.CallStd and e.text != "std.math.sqrt" and not is_pool_constructor(e) {
+    if k == hir.HirExprKind.CallStd and std_call_id(c, e.text) < 0 {
         unsupported(c, "standard library call", e.span)
     }
     if k == hir.HirExprKind.CallMethod and e.extra_id < 0 and not is_supported_builtin_method_hir(c, e) {

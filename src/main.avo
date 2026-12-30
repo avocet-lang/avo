@@ -196,6 +196,12 @@ pub fn run_escape_file(path: str) -> i32 {
     return c.code
 }
 
+// The low 32 bits of the code of `process.exit`, which end up in the exit status of the process.
+fn exit_status(code: i64) -> i32 {
+    let low = code & 4294967295
+    return i32(if low > 2147483647 { low - 4294967296 } else { low })
+}
+
 fn render_interp_failure(sources: [source.SourceFile], r: interp.InterpResult) -> i32 {
     if r.status == interp.InterpStatus.Trap {
         let d = diag.diag_error(r.trap_code, r.trap_msg, r.trap_span, "runtime trap")
@@ -221,7 +227,9 @@ pub fn run_interp_file(path: str, run_tests: bool, run_own: bool, run_rc: bool) 
         io.eprintln(diag.diag_render_all_files(res.hir.sources, interp_unsupported))
         return 1
     }
-    let opts = if run_rc { interp.rc_checked_options() } else { interp.default_options() }
+    let mut opts = if run_rc { interp.rc_checked_options() } else { interp.default_options() }
+    opts.program = path
+    opts.live_output = true
     if not run_tests {
         let main_id = interp.find_main_body(exec_prog)
         if main_id < 0 {
@@ -237,6 +245,7 @@ pub fn run_interp_file(path: str, run_tests: bool, run_own: bool, run_rc: bool) 
         if not r.stdout.is_empty() {
             print(r.stdout)
         }
+        if r.status == interp.InterpStatus.Exit { return exit_status(r.exit_code) }
         if r.status == interp.InterpStatus.Ok {
             if main_body.ret_ty == types.TY_I32 {
                 return i32(r.return_val.i)
@@ -257,6 +266,7 @@ pub fn run_interp_file(path: str, run_tests: bool, run_own: bool, run_rc: bool) 
         if not r.stdout.is_empty() {
             print(r.stdout)
         }
+        if r.status == interp.InterpStatus.Exit { return exit_status(r.exit_code) }
         if r.status == interp.InterpStatus.Ok {
             println("test \"{tb.name}\" ... ok")
             passed += 1

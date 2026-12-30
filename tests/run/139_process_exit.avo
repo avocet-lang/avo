@@ -1,0 +1,24 @@
+// process.exit ends the program in the middle of everything: no defer runs and nothing is released.
+use std.io
+use std.process
+
+struct Node { name: str, items: [str] }
+
+fn check(n: i64, seen: mut [str]) -> i64 {
+    defer { println("deferred {n}") }
+    let node = Node { name: "node {n}", items: ["a".repeat(n), "b"] }
+    seen.push(node.name)
+    if n >= 3 {
+        print("leaving {seen.len}")
+        process.exit(n + 256 * 7)
+    }
+    return node.items[0].len
+}
+
+fn main() {
+    defer { println("never") }
+    let mut seen: [str] = []
+    let leave = |n: i64| if n > 100 { process.exit(1) } else { println("stay") }
+    leave(5)
+    for i in 0..10 { println(check(i, seen)) }
+}

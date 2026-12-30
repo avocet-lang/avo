@@ -1,0 +1,47 @@
+// Starts the shell of the system. Other programs are not needed.
+use std.process
+use std.time
+
+fn text(bytes: [u8]) -> i64 {
+    let mut sum: i64 = 0
+    for b in bytes { sum = (sum * 31 + i64(b)) % 1000003 }
+    return sum
+}
+
+async fn sh(script: str, input: [u8]?, timeout: i64, limit: i64) -> str {
+    return match await process.run("sh", ["-c", script, "name", "a b", "", "\"q\" \\ é"], input, timeout, limit) {
+        Ok(o) => "code {o.exit_code} signal {o.signal} out {o.stdout.len}:{text(o.stdout)} err {o.stderr.len}:{text(o.stderr)}"
+        Err(e) => "err {e}"
+    }
+}
+
+async fn main() {
+    println(await sh("echo hello; echo problem >&2; exit 3", none, 20000, 100))
+    println(await sh("printf '%s|' \"$@\"", none, 20000, 100))
+    println(await sh("cat", none, 20000, 100))
+    println(await sh("cat; cat >&2", Some([104, 105, 0, 255]), 20000, 100))
+    println(await sh("cat | wc -c", Some([]), 20000, 100))
+    println(await sh("kill -9 $$", none, 20000, 100))
+    println(await sh("exit 300", none, 20000, 100))
+    println(await sh("printf 12345", none, 20000, 5))
+    println(await sh("printf 123456", none, 20000, 5))
+    println(await sh("printf 123456 >&2; sleep 30", none, 20000, 5))
+    let mut much: [u8] = []
+    for i in 0..300000 { much.push(u8(i % 251)) }
+    println(await sh("cat", Some(much), 20000, 300000))
+    println(await sh("cat; echo end >&2", Some(much), 20000, 299999))
+
+    let start = time.now()
+    println(await sh("sleep 30", none, 100, 5))
+    println(await sh("exec >&- 2>&-; sleep 30", none, 100, 5))
+    println("{start.elapsed() < time.sec(20)}")
+
+    for (program, limit) in [("no-such-program-anywhere", 5), ("", 5), ("a\0b", 5), ("/", 5), ("sh", 0)] {
+        match await process.run(program, [], none, 1000, limit) {
+            Ok(o) => println("code {o.exit_code}")
+            Err(e) => println("err {e}")
+        }
+    }
+    match await process.run("sh", ["a\0b"], none, 1000, 5) { Ok(_) => println("ok") Err(e) => println(e) }
+    match await process.run("sh", [], none, 0, 5) { Ok(_) => println("ok") Err(e) => println(e) }
+}

@@ -21,7 +21,7 @@
 
 ## 진행 현황
 
-Week 04–22를 마쳤습니다. 주차마다의 검증 결과와 미완 사항은 [개발 로그](logs/)에 있습니다.
+Week 04–23을 마쳤습니다. 주차마다의 검증 결과와 미완 사항은 [개발 로그](logs/)에 있습니다.
 
 | 주차 | 결과 | 문서 |
 | --- | --- | --- |
@@ -31,8 +31,9 @@ Week 04–22를 마쳤습니다. 주차마다의 검증 결과와 미완 사항�
 | 16–20 | 배치, C11 런타임, 값 기술자, 컬렉션, `defer`와 `Pool`/`Id` | [메모리 단계 보고서](design/memory-phase-report.md) |
 | 21 | 평가 순서, `match`, `?`, 메서드와 트레이트 호출 | [실행 순서](design/execution-order.md) |
 | 22 | C11 백엔드, `avo build`·`run`·`test`, `async fn`의 직접 호출 | [호출과 패턴](design/calls-and-patterns.md), [링크 노트](design/link-notes.md) |
+| 23 | 클로저 캡처와 효과의 순서, 표준 라이브러리의 파일·경로·환경·입출력·프로세스·시간 | [클로저와 외부 효과](design/closures-and-effects.md) |
 
-Phase 4는 파일과 프로세스의 정리 시험이 남아 완료로 표시하지 않았습니다. Week 07부터는 Linux에서 작업해 Windows 결과를 검증하지 못했습니다. Windows에서 다시 실행해야 합니다. 이후 기간은 재산정 상태로 둡니다.
+Phase 4는 Week 23의 파일과 프로세스 정리 시험으로 Linux에서 끝났습니다. Week 07부터는 Linux에서 작업해 Windows 결과를 검증하지 못했습니다. Windows에서 다시 실행해야 합니다. 이후 기간은 재산정 상태로 둡니다.
 
 ## 부트스트랩 마일스톤
 

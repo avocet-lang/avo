@@ -1,0 +1,74 @@
+// The order of effects: arguments, captures, state changes, files and output (docs/design/closures-and-effects.md).
+use std.fs
+use std.io
+use std.path
+
+struct Log { file: str, count: i64 }
+
+fn note(log: mut Log, what: str) -> i64 {
+    log.count += 1
+    let _ = fs.append_text(log.file, "{log.count}:{what} ")
+    return log.count
+}
+fn pair(a: i64, b: i64) -> i64 { return a * 100 + b }
+fn twice(f: fn(i64) -> i64, n: i64) -> i64 { return f(f(n)) }
+fn apply(fs: [fn(i64) -> i64], n: i64) -> i64 {
+    let mut out = n
+    for f in fs { out = f(out) }
+    return out
+}
+fn adders(step: i64) -> [fn(i64) -> i64] {
+    let mut out: [fn(i64) -> i64] = []
+    for i in 0..3 { out.push(|x| x * 10 + i * step) }
+    return out
+}
+fn append(file: str, word: str, next: i64) -> i64 {
+    let _ = fs.append_text(file, "<{word}>")
+    return next
+}
+fn saver(file: str, words: [str]) -> fn(i64) -> i64 { return |i| append(file, words[i % words.len], i + 1) }
+
+fn work(log: mut Log, fail: bool) -> Result<i64, str> {
+    defer { let _ = note(log, "outer") }
+    let first = note(log, "first")
+    defer {
+        let _ = note(log, "inner")
+        io.eprintln("deferred")
+    }
+    if fail { let _ = fs.read_text(path.join(log.file, "none"))? }
+    return Ok(note(log, "last") + first)
+}
+
+fn main() {
+    let mut file = ""
+    for i in 0..10000 {
+        file = path.join(fs.temp_dir(), "avo-test-138-{i}")
+        if fs.write_new(file, "") == Ok(()) { run(file) return }
+    }
+}
+
+fn run(file: str) {
+    defer { let _ = fs.remove_file(file) }
+    let mut log = Log { file: file, count: 0 }
+    println(pair(note(log, "a"), note(log, "b")))
+    let xs = [note(log, "x"), note(log, "y")]
+    println("{xs[0]}{note(log, "z")}{xs[1]}")
+    let chosen = note(log, "l") > 100 and note(log, "skipped") > 0
+    println(chosen)
+    println("{(work(log, false) ?? -1)} {(work(log, true) ?? -1)} {log.count}")
+
+    // A closure keeps the values from the moment of its creation, not the variables.
+    let mut words = ["p", "q"]
+    let save = saver(file, words)
+    words.push("r")
+    words[0] = "changed"
+    println(twice(save, 0) + twice(save, 1))
+    println(apply(adders(2), 1))
+    let snapshot = log.count
+    let seen = |n: i64| n + snapshot
+    log.count = 0
+    println(seen(1))
+    let kept = [save, seen]
+    println(apply(kept, 3))
+    println(fs.read_text(file) ?? "?")
+}

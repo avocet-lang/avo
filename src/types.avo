@@ -386,10 +386,18 @@ pub fn type_storage_class(t: TypeTable, id: i64) -> StorageClass {
         TypeTag.F32 => StorageClass.Scalar
         TypeTag.F64 => StorageClass.Scalar
         TypeTag.TypeParam => StorageClass.Unresolved
-        // Pool ids and foreign pointers are plain bit patterns without a counted object behind them.
-        TypeTag.Struct => if e.name == "std.arena.Id" or e.name == "ffi.Ptr" { StorageClass.Scalar } else { StorageClass.Heap }
+        // Pool ids, foreign pointers and time values are plain bit patterns without a counted object behind them.
+        TypeTag.Struct => if e.name == "std.arena.Id" or e.name == "ffi.Ptr" or is_time_name(e.name) { StorageClass.Scalar } else { StorageClass.Heap }
         _ => StorageClass.Heap
     }
+}
+
+fn is_time_name(name: str) -> bool { return name == "std.time.Duration" or name == "std.time.Instant" }
+
+// Duration and Instant are a number of nanoseconds in a slot of i64.
+pub fn type_is_time(t: TypeTable, id: i64) -> bool {
+    let e = t.entries[id]
+    return e.tag == TypeTag.Struct and is_time_name(e.name)
 }
 
 pub fn type_is_copy_scalar(t: TypeTable, id: i64) -> bool {
@@ -500,7 +508,7 @@ pub fn type_is_orderable(t: TypeTable, id: i64) -> bool {
         return true
     }
     let e = t.entries[id]
-    if e.tag == TypeTag.Struct and (e.name == "std.time.Duration" or e.name == "std.time.Instant") {
+    if e.tag == TypeTag.Struct and is_time_name(e.name) {
         return true
     }
     return false

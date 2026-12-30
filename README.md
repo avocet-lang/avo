@@ -9,7 +9,7 @@ Avo는 Avocet 언어로 작성하는 Avocet 컴파일러 프로젝트입니다. 
 
 ## 현재 상태
 
-Avo는 소스를 C11로 옮기고 외부 C 컴파일러로 실행 파일을 만듭니다. 표준 라이브러리, 계약, FFI, 태스크는 아직 지원하지 않아 Avo 자신을 컴파일하지는 못합니다. 주차별 진행은 [개발 일정](docs/schedule.md#진행-현황)에 있습니다. Week 07부터의 결과는 Linux에서만 검증했습니다. 구현된 부분은 다음과 같습니다.
+Avo는 소스를 C11로 옮기고 외부 C 컴파일러로 실행 파일을 만듭니다. 표준 라이브러리의 일부(JSON, 네트워크 등), 계약, FFI, 태스크는 아직 지원하지 않아 Avo 자신을 컴파일하지는 못합니다. 주차별 진행은 [개발 일정](docs/schedule.md#진행-현황)에 있습니다. Week 07부터의 결과는 Linux에서만 검증했습니다. 구현된 부분은 다음과 같습니다.
 
 - `src/source.avo`, `src/diag.avo`: 바이트 오프셋 기반 소스 위치, 줄·열(1-based Unicode scalar) 매핑, 진단 구조와 결정적 텍스트 출력
 - `src/token.avo`, `src/lexer.avo`: Avocet 전체 어휘 문법(식별자·키워드·수치 리터럴·이스케이프·삼중 문자열·보간 중첩·중첩 블록/문서 주석·shebang·연산자·어휘 진단)을 처리하는 선형 시간 렉서
@@ -26,9 +26,10 @@ Avo는 소스를 C11로 옮기고 외부 C 컴파일러로 실행 파일을 만�
 - `runtime/avo_rt.h`, `runtime/*.c`: 할당과 트랩([RFC-0003](docs/rfcs/0003-runtime-memory.md)), 참조 계수와 COW, 리스트·맵·문자열·pool 연산([RC와 COW](docs/design/rc-cow.md#런타임-계약))을 맡는 C11 런타임
 - `src/emit_c*.avo`: 소유권 변환을 마친 MIR을 C11로 변환([호출과 패턴](docs/design/calls-and-patterns.md))
 - `src/build.avo`: 생성한 C 코드와 런타임을 C 컴파일러로 빌드하고 실행([링크 노트](docs/design/link-notes.md))
+- `src/std_ops.avo`, `src/interp_std.avo`, `runtime/avo_sys.c`, `runtime/avo_os_*.c`: `std.fs`(비동기 함수 제외)·`path`·`env`·`io`·`process`·`time`([클로저와 외부 효과](docs/design/closures-and-effects.md))
 - `src/driver.avo`, `src/main.avo`: 컴파일 단계의 실행, 진단 출력, CLI
 
-`std.math.sqrt` 외 표준 라이브러리, 계약, 태스크와 `async` 블록, FFI는 `E4017`로 거부합니다. `Avocet.toml`의 패키지 버전은 컴파일러 기능의 완성을 뜻하지 않습니다.
+`std.url`·`std.mime`·`std.json`과 비동기 파일 함수, 계약, 태스크와 `async` 블록, FFI는 `E4017`로 거부합니다. `Avocet.toml`의 패키지 버전은 컴파일러 기능의 완성을 뜻하지 않습니다.
 
 ## 시작하기
 

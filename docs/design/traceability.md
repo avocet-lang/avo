@@ -43,8 +43,9 @@
 | RT-VAL | [RC와 COW의 런타임 계약](rc-cow.md#런타임-계약) | `runtime/avo_value.c`, `runtime/avo_list.c`, `runtime/avo_map.c`, `runtime/avo_str.c`, `runtime/avo_unicode.h` (참조 계수, 지연 해제, 복제, 동등성, 컬렉션과 문자열 연산) | `runtime/tests/value.c`, `collections.c`, `strings.c`, `scripts/test-runtime.mjs`, `scripts/check-release.mjs` |
 | RES-DEFER | [명세 §6.1](../spec.md), [RFC-0005](../rfcs/0005-resources-and-pool-id.md#defer) | `src/check_expr.avo`, `src/hir.avo`(`Defer`), `src/lower.avo`(`push_cleanup`, `close_scope`, `shared_return`) | `tests/run/109`–`112`, `scripts/check-scale.mjs`(`many_defers`, `nested_defers`) |
 | RES-POOL | [명세의 `Pool`/`Id`](../spec.md), [RFC-0005](../rfcs/0005-resources-and-pool-id.md) | `src/check_std.avo`, `src/types.avo`, `src/lower.avo`, `src/interp_val.avo`, `src/interp_builtins.avo`, `runtime/avo_pool.c` (식별성, 세대, 폐기, `E3026`) | `tests/run/113`–`115`, `runtime/tests/pool.c`, `interp_val` 인라인 테스트, `scripts/check-release.mjs`, `scripts/check-scale.mjs`(`pool_updates`) |
+| STD-EFFECT | [명세 §3·§5](../spec.md), [클로저와 외부 효과](closures-and-effects.md) | `src/std_ops.avo`, `src/lower.avo`(`lower_std_call`), `src/emit_c_ops.avo`(`std_builtin`), `src/interp_std.avo`, `runtime/avo_sys.c`, `runtime/avo_os_posix.c`, `avo_os_windows.c` (파일·경로·환경·입출력·프로세스·시간, 효과의 순서와 자원의 정리) | `std_ops` 인라인 테스트, `tests/run/135`–`141`, `runtime/tests/system.c`, `scripts/test-build.mjs`, `scripts/check-scale.mjs`(`emit_std_calls`) |
 
-소유권·스코프·별칭·공유·해제 계획·RC 변환·RC 검증은 단계별 CFG, 64비트 워드 배치와 RPO 희소 작업 목록을 사용한다. 규모 검사는 `scripts/check-scale.mjs`에서 수행한다. `match`/`?`/사용자 메서드 lowering, C11 백엔드·런타임과 FFI/태스크 실행은 후속 단계 대상이다. Windows 환경은 미검증이다.
+소유권·스코프·별칭·공유·해제 계획·RC 변환·RC 검증은 단계별 CFG, 64비트 워드 배치와 RPO 희소 작업 목록을 사용한다. 규모 검사는 `scripts/check-scale.mjs`에서 수행한다. 계약 절과 FFI/태스크 실행은 후속 단계 대상이다. Windows 환경은 미검증이다.
 
 ## 런타임의 ABI 가정과 플랫폼 차이
 

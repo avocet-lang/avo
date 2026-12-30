@@ -401,6 +401,12 @@ fn check_await_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) 
     return awaited_value(c, check_await_operand(c, e.node0, expect_ty), e.span)
 }
 
+// Interpolation has a text for durations, `print` has not.
+fn is_duration(c: check_env.Checker, ty: i64) -> bool {
+    let e = c.hir.types.entries[ty]
+    return e.tag == types.TypeTag.Struct and e.name == "std.time.Duration"
+}
+
 fn awaited_value(c: mut check_env.Checker, operand: i64, span: source.Span) -> i64 {
     let ty = c.hir.exprs[operand].ty
     if ty < 0 or ty >= c.hir.types.entries.len { return operand }
@@ -2282,7 +2288,7 @@ fn check_print_call(c: mut check_env.Checker, e: ast.ExprNode, name: str) -> i64
     let arg0_sp = c.cur_ast.exprs[arg0_ast].span
     let mut arg0_hir = check_expr(c, arg0_ast, -1)
     let arg_ty = c.hir.exprs[arg0_hir].ty
-    if arg_ty != types.TY_ERROR and not check_env.is_printable_type(c, arg_ty) {
+    if arg_ty != types.TY_ERROR and not check_env.is_printable_type(arg_ty) {
         let shown = try_desugar_display(c, arg0_hir, arg0_sp)
         if shown >= 0 {
             arg0_hir = shown
@@ -3099,7 +3105,7 @@ fn check_string_interp_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
             let expr_span = c.cur_ast.exprs[sp.expr].span
             let mut eh = check_expr(c, sp.expr, -1)
             let mut ety = c.hir.exprs[eh].ty
-            if ety != types.TY_ERROR and not check_env.is_printable_type(c, ety) {
+            if ety != types.TY_ERROR and not check_env.is_printable_type(ety) and not is_duration(c, ety) {
                 let shown = try_desugar_display(c, eh, expr_span)
                 if shown >= 0 {
                     eh = shown

@@ -27,13 +27,14 @@ Windows x86-64와 Linux x86-64에서 소스부터 실행 파일까지의 경로�
 | `types` | SC-01. 타입 표의 유일한 정의. 동일성·분류·호환성·변환 |
 | `ast`, `parser` | L2. 토큰 → AST와 구문 진단 |
 | `check*`, `hir` | L3·L4. 이름·타입 분석과 타입이 확정된 HIR |
+| `std_ops` | 표준 라이브러리 연산의 이름과 번호의 유일한 표 |
 | `mir`, `lower*`, `verify` | L5. 명시적 CFG와 불변식 검사 |
 | `own*` | L6. 이동·빌림·별칭 분석과 Dup·Drop·MakeUnique 삽입 |
 | `layout` | SC-04. 대상별 크기·정렬·필드 오프셋 |
 | `release` | SC-05. 값 기술자와 해제 지점. 계약은 [RFC-0004](0004-value-descriptors.md) |
 | `emit_c*` | L8. MIR → C11 |
 | `driver`, `build`, `main` | L9. 모듈 적재와 단계 실행, C 컴파일과 링크, CLI |
-| `runtime/avo_rt.h`, `runtime/*.c` | L10. 새로 작성하는 C11 런타임. 계약은 [RFC-0003](0003-runtime-memory.md) |
+| `runtime/avo_rt.h`, `runtime/*.c` | L10. 새로 작성하는 C11 런타임. 계약은 [RFC-0003](0003-runtime-memory.md). 운영체제에 의존하는 코드는 `avo_os_*.c`에만 둔다 |
 
 ### 컴파일 시간의 원칙
 

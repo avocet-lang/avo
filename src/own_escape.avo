@@ -6,6 +6,7 @@
 use source
 use types
 use mir
+use std_ops
 use own
 use own_borrow
 use own_rc
@@ -154,7 +155,8 @@ fn stored_argument(bid: i64) -> i64 {
 }
 
 fn builtin_is_non_escaping_observer(bid: i64) -> bool {
-    return bid == mir.BUILTIN_PRINT
+    return std_ops.is_std(bid)
+        or bid == mir.BUILTIN_PRINT
         or bid == mir.BUILTIN_PRINTLN
         or bid == mir.BUILTIN_NUM_TO_STR
         or bid == mir.BUILTIN_NUM_ABS

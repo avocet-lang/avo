@@ -1,0 +1,39 @@
+// Durations and instants are numbers of nanoseconds.
+use std.time
+
+struct Span { name: str, length: time.Duration }
+
+fn text(d: time.Duration) -> str { return "{d}" }
+fn total(ds: [time.Duration]) -> time.Duration {
+    let mut sum = time.ns(0)
+    for d in ds { sum = sum + d }
+    return sum
+}
+
+fn main() {
+    for n in [0, 1, 999, 1000, 1500, 999999, 1000000, 1000001, 61000000001, 9223372036854775807] {
+        println("{text(time.ns(n))} {text(time.ns(-n))} {time.ns(n).to_str()}")
+    }
+    println("{time.ns(-9223372036854775807 - 1)}")
+    println("{time.sec(2)} {time.ms(-3)} {time.us(7)} {time.secs_f64(1.5)} {time.secs_f64(-0.25)} {time.secs_f64(1e300)} {time.secs_f64(-1e300)} {time.secs_f64(0.0 / 0.0)}")
+    println("{time.ms(5):>10}|{time.ms(5):*^12}|{time.ms(5):<6}|{time.sec(12):.2}|")
+    let d = time.ns(-1500000001)
+    println("{d.as_nanos()} {d.as_micros()} {d.as_millis()} {d.as_secs()} {d.as_secs_f64()} {d.abs()} {d.mul(-3)} {d.div(2)} {d.div(-7)}")
+    println("{d + time.sec(2)} {d - time.sec(2)} {d < time.ns(0)} {d == time.ns(-1500000001)} {d != d} {time.ms(1) >= time.us(1000)}")
+    let mut spans = [Span { name: "a", length: time.ms(3) }, Span { name: "b", length: time.us(20) }]
+    spans.push(Span { name: "c", length: total([time.ms(1), time.us(2), time.ns(3)]) })
+    spans[0].length = spans[0].length.mul(2)
+    for s in spans.sort_by(|x, y| x.length < y.length) { println("{s.name} {s.length}") }
+    let by_name = {"x": time.sec(1), "y": time.sec(2)}
+    let missing: time.Duration? = by_name.get("z")
+    println("{by_name["y"]} {missing ?? time.ns(4)} {[time.ns(1)] == [time.ns(1)]}")
+    let start = time.now()
+    let later = start.plus(time.sec(3))
+    println("{later.since(start)} {start.since(later)} {later > start} {start == start}")
+    let shift = |x: time.Duration| x + later.since(start)
+    println("{shift(time.ms(500))}")
+    time.sleep(time.ms(15))
+    time.sleep(time.ns(-5))
+    let waited = start.elapsed()
+    println("{waited >= time.ms(15)} {waited < time.sec(20)} {time.now() >= start} {time.unix_ms() > 1700000000000}")
+}

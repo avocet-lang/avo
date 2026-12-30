@@ -1,12 +1,13 @@
-use std.time
+use std.url
+use std.mime
 
 fn wait(n: i64) -> i64 {
     match n {
         0 => return n
         _ => return n + 1
     }
-    let d = time.ms(n)
-    return d.as_millis()
+    let u = url.parse("http://a/{n}")
+    return (mime.from_extension("png") ?? "").len
 }
 
 fn main() {
