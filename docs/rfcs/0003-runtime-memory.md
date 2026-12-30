@@ -69,7 +69,7 @@ C 백엔드가 이 함수들을 호출한다. 참조 계수와 자식 해제는 
 
 ## 검증 계획과 결과
 
-`scripts/test-runtime.mjs`가 `runtime/tests/*.c`를 GCC `-O2`, GCC `-O0 -DAVO_RT_CHECK`, GCC ASan·UBSan·LSan(Linux), clang `-O2`로 빌드해 실행한다. 레코드·문자열·리스트가 중첩된 값을 만들면서 할당을 하나씩 모두 실패시켜 각 부분 상태를 해제할 수 있는지 확인한다. 종료 코드와 출력은 별도 프로세스로 확인하고, 배포용 빌드에 시험 기호가 없는지도 본다. Linux에서 통과했으며 Windows에서는 실행하지 못했다.
+`scripts/test-runtime.mjs`가 `runtime/tests/*.c`를 GCC `-O2`, GCC `-O0 -DAVO_RT_CHECK`, GCC ASan·UBSan·LSan(Linux), clang `-O2`로 빌드해 실행한다. 레코드·문자열·리스트가 중첩된 값을 만들면서 할당을 하나씩 모두 실패시켜 각 부분 상태를 해제할 수 있는지 확인한다. 종료 코드와 출력은 별도 프로세스로 확인하고, 배포용 빌드에 시험 기호가 없는지도 본다. Linux에서 통과했다. Windows 대상의 결과는 [RFC-0007](0007-runtime-abi.md#검증-계획과-결과)에 있다.
 
 ## 미결 사항
 

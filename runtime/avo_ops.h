@@ -32,20 +32,14 @@ typedef uint8_t avo_unit; /* the only value is 0 */
 #define AVO_STATIC_CLOSURE(name, kind, function) \
     static avo_closure name = {{1, kind, (uint32_t)AVO_C_CLOSURE | AVO_F_IMMORTAL}, (avo_code)(function), 0, NULL}
 
-static inline void *avo_list_at(const void *list, int64_t index, uint64_t stride, const char *where) {
+AVO_WITHIN static inline void *avo_list_at(const void *list, int64_t index, uint64_t stride, const char *where) {
     const avo_list *l = list;
     if ((uint64_t)index >= l->length) avo_index_trap(index, l->length, where);
     return (char *)l->data + (uint64_t)index * stride;
 }
 
-static inline void *avo_list_at_unsigned(const void *list, uint64_t index, uint64_t stride, const char *where) {
-    const avo_list *l = list;
-    if (index >= l->length) avo_index_trap_unsigned(index, l->length, where);
-    return (char *)l->data + index * stride;
-}
-
 /* Stores a counted value and gives up the one that was there. */
-static inline void avo_store(void *slot, void *value) {
+static inline void avo_store(AVO_CHANGES void *slot, AVO_MOVES void *value) {
     void *old = *(void **)slot;
     *(void **)slot = value;
     avo_drop(old);
@@ -106,16 +100,6 @@ static inline uint32_t avo_shift_count_unsigned(uint64_t count, const char *coun
     static inline T avo_clamp_##name(T a, T low, T high, const char *where) {                        \
         if (low > high) avo_clamp_trap(low, high, #name, where);                                     \
         return a < low ? low : a > high ? high : a;                                                  \
-    }                                                                                                \
-    static inline T avo_##name##_from_i64(int64_t v, const char *where) {                            \
-        T r;                                                                                         \
-        if (__builtin_add_overflow(v, INT64_C(0), &r)) avo_trap("E3021", AVO_NO_FIT(#name), where);  \
-        return r;                                                                                    \
-    }                                                                                                \
-    static inline T avo_##name##_from_u64(uint64_t v, const char *where) {                           \
-        T r;                                                                                         \
-        if (__builtin_add_overflow(v, UINT64_C(0), &r)) avo_trap("E3021", AVO_NO_FIT(#name), where); \
-        return r;                                                                                    \
     }
 
 #define AVO_UNSIGNED(name, T, U)                                                                     \
@@ -135,17 +119,6 @@ static inline uint32_t avo_shift_count_unsigned(uint64_t count, const char *coun
     static inline T avo_clamp_##name(T a, T low, T high, const char *where) {                        \
         if (low > high) avo_clamp_trap_unsigned(low, high, #name, where);                            \
         return a < low ? low : a > high ? high : a;                                                  \
-    }                                                                                                \
-    static inline T avo_##name##_from_i64(int64_t v, const char *where) {                            \
-        T r;                                                                                         \
-        if (v < 0) avo_trap("E3021", "Integer overflow: negative value does not fit in '" #name "'.", where); \
-        if (__builtin_add_overflow(v, INT64_C(0), &r)) avo_trap("E3021", AVO_NO_FIT(#name), where);  \
-        return r;                                                                                    \
-    }                                                                                                \
-    static inline T avo_##name##_from_u64(uint64_t v, const char *where) {                           \
-        T r;                                                                                         \
-        if (__builtin_add_overflow(v, UINT64_C(0), &r)) avo_trap("E3021", AVO_NO_FIT(#name), where); \
-        return r;                                                                                    \
     }
 
 AVO_SIGNED(i8, int8_t, uint32_t, INT8_MIN)
@@ -156,6 +129,41 @@ AVO_UNSIGNED(u8, uint8_t, uint32_t)
 AVO_UNSIGNED(u16, uint16_t, uint32_t)
 AVO_UNSIGNED(u32, uint32_t, uint32_t)
 AVO_UNSIGNED(u64, uint64_t, uint64_t)
+
+/* Conversions to a type that does not hold every value of the source. */
+#define AVO_FROM_I64(name, T)                                                                        \
+    static inline T avo_##name##_from_i64(int64_t v, const char *where) {                            \
+        T r;                                                                                         \
+        if (__builtin_add_overflow(v, INT64_C(0), &r)) avo_trap("E3021", AVO_NO_FIT(#name), where);  \
+        return r;                                                                                    \
+    }
+#define AVO_UNSIGNED_FROM_I64(name, T)                                                               \
+    static inline T avo_##name##_from_i64(int64_t v, const char *where) {                            \
+        T r;                                                                                         \
+        if (v < 0) avo_trap("E3021", "Integer overflow: negative value does not fit in '" #name "'.", where); \
+        if (__builtin_add_overflow(v, INT64_C(0), &r)) avo_trap("E3021", AVO_NO_FIT(#name), where);  \
+        return r;                                                                                    \
+    }
+#define AVO_FROM_U64(name, T)                                                                        \
+    static inline T avo_##name##_from_u64(uint64_t v, const char *where) {                           \
+        T r;                                                                                         \
+        if (__builtin_add_overflow(v, UINT64_C(0), &r)) avo_trap("E3021", AVO_NO_FIT(#name), where); \
+        return r;                                                                                    \
+    }
+AVO_FROM_I64(i8, int8_t)
+AVO_FROM_I64(i16, int16_t)
+AVO_FROM_I64(i32, int32_t)
+AVO_UNSIGNED_FROM_I64(u8, uint8_t)
+AVO_UNSIGNED_FROM_I64(u16, uint16_t)
+AVO_UNSIGNED_FROM_I64(u32, uint32_t)
+AVO_UNSIGNED_FROM_I64(u64, uint64_t)
+AVO_FROM_U64(i8, int8_t)
+AVO_FROM_U64(i16, int16_t)
+AVO_FROM_U64(i32, int32_t)
+AVO_FROM_U64(i64, int64_t)
+AVO_FROM_U64(u8, uint8_t)
+AVO_FROM_U64(u16, uint16_t)
+AVO_FROM_U64(u32, uint32_t)
 
 /* --- Floats --------------------------------------------------------------------------------------- */
 

@@ -67,12 +67,15 @@ node scripts/check-mir.mjs --no-build         # MIR 덤프·검증 회귀 확인
 node scripts/compare-run.mjs --no-build       # 기준 컴파일러와 RC 검사 모드 실행·트랩 대조
 node scripts/compare-native.mjs --no-build    # C 백엔드의 실행 결과를 인터프리터·기준 컴파일러와 대조
 node scripts/test-abi.mjs --no-build          # 따로 컴파일한 C 코드와의 호출 규약 대조(Linux·Windows)
+node scripts/check-runtime-abi.mjs --no-build # 런타임 기호·소유권 표시·버전 검사 (--write: 기호 목록 갱신)
+node scripts/test-windows-target.mjs --no-build # Windows x64용 코드를 Linux에서 실행해 인터프리터와 대조
 node scripts/test-build.mjs --no-build        # avo build·run·test 명령 검사
 node scripts/check-scale.mjs --no-build       # 컴파일 시간 증가율 검증
 node scripts/check-layout.mjs --no-build      # GCC·clang(Windows 대상 포함) C11 정적 크기·정렬·오프셋 검증
 node scripts/test-runtime.mjs --no-build      # C 런타임 시험(GCC·clang, 검사 빌드, ASan/UBSan)
 node scripts/check-release.mjs --no-build     # 값 기술자 표를 런타임과 컴파일해 중첩·부분 값 해제 검증
 node scripts/check-layout.mjs --no-build --sanitize # Linux ASan/UBSan 실행 (LSan 제외)
+node scripts/env-info.mjs --no-build          # 도구와 입력의 버전·해시 출력 (--write: docs/reports/에 기록)
 ```
 
 `avo`는 기존 `avocet`으로 빌드합니다. `avo build`의 옵션과 환경 변수는 [링크 노트](docs/design/link-notes.md)에 있습니다.
@@ -113,7 +116,8 @@ avo/
 │   ├── check/                   # 타입·가변성(E2042)·별칭(E2041)·초기화·상수·정적 경계 진단 비교 테스트
 │   ├── mir/                     # MIR 기대 덤프와 E4017 위치 테스트
 │   ├── own/                     # 소유권·빌림·공유(mutation-site)·해제 계획 골든 덤프 테스트
-│   └── run/                     # `avo interp` vs 기준 구현, 네이티브 실행·트랩 비교 테스트
+│   ├── run/                     # `avo interp` vs 기준 구현, 네이티브 실행·트랩 비교 테스트
+│   └── traps/                   # 모든 test가 트랩하는 프로그램
 ├── scripts/                     # 비교·회귀·선형 시간 검증 스크립트 (`compare-*.mjs`, `check-*.mjs`, `test-*.mjs`)
 └── docs/                        # 언어 명세, 설계 문서, 개발 계획·일정·로그
 ```

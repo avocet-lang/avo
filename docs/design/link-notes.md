@@ -1,6 +1,6 @@
 # 실행 파일 생성과 링크
 
-- **상태**: 구현됨 (Week 22). Linux에서 검증했고 Windows에서는 실행하지 못했다.
+- **상태**: 구현됨 (Week 22). Linux에서 검증했고 Windows에서는 실행하지 못했다. Windows용으로 만든 코드를 Linux에서 실행한 결과는 [RFC-0007](../rfcs/0007-runtime-abi.md#검증-계획과-결과)에 있다.
 - **기준**: [RFC-0001 코드 생성](../rfcs/0001-compiler-architecture.md#코드-생성-c11-출력과-외부-c-컴파일러)
 - **구현**: `src/build.avo`, `src/main.avo`
 
@@ -43,13 +43,13 @@
 | `AVO_CFLAGS` | 빈칸으로 나눈 추가 옵션. 기본 옵션 뒤에 붙으므로 `-O0`으로 바꿀 수 있다. |
 | `AVO_HOME` | `runtime/`이 있는 폴더. 적었는데 런타임이 없으면 다른 곳을 찾지 않고 오류를 낸다. |
 
-`AVO_HOME`이 없으면 `avo` 실행 파일의 폴더와 그 위 두 폴더에서 `runtime/`을 찾는다. 설치한 배치(`bin/avo`, `runtime/`)와 이 저장소의 빌드 결과(`target-linux/debug/avo`)에 모두 맞는다.
+`AVO_HOME`이 없으면 `avo` 실행 파일의 폴더와 그 위 두 폴더에서 `runtime/`을 찾는다. 설치한 배치(`bin/avo`, `runtime/`)와 이 저장소의 빌드 결과(`target-linux/debug/avo`)에 모두 맞는다. 찾은 런타임의 버전이 컴파일러와 다르면 [오류로 끝난다](../rfcs/0007-runtime-abi.md#버전).
 
 ## 플랫폼별 제약
 
 | 항목 | Linux x86-64 | Windows x86-64 |
 | --- | --- | --- |
-| 검증 | GCC 13, clang 19 | 실행하지 못함. 아래는 설계와 문서에 근거한 가정이다. |
+| 검증 | GCC와 clang. 버전은 [검증 환경](../reports/environment-linux.md)에 있다. | 실행하지 못함. 아래는 설계와 문서에 근거한 가정이다. |
 | C 컴파일러 | GCC나 clang | MinGW-w64의 GCC나 clang. MSVC의 `cl`은 GNU 확장과 옵션이 달라 지원하지 않는다. |
 | 실행 파일 이름 | 확장자 없음 | `.exe` |
 | 경로 구분 | `/` | `std.path`는 `/`로 잇는다. C 컴파일러와 Windows API가 모두 받아들인다. 정적 문자열의 `\`는 이스케이프한다. |

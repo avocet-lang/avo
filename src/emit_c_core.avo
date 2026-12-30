@@ -8,6 +8,9 @@ use layout
 use release
 use ieee754
 
+// AVO_ABI_VERSION of the runtime that this compiler writes programs for.
+pub const RUNTIME_ABI: i64 = 1
+
 pub struct Emitter {
     pub sources: [source.SourceFile]
     pub p: mir.MirProgram
@@ -249,8 +252,7 @@ pub fn project(e: mut Emitter, text: str, ty: i64, id: i64) -> Expr {
     if pr.kind == mir.ProjectionKind.ListIndex {
         let index = operand(e, pr.index)
         let stride = e.r.descs[desc_of(e, ty)].size
-        let suffix = if types.type_is_unsigned_int(e.p.operands[pr.index].ty) { "_unsigned" } else { "" }
-        return Expr { text: "(*({t} *)avo_list_at{suffix}({text}, {index.text}, {stride}, {position(e, pr.span)}))", traps: true }
+        return Expr { text: "(*({t} *)avo_list_at({text}, {index.text}, {stride}, {position(e, pr.span)}))", traps: true }
     }
     if pr.kind == mir.ProjectionKind.MapKey {
         let key = operand(e, pr.index)

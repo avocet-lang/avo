@@ -265,7 +265,7 @@ static void operations_match_a_model(void) {
 }
 
 int main(void) {
-    avo_rt_start(table, TABLE_SIZE);
+    avo_rt_start(AVO_ABI_VERSION, table, TABLE_SIZE);
     RUN(ids_name_one_value);
     RUN(other_pools_reject_an_id);
     RUN(slots_are_reused_last_in_first_out);

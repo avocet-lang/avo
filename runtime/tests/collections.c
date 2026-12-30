@@ -408,7 +408,7 @@ static void a_key_may_come_from_the_map(void) {
 }
 
 int main(void) {
-    avo_rt_start(table, TABLE_SIZE);
+    avo_rt_start(AVO_ABI_VERSION, table, TABLE_SIZE);
     RUN(writes_do_not_reach_other_owners);
     RUN(static_objects_are_copied_before_a_write);
     RUN(failures_change_nothing);

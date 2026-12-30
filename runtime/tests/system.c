@@ -290,7 +290,7 @@ static void missing_standard_streams(void) {
 #endif
 
 int main(void) {
-    avo_rt_start(table, TABLE_SIZE);
+    avo_rt_start(AVO_ABI_VERSION, table, TABLE_SIZE);
 #ifndef _WIN32
     char folder[] = "/tmp/avo-system-XXXXXX";
     if (!mkdtemp(folder) || chdir(folder) != 0) return 1;

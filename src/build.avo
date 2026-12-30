@@ -15,6 +15,7 @@ use release
 use interp
 use driver
 use emit_c
+use emit_c_core
 
 // Limits of the programs that Avo starts. The compiler also needs a bound for its messages.
 const COMPILE_MS: i64 = 1800000
@@ -70,6 +71,15 @@ fn failed(what: str, reason: str) -> i32 {
 // --- Finding the runtime and the C compiler ---
 
 fn has_runtime(dir: str) -> bool { return fs.is_file(path.join(dir, "avo_ops.h")) }
+
+// The AVO_ABI_VERSION of a runtime, or an empty text.
+fn runtime_version(dir: str) -> str {
+    let mark = "#define AVO_ABI_VERSION "
+    for line in (fs.read_text(path.join(dir, "avo_rt.h")) ?? "").split("\n") {
+        if line.starts_with(mark) { return line.slice(mark.len, line.len).trim() }
+    }
+    return ""
+}
 
 // The path of this executable. A name without a folder was found through PATH.
 fn own_folder() -> str {
@@ -162,6 +172,10 @@ async fn compile_c(source_file: str, output: str, work: str) -> i32 {
     let runtime = match find_runtime() {
         Some(dir) => dir
         none => return failed("the Avo runtime was not found", "set AVO_HOME to the folder that contains 'runtime'")
+    }
+    let version = runtime_version(runtime)
+    if version != "{emit_c_core.RUNTIME_ABI}" {
+        return failed("the Avo runtime in '{runtime}' does not fit this compiler", "it has version '{version}' of the runtime ABI, not '{emit_c_core.RUNTIME_ABI}'")
     }
     let mut args = C_FLAGS.split(" ")
     for flag in (env.var("AVO_CFLAGS") ?? "").split(" ") { if not flag.is_empty() { args.push(flag) } }

@@ -1,0 +1,195 @@
+// Every integer operation at every width, at the limits of the type.
+
+fn ops_i8(a: i8, b: i8, n: i64, m: u64) {
+    println("i8 {a + b} {a - b} {a * b} {a / b} {a % b} {a.min(b)} {a.max(b)} {a.clamp(b, b + 1)}")
+    println("{a << n} {a >> n} {a << m} {a >> m} {a & b} {a | b} {a ^ b} {~a} {a < b} {a == b}")
+    let mut c = a
+    c += b
+    c -= 1
+    c *= 2
+    c /= 3
+    c %= 5
+    c <<= n
+    c >>= m
+    println("{c} {-a} {a.abs()} {(-a).abs()}")
+}
+
+fn limits_i8(low: i8, high: i8, one: i8, two: i8) {
+    println("i8 {low} {high} {low + one - one} {high - one + one} {high / two * two} {low / two * two} {high % two}")
+    println("{high >> 7} {low >> 7} {one << 7} {high << 1} {low.min(high)} {low.max(high)} {one.clamp(low, high)} {high * one} {low / one} {low % -one} {-high}")
+}
+
+fn ops_i16(a: i16, b: i16, n: i64, m: u64) {
+    println("i16 {a + b} {a - b} {a * b} {a / b} {a % b} {a.min(b)} {a.max(b)} {a.clamp(b, b + 1)}")
+    println("{a << n} {a >> n} {a << m} {a >> m} {a & b} {a | b} {a ^ b} {~a} {a < b} {a == b}")
+    let mut c = a
+    c += b
+    c -= 1
+    c *= 2
+    c /= 3
+    c %= 5
+    c <<= n
+    c >>= m
+    println("{c} {-a} {a.abs()} {(-a).abs()}")
+}
+
+fn limits_i16(low: i16, high: i16, one: i16, two: i16) {
+    println("i16 {low} {high} {low + one - one} {high - one + one} {high / two * two} {low / two * two} {high % two}")
+    println("{high >> 15} {low >> 15} {one << 15} {high << 1} {low.min(high)} {low.max(high)} {one.clamp(low, high)} {high * one} {low / one} {low % -one} {-high}")
+}
+
+fn ops_i32(a: i32, b: i32, n: i64, m: u64) {
+    println("i32 {a + b} {a - b} {a * b} {a / b} {a % b} {a.min(b)} {a.max(b)} {a.clamp(b, b + 1)}")
+    println("{a << n} {a >> n} {a << m} {a >> m} {a & b} {a | b} {a ^ b} {~a} {a < b} {a == b}")
+    let mut c = a
+    c += b
+    c -= 1
+    c *= 2
+    c /= 3
+    c %= 5
+    c <<= n
+    c >>= m
+    println("{c} {-a} {a.abs()} {(-a).abs()}")
+}
+
+fn limits_i32(low: i32, high: i32, one: i32, two: i32) {
+    println("i32 {low} {high} {low + one - one} {high - one + one} {high / two * two} {low / two * two} {high % two}")
+    println("{high >> 31} {low >> 31} {one << 31} {high << 1} {low.min(high)} {low.max(high)} {one.clamp(low, high)} {high * one} {low / one} {low % -one} {-high}")
+}
+
+fn ops_i64(a: i64, b: i64, n: i64, m: u64) {
+    println("i64 {a + b} {a - b} {a * b} {a / b} {a % b} {a.min(b)} {a.max(b)} {a.clamp(b, b + 1)}")
+    println("{a << n} {a >> n} {a << m} {a >> m} {a & b} {a | b} {a ^ b} {~a} {a < b} {a == b}")
+    let mut c = a
+    c += b
+    c -= 1
+    c *= 2
+    c /= 3
+    c %= 5
+    c <<= n
+    c >>= m
+    println("{c} {-a} {a.abs()} {(-a).abs()}")
+}
+
+fn limits_i64(low: i64, high: i64, one: i64, two: i64) {
+    println("i64 {low} {high} {low + one - one} {high - one + one} {high / two * two} {low / two * two} {high % two}")
+    println("{high >> 63} {low >> 63} {one << 63} {high << 1} {low.min(high)} {low.max(high)} {one.clamp(low, high)} {high * one} {low / one} {low % -one} {-high}")
+}
+
+fn ops_u8(a: u8, b: u8, n: i64, m: u64) {
+    println("u8 {a + b} {a - b} {a * b} {a / b} {a % b} {a.min(b)} {a.max(b)} {a.clamp(b, b + 1)}")
+    println("{a << n} {a >> n} {a << m} {a >> m} {a & b} {a | b} {a ^ b} {~a} {a < b} {a == b}")
+    let mut c = a
+    c += b
+    c -= 1
+    c *= 2
+    c /= 3
+    c %= 5
+    c <<= n
+    c >>= m
+    println("{c} {a.abs()}")
+}
+
+fn limits_u8(low: u8, high: u8, one: u8, two: u8) {
+    println("u8 {low} {high} {low + one - one} {high - one + one} {high / two * two} {low / two * two} {high % two}")
+    println("{high >> 7} {low >> 7} {one << 7} {high << 1} {low.min(high)} {low.max(high)} {one.clamp(low, high)} {high * one}")
+}
+
+fn ops_u16(a: u16, b: u16, n: i64, m: u64) {
+    println("u16 {a + b} {a - b} {a * b} {a / b} {a % b} {a.min(b)} {a.max(b)} {a.clamp(b, b + 1)}")
+    println("{a << n} {a >> n} {a << m} {a >> m} {a & b} {a | b} {a ^ b} {~a} {a < b} {a == b}")
+    let mut c = a
+    c += b
+    c -= 1
+    c *= 2
+    c /= 3
+    c %= 5
+    c <<= n
+    c >>= m
+    println("{c} {a.abs()}")
+}
+
+fn limits_u16(low: u16, high: u16, one: u16, two: u16) {
+    println("u16 {low} {high} {low + one - one} {high - one + one} {high / two * two} {low / two * two} {high % two}")
+    println("{high >> 15} {low >> 15} {one << 15} {high << 1} {low.min(high)} {low.max(high)} {one.clamp(low, high)} {high * one}")
+}
+
+fn ops_u32(a: u32, b: u32, n: i64, m: u64) {
+    println("u32 {a + b} {a - b} {a * b} {a / b} {a % b} {a.min(b)} {a.max(b)} {a.clamp(b, b + 1)}")
+    println("{a << n} {a >> n} {a << m} {a >> m} {a & b} {a | b} {a ^ b} {~a} {a < b} {a == b}")
+    let mut c = a
+    c += b
+    c -= 1
+    c *= 2
+    c /= 3
+    c %= 5
+    c <<= n
+    c >>= m
+    println("{c} {a.abs()}")
+}
+
+fn limits_u32(low: u32, high: u32, one: u32, two: u32) {
+    println("u32 {low} {high} {low + one - one} {high - one + one} {high / two * two} {low / two * two} {high % two}")
+    println("{high >> 31} {low >> 31} {one << 31} {high << 1} {low.min(high)} {low.max(high)} {one.clamp(low, high)} {high * one}")
+}
+
+fn ops_u64(a: u64, b: u64, n: i64, m: u64) {
+    println("u64 {a + b} {a - b} {a * b} {a / b} {a % b} {a.min(b)} {a.max(b)} {a.clamp(b, b + 1)}")
+    println("{a << n} {a >> n} {a << m} {a >> m} {a & b} {a | b} {a ^ b} {~a} {a < b} {a == b}")
+    let mut c = a
+    c += b
+    c -= 1
+    c *= 2
+    c /= 3
+    c %= 5
+    c <<= n
+    c >>= m
+    println("{c} {a.abs()}")
+}
+
+fn limits_u64(low: u64, high: u64, one: u64, two: u64) {
+    println("u64 {low} {high} {low + one - one} {high - one + one} {high / two * two} {low / two * two} {high % two}")
+    println("{high >> 63} {low >> 63} {one << 63} {high << 1} {low.min(high)} {low.max(high)} {one.clamp(low, high)} {high * one}")
+}
+
+fn from_i64(n: i64) {
+    println("{i8(n)} {i16(n)} {i32(n)} {i64(n)} {u8(n)} {u16(n)} {u32(n)} {u64(n)}")
+}
+
+fn from_u64(n: u64) {
+    println("{i8(n)} {i16(n)} {i32(n)} {i64(n)} {u8(n)} {u16(n)} {u32(n)} {u64(n)}")
+}
+
+fn main() {
+    limits_i8(-128, 127, 1, 2)
+    ops_i8(-7, 3, 1, 2)
+    ops_i8(29, 3, 1, 2)
+    ops_i8(31, 4, 1, 0)
+    limits_i16(-32768, 32767, 1, 2)
+    ops_i16(-7, 3, 1, 2)
+    ops_i16(29, 3, 1, 2)
+    ops_i16(8191, 4, 1, 0)
+    limits_i32(-2147483648, 2147483647, 1, 2)
+    ops_i32(-7, 3, 1, 2)
+    ops_i32(29, 3, 1, 2)
+    ops_i32(536870911, 4, 1, 0)
+    limits_i64(-9223372036854775808, 9223372036854775807, 1, 2)
+    ops_i64(-7, 3, 1, 2)
+    ops_i64(29, 3, 1, 2)
+    ops_i64(2305843009213693951, 4, 1, 0)
+    limits_u8(0, 255, 1, 2)
+    ops_u8(29, 3, 1, 2)
+    ops_u8(63, 4, 1, 0)
+    limits_u16(0, 65535, 1, 2)
+    ops_u16(29, 3, 1, 2)
+    ops_u16(16383, 4, 1, 0)
+    limits_u32(0, 4294967295, 1, 2)
+    ops_u32(29, 3, 1, 2)
+    ops_u32(1073741823, 4, 1, 0)
+    limits_u64(0, 18446744073709551615, 1, 2)
+    ops_u64(29, 3, 1, 2)
+    ops_u64(4611686018427387903, 4, 1, 0)
+    from_i64(100)
+    from_i64(0)
+    from_u64(127)
+}

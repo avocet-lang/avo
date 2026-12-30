@@ -10,6 +10,7 @@
 | [기준 커밋 문서 목록](research/source-inventory-40cfdff.md) · [의미 규칙 추적표](research/semantic-trace.md) · [기준 커밋 경로 확인](research/commit-40cfdff-map.md) | Phase 0 조사 기준, 규칙별 근거와 미확인 사항. 기존 조사 자료는 이력으로 보존 |
 | [3주차 고정 커밋 기준선](research/baseline/pinned-40cfdff.md) · [독립 구현 범위](research/week03-scope.md) | 양 운영체제 실행 결과, 재현 절차와 초기 구현·ABI 제안 |
 | [`workspace/`](workspace/README.md) | Week 07–30의 구현 위임 지시서 초안 |
+| `design/`, `reports/` | 설계 문서, 검증 환경과 결과의 기록 |
 | `logs/` | 주차별 개발 로그 · [템플릿](logs/template.md) |
 | `rfcs/` | 주요 변경 제안과 결정 이력 · [템플릿](rfcs/template.md) |
 | `hotfix/` | 긴급 수정 내역 · [템플릿](hotfix/template.md) |

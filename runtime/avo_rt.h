@@ -1,11 +1,23 @@
 /* Avo runtime interface. Contracts: docs/rfcs/0002-value-layout.md (layout), 0003-runtime-memory.md (memory),
-   0004-value-descriptors.md (descriptors and release), 0005-resources-and-pool-id.md (pools). */
+   0004-value-descriptors.md (descriptors and release), 0005-resources-and-pool-id.md (pools), 0007-runtime-abi.md
+   (symbols, ownership and versions). */
 #ifndef AVO_RT_H
 #define AVO_RT_H
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+/* Changes with every incompatible change of this header or of avo_ops.h. The compiler writes the version that it was
+   made for into every program. scripts/check-runtime-abi.mjs notices a change without a new version. */
+#define AVO_ABI_VERSION 1
+
+/* Ownership of the objects in arguments and results. Without a mark, an argument is borrowed for the time of the call
+   and a returned object is a reference that the caller owns. The marks have no effect on the C code. */
+#define AVO_MOVES   /* the function takes over the reference, or the value in the slot that the pointer names */
+#define AVO_CHANGES /* the function changes the object, which only the caller may own */
+#define AVO_SHARES  /* the function adds a reference, which is its result */
+#define AVO_WITHIN  /* the result points into an argument and is valid until that object changes */
 
 /* --- Objects --------------------------------------------------------------------------------- */
 
@@ -135,8 +147,9 @@ extern uint32_t avo_rt_desc_count;
 
 #define AVO_EXIT_TRAP 101
 
-/* Must run before any other runtime function. `descs` stays in use until the process ends. */
-void avo_rt_start(const avo_desc *descs, uint32_t count);
+/* Must run before any other runtime function. `version` is the AVO_ABI_VERSION that the program was translated for; the
+   process ends if it is not the version of this library. `descs` stays in use until the process ends. */
+void avo_rt_start(uint32_t version, const avo_desc *descs, uint32_t count);
 
 /* Writes buffered output and ends the process. Values still owned by the program are not released. */
 _Noreturn void avo_exit(int code);
@@ -170,9 +183,6 @@ extern uintptr_t avo_stack_limit;
 /* Ends the process, or the test, like a trap. */
 _Noreturn void avo_stack_overflow(const char *function, const char *where);
 
-/* Reports exhausted memory or an unrepresentable size and exits with AVO_EXIT_TRAP. */
-_Noreturn void avo_out_of_memory(uint64_t count, uint64_t size);
-
 /* Reports a broken runtime invariant: a compiler or runtime defect, never a user error. */
 _Noreturn void avo_internal_error(const char *message);
 
@@ -197,19 +207,18 @@ avo_list *avo_list_new(uint32_t kind, uint64_t capacity, uint64_t stride);
 avo_closure *avo_closure_new(uint32_t kind, avo_code code, uint64_t capture_count, uint64_t capture_size);
 
 /* Makes room for `extra` more elements in a list that the caller owns alone. */
-void avo_list_reserve(avo_list *l, uint64_t extra, uint64_t stride);
+void avo_list_reserve(AVO_CHANGES avo_list *l, uint64_t extra, uint64_t stride);
 
 /* Frees the storage of one object: its own buffer and the object. The caller has already released or moved
    out all values stored in it. */
-void avo_obj_free(avo_obj *o);
+void avo_obj_free(AVO_MOVES avo_obj *o);
 
 /* --- Counting ---------------------------------------------------------------------------------- */
 
-/* The contract is in docs/design/rc-cow.md. In all functions below, an object argument is borrowed and a returned
-   object is owned by the caller, unless the comment says that a value is moved in. */
+/* The contract is in docs/design/rc-cow.md. */
 
 /* Adds one reference. 2^64 references cannot exist, so the count cannot overflow. */
-static inline void *avo_dup(void *object) {
+static inline void *avo_dup(AVO_SHARES void *object) {
     avo_obj *o = object;
     if (o && !(o->flags & AVO_F_IMMORTAL)) o->rc++;
     return object;
@@ -217,13 +226,13 @@ static inline void *avo_dup(void *object) {
 
 /* Gives up one reference. After the last one, the object and everything that only it owned are released
    without recursion and without allocating memory. NULL and static objects are ignored. */
-void avo_drop(void *object);
+void avo_drop(AVO_MOVES void *object);
 
 /* A copy of the object itself. The values in it are shared: each gets one more reference. */
 void *avo_clone(const void *object);
 
 /* Returns an object with the same value that only the caller owns, and takes over the caller's reference. */
-static inline void *avo_unique(void *object) {
+static inline void *avo_unique(AVO_MOVES void *object) {
     avo_obj *o = object;
     if (o->rc == 1 && !(o->flags & AVO_F_IMMORTAL)) return object;
     void *copy = avo_clone(object);
@@ -240,19 +249,18 @@ bool avo_equal(uint32_t desc, const void *a, const void *b);
 #define AVO_NONE 0u
 #define AVO_SOME 1u
 
-/* Optionals of the type `kind`. `value` points to a slot whose value is moved in. */
+/* Optionals of the type `kind`. `value` points to a slot. */
 avo_tagged *avo_none(uint32_t kind);
-avo_tagged *avo_some(uint32_t kind, const void *value);
+avo_tagged *avo_some(uint32_t kind, AVO_MOVES const void *value);
 
 /* --- Lists ----------------------------------------------------------------------------------- */
 
-/* Elements are passed as pointers to slots. Functions that change a list need one that the caller owns alone.
-   `opt` and `kind` are the descriptors of the result type, `where` is the source position for a trap. */
-void avo_list_push(avo_list *l, const void *value);                                     /* moves the value in */
-void avo_list_insert(avo_list *l, int64_t index, const void *value, const char *where); /* moves the value in */
-avo_tagged *avo_list_pop(avo_list *l, uint32_t opt);
-avo_tagged *avo_list_remove(avo_list *l, int64_t index, uint32_t opt);
-void avo_list_clear(avo_list *l);
+/* Elements are passed as pointers to slots. `opt` and `kind` are the descriptors of the result type, `where` is the source position for a trap. */
+void avo_list_push(AVO_CHANGES avo_list *l, AVO_MOVES const void *value);
+void avo_list_insert(AVO_CHANGES avo_list *l, int64_t index, AVO_MOVES const void *value, const char *where);
+avo_tagged *avo_list_pop(AVO_CHANGES avo_list *l, uint32_t opt);
+avo_tagged *avo_list_remove(AVO_CHANGES avo_list *l, int64_t index, uint32_t opt);
+void avo_list_clear(AVO_CHANGES avo_list *l);
 avo_tagged *avo_list_get(const avo_list *l, int64_t index, uint32_t opt);
 bool avo_list_contains(const avo_list *l, const void *value);
 avo_tagged *avo_list_index_of(const avo_list *l, const void *value, uint32_t opt);
@@ -266,23 +274,22 @@ avo_tagged *avo_list_max(const avo_list *l, uint32_t opt);
 avo_str *avo_list_join(const avo_list *l, const avo_str *separator);
 avo_list *avo_list_enumerate(const avo_list *l, uint32_t kind);
 _Noreturn void avo_index_trap(int64_t index, uint64_t length, const char *where);
-_Noreturn void avo_index_trap_unsigned(uint64_t index, uint64_t length, const char *where);
 
 /* --- Maps ------------------------------------------------------------------------------------ */
 
 /* Entries keep the order of insertion; removing one moves the last entry into its place. */
 avo_map *avo_map_new(uint32_t kind);
 /* The value slot of a key, or NULL. */
-void *avo_map_find(const avo_map *m, const void *key);
+AVO_WITHIN void *avo_map_find(const avo_map *m, const void *key);
 /* The value slot of a key that must exist. */
-void *avo_map_at(const avo_map *m, const void *key, const char *where);
-/* Stores a value, which is moved in, under a borrowed key and drops the value that was there. */
-void avo_map_set(avo_map *m, const void *key, const void *value);
+AVO_WITHIN void *avo_map_at(const avo_map *m, const void *key, const char *where);
+/* Drops the value that was there. */
+void avo_map_set(AVO_CHANGES avo_map *m, const void *key, AVO_MOVES const void *value);
 avo_tagged *avo_map_get(const avo_map *m, const void *key, uint32_t opt);
-avo_tagged *avo_map_remove(avo_map *m, const void *key, uint32_t opt);
+avo_tagged *avo_map_remove(AVO_CHANGES avo_map *m, const void *key, uint32_t opt);
 /* The slots of the entry at a position below `length`, for loops. */
-const void *avo_map_key_at(const avo_map *m, int64_t at);
-const void *avo_map_value_at(const avo_map *m, int64_t at);
+AVO_WITHIN const void *avo_map_key_at(const avo_map *m, int64_t at);
+AVO_WITHIN const void *avo_map_value_at(const avo_map *m, int64_t at);
 avo_list *avo_map_keys(const avo_map *m, uint32_t kind);
 avo_list *avo_map_enumerate(const avo_map *m, uint32_t kind);
 
@@ -291,15 +298,14 @@ avo_list *avo_map_enumerate(const avo_map *m, uint32_t kind);
 #define AVO_POOL_MAX_SLOTS (UINT64_C(1) << 32)
 #define AVO_POOL_DEFAULT INT64_MIN /* the capacity of `Pool.new` */
 
-/* Ids that do not name a live slot of the pool find nothing. Functions that change a pool need one that the caller
-   owns alone. */
+/* Ids that do not name a live slot of the pool find nothing. */
 avo_pool *avo_pool_new(uint32_t kind, int64_t capacity, const char *where);
-avo_id avo_pool_insert(avo_pool *p, const void *value, const char *where); /* moves the value in */
+avo_id avo_pool_insert(AVO_CHANGES avo_pool *p, AVO_MOVES const void *value, const char *where);
 bool avo_pool_contains(const avo_pool *p, avo_id id);
 avo_tagged *avo_pool_get(const avo_pool *p, avo_id id, uint32_t opt);
-bool avo_pool_set(avo_pool *p, avo_id id, const void *value); /* moves the value in, or drops it and returns false */
-avo_tagged *avo_pool_remove(avo_pool *p, avo_id id, uint32_t opt);
-void avo_pool_clear(avo_pool *p);
+bool avo_pool_set(AVO_CHANGES avo_pool *p, avo_id id, AVO_MOVES const void *value); /* drops the value if it returns false */
+avo_tagged *avo_pool_remove(AVO_CHANGES avo_pool *p, avo_id id, uint32_t opt);
+void avo_pool_clear(AVO_CHANGES avo_pool *p);
 
 /* --- Strings --------------------------------------------------------------------------------- */
 
@@ -349,7 +355,6 @@ typedef struct avo_sb {
 
 /* A format of NULL is the default text of the value, which keeps the sign of a zero. */
 void avo_sb_start(avo_sb *b);
-void avo_sb_bytes(avo_sb *b, const void *bytes, uint64_t count);
 void avo_sb_str(avo_sb *b, const avo_str *s, const avo_format *f);
 void avo_sb_bool(avo_sb *b, bool value, const avo_format *f);
 void avo_sb_i64(avo_sb *b, int64_t value, const avo_format *f);

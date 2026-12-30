@@ -183,7 +183,7 @@ static void defects_are_reported(void) {
 }
 
 int main(int argc, char **argv) {
-    avo_rt_start(NULL, 0);
+    avo_rt_start(AVO_ABI_VERSION, NULL, 0);
     if (argc > 1) {
         printf("before\n");
         if (strcmp(argv[1], "exit") == 0) avo_exit(7);

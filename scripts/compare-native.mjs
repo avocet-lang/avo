@@ -6,7 +6,7 @@
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import {
-  collectAvoFiles, compareTestCase, createContext, normLf, parseCommonArgs, repoRoot, runBatch, toTargetPath,
+  collectAvoFiles, compareTestCase, createContext, differenceFromInterpreter, normLf, parseCommonArgs, repoRoot, runBatch, toTargetPath,
 } from "./lib.mjs";
 
 // The flags of `avo build` (src/build.avo), but with warnings as errors: a warning in translated code is a defect.
@@ -23,23 +23,6 @@ function configurations(ctx, hasClang) {
   all.push({ name: "gcc-O0", cc: "gcc", flags: ["-O0"] });
   if (hasClang) all.push({ name: "clang-O2", cc: "clang", flags: ["-O2"] });
   return all;
-}
-
-// The interpreter shows the source line below a trap; a translated program knows only the position.
-function trapOf(stderr) {
-  const lines = normLf(stderr).split("\n");
-  const at = lines.findIndex((l) => l.startsWith("error"));
-  if (at < 0) return "";
-  return `${lines[at]}\n${(lines[at + 1] || "").trim().replace(/^(--> .*:\d+:\d+)-[\d:]+$/, "$1")}`;
-}
-
-function differenceFromInterpreter(native, interp) {
-  if (native.code !== interp.code) return `exit ${native.code}, interpreter ${interp.code}: ${native.stderr.slice(0, 300)}`;
-  const a = normLf(native.stdout);
-  const b = normLf(interp.stdout);
-  if (a !== b) return `stdout ${JSON.stringify(a.slice(0, 200))}, interpreter ${JSON.stringify(b.slice(0, 200))}`;
-  if (trapOf(native.stderr) !== trapOf(interp.stderr)) return `trap ${JSON.stringify(trapOf(native.stderr))}, interpreter ${JSON.stringify(trapOf(interp.stderr))}`;
-  return "";
 }
 
 function differenceFromPinned(native, pinned, isTest) {
@@ -67,7 +50,7 @@ async function main() {
       if (/^\s*test\s+"/m.test(text)) cases.push({ file, isTest: true });
       if (/^\s*(pub\s+)?(async\s+)?fn\s+main\b/m.test(text)) cases.push({ file, isTest: false, long: true });
     }
-    for (const file of collectAvoFiles(path.join(ctx.testsRoot, "fail_runtime"))) cases.push({ file, isTest: true });
+    for (const file of [...collectAvoFiles(path.join(ctx.testsRoot, "fail_runtime")), ...collectAvoFiles(path.join(repoRoot, "tests", "traps"))]) cases.push({ file, isTest: true });
     cases.forEach((c, i) => {
       c.label = `${path.relative(repoRoot, c.file).replace(/^.*[\\/]ui[\\/]/, "")}${c.isTest ? " [tests]" : ""}`;
       c.c = path.join(dir, `p${i}.c`);

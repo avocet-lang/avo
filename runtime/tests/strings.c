@@ -170,7 +170,7 @@ static void integers(void) {
 }
 
 int main(void) {
-    avo_rt_start(table, TABLE_SIZE);
+    avo_rt_start(AVO_ABI_VERSION, table, TABLE_SIZE);
     RUN(case_mapping);
     RUN(trimming_and_padding);
     RUN(slices_round_down_to_characters);

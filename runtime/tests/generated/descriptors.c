@@ -225,7 +225,7 @@ static void every_partial_value_is_released(void) {
 }
 
 int main(void) {
-    avo_rt_start(avo_descs, avo_desc_count);
+    avo_rt_start(AVO_ABI_VERSION, avo_descs, avo_desc_count);
     uint32_t objects = 0;
     for (current = 0; current < avo_desc_count; current++) {
         if (avo_descs[current].cls == 0) continue;

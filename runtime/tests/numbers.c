@@ -218,7 +218,7 @@ static void float_operations(void) {
 }
 
 int main(void) {
-    avo_rt_start(table, TABLE_SIZE);
+    avo_rt_start(AVO_ABI_VERSION, table, TABLE_SIZE);
     RUN(integers);
     RUN(texts);
     RUN(floats);

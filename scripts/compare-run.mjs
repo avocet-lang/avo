@@ -104,8 +104,8 @@ async function main() {
     /^\s*test\s+"/m.test(readFileSync(f, "utf8")),
   );
 
-  // Every test of this suite ends in a trap; both compilers must report the same code.
-  const trapFiles = collectAvoFiles(path.join(ctx.testsRoot, "fail_runtime"));
+  // Every test of these suites ends in a trap; both compilers must report the same codes in the same order.
+  const trapFiles = [...collectAvoFiles(path.join(ctx.testsRoot, "fail_runtime")), ...collectAvoFiles(path.join(repoRoot, "tests", "traps"))];
 
   const errors = [];
   if (trapFiles.length === 0) errors.push("pinned tests/ui/fail_runtime suite is empty");
@@ -148,7 +148,7 @@ async function main() {
   trapFiles.forEach((file, i) => {
     const [avoRes, refRes] = [trapRes[i * 2], trapRes[i * 2 + 1]];
     const diff = compareTestCase(avoRes, refRes) || (trapCodes(avoRes) === trapCodes(refRes) && trapCodes(refRes) ? "" : `avo=${trapCodes(avoRes)} pinned=${trapCodes(refRes)}`);
-    if (diff) errors.push(`FAIL fail_runtime/${path.basename(file)}: ${diff}`);
+    if (diff) errors.push(`FAIL traps/${path.basename(file)}: ${diff}`);
     else trapMatches++;
   });
 
@@ -240,7 +240,7 @@ async function main() {
   console.log(`mode: ${ctx.useWsl ? "wsl-linux" : ctx.targetLinux ? "native-linux" : "windows"}; jobs=${ctx.jobs}`);
   console.log(`tests/run: match=${runCounts.match}/${runFiles.length}, known_mismatch=${runCounts.knownMismatch}, mismatch=${runCounts.mismatch}`);
   console.log(`tests/ui/pass inline tests: match=${passCounts.match}/${passTestFiles.length}, unsupported(E4017)=${passCounts.unsupported}, known_mismatch=${passCounts.knownMismatch}, mismatch=${passCounts.mismatch}`);
-  console.log(`tests/ui/fail_runtime: match=${trapMatches}/${trapFiles.length}`);
+  console.log(`trap suites: match=${trapMatches}/${trapFiles.length}`);
   for (const err of errors) console.log(err);
   const ok = errors.length === 0;
   console.log(

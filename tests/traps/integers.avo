@@ -1,0 +1,233 @@
+// Every trap of the integer operations at every width. All tests fail, each with its own code.
+
+fn add_i8(a: i8, b: i8) -> i8 { return a + b }
+test "add_i8" { let _ = add_i8(127, 1) }
+fn add_low_i8(a: i8, b: i8) -> i8 { return a + b }
+test "add_low_i8" { let _ = add_low_i8(-128, -1) }
+fn sub_i8(a: i8, b: i8) -> i8 { return a - b }
+test "sub_i8" { let _ = sub_i8(-128, 1) }
+fn mul_i8(a: i8, b: i8) -> i8 { return a * b }
+test "mul_i8" { let _ = mul_i8(64, 2) }
+fn div_zero_i8(a: i8, b: i8) -> i8 { return a / b }
+test "div_zero_i8" { let _ = div_zero_i8(1, 0) }
+fn rem_zero_i8(a: i8, b: i8) -> i8 { return a % b }
+test "rem_zero_i8" { let _ = rem_zero_i8(1, 0) }
+fn div_low_i8(a: i8, b: i8) -> i8 { return a / b }
+test "div_low_i8" { let _ = div_low_i8(-128, -1) }
+fn neg_i8(a: i8) -> i8 { return -a }
+test "neg_i8" { let _ = neg_i8(-128) }
+fn abs_i8(a: i8) -> i8 { return a.abs() }
+test "abs_i8" { let _ = abs_i8(-128) }
+fn shl_wide_i8(a: i8, n: i64) -> i8 { return a << n }
+test "shl_wide_i8" { let _ = shl_wide_i8(1, 8) }
+fn shr_negative_i8(a: i8, n: i64) -> i8 { return a >> n }
+test "shr_negative_i8" { let _ = shr_negative_i8(1, -1) }
+fn shr_wide_i8(a: i8, n: u64) -> i8 { return a >> n }
+test "shr_wide_i8" { let _ = shr_wide_i8(1, 8) }
+fn clamp_i8(a: i8, b: i8) -> i8 { return a.clamp(a, b) }
+test "clamp_i8" { let _ = clamp_i8(3, 2) }
+fn from_i64_i8(n: i64) -> i8 { return i8(n) }
+test "from_i64_i8" { let _ = from_i64_i8(128) }
+fn from_u64_i8(n: u64) -> i8 { return i8(n) }
+test "from_u64_i8" { let _ = from_u64_i8(128) }
+fn from_f64_i8(n: f64) -> i8 { return i8(n) }
+test "from_f64_i8" { let _ = from_f64_i8(1e30) }
+
+fn add_i16(a: i16, b: i16) -> i16 { return a + b }
+test "add_i16" { let _ = add_i16(32767, 1) }
+fn add_low_i16(a: i16, b: i16) -> i16 { return a + b }
+test "add_low_i16" { let _ = add_low_i16(-32768, -1) }
+fn sub_i16(a: i16, b: i16) -> i16 { return a - b }
+test "sub_i16" { let _ = sub_i16(-32768, 1) }
+fn mul_i16(a: i16, b: i16) -> i16 { return a * b }
+test "mul_i16" { let _ = mul_i16(16384, 2) }
+fn div_zero_i16(a: i16, b: i16) -> i16 { return a / b }
+test "div_zero_i16" { let _ = div_zero_i16(1, 0) }
+fn rem_zero_i16(a: i16, b: i16) -> i16 { return a % b }
+test "rem_zero_i16" { let _ = rem_zero_i16(1, 0) }
+fn div_low_i16(a: i16, b: i16) -> i16 { return a / b }
+test "div_low_i16" { let _ = div_low_i16(-32768, -1) }
+fn neg_i16(a: i16) -> i16 { return -a }
+test "neg_i16" { let _ = neg_i16(-32768) }
+fn abs_i16(a: i16) -> i16 { return a.abs() }
+test "abs_i16" { let _ = abs_i16(-32768) }
+fn shl_wide_i16(a: i16, n: i64) -> i16 { return a << n }
+test "shl_wide_i16" { let _ = shl_wide_i16(1, 16) }
+fn shr_negative_i16(a: i16, n: i64) -> i16 { return a >> n }
+test "shr_negative_i16" { let _ = shr_negative_i16(1, -1) }
+fn shr_wide_i16(a: i16, n: u64) -> i16 { return a >> n }
+test "shr_wide_i16" { let _ = shr_wide_i16(1, 16) }
+fn clamp_i16(a: i16, b: i16) -> i16 { return a.clamp(a, b) }
+test "clamp_i16" { let _ = clamp_i16(3, 2) }
+fn from_i64_i16(n: i64) -> i16 { return i16(n) }
+test "from_i64_i16" { let _ = from_i64_i16(32768) }
+fn from_u64_i16(n: u64) -> i16 { return i16(n) }
+test "from_u64_i16" { let _ = from_u64_i16(32768) }
+fn from_f64_i16(n: f64) -> i16 { return i16(n) }
+test "from_f64_i16" { let _ = from_f64_i16(1e30) }
+
+fn add_i32(a: i32, b: i32) -> i32 { return a + b }
+test "add_i32" { let _ = add_i32(2147483647, 1) }
+fn add_low_i32(a: i32, b: i32) -> i32 { return a + b }
+test "add_low_i32" { let _ = add_low_i32(-2147483648, -1) }
+fn sub_i32(a: i32, b: i32) -> i32 { return a - b }
+test "sub_i32" { let _ = sub_i32(-2147483648, 1) }
+fn mul_i32(a: i32, b: i32) -> i32 { return a * b }
+test "mul_i32" { let _ = mul_i32(1073741824, 2) }
+fn div_zero_i32(a: i32, b: i32) -> i32 { return a / b }
+test "div_zero_i32" { let _ = div_zero_i32(1, 0) }
+fn rem_zero_i32(a: i32, b: i32) -> i32 { return a % b }
+test "rem_zero_i32" { let _ = rem_zero_i32(1, 0) }
+fn div_low_i32(a: i32, b: i32) -> i32 { return a / b }
+test "div_low_i32" { let _ = div_low_i32(-2147483648, -1) }
+fn neg_i32(a: i32) -> i32 { return -a }
+test "neg_i32" { let _ = neg_i32(-2147483648) }
+fn abs_i32(a: i32) -> i32 { return a.abs() }
+test "abs_i32" { let _ = abs_i32(-2147483648) }
+fn shl_wide_i32(a: i32, n: i64) -> i32 { return a << n }
+test "shl_wide_i32" { let _ = shl_wide_i32(1, 32) }
+fn shr_negative_i32(a: i32, n: i64) -> i32 { return a >> n }
+test "shr_negative_i32" { let _ = shr_negative_i32(1, -1) }
+fn shr_wide_i32(a: i32, n: u64) -> i32 { return a >> n }
+test "shr_wide_i32" { let _ = shr_wide_i32(1, 32) }
+fn clamp_i32(a: i32, b: i32) -> i32 { return a.clamp(a, b) }
+test "clamp_i32" { let _ = clamp_i32(3, 2) }
+fn from_i64_i32(n: i64) -> i32 { return i32(n) }
+test "from_i64_i32" { let _ = from_i64_i32(2147483648) }
+fn from_u64_i32(n: u64) -> i32 { return i32(n) }
+test "from_u64_i32" { let _ = from_u64_i32(2147483648) }
+fn from_f64_i32(n: f64) -> i32 { return i32(n) }
+test "from_f64_i32" { let _ = from_f64_i32(1e30) }
+
+fn add_i64(a: i64, b: i64) -> i64 { return a + b }
+test "add_i64" { let _ = add_i64(9223372036854775807, 1) }
+fn add_low_i64(a: i64, b: i64) -> i64 { return a + b }
+test "add_low_i64" { let _ = add_low_i64((-9223372036854775807 - 1), -1) }
+fn sub_i64(a: i64, b: i64) -> i64 { return a - b }
+test "sub_i64" { let _ = sub_i64((-9223372036854775807 - 1), 1) }
+fn mul_i64(a: i64, b: i64) -> i64 { return a * b }
+test "mul_i64" { let _ = mul_i64(4611686018427387904, 2) }
+fn div_zero_i64(a: i64, b: i64) -> i64 { return a / b }
+test "div_zero_i64" { let _ = div_zero_i64(1, 0) }
+fn rem_zero_i64(a: i64, b: i64) -> i64 { return a % b }
+test "rem_zero_i64" { let _ = rem_zero_i64(1, 0) }
+fn div_low_i64(a: i64, b: i64) -> i64 { return a / b }
+test "div_low_i64" { let _ = div_low_i64((-9223372036854775807 - 1), -1) }
+fn neg_i64(a: i64) -> i64 { return -a }
+test "neg_i64" { let _ = neg_i64((-9223372036854775807 - 1)) }
+fn abs_i64(a: i64) -> i64 { return a.abs() }
+test "abs_i64" { let _ = abs_i64((-9223372036854775807 - 1)) }
+fn shl_wide_i64(a: i64, n: i64) -> i64 { return a << n }
+test "shl_wide_i64" { let _ = shl_wide_i64(1, 64) }
+fn shr_negative_i64(a: i64, n: i64) -> i64 { return a >> n }
+test "shr_negative_i64" { let _ = shr_negative_i64(1, -1) }
+fn shr_wide_i64(a: i64, n: u64) -> i64 { return a >> n }
+test "shr_wide_i64" { let _ = shr_wide_i64(1, 64) }
+fn clamp_i64(a: i64, b: i64) -> i64 { return a.clamp(a, b) }
+test "clamp_i64" { let _ = clamp_i64(3, 2) }
+fn from_u64_i64(n: u64) -> i64 { return i64(n) }
+test "from_u64_i64" { let _ = from_u64_i64(9223372036854775808) }
+
+fn add_u8(a: u8, b: u8) -> u8 { return a + b }
+test "add_u8" { let _ = add_u8(255, 1) }
+fn sub_u8(a: u8, b: u8) -> u8 { return a - b }
+test "sub_u8" { let _ = sub_u8(0, 1) }
+fn mul_u8(a: u8, b: u8) -> u8 { return a * b }
+test "mul_u8" { let _ = mul_u8(128, 2) }
+fn div_zero_u8(a: u8, b: u8) -> u8 { return a / b }
+test "div_zero_u8" { let _ = div_zero_u8(1, 0) }
+fn rem_zero_u8(a: u8, b: u8) -> u8 { return a % b }
+test "rem_zero_u8" { let _ = rem_zero_u8(1, 0) }
+fn shl_wide_u8(a: u8, n: i64) -> u8 { return a << n }
+test "shl_wide_u8" { let _ = shl_wide_u8(1, 8) }
+fn shr_negative_u8(a: u8, n: i64) -> u8 { return a >> n }
+test "shr_negative_u8" { let _ = shr_negative_u8(1, -1) }
+fn shr_wide_u8(a: u8, n: u64) -> u8 { return a >> n }
+test "shr_wide_u8" { let _ = shr_wide_u8(1, 8) }
+fn clamp_u8(a: u8, b: u8) -> u8 { return a.clamp(a, b) }
+test "clamp_u8" { let _ = clamp_u8(3, 2) }
+fn from_i64_u8(n: i64) -> u8 { return u8(n) }
+test "from_i64_u8" { let _ = from_i64_u8(256) }
+fn from_u64_u8(n: u64) -> u8 { return u8(n) }
+test "from_u64_u8" { let _ = from_u64_u8(256) }
+fn from_negative_u8(n: i64) -> u8 { return u8(n) }
+test "from_negative_u8" { let _ = from_negative_u8(-1) }
+fn from_f64_u8(n: f64) -> u8 { return u8(n) }
+test "from_f64_u8" { let _ = from_f64_u8(1e30) }
+
+fn add_u16(a: u16, b: u16) -> u16 { return a + b }
+test "add_u16" { let _ = add_u16(65535, 1) }
+fn sub_u16(a: u16, b: u16) -> u16 { return a - b }
+test "sub_u16" { let _ = sub_u16(0, 1) }
+fn mul_u16(a: u16, b: u16) -> u16 { return a * b }
+test "mul_u16" { let _ = mul_u16(32768, 2) }
+fn div_zero_u16(a: u16, b: u16) -> u16 { return a / b }
+test "div_zero_u16" { let _ = div_zero_u16(1, 0) }
+fn rem_zero_u16(a: u16, b: u16) -> u16 { return a % b }
+test "rem_zero_u16" { let _ = rem_zero_u16(1, 0) }
+fn shl_wide_u16(a: u16, n: i64) -> u16 { return a << n }
+test "shl_wide_u16" { let _ = shl_wide_u16(1, 16) }
+fn shr_negative_u16(a: u16, n: i64) -> u16 { return a >> n }
+test "shr_negative_u16" { let _ = shr_negative_u16(1, -1) }
+fn shr_wide_u16(a: u16, n: u64) -> u16 { return a >> n }
+test "shr_wide_u16" { let _ = shr_wide_u16(1, 16) }
+fn clamp_u16(a: u16, b: u16) -> u16 { return a.clamp(a, b) }
+test "clamp_u16" { let _ = clamp_u16(3, 2) }
+fn from_i64_u16(n: i64) -> u16 { return u16(n) }
+test "from_i64_u16" { let _ = from_i64_u16(65536) }
+fn from_u64_u16(n: u64) -> u16 { return u16(n) }
+test "from_u64_u16" { let _ = from_u64_u16(65536) }
+fn from_negative_u16(n: i64) -> u16 { return u16(n) }
+test "from_negative_u16" { let _ = from_negative_u16(-1) }
+fn from_f64_u16(n: f64) -> u16 { return u16(n) }
+test "from_f64_u16" { let _ = from_f64_u16(1e30) }
+
+fn add_u32(a: u32, b: u32) -> u32 { return a + b }
+test "add_u32" { let _ = add_u32(4294967295, 1) }
+fn sub_u32(a: u32, b: u32) -> u32 { return a - b }
+test "sub_u32" { let _ = sub_u32(0, 1) }
+fn mul_u32(a: u32, b: u32) -> u32 { return a * b }
+test "mul_u32" { let _ = mul_u32(2147483648, 2) }
+fn div_zero_u32(a: u32, b: u32) -> u32 { return a / b }
+test "div_zero_u32" { let _ = div_zero_u32(1, 0) }
+fn rem_zero_u32(a: u32, b: u32) -> u32 { return a % b }
+test "rem_zero_u32" { let _ = rem_zero_u32(1, 0) }
+fn shl_wide_u32(a: u32, n: i64) -> u32 { return a << n }
+test "shl_wide_u32" { let _ = shl_wide_u32(1, 32) }
+fn shr_negative_u32(a: u32, n: i64) -> u32 { return a >> n }
+test "shr_negative_u32" { let _ = shr_negative_u32(1, -1) }
+fn shr_wide_u32(a: u32, n: u64) -> u32 { return a >> n }
+test "shr_wide_u32" { let _ = shr_wide_u32(1, 32) }
+fn clamp_u32(a: u32, b: u32) -> u32 { return a.clamp(a, b) }
+test "clamp_u32" { let _ = clamp_u32(3, 2) }
+fn from_i64_u32(n: i64) -> u32 { return u32(n) }
+test "from_i64_u32" { let _ = from_i64_u32(4294967296) }
+fn from_u64_u32(n: u64) -> u32 { return u32(n) }
+test "from_u64_u32" { let _ = from_u64_u32(4294967296) }
+fn from_negative_u32(n: i64) -> u32 { return u32(n) }
+test "from_negative_u32" { let _ = from_negative_u32(-1) }
+fn from_f64_u32(n: f64) -> u32 { return u32(n) }
+test "from_f64_u32" { let _ = from_f64_u32(1e30) }
+
+fn add_u64(a: u64, b: u64) -> u64 { return a + b }
+test "add_u64" { let _ = add_u64(18446744073709551615, 1) }
+fn sub_u64(a: u64, b: u64) -> u64 { return a - b }
+test "sub_u64" { let _ = sub_u64(0, 1) }
+fn mul_u64(a: u64, b: u64) -> u64 { return a * b }
+test "mul_u64" { let _ = mul_u64(9223372036854775808, 2) }
+fn div_zero_u64(a: u64, b: u64) -> u64 { return a / b }
+test "div_zero_u64" { let _ = div_zero_u64(1, 0) }
+fn rem_zero_u64(a: u64, b: u64) -> u64 { return a % b }
+test "rem_zero_u64" { let _ = rem_zero_u64(1, 0) }
+fn shl_wide_u64(a: u64, n: i64) -> u64 { return a << n }
+test "shl_wide_u64" { let _ = shl_wide_u64(1, 64) }
+fn shr_negative_u64(a: u64, n: i64) -> u64 { return a >> n }
+test "shr_negative_u64" { let _ = shr_negative_u64(1, -1) }
+fn shr_wide_u64(a: u64, n: u64) -> u64 { return a >> n }
+test "shr_wide_u64" { let _ = shr_wide_u64(1, 64) }
+fn clamp_u64(a: u64, b: u64) -> u64 { return a.clamp(a, b) }
+test "clamp_u64" { let _ = clamp_u64(3, 2) }
+fn from_i64_u64(n: i64) -> u64 { return u64(n) }
+test "from_i64_u64" { let _ = from_i64_u64(-1) }
+fn from_f64_u64(n: f64) -> u64 { return u64(n) }
+test "from_f64_u64" { let _ = from_f64_u64(1e30) }

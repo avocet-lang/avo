@@ -7,6 +7,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { createContext, parseCommonArgs, repoRoot, runBatch, toTargetPath } from "./lib.mjs";
+import { createWindowsTarget, hostBridge } from "./windows-target.mjs";
 
 const FLAGS = ["-std=c11", "-ffp-contract=off", "-fno-strict-aliasing", "-Wall", "-Wextra", "-Werror", "-Wno-array-bounds"];
 
@@ -204,7 +205,7 @@ static inline bool untouched(const void *at, size_t size) { const uint8_t *b = a
 ${texts.lines().join("\n")}
 ${body.join("\n")}
 int main(void) {
-    avo_rt_start(avo_descs, avo_desc_count);
+    avo_rt_start(AVO_ABI_VERSION, avo_descs, avo_desc_count);
 ${run.join("\n")}
     CHECK(seen == expected, "number of calls from Avo to C");
     test_note("done", seen, failures);
@@ -230,58 +231,20 @@ const NOTE = "void test_note(const char *text, int a, int b) { printf(\"%s: %d c
 
 // --- Code for Windows on a Linux host ---
 
-// The program calls the runtime and the C library of the host through functions that translate the convention.
-function bridge(header) {
-  const library = ["void *memcpy(void *to, const void *from, size_t n);", "void *memset(void *to, int c, size_t n);", "int memcmp(const void *a, const void *b, size_t n);", "void test_note(const char *text, int a, int b);"];
-  const prototypes = [...header.replace(/\/\*[^]*?\*\//g, "").split("\n").map((l) => l.trim()), ...library]
-    .map((l) => /^(_Noreturn )?((?:const )?\w+ \*?)(\w+)\((.*)\);$/.exec(l)).filter((m) => m && !m[4].includes("(*") && !m[3].startsWith("avo_test_"));
-  const names = prototypes.map((m) => m[3]);
-  const code = prototypes.map(([, noreturn = "", type, name, params]) => {
-    const args = params === "void" ? "" : params.split(",").map((p) => /(\w+)$/.exec(p.trim())[1]).join(", ");
-    const call = `${name}(${args});`;
-    return `${noreturn}__attribute__((ms_abi)) ${type}win_${name}(${params}) { ${type === "void " ? call : `return ${call}`} }`;
-  });
-  // Clang calls the probe for large frames with the size in rax and all registers preserved. The host needs no probe.
-  const probe = '__asm__(".globl ___chkstk_ms\\n___chkstk_ms: ret\\n");';
-  return { names, code: `#include "avo_rt.h"\n#include <stdio.h>\n#include <string.h>\n${NOTE}#pragma GCC diagnostic ignored "-Wmissing-prototypes"\n${code.join("\n")}\n${probe}\n` };
-}
-
-// The instructions are the same in both object formats; only directives differ.
-function windowsAssembly(text, names) {
-  const known = new Set(names);
-  return text.split("\n")
-    .filter((l) => !/^\s*\.(def|scl|type|endef|seh_|addrsig|file|globl\s+\.refptr)/.test(l))
-    .map((l) => l.replace(/^\s*\.lcomm\s+([^,]+),(\d+),(\d+).*$/, "\t.local $1\n\t.comm $1,$2,$3"))
-    .map((l) => l.replace(/^\s*\.section\s+\.rdata\S*,"dr".*$/, "\t.section .rodata").replace(/^\s*\.section\s+(\.text\S*),"xr".*$/, '\t.section $1,"ax"'))
-    .map((l) => (/^\s*\.(ascii|asciz|string)/.test(l) ? l : l.replace(/(?<![\w.$])(\w+)/g, (w) => (known.has(w) ? `win_${w}` : w)))).join("\n");
-}
-
-// Declarations that a freestanding compiler does not have.
-const WINDOWS_HEADERS = {
-  "string.h": "#include <stddef.h>\nvoid *memcpy(void *, const void *, size_t);\nvoid *memset(void *, int, size_t);\nint memcmp(const void *, const void *, size_t);\nsize_t strlen(const char *);\n",
-  "math.h": "\n",
-};
+const TEST_FUNCTIONS = "void test_note(const char *text, int a, int b);\n";
 
 async function windowsObjects(ctx, dir, at, include) {
-  const { names, code } = bridge(readFileSync(path.join(repoRoot, "runtime", "avo_rt.h"), "utf8"));
-  mkdirSync(path.join(dir, "windows"));
-  for (const [name, text] of Object.entries(WINDOWS_HEADERS)) writeFileSync(path.join(dir, "windows", name), text);
-  writeFileSync(path.join(dir, "bridge.c"), code);
-  const units = ["avo", "host"].flatMap((file) => ["-O0", "-O2"].map((level) => ({ file, level, name: `${file}-windows-target${level}` })));
-  const compiled = await runBatch(ctx, units.map((u) => ({
-    bin: "clang",
-    args: ["--target=x86_64-pc-windows-gnu", ...FLAGS, u.level, "-ffreestanding", "-fno-asynchronous-unwind-tables", "-DABI=", ...(u.file === "avo" ? ["-Dmain=avo_program_main"] : ["-Dmain=test_main"]), `-I${at("windows")}`, include, "-S", at(`${u.file}.c`), "-o", at(`${u.name}.win.s`)],
-    timeoutMs: 120000,
-  })));
-  const bad = compiled.find((r) => r.code !== 0);
-  if (bad) return bad.stderr;
-  for (const u of units) writeFileSync(path.join(dir, `${u.name}.s`), windowsAssembly(readFileSync(path.join(dir, `${u.name}.win.s`), "utf8"), names));
+  // The runtime itself is code of the host here.
+  const bridge = hostBridge([readFileSync(path.join(repoRoot, "runtime", "avo_rt.h"), "utf8"), TEST_FUNCTIONS], "");
+  const target = createWindowsTarget(dir, at);
+  writeFileSync(path.join(dir, "bridge.c"), `#include "avo_rt.h"\n${bridge.code}`);
   writeFileSync(path.join(dir, "start.c"), "__attribute__((ms_abi)) int test_main(void);\nint main(void) { return test_main(); }\n");
-  const built = await runBatch(ctx, [
-    ...units.map((u) => ({ bin: "clang", args: ["-c", at(`${u.name}.s`), "-o", at(`${u.name}.o`)], timeoutMs: 60000 })),
-    { bin: "gcc", args: [...FLAGS, "-O1", include, "-c", at("bridge.c"), "-o", at("bridge.o")], timeoutMs: 60000 },
-    { bin: "gcc", args: [...FLAGS, "-O1", "-c", at("start.c"), "-o", at("start.o")], timeoutMs: 60000 },
-  ]);
+  const units = ["avo", "host"].flatMap((file) => ["-O0", "-O2"].map((level) => ({
+    source: `${file}.c`, object: `${file}-windows-target${level}`, flags: [...FLAGS, level, "-DABI=", `-Dmain=${file === "avo" ? "avo_program_main" : "test_main"}`, include],
+  })));
+  const problem = await target.compile(ctx, units, bridge.names);
+  if (problem) return problem;
+  const built = await runBatch(ctx, ["bridge", "start"].map((f) => ({ bin: "gcc", args: ["-std=c11", "-O1", "-w", include, "-c", at(`${f}.c`), "-o", at(`${f}.o`)], timeoutMs: 60000 })));
   return (built.find((r) => r.code !== 0) || { stderr: "" }).stderr;
 }
 

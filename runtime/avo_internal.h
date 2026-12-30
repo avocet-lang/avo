@@ -6,6 +6,11 @@
 
 #include <string.h>
 
+/* Reports exhausted memory or an unrepresentable size and exits with AVO_EXIT_TRAP. */
+_Noreturn void avo_out_of_memory(uint64_t count, uint64_t size);
+
+void avo_sb_bytes(avo_sb *b, const void *bytes, uint64_t count);
+
 /* Bytes of a value slot, by avo_slot. */
 extern const uint8_t avo_slot_size[];
 

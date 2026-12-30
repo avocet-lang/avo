@@ -1,0 +1,18 @@
+// Minimum, maximum and clamp of both float types, with zeros and NaN.
+fn show32(a: f32, b: f32) { println("{a.min(b)} {a.max(b)} {a.clamp(-1.0, 2.5)} {a.abs()} {-a}") }
+fn show64(a: f64, b: f64) { println("{a.min(b)} {a.max(b)} {a.clamp(-1.0, 2.5)} {a.abs()} {-a}") }
+
+fn main() {
+    let zero = 0.0
+    let nan = zero / zero
+    show32(1.5, -3.25)
+    show32(-0.0, 0.0)
+    show32(f32(nan), 1.0)
+    show32(1.0, f32(nan))
+    show32(1e10, f32(1.0 / zero))
+    show64(1.5, -3.25)
+    show64(-0.0, 0.0)
+    show64(nan, 1.0)
+    show64(1.0, nan)
+    show64(1e300, -1.0 / zero)
+}

@@ -46,7 +46,11 @@ static void prepare_strings(void);
 /* Allocations that are not freed yet. */
 static uint64_t live;
 
-void avo_rt_start(const avo_desc *descs, uint32_t count) {
+void avo_rt_start(uint32_t version, const avo_desc *descs, uint32_t count) {
+    if (version != AVO_ABI_VERSION) {
+        fprintf(stderr, "error: the program needs version %" PRIu32 " of the Avo runtime, but this is version %d\n", version, AVO_ABI_VERSION);
+        exit(AVO_EXIT_TRAP);
+    }
     avo_rt_descs = descs;
     avo_rt_desc_count = count;
     prepare_strings();
@@ -124,6 +128,7 @@ _Noreturn void avo_out_of_memory(uint64_t count, uint64_t size) {
     TEST_TRAP("memory");
     fflush(stdout);
     fprintf(stderr, "error: out of memory: cannot allocate %" PRIu64 " x %" PRIu64 " bytes\n", count, size);
+    if (in_test) longjmp(test_exit, 1);
     exit(AVO_EXIT_TRAP);
 }
 

@@ -529,3 +529,20 @@ export function compareTestCase(avoRes, refRes) {
   }
   return "";
 }
+
+// The interpreter shows the source line below a trap; a translated program knows only the position.
+export function trapOf(stderr) {
+  const lines = normLf(stderr).split("\n");
+  const at = lines.findIndex((l) => l.startsWith("error"));
+  if (at < 0) return "";
+  return `${lines[at]}\n${(lines[at + 1] || "").trim().replace(/^(--> .*:\d+:\d+)-[\d:]+$/, "$1")}`;
+}
+
+export function differenceFromInterpreter(native, interp) {
+  if (native.code !== interp.code) return `exit ${native.code}, interpreter ${interp.code}: ${native.stderr.slice(0, 300)}`;
+  const a = normLf(native.stdout);
+  const b = normLf(interp.stdout);
+  if (a !== b) return `stdout ${JSON.stringify(a.slice(0, 200))}, interpreter ${JSON.stringify(b.slice(0, 200))}`;
+  if (trapOf(native.stderr) !== trapOf(interp.stderr)) return `trap ${JSON.stringify(trapOf(native.stderr))}, interpreter ${JSON.stringify(trapOf(interp.stderr))}`;
+  return "";
+}

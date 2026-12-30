@@ -304,15 +304,8 @@ fn interpolate(e: mut emit_c_core.Emitter, rv: mir.MirRvalue) -> str {
     let mut i: i64 = 0
     while i < rv.operands.len {
         let op = e.p.operands[rv.operands[i]]
-        if op.kind == mir.OperandKind.Constant and op.constant_kind == mir.ConstantKind.String and rv.indices[i] < 0 {
-            if not op.text.is_empty() { e.pre.push("avo_sb_bytes(&{builder}, {release.c_string(op.text)}, {op.text.len});") }
-        } else if op.ty == types.TY_UNIT {
-            let _ = emit_c_core.operand(e, rv.operands[i])
-            e.pre.push("avo_sb_bytes(&{builder}, \"()\", 2);")
-        } else {
-            let v = emit_c_core.operands(e, [rv.operands[i]], [false])
-            e.pre.push("avo_sb_{text_kind(e, op.ty)}(&{builder}, {v[0]}, {format(e, rv.indices[i])});")
-        }
+        let v = emit_c_core.operands(e, [rv.operands[i]], [false])
+        e.pre.push("avo_sb_{text_kind(e, op.ty)}(&{builder}, {v[0]}, {format(e, rv.indices[i])});")
         i += 1
     }
     return "avo_sb_finish(&{builder})"

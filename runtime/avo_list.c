@@ -22,12 +22,6 @@ void avo_index_trap(int64_t index, uint64_t length, const char *where) {
     avo_trap("E3023", message, where);
 }
 
-void avo_index_trap_unsigned(uint64_t index, uint64_t length, const char *where) {
-    char message[96];
-    snprintf(message, sizeof(message), "index_out_of_bounds index=%" PRIu64 " len=%" PRIu64, index, length);
-    avo_trap("E3023", message, where);
-}
-
 /* --- Changing one list ---------------------------------------------------------------------------- */
 
 void avo_list_push(avo_list *l, const void *value) {
