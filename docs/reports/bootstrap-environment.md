@@ -1,7 +1,7 @@
 # 부트스트랩 환경과 재현 절차
 
 - **기준 컴파일러**: `avocet 0.1.7`, 커밋 `40cfdffa1e694b59bf4f99f11788d460498d6a71`
-- **관련 문서**: [자기 빌드 범위](../design/bootstrap-scope.md), [기준 커밋의 실행 기준선](../research/baseline/pinned-40cfdff.md)
+- **관련 문서**: [자기 빌드 범위](../design/bootstrap-scope.md), [2세대 검증 결과](bootstrap-stage2.md), [기준 커밋의 실행 기준선](../research/baseline/pinned-40cfdff.md)
 
 첫 `avo`를 만드는 데 쓰는 입력과 도구를 고정하고, 같은 결과를 다시 만드는 절차를 적는다. `scripts/bootstrap-env.mjs`가 입력이 고정한 것과 같은지 확인하고 아래 표를 만든다.
 
@@ -56,7 +56,7 @@
 
 ### Linux
 
-GCC나 clang, Rust, Node.js가 필요하다.
+GCC 또는 clang, GNU 링커와 `nm`, `ldd`, Rust, Node.js가 필요하다. 전체 시험에는 GCC와 clang을 모두 사용한다.
 
 ```sh
 P="$PWD/.avocet/week03-pinned-40cfdff"
@@ -73,20 +73,15 @@ CARGO_TARGET_DIR="$P/target-linux-opt" CARGO_PROFILE_DEV_OPT_LEVEL=2 CARGO_INCRE
 export AVOCET_RT_DIR="$P/target-linux-opt/debug" AVOCET_BIN="$P/target-linux-opt/debug/avocet"
 node scripts/bootstrap-env.mjs --no-build
 
-# 4. 1세대를 빌드하고 기준선과 비교한 뒤 모든 시험을 실행한다.
-node scripts/bootstrap.mjs
-
-# 5. 2세대를 빌드하고 시험한다.
-mkdir -p target-linux/bootstrap
-target-linux/debug/avo build . -o target-linux/bootstrap/avo2
-target-linux/bootstrap/avo2 test
+# 4. 두 세대를 빌드하고 기준선, 세대 간 동작, 링크 독립성을 검사한다.
+node scripts/bootstrap.mjs --self-build
 ```
 
-2세대 실행 파일은 자신의 폴더와 그 위 두 폴더에서 `runtime/`을 찾으므로 `target-linux/bootstrap/`에 둔다. 다른 곳에 두면 `AVO_HOME`을 지정한다. 비교 스크립트를 2세대로 실행하려면 `AVO_BIN`에 그 경로를 적는다.
+2세대 실행 파일은 `target-linux/bootstrap/avo2`, 검증 기록은 `docs/reports/results/bootstrap-self-linux.json`에 생성된다. 다른 위치에서 실행할 때는 `AVO_HOME`을 `runtime/`의 상위 폴더로 지정할 수 있다. 비교 스크립트를 따로 실행할 때는 `AVO_BIN`에 해당 실행 파일의 경로를 적는다.
 
 ### Windows
 
-**실행해 보지 못한 절차다.** MinGW-w64의 GCC, Rust, Node.js가 `PATH`에 있어야 한다. PowerShell에서 실행한다.
+**Windows 호스트에서 미검증이다.** MinGW-w64 x86-64의 GCC와 GNU 링커, `nm`, `objdump`, Rust, Node.js가 `PATH`에 있어야 한다. PowerShell에서 실행한다.
 
 ```powershell
 $P = "$PWD/.avocet/week03-pinned-40cfdff"
@@ -107,13 +102,8 @@ $env:AVOCET_RT_DIR = "$P/target-windows/debug"
 $env:AVOCET_BIN = "$P/target-windows/debug/avocet.exe"
 node scripts/bootstrap-env.mjs --no-build --write
 
-# 4. 1세대를 빌드하고 기준선과 비교한 뒤 모든 시험을 실행한다.
-node scripts/bootstrap.mjs
-
-# 5. 2세대를 빌드하고 시험한다.
-New-Item -ItemType Directory -Force target/bootstrap | Out-Null
-target/debug/avo.exe build . -o target/bootstrap/avo2.exe
-target/bootstrap/avo2.exe test
+# 4. 두 세대를 빌드하고 기준선, 세대 간 동작, 링크 독립성을 검사한다.
+node scripts/bootstrap.mjs --self-build
 ```
 
-MSVC의 `cl`은 쓸 수 없다. Windows에 달린 가정은 [링크 노트](../design/link-notes.md#플랫폼별-제약)에 있다.
+2세대 실행 파일은 `target/bootstrap/avo2.exe`, 검증 기록은 `docs/reports/results/bootstrap-self-windows.json`에 생성된다. Avo가 생성한 C의 컴파일러는 MinGW-w64를 사용한다. 경로 길이, 프로세스 실행, 시스템 라이브러리 사용 조건은 [링크 노트](../design/link-notes.md#플랫폼별-제약)에 있다.

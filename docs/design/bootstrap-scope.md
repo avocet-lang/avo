@@ -2,7 +2,7 @@
 
 - **상태**: 확정 (Week 29). Linux x86-64에서 확인했다. Windows에서는 실행하지 못했다.
 - **기준**: [RFC-0001 자기 빌드 부분집합](../rfcs/0001-compiler-architecture.md#자기-빌드-부분집합), [개발 일정의 부트스트랩 마일스톤](../schedule.md#부트스트랩-마일스톤)
-- **관련 문서**: [소스가 사용하는 기능](self-build-features.md), [부트스트랩 환경](../reports/bootstrap-environment.md)
+- **관련 문서**: [소스가 사용하는 기능](self-build-features.md), [부트스트랩 환경](../reports/bootstrap-environment.md), [2세대 검증 결과](../reports/bootstrap-stage2.md)
 
 Avo의 소스를 Avo로 빌드하는 데 무엇이 필요한지 정하고, 단계마다 남은 빈자리를 적는다. 필요한 기능은 모두 있다. 남은 것은 자기 빌드가 쓰지 않는 기능과 Windows에서의 실행이다.
 
@@ -90,6 +90,6 @@ Avo의 소스는 모듈 55개, 58,000줄이다. 1세대와 2세대가 만든 C �
 
 | 항목 | 막고 있는 것 | 영향 |
 | --- | --- | --- |
-| Windows에서의 1세대 빌드와 자기 빌드 | Windows 호스트와 MinGW-w64 | W30-03, W31-03, W31-06의 Windows 부분을 끝낼 수 없다. |
+| Windows에서의 1세대 빌드와 자기 빌드 | Windows 호스트와 MinGW-w64 | W30-03과 W31-06의 Windows 실행 검증이 남아 있다. |
 
 첫 `avo`는 기준 `avocet`으로만 만들 수 있다. 생성한 C 코드를 저장소에 두면 C 컴파일러만으로 시작할 수 있지만, 14 MB의 생성물을 소스마다 맞춰 두어야 하고 두 대상의 코드가 다르다. 배포 방법을 정할 때 다시 검토한다.

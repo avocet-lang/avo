@@ -67,4 +67,4 @@ Windows용 코드의 시험은 호출 규약, `long`의 크기, 구조체의 전
 | 항목 | 막고 있는 것 | 다음 |
 | --- | --- | --- |
 | Windows의 1세대 빌드와 시험(W30-03) | Windows 호스트와 MinGW-w64 | 호스트가 생기면 `node scripts/bootstrap.mjs`를 실행한다. 결과는 `results/bootstrap-windows.json`에 남는다. |
-| 2세대와 그 뒤의 비교 | 없음 | [Week 31](../weekplan/weekplan-31.md)에서 `bootstrap.mjs`에 세대를 더한다. Linux에서 2세대가 같은 시험을 통과하는 것은 [이미 확인했다](../design/bootstrap-scope.md#단계별-검증). |
+| 2세대와 그 뒤의 비교 | Windows 호스트의 실행이 남음 | [2세대 보고서](bootstrap-stage2.md)에 Linux의 자기 빌드, 동작 비교, 링크 검사 결과가 있다. 후속 세대의 바이너리 재현성 판정은 [Week 32](../weekplan/weekplan-32.md)에서 다룬다. |

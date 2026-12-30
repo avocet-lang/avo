@@ -1,0 +1,764 @@
+{
+  "system": "linux x86-64",
+  "date": "2026-12-30",
+  "sources": {
+    "src": "abe1a4c562aea1b4af70d25e3458adb5cb6ae42c40b61515b2ae687ae03907b4",
+    "runtime": "ebb6f943889c09cce6e8ec003bd96e9d9bd0faa6dbf259e958aeaa5d6d08cfab"
+  },
+  "stage1": {
+    "builtBy": "avocet 0.1.7",
+    "seconds": 6.5,
+    "bytes": 124406184,
+    "sha256": "8f7be74ff05dd6974bdf61a800cf992d617c54b58c7c67738238ca4031847316",
+    "libraries": [
+      "ld-linux-x86-64.so.2",
+      "libc.so.6",
+      "libgcc_s.so.1",
+      "libm.so.6",
+      "linux-vdso.so.1"
+    ],
+    "referenceSymbols": 19737,
+    "avoRuntime": false
+  },
+  "baseline": [
+    {
+      "case": "build-good",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "build-precedence",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "build-trap",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "check-alias-error",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "check-good",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "check-scoped-error",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "check-syntax-error",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "check-type-error",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "run-good",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "run-precedence",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "run-trap",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "test-existing",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "test-good",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "build-good",
+      "recordedOn": "windows",
+      "equal": true
+    },
+    {
+      "case": "build-precedence",
+      "recordedOn": "windows",
+      "equal": true
+    },
+    {
+      "case": "build-trap",
+      "recordedOn": "windows",
+      "equal": true
+    },
+    {
+      "case": "check-alias-error",
+      "recordedOn": "windows",
+      "equal": true
+    },
+    {
+      "case": "check-good",
+      "recordedOn": "windows",
+      "equal": true
+    },
+    {
+      "case": "check-scoped-error",
+      "recordedOn": "windows",
+      "equal": true
+    },
+    {
+      "case": "check-syntax-error",
+      "recordedOn": "windows",
+      "equal": true
+    },
+    {
+      "case": "check-type-error",
+      "recordedOn": "windows",
+      "equal": true
+    },
+    {
+      "case": "run-good",
+      "recordedOn": "windows",
+      "equal": true
+    },
+    {
+      "case": "run-precedence",
+      "recordedOn": "windows",
+      "equal": true
+    },
+    {
+      "case": "run-trap",
+      "recordedOn": "windows",
+      "equal": true
+    },
+    {
+      "case": "test-existing",
+      "recordedOn": "windows",
+      "equal": true
+    },
+    {
+      "case": "test-good",
+      "recordedOn": "windows",
+      "equal": true
+    }
+  ],
+  "notCompared": {
+    "version": "버전 출력",
+    "release-missing-llvm": "LLVM을 쓰는 Release 빌드",
+    "release-fallback": "LLVM을 쓰는 Release 빌드"
+  },
+  "suites": [
+    {
+      "name": "인라인 테스트(기준 컴파일러)",
+      "result": "pass",
+      "seconds": 33.4,
+      "summary": "test result: ok. 228 passed; 0 failed"
+    },
+    {
+      "name": "인라인 테스트(Avo)",
+      "result": "pass",
+      "seconds": 41.8,
+      "summary": "test result: ok. 228 passed; 0 failed",
+      "tests": {
+        "count": 228,
+        "sha256": "dda3b69b9427507cd0916b31fd28fd6469ff3ed5fe6ed96cfb876c3d58784a4b"
+      }
+    },
+    {
+      "name": "check-layout",
+      "result": "pass",
+      "seconds": 3.3,
+      "summary": "targets=2, sources=11, corruptions_rejected=5, windows_abi=checked, failed=0"
+    },
+    {
+      "name": "check-mir",
+      "result": "pass",
+      "seconds": 6.6,
+      "summary": "golden=18, diagnostics=2, lowered=208, unsupported=16, rejected-as-pinned=5, failed=0, errors=0"
+    },
+    {
+      "name": "check-modules",
+      "result": "pass",
+      "seconds": 0,
+      "summary": "modules=55, layers=7, failures=0"
+    },
+    {
+      "name": "check-own",
+      "result": "pass",
+      "seconds": 71.2,
+      "summary": "golden=5, run_equiv=152/152, sweep_lowered=208, pass_equiv=202/202, moves=2715, borrows=4604, skip_cow=157, check_cow=233, dup=1710, drop=5724, make_unique=232, errors=0"
+    },
+    {
+      "name": "check-release",
+      "result": "pass",
+      "seconds": 5.9,
+      "summary": "programs=153, described_objects=712, injected_failures=1959, rejected=1, corruptions=6, failed=0"
+    },
+    {
+      "name": "check-runtime-abi",
+      "result": "pass",
+      "seconds": 2.2,
+      "summary": "functions=158, inline=124, programs=364, version=3, fingerprint=6b0fe713d3c13d9a, failures=0"
+    },
+    {
+      "name": "check-subset",
+      "result": "pass",
+      "seconds": 3.3,
+      "summary": "182 features and functions, failures=0"
+    },
+    {
+      "name": "compare-check",
+      "result": "pass",
+      "seconds": 3.7,
+      "summary": "self=ok, match=325/345, unsupported=16, known_mismatch=4, unlisted_mismatch=0, stale=0"
+    },
+    {
+      "name": "compare-codec",
+      "result": "pass",
+      "seconds": 4.4,
+      "summary": "inputs=25600, known differences=4, seed=27, failures=0"
+    },
+    {
+      "name": "compare-lex",
+      "result": "pass",
+      "seconds": 0.5,
+      "summary": "pass=222/222, fail_syntax=32/32"
+    },
+    {
+      "name": "compare-native",
+      "result": "pass",
+      "seconds": 104.2,
+      "summary": "382 programs x gcc-O2-check/gcc-asan/gcc-O0/clang-O2, equal to interpreter=1292, equal to pinned=236, unsupported(E4017)=14, rejected as pinned=3, failures=0"
+    },
+    {
+      "name": "compare-parse",
+      "result": "pass",
+      "seconds": 1.2,
+      "summary": "valid=325/325, fail_syntax=32/32"
+    },
+    {
+      "name": "compare-programs",
+      "result": "pass",
+      "seconds": 32.9,
+      "summary": "files=274, equal test files=103, equal programs=174, unsupported(E4017)=44, rejected as pinned=33, failures=0"
+    },
+    {
+      "name": "compare-run",
+      "result": "pass",
+      "seconds": 57.8,
+      "summary": "run=145/152, native_only=2, pass_match=165, pass_unsupported=11, trap_match=8/8, known_mismatch=7, mismatch=0, errors=0"
+    },
+    {
+      "name": "test-abi",
+      "result": "pass",
+      "seconds": 13.1,
+      "summary": "conventions=sysv+windows, signatures=94, records=13, programs=51, seed=25, failures=0"
+    },
+    {
+      "name": "test-build",
+      "result": "pass",
+      "seconds": 8.2,
+      "summary": "48 checks, failures=0"
+    },
+    {
+      "name": "test-ffi",
+      "result": "pass",
+      "seconds": 19.4,
+      "summary": "driver=17, compiled=68, diagnostics=14, headers=20, failures=0"
+    },
+    {
+      "name": "test-runtime",
+      "result": "pass",
+      "seconds": 24.9,
+      "summary": "suites=8, configs=gcc-O2+gcc-check+gcc-asan+clang-O2, runs=44, failed=0"
+    },
+    {
+      "name": "test-windows-target",
+      "result": "pass",
+      "seconds": 52.6,
+      "summary": "equal to interpreter=158, equal to pinned=13, runtime suites=7/7, failures=0"
+    },
+    {
+      "name": "check-scale",
+      "result": "pass",
+      "seconds": 47.4,
+      "summary": "axes=134, failed=0"
+    }
+  ],
+  "stage2": {
+    "builtBy": "avo1",
+    "seconds": 73.6,
+    "bytes": 4347864,
+    "sha256": "9a75beb61febb8136ddd939be6ed8b7870952fa686d36f76c5f3956026537af7",
+    "libraries": [
+      "ld-linux-x86-64.so.2",
+      "libc.so.6",
+      "linux-vdso.so.1"
+    ],
+    "referenceSymbols": 0,
+    "avoRuntime": true,
+    "linkInputs": 34,
+    "archives": [
+      "libc_nonshared.a",
+      "libgcc.a"
+    ]
+  },
+  "programs": [
+    {
+      "builtBy": "avo1",
+      "seconds": 1.8,
+      "bytes": 158864,
+      "sha256": "be37ff6896d4d505d816ea89afefcd5f6f309fc331f1761a2cf86b3e1ab7e810",
+      "libraries": [
+        "ld-linux-x86-64.so.2",
+        "libc.so.6",
+        "linux-vdso.so.1"
+      ],
+      "referenceSymbols": 0,
+      "avoRuntime": true,
+      "linkInputs": 34,
+      "archives": [
+        "libc_nonshared.a",
+        "libgcc.a"
+      ],
+      "exit": 0,
+      "stdout": "10\n"
+    },
+    {
+      "builtBy": "avo2",
+      "seconds": 1.8,
+      "bytes": 158864,
+      "sha256": "be37ff6896d4d505d816ea89afefcd5f6f309fc331f1761a2cf86b3e1ab7e810",
+      "libraries": [
+        "ld-linux-x86-64.so.2",
+        "libc.so.6",
+        "linux-vdso.so.1"
+      ],
+      "referenceSymbols": 0,
+      "avoRuntime": true,
+      "linkInputs": 34,
+      "archives": [
+        "libc_nonshared.a",
+        "libgcc.a"
+      ],
+      "exit": 0,
+      "stdout": "10\n"
+    }
+  ],
+  "stage2Baseline": [
+    {
+      "case": "build-good",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "build-precedence",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "build-trap",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "check-alias-error",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "check-good",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "check-scoped-error",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "check-syntax-error",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "check-type-error",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "run-good",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "run-precedence",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "run-trap",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "test-existing",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "test-good",
+      "recordedOn": "linux",
+      "equal": true
+    },
+    {
+      "case": "build-good",
+      "recordedOn": "windows",
+      "equal": true
+    },
+    {
+      "case": "build-precedence",
+      "recordedOn": "windows",
+      "equal": true
+    },
+    {
+      "case": "build-trap",
+      "recordedOn": "windows",
+      "equal": true
+    },
+    {
+      "case": "check-alias-error",
+      "recordedOn": "windows",
+      "equal": true
+    },
+    {
+      "case": "check-good",
+      "recordedOn": "windows",
+      "equal": true
+    },
+    {
+      "case": "check-scoped-error",
+      "recordedOn": "windows",
+      "equal": true
+    },
+    {
+      "case": "check-syntax-error",
+      "recordedOn": "windows",
+      "equal": true
+    },
+    {
+      "case": "check-type-error",
+      "recordedOn": "windows",
+      "equal": true
+    },
+    {
+      "case": "run-good",
+      "recordedOn": "windows",
+      "equal": true
+    },
+    {
+      "case": "run-precedence",
+      "recordedOn": "windows",
+      "equal": true
+    },
+    {
+      "case": "run-trap",
+      "recordedOn": "windows",
+      "equal": true
+    },
+    {
+      "case": "test-existing",
+      "recordedOn": "windows",
+      "equal": true
+    },
+    {
+      "case": "test-good",
+      "recordedOn": "windows",
+      "equal": true
+    }
+  ],
+  "stage2Suites": [
+    {
+      "name": "인라인 테스트(Avo)",
+      "result": "pass",
+      "seconds": 37.8,
+      "summary": "test result: ok. 228 passed; 0 failed",
+      "tests": {
+        "count": 228,
+        "sha256": "dda3b69b9427507cd0916b31fd28fd6469ff3ed5fe6ed96cfb876c3d58784a4b"
+      }
+    },
+    {
+      "name": "check-layout",
+      "result": "pass",
+      "seconds": 2.6,
+      "summary": "targets=2, sources=11, corruptions_rejected=5, windows_abi=checked, failed=0"
+    },
+    {
+      "name": "check-mir",
+      "result": "pass",
+      "seconds": 5.3,
+      "summary": "golden=18, diagnostics=2, lowered=208, unsupported=16, rejected-as-pinned=5, failed=0, errors=0"
+    },
+    {
+      "name": "check-modules",
+      "result": "pass",
+      "seconds": 0,
+      "summary": "modules=55, layers=7, failures=0"
+    },
+    {
+      "name": "check-own",
+      "result": "pass",
+      "seconds": 50,
+      "summary": "golden=5, run_equiv=152/152, sweep_lowered=208, pass_equiv=202/202, moves=2715, borrows=4604, skip_cow=157, check_cow=233, dup=1710, drop=5724, make_unique=232, errors=0"
+    },
+    {
+      "name": "check-release",
+      "result": "pass",
+      "seconds": 6.2,
+      "summary": "programs=153, described_objects=712, injected_failures=1959, rejected=1, corruptions=6, failed=0"
+    },
+    {
+      "name": "check-runtime-abi",
+      "result": "pass",
+      "seconds": 2.1,
+      "summary": "functions=158, inline=124, programs=364, version=3, fingerprint=6b0fe713d3c13d9a, failures=0"
+    },
+    {
+      "name": "check-subset",
+      "result": "pass",
+      "seconds": 2.6,
+      "summary": "182 features and functions, failures=0"
+    },
+    {
+      "name": "compare-check",
+      "result": "pass",
+      "seconds": 2.9,
+      "summary": "self=ok, match=325/345, unsupported=16, known_mismatch=4, unlisted_mismatch=0, stale=0"
+    },
+    {
+      "name": "compare-codec",
+      "result": "pass",
+      "seconds": 5.4,
+      "summary": "inputs=25600, known differences=4, seed=27, failures=0"
+    },
+    {
+      "name": "compare-lex",
+      "result": "pass",
+      "seconds": 0.6,
+      "summary": "pass=222/222, fail_syntax=32/32"
+    },
+    {
+      "name": "compare-native",
+      "result": "pass",
+      "seconds": 91.7,
+      "summary": "382 programs x gcc-O2-check/gcc-asan/gcc-O0/clang-O2, equal to interpreter=1292, equal to pinned=236, unsupported(E4017)=14, rejected as pinned=3, failures=0"
+    },
+    {
+      "name": "compare-parse",
+      "result": "pass",
+      "seconds": 1.2,
+      "summary": "valid=325/325, fail_syntax=32/32"
+    },
+    {
+      "name": "compare-programs",
+      "result": "pass",
+      "seconds": 33,
+      "summary": "files=274, equal test files=103, equal programs=174, unsupported(E4017)=44, rejected as pinned=33, failures=0"
+    },
+    {
+      "name": "compare-run",
+      "result": "pass",
+      "seconds": 44.4,
+      "summary": "run=145/152, native_only=2, pass_match=165, pass_unsupported=11, trap_match=8/8, known_mismatch=7, mismatch=0, errors=0"
+    },
+    {
+      "name": "test-abi",
+      "result": "pass",
+      "seconds": 14,
+      "summary": "conventions=sysv+windows, signatures=94, records=13, programs=51, seed=25, failures=0"
+    },
+    {
+      "name": "test-build",
+      "result": "pass",
+      "seconds": 9.1,
+      "summary": "48 checks, failures=0"
+    },
+    {
+      "name": "test-ffi",
+      "result": "pass",
+      "seconds": 22.1,
+      "summary": "driver=17, compiled=68, diagnostics=14, headers=20, failures=0"
+    },
+    {
+      "name": "test-runtime",
+      "result": "pass",
+      "seconds": 25.9,
+      "summary": "suites=8, configs=gcc-O2+gcc-check+gcc-asan+clang-O2, runs=44, failed=0"
+    },
+    {
+      "name": "test-windows-target",
+      "result": "pass",
+      "seconds": 53.6,
+      "summary": "equal to interpreter=158, equal to pinned=13, runtime suites=7/7, failures=0"
+    },
+    {
+      "name": "check-scale",
+      "result": "pass",
+      "seconds": 32.4,
+      "summary": "axes=134, failed=0"
+    }
+  ],
+  "comparison": {
+    "commands": [
+      {
+        "case": "check-good",
+        "equal": true
+      },
+      {
+        "case": "test-good",
+        "equal": true
+      },
+      {
+        "case": "test-existing",
+        "equal": true
+      },
+      {
+        "case": "check-type-error",
+        "equal": true
+      },
+      {
+        "case": "check-alias-error",
+        "equal": true
+      },
+      {
+        "case": "check-syntax-error",
+        "equal": true
+      },
+      {
+        "case": "check-scoped-error",
+        "equal": true
+      },
+      {
+        "case": "build-good",
+        "equal": true
+      },
+      {
+        "case": "build-trap",
+        "equal": true
+      },
+      {
+        "case": "build-precedence",
+        "equal": true
+      },
+      {
+        "case": "run-good",
+        "equal": true
+      },
+      {
+        "case": "run-trap",
+        "equal": true
+      },
+      {
+        "case": "run-precedence",
+        "equal": true
+      }
+    ],
+    "suites": [
+      {
+        "case": "인라인 테스트(Avo)",
+        "equal": true
+      },
+      {
+        "case": "check-layout",
+        "equal": true
+      },
+      {
+        "case": "check-mir",
+        "equal": true
+      },
+      {
+        "case": "check-modules",
+        "equal": true
+      },
+      {
+        "case": "check-own",
+        "equal": true
+      },
+      {
+        "case": "check-release",
+        "equal": true
+      },
+      {
+        "case": "check-runtime-abi",
+        "equal": true
+      },
+      {
+        "case": "check-subset",
+        "equal": true
+      },
+      {
+        "case": "compare-check",
+        "equal": true
+      },
+      {
+        "case": "compare-codec",
+        "equal": true
+      },
+      {
+        "case": "compare-lex",
+        "equal": true
+      },
+      {
+        "case": "compare-native",
+        "equal": true
+      },
+      {
+        "case": "compare-parse",
+        "equal": true
+      },
+      {
+        "case": "compare-programs",
+        "equal": true
+      },
+      {
+        "case": "compare-run",
+        "equal": true
+      },
+      {
+        "case": "test-abi",
+        "equal": true
+      },
+      {
+        "case": "test-build",
+        "equal": true
+      },
+      {
+        "case": "test-ffi",
+        "equal": true
+      },
+      {
+        "case": "test-runtime",
+        "equal": true
+      },
+      {
+        "case": "test-windows-target",
+        "equal": true
+      },
+      {
+        "case": "check-scale",
+        "equal": true
+      }
+    ]
+  }
+}
