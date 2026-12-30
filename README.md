@@ -66,6 +66,7 @@ node scripts/check-own.mjs --no-build         # 소유권·별칭·공유·RC �
 node scripts/check-mir.mjs --no-build         # MIR 덤프·검증 회귀 확인
 node scripts/compare-run.mjs --no-build       # 기준 컴파일러와 RC 검사 모드 실행·트랩 대조
 node scripts/compare-native.mjs --no-build    # C 백엔드의 실행 결과를 인터프리터·기준 컴파일러와 대조
+node scripts/test-abi.mjs --no-build          # 따로 컴파일한 C 코드와의 호출 규약 대조(Linux·Windows)
 node scripts/test-build.mjs --no-build        # avo build·run·test 명령 검사
 node scripts/check-scale.mjs --no-build       # 컴파일 시간 증가율 검증
 node scripts/check-layout.mjs --no-build      # GCC·clang(Windows 대상 포함) C11 정적 크기·정렬·오프셋 검증

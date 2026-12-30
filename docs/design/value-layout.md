@@ -43,6 +43,6 @@
 
 `node scripts/check-layout.mjs --no-build`는 `tests/layout/`의 입력과 `src/main.avo`를 두 대상으로 덤프한다. 덤프마다 구조체 정의와 `_Static_assert`를 담은 C를 생성해 GCC와 clang으로 확인한다. 생성기는 덤프의 오프셋을 쓰지 않고 필드 순서와 C 타입만으로 구조체를 선언하므로, 단언은 C 컴파일러가 독립적으로 정한 배치와 비교된다.
 
-- clang은 `x86_64-pc-windows-msvc`의 자료 배치 규칙을 Linux에서 확인한다. clang이 없으면 요약에 건너뛰었다고 표시한다. 실제 Windows에서의 실행과 호출 규약은 검증하지 않는다.
+- clang은 `x86_64-pc-windows-msvc`의 자료 배치 규칙을 Linux에서 확인한다. clang이 없으면 요약에 건너뛰었다고 표시한다. 호출 규약은 [RFC-0006](../rfcs/0006-target-abi.md)의 시험이 확인한다. 실제 Windows에서의 실행은 검증하지 않는다.
 - 필드 오프셋·객체 크기·stride·맵 엔트리 크기·페이로드 오프셋을 바꾼 덤프가 거부되는지도 확인한다.
 - `--sanitize`는 생성한 프로그램을 ASan·UBSan으로 실행한다. 이 프로그램은 할당하지 않으므로 LeakSanitizer는 끈다. `--keep`은 생성한 C를 `.avocet/tmp/`에 남긴다.
