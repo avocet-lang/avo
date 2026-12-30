@@ -2,18 +2,20 @@
 
 상태: 재산정 필요. 기존 40주 추정은 기존 런타임·백엔드 재사용을 전제로 했으므로 철회합니다. 새 구현의 규모, 사용할 외부 도구, 담당 인원과 가용 시간이 정해지기 전까지 완료 시점이나 소요 기간을 제시하지 않습니다. 주차별 파일명과 `Wxx` 식별번호는 기존 작업 순서를 추적하기 위해 보존하며, 실제 경과 주나 기한을 뜻하지 않습니다. 완료된 1–2주차 기록은 조사 이력으로 보존합니다.
 
-| 완료 | 단계 | 주요 산출물과 다음 단계로 넘어갈 기준 | 예상 주차 |
+| 완료 | 단계 | 주요 산출물과 다음 단계로 넘어갈 기준 | Week |
 | :---: | --- | --- | --- |
-| [ ] | Phase 0: 현황과 기준선 | 규칙·테스트 추적, 불일치와 실행 기준선, 독립 구현 범위 및 최소 ABI 조사 | 재산정 |
-| [x] | Phase 1: Type | 타입 표현과 분류·호환성 계약, 레이어 간 타입 일관성 테스트 | 재산정 |
-| [x] | Phase 2: Value | 값의 생성·복사·이동·변경과 수치·컬렉션 의미, 표현 독립성 테스트 | 재산정 |
-| [ ] | Phase 3: Ownership | 이전·빌림·생명주기·공유와 RC/COW 계약, 소유권 경계 테스트 | 재산정 |
-| [ ] | Phase 4: Memory | 새 런타임의 할당·해제·RC/COW, 레이아웃과 자원·실패 경로 검증 | 재산정 |
-| [ ] | Phase 5: Execution / Effect / Error | 평가 순서, 효과, 오류 전파 및 정리 계약과 관찰 가능한 동작 테스트 | 재산정 |
-| [ ] | Phase 6: Interoperability | 새 백엔드·런타임의 ABI, 호출 규약, 코드 생성·링크 및 FFI 검증 | 재산정 |
-| [ ] | 부트스트랩 통합 | 새 백엔드·런타임을 이용한 수직 경로, 자기 빌드와 독립성 검증 | 재산정 |
-| [ ] | Phase 7: Contract | 실행 시 계약 검사와 위반 동작 검증. 정적 검증은 필요에 따라 후속으로 분리 | 재산정 |
-| [ ] | Phase 8: Concurrency | 메모리 가시성, 동기화, 병렬 실행, 태스크와 취소 등 지원 범위별 검증 | 재산정 |
+| [ ] | Phase 0: 현황과 기준선 | 규칙·테스트 추적, 불일치와 실행 기준선, 독립 구현 범위 및 최소 ABI 조사 | [01](weekplan/weekplan-01.md) · [02](weekplan/weekplan-02.md) · [03](weekplan/weekplan-03.md) |
+| [x] | Phase 1: Type | 타입 표현과 분류·호환성 계약, 레이어 간 타입 일관성 테스트 | [04](weekplan/weekplan-04.md) · [05](weekplan/weekplan-05.md) · [06](weekplan/weekplan-06.md) · [07](weekplan/weekplan-07.md) |
+| [x] | Phase 2: Value | 값의 생성·복사·이동·변경과 수치·컬렉션 의미, 표현 독립성 테스트 | [08](weekplan/weekplan-08.md) · [09](weekplan/weekplan-09.md) · [10](weekplan/weekplan-10.md) |
+| [x] | Phase 3: Ownership | 이전·빌림·생명주기·공유와 RC/COW 계약, 소유권 경계 테스트 | [11](weekplan/weekplan-11.md) · [12](weekplan/weekplan-12.md) · [13](weekplan/weekplan-13.md) · [14](weekplan/weekplan-14.md) · [15](weekplan/weekplan-15.md) |
+| [x] | Phase 4: Memory | 새 런타임의 할당·해제·RC/COW, 레이아웃과 자원·실패 경로 검증 | [16](weekplan/weekplan-16.md) · [17](weekplan/weekplan-17.md) · [18](weekplan/weekplan-18.md) · [19](weekplan/weekplan-19.md) · [20](weekplan/weekplan-20.md) |
+| [x] | Phase 5: Execution / Effect / Error | 평가 순서, 효과, 오류 전파 및 정리 계약과 관찰 가능한 동작 테스트 | [21](weekplan/weekplan-21.md) · [22](weekplan/weekplan-22.md) · [23](weekplan/weekplan-23.md) · [24](weekplan/weekplan-24.md) |
+| [ ] | Phase 6: Interoperability | 새 백엔드·런타임의 ABI, 호출 규약, 코드 생성·링크 및 FFI 검증 | [25](weekplan/weekplan-25.md) · [26](weekplan/weekplan-26.md) · [27](weekplan/weekplan-27.md) · [28](weekplan/weekplan-28.md) |
+| [ ] | 부트스트랩 통합 | 새 백엔드·런타임을 이용한 수직 경로, 자기 빌드와 독립성 검증 | [29](weekplan/weekplan-29.md) · [30](weekplan/weekplan-30.md) · [31](weekplan/weekplan-31.md) · [32](weekplan/weekplan-32.md) |
+| [ ] | Phase 7: Contract | 실행 시 계약 검사와 위반 동작 검증. 정적 검증은 필요에 따라 후속으로 분리 | [33](weekplan/weekplan-33.md) · [34](weekplan/weekplan-34.md) · [35](weekplan/weekplan-35.md) |
+| [ ] | Phase 8: Concurrency | 메모리 가시성, 동기화, 병렬 실행, 태스크와 취소 등 지원 범위별 검증 | [36](weekplan/weekplan-36.md) · [37](weekplan/weekplan-37.md) · [38](weekplan/weekplan-38.md) · [39](weekplan/weekplan-39.md) · [40](weekplan/weekplan-40.md) |
+
+해당 주차 계획의 모든 항목이 끝난 단계를 완료로 표시합니다. Week 07 이후의 검증은 Linux에서만 했습니다. Phase 6은 Windows 호스트에서 확인해야 하는 W26-03과 W28-03이 남아 있어 완료로 표시하지 않습니다.
 
 [주차별 작업 계획 목록](README.md#주차별-작업-계획)에서 각 주의 체크리스트를 확인할 수 있습니다.
 
@@ -40,7 +42,7 @@ Week 04–30의 작업을 Linux에서 마쳤습니다. Windows 호스트에서 �
 | 29 | 자기 빌드에 필요한 기능 목록과 남은 격차, 폴더의 테스트 실행, 부트스트랩 환경과 재현 절차 | [자기 빌드 범위](design/bootstrap-scope.md), [부트스트랩 환경](reports/bootstrap-environment.md) |
 | 30 | 기준 컴파일러로 빌드한 Avo의 기록, 기준선 비교, 전체 시험을 묶은 `bootstrap.mjs` | [1세대 보고서](reports/bootstrap-stage1.md) |
 
-Phase 4는 Week 23의 파일과 프로세스 정리 시험으로, Phase 5는 Week 24로, Phase 6은 Week 28로 Linux에서 끝났습니다. Phase 7의 실행 시 계약 검사는 Week 24에서 앞당겨 구현했습니다. 계약의 상속과 정적 검증은 Week 33–35에 남아 있습니다. Week 07부터는 Linux에서 작업해 Windows 결과를 검증하지 못했습니다. Windows에서 다시 실행해야 합니다. 이후 기간은 재산정 상태로 둡니다.
+Phase 3은 Week 15로, Phase 4는 Week 23의 파일과 프로세스 정리 시험으로, Phase 5는 Week 24로 끝났습니다. Phase 6은 Week 28까지 Linux의 작업을 마쳤고 Windows 호스트에서의 확인이 남아 있습니다. Phase 7의 실행 시 계약 검사는 Week 24에서 앞당겨 구현했습니다. 계약의 상속과 정적 검증은 Week 33–35에 남아 있습니다. Week 07부터는 Linux에서 작업해 Windows 결과를 검증하지 못했습니다. Windows에서 다시 실행해야 합니다. 이후 기간은 재산정 상태로 둡니다.
 
 ## 부트스트랩 마일스톤
 
