@@ -12,7 +12,7 @@ MIR의 `Drop`은 "이 장소가 가진 참조 하나를 포기한다"는 뜻이�
 
 ## 목표와 범위
 
-타입별 저장·해제 분류, 기술자 표의 형식, `avo_drop`의 계약, 해제 불변식을 정한다. 외부 자원과 `Pool`은 [RFC-0005](0005-resources-and-pool-id.md), C 코드 생성은 Week 22에서 다룬다.
+타입별 저장·해제 분류, 기술자 표의 형식, `avo_drop`의 계약, 해제 불변식을 정한다. 외부 자원과 `Pool`은 [RFC-0005](0005-resources-and-pool-id.md), C 코드 생성은 [호출과 패턴](../design/calls-and-patterns.md)에서 다룬다.
 
 ## 제안 내용
 
@@ -87,7 +87,7 @@ MIR의 `Drop`은 "이 장소가 가진 참조 하나를 포기한다"는 뜻이�
 
 ## 구현 계획
 
-Week 22의 C 백엔드는 `emit_c`의 표를 그대로 출력에 넣고 `avo_rt_start`에 넘긴다.
+C 백엔드는 `emit_c`의 표를 그대로 출력에 넣고 `avo_rt_start`에 넘긴다.
 
 ## 검증 계획과 결과
 

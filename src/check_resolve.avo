@@ -127,12 +127,23 @@ pub fn resolve_enum_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
     return -1
 }
 
+fn emit_async_value(c: mut check_env.Checker, name: str, span: source.Span) {
+    check_env.emit_error(
+        c,
+        "E4029",
+        "Async function '{name}' cannot be used as a value.",
+        span,
+        "call it with 'await {name}(...)', or start a task with '|| {name}(...)'",
+    )
+}
+
 // Function value with explicit type arguments; `use_span` is where its use is recorded.
 fn check_fn_instance(c: mut check_env.Checker, sym_id: i64, targs: [i64], use_span: source.Span, span: source.Span) -> i64 {
     let sym = c.symbols[sym_id]
     let fn_id = sym.def_idx
     let f = c.hir.fns[fn_id]
     let fmeta = c.fn_gen_meta[fn_id]
+    if f.is_async { emit_async_value(c, sym.name, span) }
     check_env.record_api_use_key(c, "fn:" + fn_id.to_str(), use_span)
     if targs.len != f.gparams_count {
         check_env.emit_error(c, "E4003", "Function '{sym.name}' expects {f.gparams_count} type argument(s), found {targs.len}.", span, "type argument count mismatch")
@@ -243,6 +254,7 @@ pub fn check_instantiate_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64
 pub fn check_fn_value(c: mut check_env.Checker, sym_id: i64, expect_ty: i64, span: source.Span) -> i64 {
     let sym = c.symbols[sym_id]
     let f = c.hir.fns[sym.def_idx]
+    if f.is_async { emit_async_value(c, sym.name, span) }
     if f.gparams_count > 0 {
         // Infer generic function value from expected fn type if possible.
         let fmeta = c.fn_gen_meta[sym.def_idx]

@@ -97,6 +97,12 @@ void *avo_map_find(const avo_map *m, const void *key) {
     return at == UINT64_MAX ? NULL : entry_at(m, d, index_of(m, d)[at] - 1) + d->fields[1].offset;
 }
 
+void *avo_map_at(const avo_map *m, const void *key, const char *where) {
+    void *slot = avo_map_find(m, key);
+    if (!slot) avo_trap("E3099", "map key not found", where);
+    return slot;
+}
+
 void avo_map_set(avo_map *m, const void *key, const void *value) {
     const avo_desc *d = avo_desc_of(&m->h);
     const avo_field *k = &d->fields[0], *v = &d->fields[1];

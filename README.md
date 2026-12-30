@@ -9,7 +9,7 @@ Avo는 Avocet 언어로 작성하는 Avocet 컴파일러 프로젝트입니다. 
 
 ## 현재 상태
 
-Phase 2(Week 08–10)를 완료하고 Phase 3의 Week 11 소유권 분석, Week 12 빌림·생명주기·스코프·해제 계획, Week 13 별칭 충돌(`E2041`)·공유 값 유일성 분석, Week 14 명시적 RC(`Dup`/`Drop`)·COW(`MakeUnique`) MIR 삽입·경로별 소유권 균형 검증·RC 검사 인터프리터까지 마쳤습니다. Week 15에서는 일급 클로저 캡처·간접 호출과 보수적 탈출 분류를 구현하고 태스크 실행은 미지원으로 거부합니다. Week 16에서는 두 x86-64 대상의 값 슬롯과 힙 객체 배치를 계산하고 C 컴파일러로 대조합니다([값 레이아웃 설계](docs/design/value-layout.md)). Week 17부터 새 C11 런타임(`runtime/`)을 만들고 있으며 C 백엔드는 아직 없습니다. Week 07부터의 결과는 Linux에서만 검증했습니다. 현재 구현된 범위는 다음과 같습니다.
+Avo는 소스를 C11로 옮기고 외부 C 컴파일러로 실행 파일을 만듭니다. 표준 라이브러리, 계약, FFI, 태스크는 아직 지원하지 않아 Avo 자신을 컴파일하지는 못합니다. 주차별 진행은 [개발 일정](docs/schedule.md#진행-현황)에 있습니다. Week 07부터의 결과는 Linux에서만 검증했습니다. 구현된 부분은 다음과 같습니다.
 
 - `src/source.avo`, `src/diag.avo`: 바이트 오프셋 기반 소스 위치, 줄·열(1-based Unicode scalar) 매핑, 진단 구조와 결정적 텍스트 출력
 - `src/token.avo`, `src/lexer.avo`: Avocet 전체 어휘 문법(식별자·키워드·수치 리터럴·이스케이프·삼중 문자열·보간 중첩·중첩 블록/문서 주석·shebang·연산자·어휘 진단)을 처리하는 선형 시간 렉서
@@ -24,10 +24,11 @@ Phase 2(Week 08–10)를 완료하고 Phase 3의 Week 11 소유권 분석, Week 
 - `src/layout.avo`: 두 x86-64 대상의 값 슬롯·객체·필드·태그·리스트 stride·맵 엔트리·클로저 캡처 레이아웃 계산
 - `src/release.avo`: 타입별 값 기술자와 해제 지점 계산, C 표 출력([RFC-0004](docs/rfcs/0004-value-descriptors.md))
 - `runtime/avo_rt.h`, `runtime/*.c`: 할당과 트랩([RFC-0003](docs/rfcs/0003-runtime-memory.md)), 참조 계수와 COW, 리스트·맵·문자열·pool 연산([RC와 COW](docs/design/rc-cow.md#런타임-계약))을 맡는 C11 런타임
-- `src/main.avo`: `avo lex|parse|check|hir|mir|own|rc|escape|layout|release-plan|interp [--own|--rc] [--test] <file>` CLI
-- `src/driver.avo`: 컴파일 단계를 순서대로 실행하고 진단을 출력
+- `src/emit_c*.avo`: 소유권 변환을 마친 MIR을 C11로 변환([호출과 패턴](docs/design/calls-and-patterns.md))
+- `src/build.avo`: 생성한 C 코드와 런타임을 C 컴파일러로 빌드하고 실행([링크 노트](docs/design/link-notes.md))
+- `src/driver.avo`, `src/main.avo`: 컴파일 단계의 실행, 진단 출력, CLI
 
-`std.math.sqrt` 외 표준 라이브러리, 계약, 비동기, FFI는 MIR/인터프리터에서 `E4017`로 거부합니다. 네이티브 실행 파일 빌드와 C11 코드 생성·런타임(Phase 4/6), 셀프 호스팅은 미구현입니다. `Avocet.toml`의 패키지 버전은 컴파일러 기능의 완성을 뜻하지 않습니다.
+`std.math.sqrt` 외 표준 라이브러리, 계약, 태스크와 `async` 블록, FFI는 `E4017`로 거부합니다. `Avocet.toml`의 패키지 버전은 컴파일러 기능의 완성을 뜻하지 않습니다.
 
 ## 시작하기
 
@@ -41,6 +42,9 @@ export AVOCET_BIN="$AVOCET_RT_DIR/avocet"
 ulimit -v 8000000
 timeout 180 "$AVOCET_BIN" test           # 전체 모듈 인라인 테스트 실행
 timeout 180 "$AVOCET_BIN" build -o target-linux/debug/avo # avo 실행 파일 빌드 (Linux 기준)
+./target-linux/debug/avo build <file> -o <program> # 실행 파일 빌드 (GCC나 clang 필요)
+./target-linux/debug/avo run <file>      # 빌드해서 실행
+./target-linux/debug/avo test <file>     # 인라인 test를 빌드해서 실행
 ./target-linux/debug/avo check <file>    # 이름·타입·상수·정적 경계·HIR 검사
 ./target-linux/debug/avo mir <file>      # MIR 변환·검증 및 덤프 출력
 ./target-linux/debug/avo own <file>      # 소유권·빌림·별칭·공유·해제 계획 분석 및 MIR 덤프
@@ -59,14 +63,16 @@ node scripts/compare-check.mjs --no-build     # 기준 컴파일러와 정적 �
 node scripts/check-own.mjs --no-build         # 소유권·별칭·공유·RC 덤프 및 전후 실행 비교
 node scripts/check-mir.mjs --no-build         # MIR 덤프·검증 회귀 확인
 node scripts/compare-run.mjs --no-build       # 기준 컴파일러와 RC 검사 모드 실행·트랩 대조
-node scripts/check-scale.mjs --no-build       # 컴파일 시간 증가율(97축) 검증
+node scripts/compare-native.mjs --no-build    # C 백엔드의 실행 결과를 인터프리터·기준 컴파일러와 대조
+node scripts/test-build.mjs --no-build        # avo build·run·test 명령 검사
+node scripts/check-scale.mjs --no-build       # 컴파일 시간 증가율 검증
 node scripts/check-layout.mjs --no-build      # GCC·clang(Windows 대상 포함) C11 정적 크기·정렬·오프셋 검증
 node scripts/test-runtime.mjs --no-build      # C 런타임 시험(GCC·clang, 검사 빌드, ASan/UBSan)
 node scripts/check-release.mjs --no-build     # 값 기술자 표를 런타임과 컴파일해 중첩·부분 값 해제 검증
 node scripts/check-layout.mjs --no-build --sanitize # Linux ASan/UBSan 실행 (LSan 제외)
 ```
 
-이 명령은 부트스트랩용 기존 `avocet`으로 `avo`를 빌드합니다. 현재 `avo`는 `lex`, `parse`, `check`, `hir`, `mir`, `own`, `rc`, `escape`, `layout`, `release-plan`, `interp [--own|--rc] [--test]` 하위 명령을 제공합니다. C11 백엔드는 후속 작업입니다.
+`avo`는 기존 `avocet`으로 빌드합니다. `avo build`의 옵션과 환경 변수는 [링크 노트](docs/design/link-notes.md)에 있습니다.
 
 ## 개발 방향
 
@@ -95,14 +101,17 @@ avo/
 │   ├── verify.avo               # MIR 구조·선형 시간 초기화·스코프 검증기
 │   ├── own*.avo                 # 소유권 분류·이동·별칭(E2041)·공유/유일성·빌림·RC/COW 변환(`own_rc`) 및 검증(`own_rc_verify`)
 │   ├── interp*.avo              # 세대 번호 기반 COW 평탄 아레나 MIR 참조 인터프리터(RC 검사 모드 포함)와 내장 메서드
-│   ├── driver.avo               # 컴파일 단계 실행
-│   └── main.avo                 # `avo lex|parse|check|hir|mir|own|rc|interp` CLI 진입점
+│   ├── layout.avo, release.avo  # 값 배치, 값 기술자와 해제 계획
+│   ├── emit_c*.avo              # MIR → C11
+│   ├── driver.avo, build.avo    # 컴파일 단계 실행, C 컴파일과 링크
+│   └── main.avo                 # CLI 진입점
+├── runtime/                     # C11 런타임과 시험
 ├── tests/
 │   ├── check/                   # 타입·가변성(E2042)·별칭(E2041)·초기화·상수·정적 경계 진단 비교 테스트
 │   ├── mir/                     # MIR 기대 덤프와 E4017 위치 테스트
 │   ├── own/                     # 소유권·빌림·공유(mutation-site)·해제 계획 골든 덤프 테스트
-│   └── run/                     # `avo interp` vs 기준 구현 실행·트랩 비교 테스트 (107건)
-├── scripts/                     # 비교·회귀·선형 시간 검증 스크립트 (`compare-*.mjs`, `check-*.mjs`)
+│   └── run/                     # `avo interp` vs 기준 구현, 네이티브 실행·트랩 비교 테스트
+├── scripts/                     # 비교·회귀·선형 시간 검증 스크립트 (`compare-*.mjs`, `check-*.mjs`, `test-*.mjs`)
 └── docs/                        # 언어 명세, 설계 문서, 개발 계획·일정·로그
 ```
 

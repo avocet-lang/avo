@@ -122,7 +122,7 @@ Phase 3(SC-03 Ownership)의 마지막 단계인 Week 15는 함수·클로저·�
 
 Phase 3(Week 15) 기준 다음 기능은 구현 범위 밖이며, 조용히 통과시키지 않고 `E4017`로 거부한다.
 
-- `async fn` 선언·메서드, `async { ... }` 블록, 일반 `await` 식(RFC-0001 자기 빌드 예외인 `await std.process.run(...)`만 예외 허용).
+- `async { ... }` 블록과 태스크 핸들의 `await`. `async fn`의 직접 호출은 [실행 순서](execution-order.md#async-fn의-호출)를 따른다.
 - `task.scope`, `s.spawn`, `task.timeout`, `task.sleep_ms`, `task.is_cancelled`의 런타임·MIR 실행(`check` 단계에서 `E2044` 스코프 탈출 검사를 수행한 뒤 실행 미지원으로 `E4017` 보고).
 - `std.par` 데이터 병렬 커널(`E5010` GPU 커널 검사 포함)과 원자적 RC 승격 런타임.
 - `ffi { ... }` 블록, `ffi.View`/`ffi.PinGuard`/`ffi.Callback` 런타임 핀닝, `py.*` 런타임.

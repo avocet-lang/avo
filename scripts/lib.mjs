@@ -461,3 +461,71 @@ export function diagFileLineColKey(d) {
   const base = d.file ? path.posix.basename(d.file) : "";
   return `${base}:${d.code}@${d.line}:${d.col_start}`;
 }
+
+// --- Results of programs and tests ---
+
+export function normLf(s) {
+  return String(s || "").replace(/\r\n/g, "\n");
+}
+
+export function isPureE4017(res) {
+  if (res.code !== 1 || res.stdout) return false;
+  if (/^internal compiler error:/m.test(res.stderr)) return false;
+  const diags = parseAvoDiagnostics(res.stderr);
+  const headers = [...res.stderr.matchAll(/^(?:error|warning)\[[EW]\d+\]:/gm)].length;
+  return diags.length > 0 && headers === diags.length && diags.every((d) => d.severity === "error" && d.code === "E4017");
+}
+
+export function parseTestOutput(stdout) {
+  const text = normLf(stdout);
+  const tests = [];
+  const lineRe = /^test "([^"]+)" \.\.\. (ok|FAILED)\b/gm;
+  let m;
+  while ((m = lineRe.exec(text)) !== null) {
+    let name = m[1];
+    const sep = name.lastIndexOf("::");
+    if (sep >= 0) name = name.slice(sep + 2);
+    tests.push({ name, status: m[2] });
+  }
+  const sumRe = /^test result:\s*(ok|FAILED)\.\s*(\d+)\s+passed;\s*(\d+)\s+failed\b/m;
+  const sm = sumRe.exec(text);
+  const summary = sm
+    ? {
+        ok: sm[1] === "ok",
+        passed: Number.parseInt(sm[2], 10),
+        failed: Number.parseInt(sm[3], 10),
+      }
+    : null;
+  return { tests, summary };
+}
+
+export function compareTestCase(avoRes, refRes) {
+  if (/^internal compiler error:/m.test(avoRes.stderr)) {
+    return `avo internal compiler error: ${avoRes.stderr.trim().slice(0, 200)}`;
+  }
+  if (refRes.code === 124 || refRes.code >= 128) {
+    return `pinned did not finish normally (exit=${refRes.code})`;
+  }
+  if (avoRes.code !== refRes.code) {
+    return `exit mismatch: avo=${avoRes.code} pinned=${refRes.code} (${avoRes.stderr.trim().slice(0, 160).replace(/\s+/g, " ")})`;
+  }
+  const avoParsed = parseTestOutput(avoRes.stdout);
+  const refParsed = parseTestOutput(refRes.stdout);
+  if (!avoParsed.summary || !refParsed.summary) {
+    return `missing test summary: avo=${JSON.stringify(avoParsed.summary)} pinned=${JSON.stringify(refParsed.summary)}`;
+  }
+  if (avoParsed.summary.passed !== refParsed.summary.passed || avoParsed.summary.failed !== refParsed.summary.failed) {
+    return `count mismatch: avo=${avoParsed.summary.passed}p/${avoParsed.summary.failed}f pinned=${refParsed.summary.passed}p/${refParsed.summary.failed}f`;
+  }
+  const avoMap = new Map(avoParsed.tests.map((t) => [t.name, t.status]));
+  const refMap = new Map(refParsed.tests.map((t) => [t.name, t.status]));
+  if (avoMap.size !== refMap.size) {
+    return `test count mismatch: avo=${avoMap.size} pinned=${refMap.size}`;
+  }
+  for (const [name, status] of refMap.entries()) {
+    if (avoMap.get(name) !== status) {
+      return `test "${name}" mismatch: avo=${avoMap.get(name) || "missing"} pinned=${status}`;
+    }
+  }
+  return "";
+}

@@ -2,6 +2,7 @@
 #include "avo_internal.h"
 
 #include <inttypes.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,6 +40,9 @@ uint32_t avo_rt_desc_count;
 
 static void prepare_strings(void);
 
+/* Allocations that are not freed yet. */
+static uint64_t live;
+
 void avo_rt_start(const avo_desc *descs, uint32_t count) {
     avo_rt_descs = descs;
     avo_rt_desc_count = count;
@@ -56,6 +60,40 @@ _Noreturn void avo_exit(int code) {
     exit(code);
 }
 
+/* --- Tests --- */
+
+static jmp_buf test_exit;
+static bool in_test;
+static uint64_t passed, failed;
+
+void avo_run_test(const char *name, void (*body)(void)) {
+    if (setjmp(test_exit) == 0) {
+        in_test = true;
+        body();
+        in_test = false;
+        passed++;
+        printf("test \"%s\" ... ok\n", name);
+    } else {
+        in_test = false;
+        failed++;
+        printf("test \"%s\" ... FAILED\n", name);
+    }
+}
+
+_Noreturn void avo_finish_tests(void) {
+    printf("test result: %s. %" PRIu64 " passed; %" PRIu64 " failed\n", failed ? "FAILED" : "ok", passed, failed);
+    /* What a failed test owned is not released. */
+    if (failed) avo_exit(1);
+    avo_finish(0);
+}
+
+_Noreturn void avo_finish(int code) {
+#ifdef AVO_RT_CHECK
+    if (live) avo_internal_error("values are still alive at the end of the program");
+#endif
+    avo_exit(code);
+}
+
 _Noreturn void avo_trap(const char *code, const char *message, const char *where) {
 #ifdef AVO_RT_TEST
     snprintf(avo_test_trap_message, sizeof(avo_test_trap_message), "%s", message);
@@ -64,6 +102,7 @@ _Noreturn void avo_trap(const char *code, const char *message, const char *where
     fflush(stdout);
     fprintf(stderr, "error[%s]: %s\n", code, message);
     if (where) fprintf(stderr, " --> %s\n", where);
+    if (in_test) longjmp(test_exit, 1);
     exit(AVO_EXIT_TRAP);
 }
 
@@ -101,8 +140,6 @@ _Static_assert(sizeof(guard) == 32, "guard keeps the allocation alignment");
 
 /* Pointer differences must stay representable, so no allocation exceeds PTRDIFF_MAX. */
 #define MAX_BYTES ((uint64_t)PTRDIFF_MAX - GUARD_SIZE)
-
-static uint64_t live;
 
 #ifdef AVO_RT_TEST
 static uint64_t fail_after = UINT64_MAX;

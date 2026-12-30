@@ -377,6 +377,71 @@ fn check_await_operand(c: mut check_env.Checker, ast_id: i64, hint: i64) -> i64 
     return result
 }
 
+// `await e`. Without tasks an awaited call runs to its end like any other call, so the operand
+// itself stands for the result; only a task handle keeps an `Await` node, and tasks are not
+// supported yet.
+fn check_await_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) -> i64 {
+    let e = c.cur_ast.exprs[ast_expr_id]
+    if not c.in_async {
+        check_env.emit_error(
+            c,
+            "E4018",
+            "'await' is only allowed inside an 'async fn', an 'async \{ \}' block or a 'test' block.",
+            e.span,
+            "await outside async code",
+        )
+    }
+    let inner = c.cur_ast.exprs[e.node0]
+    // `await f()?` awaits first and then applies `?` to the result.
+    if inner.kind == ast.ExprKind.Try {
+        if c.in_inline_closure > 0 { c.inline_closure_escaped = true }
+        let operand = check_await_operand(c, inner.node0, -1)
+        return check_try_checked(c, awaited_value(c, operand, e.span), e.span)
+    }
+    return awaited_value(c, check_await_operand(c, e.node0, expect_ty), e.span)
+}
+
+fn awaited_value(c: mut check_env.Checker, operand: i64, span: source.Span) -> i64 {
+    let ty = c.hir.exprs[operand].ty
+    if ty < 0 or ty >= c.hir.types.entries.len { return operand }
+    let entry = c.hir.types.entries[ty]
+    if entry.tag != types.TypeTag.Struct or entry.name != "TaskHandle" or entry.args_len != 1 { return operand }
+    check_env.emit_unsupported(c, "'await' on a task handle", span)
+    let mut he = hir.hir_make_expr(hir.HirExprKind.Unary, c.hir.types.type_args[entry.args_start], span)
+    he.uop = ast.UnaryOp.Await
+    he.node0 = operand
+    return hir.hir_add_expr(c.hir, he)
+}
+
+// Name of the async function that a checked call runs, or "" when the callee is not async.
+fn async_callee_name(c: check_env.Checker, call_id: i64) -> str {
+    let e = c.hir.exprs[call_id]
+    if (e.kind == hir.HirExprKind.CallFn or e.kind == hir.HirExprKind.CallMethod) and e.extra_id >= 0 {
+        let f = c.hir.fns[e.extra_id]
+        return if f.is_async { f.name } else { "" }
+    }
+    if e.kind == hir.HirExprKind.CallTrait and e.sym_id >= 0 and e.extra_id >= 0 {
+        let m = c.hir.trait_methods[c.hir.traits[e.sym_id].methods_start + e.extra_id]
+        return if m.is_async { m.name } else { "" }
+    }
+    if e.kind == hir.HirExprKind.CallStd and e.flag { return e.text }
+    return ""
+}
+
+// Every call of an async function is awaited where it is written (E4029). The body of a task
+// closure is awaited by the task.
+fn check_call_awaited(c: mut check_env.Checker, ast_id: i64, call_id: i64) {
+    if ast_id == c.awaited_call or ast_id == c.implicit_task_await { return }
+    let name = async_callee_name(c, call_id)
+    if name == "" { return }
+    let label = if c.in_async {
+        "write 'await {name}(...)'"
+    } else {
+        "make the enclosing function 'async' and write 'await {name}(...)'"
+    }
+    check_env.emit_error(c, "E4029", "Async function '{name}' is called without 'await'.", c.cur_ast.exprs[ast_id].span, label)
+}
+
 fn check_lambda_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) -> i64 {
     return check_lambda_expr_mode(c, ast_expr_id, expect_ty, false, false)
 }
@@ -1703,6 +1768,9 @@ fn check_std_call(c: mut check_env.Checker, e: ast.ExprNode, callee: ast.ExprNod
             callee.ident_span,
             "expected {ssig.params.len} argument(s)",
         )
+    }
+    if ssig.is_async and not (std_mod == "std.process" and callee.text == "run") {
+        check_env.emit_unsupported(c, "Async function '{std_mod}.{callee.text}'", e.span)
     }
     let mut arg_hirs: [i64] = []
     let mut k: i64 = 0
@@ -3245,10 +3313,14 @@ fn check_try_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
     if c.in_inline_closure > 0 {
         c.inline_closure_escaped = true
     }
-    let op_hir = check_expr(c, e.node0, -1)
+    return check_try_checked(c, check_expr(c, e.node0, -1), e.span)
+}
+
+// `?` applied to an operand that is checked already.
+fn check_try_checked(c: mut check_env.Checker, op_hir: i64, span: source.Span) -> i64 {
     let op_ty = c.hir.exprs[op_hir].ty
     if op_ty == types.TY_ERROR {
-        return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
+        return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, span))
     }
     let is_result = types.type_is_result(c.hir.types, op_ty)
     if not is_result and not types.type_is_option(c.hir.types, op_ty) {
@@ -3257,15 +3329,15 @@ fn check_try_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
             c,
             "E4001",
             "Operator '?' can only be applied to 'Option<T>' ('T?') or 'Result<T, E>', found '{op_s}'.",
-            e.span,
+            span,
             "expected optional or Result type",
         )
-        return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
+        return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, span))
     }
-    check_try_target(c, op_ty, c.current_ret_ty, e.span)
+    check_try_target(c, op_ty, c.current_ret_ty, span)
     let (ok_ty, _) = types.type_unwrap_result(c.hir.types, op_ty) ?? (types.TY_ERROR, types.TY_ERROR)
     let ty = if is_result { ok_ty } else { types.type_unwrap_option(c.hir.types, op_ty) ?? types.TY_ERROR }
-    let mut he = hir.hir_make_expr(hir.HirExprKind.Try, ty, e.span)
+    let mut he = hir.hir_make_expr(hir.HirExprKind.Try, ty, span)
     he.flag = is_result
     he.node0 = op_hir
     let id = hir.hir_add_expr(c.hir, he)
@@ -3597,64 +3669,14 @@ pub fn check_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) ->
                 he.node0 = oh
                 return hir.hir_add_expr(c.hir, he)
             }
-            // UnaryOp.Await: RFC-0001 allows `await std.process.run(...)`; other async remains E4017.
-            let inner = c.cur_ast.exprs[e.node0]
-            if inner.kind == ast.ExprKind.Call {
-                let ic = c.cur_ast.exprs[inner.node0]
-                if ic.kind == ast.ExprKind.Field and ic.text == "run" and check_resolve.resolve_std_module_expr(c, ic.node0) == "std.process" {
-                    let oh = check_expr(c, e.node0, expect_ty)
-                    let mut he = hir.hir_make_expr(hir.HirExprKind.Unary, c.hir.exprs[oh].ty, e.span)
-                    he.uop = ast.UnaryOp.Await
-                    he.node0 = oh
-                    return hir.hir_add_expr(c.hir, he)
-                }
-            }
-            if not c.in_async {
-                check_env.emit_error(c, "E4018", "'await' is only allowed inside async code or a test block.", e.span, "await outside async code")
-            }
-            check_env.emit_unsupported(c, "'await' expression", e.span)
-            // `await t?` parses as `Await(Try(t))`: unwrap TaskHandle<T> before applying `?`.
-            if inner.kind == ast.ExprKind.Try {
-                let inner_h = check_await_operand(c, inner.node0, -1)
-                let mut awaited_ty = c.hir.exprs[inner_h].ty
-                if awaited_ty >= 0 and awaited_ty < c.hir.types.entries.len {
-                    let oe = c.hir.types.entries[awaited_ty]
-                    if oe.tag == types.TypeTag.Struct and oe.name == "TaskHandle" and oe.args_len == 1 {
-                        awaited_ty = c.hir.types.type_args[oe.args_start]
-                    }
-                }
-                let mut aw_e = hir.hir_make_expr(hir.HirExprKind.Unary, awaited_ty, e.span)
-                aw_e.uop = ast.UnaryOp.Await
-                aw_e.node0 = inner_h
-                let aw_id = hir.hir_add_expr(c.hir, aw_e)
-                let mut out_ty = awaited_ty
-                if awaited_ty >= 0 and awaited_ty < c.hir.types.entries.len {
-                    if types.type_is_option(c.hir.types, awaited_ty) {
-                        out_ty = types.type_unwrap_option(c.hir.types, awaited_ty) ?? types.TY_ERROR
-                    } else if types.type_is_result(c.hir.types, awaited_ty) {
-                        let (ok_t, _) = types.type_unwrap_result(c.hir.types, awaited_ty) ?? (types.TY_ERROR, types.TY_ERROR)
-                        out_ty = ok_t
-                    }
-                }
-                let mut te = hir.hir_make_expr(hir.HirExprKind.Try, out_ty, inner.span)
-                te.node0 = aw_id
-                return hir.hir_add_expr(c.hir, te)
-            }
-            let oh = check_await_operand(c, e.node0, expect_ty)
-            let mut out_ty = c.hir.exprs[oh].ty
-            if out_ty >= 0 and out_ty < c.hir.types.entries.len {
-                let oe = c.hir.types.entries[out_ty]
-                if oe.tag == types.TypeTag.Struct and oe.name == "TaskHandle" and oe.args_len == 1 {
-                    out_ty = c.hir.types.type_args[oe.args_start]
-                }
-            }
-            let mut he = hir.hir_make_expr(hir.HirExprKind.Unary, out_ty, e.span)
-            he.uop = ast.UnaryOp.Await
-            he.node0 = oh
-            hir.hir_add_expr(c.hir, he)
+            check_await_expr(c, ast_expr_id, expect_ty)
         }
         ast.ExprKind.Binary => check_binary_expr(c, ast_expr_id, expect_ty)
-        ast.ExprKind.Call => check_call_expr(c, ast_expr_id, expect_ty)
+        ast.ExprKind.Call => {
+            let call_id = check_call_expr(c, ast_expr_id, expect_ty)
+            check_call_awaited(c, ast_expr_id, call_id)
+            call_id
+        }
         ast.ExprKind.Field => check_field_expr(c, ast_expr_id, expect_ty)
         ast.ExprKind.Index => check_index_expr(c, ast_expr_id)
         ast.ExprKind.Try => check_try_expr(c, ast_expr_id)

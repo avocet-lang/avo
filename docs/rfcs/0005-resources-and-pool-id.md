@@ -4,7 +4,7 @@
 - **작성일**: 2026-12-30
 - **작성자**: Claude
 - **관련 문서**: [언어 명세](../spec.md), [RFC-0002](0002-value-layout.md), [RFC-0003](0003-runtime-memory.md), [RFC-0004](0004-value-descriptors.md), [RC와 COW](../design/rc-cow.md)
-- **구현 상태**: `defer`와 `Pool`/`Id`는 검사기·MIR·소유권 분석·인터프리터·C 런타임에 구현됨. 생성된 C 코드와의 연결은 Week 22, 파일과 자식 프로세스의 런타임 함수는 Week 23에서 한다.
+- **구현 상태**: `defer`와 `Pool`/`Id`는 검사기부터 C 백엔드와 런타임까지 구현됨. 파일과 자식 프로세스의 런타임 함수는 Week 23에서 한다.
 
 ## 문제와 배경
 
@@ -112,7 +112,7 @@ Pool 객체와 슬롯의 배치는 RFC-0002에 있다. 슬롯은 `{u32 generatio
 
 ## 구현 계획
 
-Week 22에서 C 백엔드가 `avo_pool_*`를 부른다. Week 23에서 `std.fs`와 `std.process`가 위의 자원 규칙을 따르는지 시험한다. FFI 핸들과 `W6030`은 Week 28에서 다룬다.
+Week 23에서 `std.fs`와 `std.process`가 위의 자원 규칙을 따르는지 시험한다. FFI 핸들과 `W6030`은 Week 28에서 다룬다.
 
 ## 검증 계획과 결과
 

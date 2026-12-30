@@ -1,0 +1,248 @@
+// Native programs (docs/design/link-notes.md): writes the C code of a program, compiles it together with the runtime and
+// runs the result.
+use std.env
+use std.fs
+use std.io
+use std.path
+use std.process
+use std.time
+use diag
+use source
+use mir
+use types
+use layout
+use release
+use interp
+use driver
+use emit_c
+
+// Limits of the programs that Avo starts. The compiler also needs a bound for its messages.
+const COMPILE_MS: i64 = 1800000
+const RUN_MS: i64 = 86400000
+const MESSAGE_BYTES: i64 = 16777216
+const OUTPUT_BYTES: i64 = 1073741824
+
+const C_FLAGS: str = "-std=c11 -O2 -ffp-contract=off -fno-strict-aliasing -w"
+
+// `text` is the C code of the program if `code` is 0.
+pub struct Translation {
+    pub code: i32
+    pub text: str
+}
+
+fn stopped(code: i32) -> Translation { return Translation { code: code, text: "" } }
+
+// The entry file of a program that is named by its file or by its folder.
+pub fn entry_file(name: str) -> str {
+    return if fs.is_dir(name) { path.join(path.join(name, "src"), "main.avo") } else { name }
+}
+
+pub fn translate(file: str, entry: emit_c.Entry) -> Translation {
+    let c = driver.compile(file, driver.Stage.Rc)
+    if c.code != 0 { return stopped(c.code) }
+    let mut roots: [i64] = []
+    if entry == emit_c.Entry.Tests {
+        roots = interp.find_entry_test_bodies(c.mir)
+    } else {
+        let main_id = interp.find_main_body(c.mir)
+        if main_id < 0 { io.eprintln("error: no 'fn main()' entry point found") return stopped(2) }
+        if c.mir.bodies[main_id].param_count != 0 { io.eprintln("error: 'fn main()' cannot take parameters") return stopped(1) }
+        roots.push(main_id)
+    }
+    let r = release.plan(c.hir, c.mir, layout.host_target())
+    if not r.errors.is_empty() {
+        let mut ds: [diag.Diagnostic] = []
+        for error in r.errors { ds.push(diag.diag_error("E4017", error, source.span_point(0, 0), "unsupported value")) }
+        io.eprintln(diag.diag_render_all_files(c.hir.sources, ds))
+        return stopped(1)
+    }
+    let out = emit_c.emit(c.hir.sources, c.mir, r, entry, roots)
+    for error in out.errors { io.eprintln("internal compiler error: C backend: {error}") }
+    return if out.errors.is_empty() { Translation { code: 0, text: out.text } } else { stopped(1) }
+}
+
+fn failed(what: str, reason: str) -> i32 {
+    io.eprintln("error: {what}: {reason}")
+    return 1
+}
+
+// --- Finding the runtime and the C compiler ---
+
+fn has_runtime(dir: str) -> bool { return fs.is_file(path.join(dir, "avo_ops.h")) }
+
+// The path of this executable. A name without a folder was found through PATH.
+fn own_folder() -> str {
+    let name = env.args()[0]
+    let parent = path.parent(name) ?? ""
+    if not parent.is_empty() { return parent }
+    let separator = if path.separator() == "\\" { ";" } else { ":" }
+    for dir in (env.var("PATH") ?? "").split(separator) {
+        if fs.is_file(path.join(dir, name)) { return dir }
+    }
+    return "."
+}
+
+// The folder of the runtime sources: below AVO_HOME, or next to the executable or up to two folders above it.
+// The last place is the source folder of Avo itself.
+fn find_runtime() -> str? {
+    match env.var("AVO_HOME") {
+        Some(home) => {
+            let dir = path.join(home, "runtime")
+            return if has_runtime(dir) { Some(dir) } else { none }
+        }
+        none => {}
+    }
+    let mut dir = own_folder()
+    for _ in 0..3 {
+        let candidate = path.join(dir, "runtime")
+        if has_runtime(candidate) { return Some(candidate) }
+        dir = path.join(dir, "..")
+    }
+    return none
+}
+
+fn c_sources(runtime: str) -> [str] {
+    match fs.list_dir(runtime) {
+        Ok(names) => {
+            let mut out: [str] = []
+            for name in names.sorted() { if name.ends_with(".c") { out.push(path.join(runtime, name)) } }
+            return out
+        }
+        Err(_) => return []
+    }
+}
+
+// --- Work folder ---
+
+// A new folder for the files of one command. `fs.create_dir` accepts a folder that exists, so a file next to the folder
+// decides which of several `avo` processes owns the name.
+fn make_work_folder() -> Result<str, str> {
+    let base = path.join(fs.temp_dir(), "avo-{time.unix_ms()}")
+    for i in 0..1000 {
+        let dir = "{base}-{i}"
+        match fs.write_new(dir + ".lock", "") {
+            Ok(_) => {
+                return match fs.create_dir(dir) {
+                    Ok(_) => Ok(dir)
+                    Err(e) => {
+                        let _ = fs.remove_file(dir + ".lock")
+                        Err(e)
+                    }
+                }
+            }
+            Err(e) => if not e.starts_with("AlreadyExists") { return Err(e) }
+        }
+    }
+    return Err("too many folders named '{base}'")
+}
+
+fn remove_work_folder(dir: str) {
+    let _ = fs.remove_dir_all(dir)
+    let _ = fs.remove_file(dir + ".lock")
+}
+
+// The library has no conversion of bytes to text, so the text takes the way through a file.
+fn write_output(bytes: [u8], work: str, to_stderr: bool) {
+    if bytes.is_empty() { return }
+    let file = path.join(work, "output")
+    match fs.write_bytes(file, bytes) {
+        Ok(_) => {}
+        Err(e) => { io.eprintln("error: cannot pass on the output: {e}") return }
+    }
+    match fs.read_text(file) {
+        Ok(text) => if to_stderr { io.eprint(text) } else { print(text) }
+        Err(e) => io.eprintln("error: cannot pass on the output: {e}")
+    }
+}
+
+// --- Compiling ---
+
+async fn compile_c(source_file: str, output: str, work: str) -> i32 {
+    let runtime = match find_runtime() {
+        Some(dir) => dir
+        none => return failed("the Avo runtime was not found", "set AVO_HOME to the folder that contains 'runtime'")
+    }
+    let mut args = C_FLAGS.split(" ")
+    for flag in (env.var("AVO_CFLAGS") ?? "").split(" ") { if not flag.is_empty() { args.push(flag) } }
+    args.push("-I" + runtime)
+    args.push(source_file)
+    args = args.concat(c_sources(runtime))
+    args = args.concat(["-o", output, "-lm"])
+    let chosen = env.var("AVO_CC") ?? ""
+    let compilers = if chosen.is_empty() { ["cc", "gcc", "clang"] } else { [chosen] }
+    for compiler in compilers {
+        match await process.run(compiler, args, none, COMPILE_MS, MESSAGE_BYTES) {
+            Ok(out) => {
+                write_output(out.stderr, work, true)
+                if out.exit_code == 0 and out.signal == 0 { return 0 }
+                return failed("the C compiler '{compiler}' failed", "exit code {out.exit_code}")
+            }
+            Err(e) => if not e.starts_with("NotFound") { return failed("cannot run the C compiler '{compiler}'", e) }
+        }
+    }
+    let names = compilers.join("', '")
+    return failed("no C compiler was found", "tried '{names}'; set AVO_CC to the path of a C11 compiler")
+}
+
+async fn compile_text(text: str, output: str, work: str) -> i32 {
+    let file = path.join(work, "program.c")
+    match fs.write_text(file, text) {
+        Ok(_) => return await compile_c(file, output, work)
+        Err(e) => return failed("cannot write '{file}'", e)
+    }
+}
+
+fn default_output(file: str) -> str {
+    let name = path.with_extension(file, "")
+    return if path.separator() == "\\" { name + ".exe" } else { name }
+}
+
+// `avo build`. With `Entry.Tests` the program runs the tests of the entry file. With `emit_path` the C code is kept there, and the program is only linked if `output` is given too.
+pub async fn build(name: str, entry: emit_c.Entry, output: str, emit_path: str) -> i32 {
+    let file = entry_file(name)
+    if file != name and output.is_empty() and emit_path.is_empty() {
+        io.eprintln("error: a folder has no default output name; use '-o <file>'")
+        return 2
+    }
+    let t = translate(file, entry)
+    if t.code != 0 { return t.code }
+    if not emit_path.is_empty() {
+        match fs.write_text(emit_path, t.text) {
+            Ok(_) => {}
+            Err(e) => return failed("cannot write '{emit_path}'", e)
+        }
+        if output.is_empty() { return 0 }
+    }
+    let work = match make_work_folder() {
+        Ok(dir) => dir
+        Err(e) => return failed("cannot create a temporary folder", e)
+    }
+    let code = await compile_text(t.text, if output.is_empty() { default_output(file) } else { output }, work)
+    remove_work_folder(work)
+    return code
+}
+
+// `avo run` and `avo test`. The output of the program appears when it has ended, and it reads no input.
+pub async fn run(name: str, entry: emit_c.Entry) -> i32 {
+    let t = translate(entry_file(name), entry)
+    if t.code != 0 { return t.code }
+    let work = match make_work_folder() {
+        Ok(dir) => dir
+        Err(e) => return failed("cannot create a temporary folder", e)
+    }
+    let program = path.join(work, if path.separator() == "\\" { "program.exe" } else { "program" })
+    let mut code = await compile_text(t.text, program, work)
+    if code == 0 {
+        match await process.run(program, [], none, RUN_MS, OUTPUT_BYTES) {
+            Ok(out) => {
+                write_output(out.stdout, work, false)
+                write_output(out.stderr, work, true)
+                if out.signal != 0 { io.eprintln("error: the program was ended by signal {out.signal}") }
+                code = if out.signal != 0 { i32(128 + out.signal) } else { i32(out.exit_code) }
+            }
+            Err(e) => { code = failed("cannot run the program", e) }
+        }
+    }
+    remove_work_folder(work)
+    return code
+}

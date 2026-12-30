@@ -76,6 +76,7 @@ pub struct HirTraitMethod {
     pub name: str
     pub has_self: bool
     pub is_mut_self: bool
+    pub is_async: bool
     pub gparams_count: i64
     pub params_start: i64
     pub params_len: i64

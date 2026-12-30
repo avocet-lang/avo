@@ -310,6 +310,9 @@ pub fn dump(r: ReleaseProgram, p: mir.MirProgram) -> str {
     return lines.join("\n")
 }
 
+// The first 32 characters, whose position is their code.
+const CONTROLS: str = "\0\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f"
+
 // A C string literal. `?` is escaped because C11 still has trigraphs, and `i64??)` would be one.
 pub fn c_string(s: str) -> str {
     if s.is_empty() { return "\"\"" }
@@ -319,6 +322,11 @@ pub fn c_string(s: str) -> str {
         else if ch == "\"" { parts.push("\\\"") }
         else if ch == "?" { parts.push("\\?") }
         else if ch == "\n" { parts.push("\\n") }
+        else if ch < " " {
+            // Three octal digits, because a digit may follow.
+            let code = CONTROLS.find(ch) ?? 0
+            parts.push("\\0{code / 8}{code % 8}")
+        }
         else { parts.push(ch) }
     }
     parts.push("\"")
@@ -344,6 +352,11 @@ pub fn emit_c(r: ReleaseProgram) -> str {
     lines.push("\};")
     lines.push("const uint32_t avo_desc_count = {r.descs.len};")
     return lines.join("\n") + "\n"
+}
+
+test "C strings escape what a C compiler would read differently" {
+    assert c_string("a\"b\\c\n") == "\"a\\\"b\\\\c\\n\""
+    assert c_string("\0\x011\r\x1f") == "\"\\000\\0011\\015\\037\"" and c_string("i64??)") == "\"i64\\?\\?)\""
 }
 
 fn test_plan(src: str) -> (ReleaseProgram, mir.MirProgram) {

@@ -624,6 +624,7 @@ fn collect_module_signatures(c: mut check_env.Checker, mod_id: i64) {
                         name: sig.name.name,
                         has_self: has_self,
                         is_mut_self: is_mut_self,
+                        is_async: sig.is_async,
                         gparams_count: sig.gparams_len,
                         params_start: p_start,
                         params_len: p_len,
@@ -672,9 +673,6 @@ fn collect_module_signatures(c: mut check_env.Checker, mod_id: i64) {
                 let bounds = check_gen.resolve_generic_bounds(c, d.gbounds_start, d.gbounds_len, gp_map)
                 c.active_gbounds = bounds
 
-                if d.is_async {
-                    check_env.emit_unsupported(c, "'async fn'", d.span)
-                }
                 if d.contracts_len > 0 {
                     check_env.emit_unsupported(c, "Contract clauses ('requires'/'ensures')", d.span)
                 }
@@ -826,9 +824,6 @@ fn collect_module_impls(c: mut check_env.Checker, mod_id: i64) {
                 let attr_tgt = if is_trait_impl { check_attr.AttrTarget.TraitImplMethod } else { check_attr.AttrTarget.InherentMethod }
                 let vattrs = check_attr.validate_decl_attrs(c, md.attrs_start, md.attrs_len, attr_tgt, md.name.name, md.name.span)
 
-                if md.is_async {
-                    check_env.emit_unsupported(c, "'async fn' method", md.span)
-                }
                 if md.contracts_len > 0 {
                     check_env.emit_unsupported(c, "Contract clauses ('requires'/'ensures')", md.span)
                 }
@@ -967,6 +962,19 @@ fn collect_module_impls(c: mut check_env.Checker, mod_id: i64) {
                                 "Method '{md.name.name}' signature does not match trait '{tr.name}' (expected return '{er_s}', found '{ar_s}').",
                                 md.name.span,
                                 "signature does not match trait",
+                            )
+                        }
+                        // A call through the trait checks `await` against the trait's signature.
+                        if tm.is_async != md.is_async {
+                            let self_s = types.type_display(c.hir.types, target_ty)
+                            let found = if md.is_async { "is async" } else { "is not async" }
+                            let expected = if tm.is_async { "expected 'async fn'" } else { "expected 'fn' without 'async'" }
+                            check_env.emit_error(
+                                c,
+                                "E4001",
+                                "Method '{md.name.name}' in 'impl {tr.name} for {self_s}' {found}, unlike its declaration in trait '{tr.name}'.",
+                                md.name.span,
+                                expected,
                             )
                         }
                     }
@@ -1694,9 +1702,11 @@ test "nested types, exhaustiveness, let refutability, E4028, E4009, E4008, E4015
     let s_inf = source.source_new(0, "inf.avo", "fn f() \{ let x = none \}\n")
     assert has_code(check_source(s_inf).diagnostics, "E4001")
 
-    // Async fn still rejected with E4017
+    // `async` blocks are still rejected with E4017; async functions are not.
+    let s_block = source.source_new(0, "ab.avo", "async fn f() \{ async \{ \} \}\n")
+    assert has_code(check_source(s_block).diagnostics, "E4017")
     let s_async = source.source_new(0, "as.avo", "async fn f() -> i64 \{ return 1 \}\n")
-    assert has_code(check_source(s_async).diagnostics, "E4017")
+    assert check_source(s_async).diagnostics.is_empty()
 }
 
 test "deeply nested composite types, function values, delayed inference chains, and HIR invariants" {

@@ -144,6 +144,24 @@ _Noreturn void avo_exit(int code);
 /* Reports `error[code]: message` with the source position on stderr and exits with AVO_EXIT_TRAP. */
 _Noreturn void avo_trap(const char *code, const char *message, const char *where);
 
+/* The end of `main`. The checked build requires that every allocation was freed. */
+_Noreturn void avo_finish(int code);
+
+/* Runs one test and prints its result. A trap ends the test and not the process. */
+void avo_run_test(const char *name, void (*body)(void));
+
+/* Prints the summary and ends the process with 0, or with 1 if a test failed. */
+_Noreturn void avo_finish_tests(void);
+
+/* Traps whose message contains values. */
+_Noreturn void avo_shift_trap(int64_t count, const char *count_type, uint32_t width, const char *type, const char *where);
+_Noreturn void avo_shift_trap_unsigned(uint64_t count, const char *count_type, uint32_t width, const char *type, const char *where);
+_Noreturn void avo_clamp_trap(int64_t low, int64_t high, const char *type, const char *where);
+_Noreturn void avo_clamp_trap_unsigned(uint64_t low, uint64_t high, const char *type, const char *where);
+_Noreturn void avo_clamp_trap_float(double low, double high, const char *type, const char *where);
+/* `message`, followed by the text of the program if it is not empty. */
+_Noreturn void avo_trap_with(const char *code, const char *message, const avo_str *detail, const char *where);
+
 /* Reports exhausted memory or an unrepresentable size and exits with AVO_EXIT_TRAP. */
 _Noreturn void avo_out_of_memory(uint64_t count, uint64_t size);
 
@@ -240,6 +258,7 @@ avo_tagged *avo_list_max(const avo_list *l, uint32_t opt);
 avo_str *avo_list_join(const avo_list *l, const avo_str *separator);
 avo_list *avo_list_enumerate(const avo_list *l, uint32_t kind);
 _Noreturn void avo_index_trap(int64_t index, uint64_t length, const char *where);
+_Noreturn void avo_index_trap_unsigned(uint64_t index, uint64_t length, const char *where);
 
 /* --- Maps ------------------------------------------------------------------------------------ */
 
@@ -247,6 +266,8 @@ _Noreturn void avo_index_trap(int64_t index, uint64_t length, const char *where)
 avo_map *avo_map_new(uint32_t kind);
 /* The value slot of a key, or NULL. */
 void *avo_map_find(const avo_map *m, const void *key);
+/* The value slot of a key that must exist. */
+void *avo_map_at(const avo_map *m, const void *key, const char *where);
 /* Stores a value, which is moved in, under a borrowed key and drops the value that was there. */
 void avo_map_set(avo_map *m, const void *key, const void *value);
 avo_tagged *avo_map_get(const avo_map *m, const void *key, uint32_t opt);
@@ -295,6 +316,46 @@ avo_str *avo_str_slice(const avo_str *s, int64_t start, int64_t end);
 avo_tagged *avo_str_parse_int(const avo_str *s, uint32_t opt);
 avo_str *avo_str_pad(const avo_str *s, int64_t width, const avo_str *fill, bool left);
 uint64_t avo_str_char_count(const uint8_t *bytes, uint64_t length);
+avo_tagged *avo_str_parse_float(const avo_str *s, uint32_t opt);
+
+/* --- Text of values -------------------------------------------------------------------------- */
+
+typedef enum avo_align { AVO_ALIGN_DEFAULT, AVO_ALIGN_LEFT, AVO_ALIGN_RIGHT, AVO_ALIGN_CENTER } avo_align;
+
+/* `{value:spec}`. Text is aligned to the left and numbers to the right unless `align` says otherwise. */
+typedef struct avo_format {
+    const char *fill; /* one character, or NULL for a space */
+    int64_t width;    /* in characters, -1 if absent */
+    int64_t precision; /* -1 if absent */
+    avo_align align;
+    char kind; /* 0, or one of x X b o e */
+    bool sign, zero;
+} avo_format;
+
+/* A string under construction. The bytes move to the heap when they no longer fit. */
+typedef struct avo_sb {
+    uint8_t *data;
+    uint64_t length, capacity;
+    uint8_t small[232];
+} avo_sb;
+
+/* A format of NULL is the default text of the value, which keeps the sign of a zero. */
+void avo_sb_start(avo_sb *b);
+void avo_sb_bytes(avo_sb *b, const void *bytes, uint64_t count);
+void avo_sb_str(avo_sb *b, const avo_str *s, const avo_format *f);
+void avo_sb_bool(avo_sb *b, bool value, const avo_format *f);
+void avo_sb_i64(avo_sb *b, int64_t value, const avo_format *f);
+void avo_sb_u64(avo_sb *b, uint64_t value, const avo_format *f);
+void avo_sb_f64(avo_sb *b, double value, const avo_format *f);
+avo_str *avo_sb_finish(avo_sb *b);
+
+avo_str *avo_i64_to_str(int64_t value);
+avo_str *avo_u64_to_str(uint64_t value);
+avo_str *avo_bool_to_str(bool value);
+avo_str *avo_f64_to_str(double value);
+avo_str *avo_f64_to_fixed(double value, int64_t digits); /* 0 to 17 digits, others mean the nearest of these */
+
+void avo_print(const avo_str *s, bool newline);
 
 /* --- Test build ------------------------------------------------------------------------------ */
 

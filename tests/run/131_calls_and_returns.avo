@@ -1,0 +1,87 @@
+// Argument order, borrowed and `mut` arguments, returned values and recursion through several functions.
+struct Small { flag: bool, tiny: i8, wide: u64, half: f32, name: str }
+struct Tree { value: i64, children: [Tree] }
+
+fn say(log: mut [str], name: str, value: i64) -> i64 { log.push(name) return value }
+fn sum3(a: i64, b: i64, c: i64) -> i64 { return a * 100 + b * 10 + c }
+
+fn keep(xs: [str]) -> [str] { return xs }
+fn changed(xs: [str]) -> [str] {
+    let mut mine = xs
+    mine.push("new")
+    return mine
+}
+fn replace(xs: mut [str], ys: [str]) -> [str] {
+    let before = xs
+    xs = ys
+    return before
+}
+fn first_or(xs: [str], other: str) -> str { return if xs.is_empty() { other } else { xs[0] } }
+
+fn build(depth: i64, value: i64) -> Tree {
+    if depth == 0 { return Tree { value: value, children: [] } }
+    return Tree { value: value, children: [build(depth - 1, value * 2), build(depth - 1, value * 2 + 1)] }
+}
+fn total(t: Tree) -> i64 {
+    let mut out = t.value
+    for child in t.children { out += total(child) }
+    return out
+}
+fn double(t: mut Tree) {
+    t.value *= 2
+    for i in 0..t.children.len { double(t.children[i]) }
+}
+
+fn is_even(n: i64) -> bool { return if n == 0 { true } else { is_odd(n - 1) } }
+fn is_odd(n: i64) -> bool { return if n == 0 { false } else { is_even(n - 1) } }
+fn ackermann(m: i64, n: i64) -> i64 {
+    if m == 0 { return n + 1 }
+    if n == 0 { return ackermann(m - 1, 1) }
+    return ackermann(m - 1, ackermann(m, n - 1))
+}
+
+fn describe(s: Small) -> str { return "{s.flag} {s.tiny} {s.wide} {s.half} {s.name}" }
+fn change(s: mut Small) -> Small {
+    let before = s
+    s.flag = not s.flag
+    s.tiny -= 100
+    s.wide = 18446744073709551615
+    s.half = s.half / 3.0
+    s.name = s.name + "!"
+    return before
+}
+fn pair(a: str, b: [i64]) -> (str, [i64], bool) { return (a, b, a.len == b.len) }
+fn nothing() {}
+
+fn main() {
+    let mut log: [str] = []
+    let r = sum3(say(log, "a", 1), sum3(say(log, "b", 0), say(log, "c", 0), say(log, "d", 2)), say(log, "e", 3))
+    println("{r}")
+    println(log.join(" "))
+
+    let mut words = ["x", "y"]
+    let same = keep(words)
+    let longer = changed(words)
+    words[0] = "z"
+    let old_words = replace(words, longer)
+    words.push("last")
+    println(same.join(","))
+    println(longer.join(","))
+    println(old_words.join(","))
+    println(words.join(","))
+    println(first_or(replace(words, []), "none") + first_or(words, "none"))
+
+    let mut tree = build(3, 1)
+    let copy = tree
+    double(tree)
+    println("{total(tree)} {total(copy)} {tree.children[1].children[0].value}")
+    println("{is_even(1001)} {is_odd(1001)} {ackermann(2, 5)}")
+
+    let mut s = Small { flag: true, tiny: -28, wide: 7, half: 1.0, name: "s" }
+    let before = change(s)
+    println(describe(before))
+    println(describe(s))
+    let (name, xs, equal) = pair("abc", [1, 2, 3])
+    println("{name} {xs.len} {equal}")
+    nothing()
+}

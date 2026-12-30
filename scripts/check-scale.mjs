@@ -42,6 +42,15 @@ const AXES = {
   try_with_defer: [250, (n) => `fn f(s: str) -> str? { return Some(s) }\nfn g(s: str) -> str? {\n let mut log: [str] = []\n${rep(n, (i) => ` let v${i} = f(s)?\n defer log.push(v${i})`)}\n return Some(s)\n}` + MAIN],
   for_maps_and_strings: [300, (n) => `fn g(m: {str: [i64]}, s: str) -> i64 {\n let mut a = 0\n${rep(n, () => ` for (k, v) in m { a += k.len + v.len }\n for c in s { a += c.len }`)}\n return a\n}` + MAIN],
   trait_calls: [500, (n) => `trait T { fn t(self, x: i64) -> i64 }\nfn b<X: T>(x: X) -> i64 { return ${rep(20, (i) => `x.t(${i})`, " + ")} }\n` + rep(n, (i) => `struct C${i} { s: str }\nimpl T for C${i} { fn t(self, x: i64) -> i64 { return self.s.len + x } }\nfn u${i}(c: C${i}) -> i64 { return b(c) }`) + MAIN],
+  // Only code that `main` reaches is translated to C.
+  emit_functions: [1000, (n) => `fn f0(a: i64) -> i64 { return a }\n` + rep(n, (i) => `fn f${i + 1}(a: i64) -> i64 { let b = a * 2\n return f${i}(b) - a }`) + `\nfn main() { println(f${n}(1)) }\n`],
+  emit_strings: [1500, (n) => `fn main() {\n let mut s = ""\n${rep(n, (i) => ` s = "{s} text ${i} {s.len:0>5}"`)}\n}\n`],
+  emit_literals: [2000, (n) => `fn main() {\n let xs = [${rep(n, (i) => `("k${i}", ${i}.5, [${i}])`, ", ")}]\n let m = {${rep(n, (i) => `"k${i}": ${i}`, ", ")}}\n println(xs.len + m.len)\n}\n`],
+  emit_types: [300, (n) => `fn id<T>(x: T) -> T { return x }\n` + rep(n, (i) => `struct S${i} { a: [i64], b: str? }\nenum E${i} { A(S${i}) B }\nfn g${i}() -> i64 {\n let mut e = id(E${i}.A(S${i} { a: [${i}], b: none }))\n return match e { E${i}.A(s) => s.a[0] _ => 0 } }`) + `\nfn main() {\n${rep(n, (i) => ` println(g${i}())`)}\n}\n`],
+  emit_closures: [500, (n) => `fn main() {\n let s = "x"\n${rep(n, (i) => ` let f${i} = |k: i64| "{s}{k}"\n println(f${i}(${i}))`)}\n}\n`],
+  emit_switches: [500, (n) => `enum E {\n${rep(n, (i) => ` V${i}(str)`)}\n}\nfn g(e: E) -> str {\n return match e {\n${rep(n, (i) => ` E.V${i}(s) => s + "${i}"`)}\n } }\nfn main() { println(g(E.V1("a"))) }\n`],
+  emit_places: [500, (n) => `struct P { xs: [i64], n: i64 }\nfn add(a: mut i64, b: i64) { a += b }\nfn main() {\n let mut m = {"k": [P { xs: [1], n: 2 }]}\n${rep(n, (i) => ` let s${i} = m\n m["k"][0].xs[0] += ${i}\n add(m["k"][0].n, m["k"][0].xs[0])`)}\n println(m["k"][0].n)\n}\n`],
+  emit_arguments: [500, (n) => `fn f(${rep(n, (i) => `a${i}: mut i64, b${i}: str`, ", ")}) { a0 += b0.len }\nfn main() {\n let mut xs = [${rep(n, (i) => i, ", ")}]\n let w = ["w"]\n${rep(n, (i) => ` let mut v${i} = xs[${i}]`)}\n f(${rep(n, (i) => `v${i}, w[0]`, ", ")})\n}\n`],
   // Every level can leave its body early; copying the inner body per exit would double it at each level.
   nested_defers: [15, (n) => `fn g(k: i64) -> i64 {\n${rep(n, (i) => ` defer {\n if k == ${i} { return ${i} }`)}\n${" }".repeat(n)}\n return 0\n}` + MAIN],
   pool_updates: [1500, (n) => `fn g(p: mut Pool<str>, q: mut Pool<str>) {\n${rep(n, (i) => ` let a${i} = p.insert("x")\n let r${i} = q.remove(a${i})\n let s${i} = p.set(a${i}, r${i} ?? "y")`)}\n}` + MAIN],
@@ -145,7 +154,9 @@ const AXES = {
 
 // Axes that must be rejected with these codes. All others must pass.
 const REJECTED = { nested_scope_diagnostics: "E2044", nested_capture_reports: "E", scope_callable_instances: "E2044", scope_callable_fields: "E2044", task_capture_checks: "E4017", task_scope_checks: "E4017", recursive_type: "E4001", type_errors: "E4001", name_errors: "E4002", syntax_errors: "E102" };
+const EMITTED = Object.fromEntries(Object.keys(AXES).filter((axis) => axis.startsWith("emit_")).map((axis) => [axis, ["build"]]));
 const MULTI_COMMANDS = {
+  ...EMITTED,
   layout_map_entries: ["layout"],
   layout_closure_envs: ["layout"],
   layout_generic_envs: ["layout"],
@@ -190,7 +201,8 @@ function writeAxis(root, axis, n) {
 const LINUX_RUN = 'ulimit -v 8000000; TIMEFORMAT="cpu=%U"; time "$@"';
 
 function runOnce(ctx, file, command) {
-  const args = command === "layout" ? [command, toTargetPath(ctx, file), "--target", "x86_64-linux"] : [command, toTargetPath(ctx, file)];
+  const options = { layout: ["--target", "x86_64-linux"], build: ["--emit-c", toTargetPath(ctx, `${file}.c`)] };
+  const args = [command, toTargetPath(ctx, file), ...(options[command] || [])];
   const cmd = ctx.useWsl
     ? ["wsl.exe", ["-e", "bash", "-c", LINUX_RUN, "_", ctx.targetAvo, ...args]]
     : ctx.targetLinux ? ["bash", ["-c", LINUX_RUN, "_", ctx.targetAvo, ...args]] : [ctx.targetAvo, args];

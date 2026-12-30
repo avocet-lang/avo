@@ -1,0 +1,80 @@
+// Patterns that fall through guards and nested values, and what happens to values that a pattern takes out.
+enum Shape { Dot Line(i64, i64) Named { label: str, inner: Shape? } Group([Shape]) }
+enum Step { Go(str) Stop }
+
+fn show(s: Shape) -> str {
+    return match s {
+        Shape.Dot => "."
+        Shape.Line(0, 0) => "zero"
+        Shape.Line(a, b) if a == b => "same {a}"
+        Shape.Line(a, _) if a > 100 => "long"
+        Shape.Line(_, b) => "line {b}"
+        Shape.Named { label: "secret", inner: _ } => "hidden"
+        Shape.Named { label, inner: none } => "<{label}>"
+        Shape.Named { label, inner: Some(Shape.Named { label: other, inner: _ }) } => "<{label}<{other}>>"
+        Shape.Named { label, inner: Some(x) } => "<{label} " + show(x) + ">"
+        Shape.Group(items) => {
+            let mut out: [str] = []
+            for item in items { out.push(show(item)) }
+            "[" + out.join(" ") + "]"
+        }
+    }
+}
+
+fn classify(n: i64, word: str, o: Result<i64?, str>) -> str {
+    return match (n, word, o) {
+        (0, "", _) => "empty"
+        (_, "a", Ok(Some(k))) if k == n => "a={k}"
+        (_, "a", Ok(_)) => "a?"
+        (k, w, Err(e)) => "{k}{w}{e}"
+        (-5, _, _) => "minus five"
+        (9223372036854775807, _, Ok(none)) => "max"
+        _ => "other"
+    }
+}
+
+fn run(steps: [Step]) -> str {
+    let mut out = ""
+    for step in steps {
+        match step {
+            Step.Go(text) => { out = out + text }
+            Step.Stop => return out + "|"
+        }
+    }
+    return out
+}
+
+fn take(o: mut str?) -> str {
+    let found = match o {
+        Some(text) => text
+        none => "gone"
+    }
+    o = none
+    return found
+}
+
+fn main() {
+    let inner = Shape.Named { label: "in", inner: Some(Shape.Dot) }
+    let shapes = [
+        Shape.Dot, Shape.Line(0, 0), Shape.Line(4, 4), Shape.Line(101, 5), Shape.Line(1, 5),
+        inner, Shape.Named { label: "secret", inner: none }, Shape.Named { label: "leaf", inner: none },
+        Shape.Named { label: "out", inner: Some(inner) }, Shape.Named { label: "o", inner: Some(Shape.Line(2, 3)) }
+    ]
+    for s in shapes { println(show(s)) }
+    println(show(Shape.Group([Shape.Group([]), Shape.Group(shapes)])))
+
+    println(classify(0, "", Err("x")))
+    println(classify(3, "a", Ok(Some(3))))
+    println(classify(3, "a", Ok(Some(4))))
+    println(classify(3, "b", Err("!")))
+    println(classify(-5, "b", Ok(none)))
+    println(classify(9223372036854775807, "b", Ok(none)))
+    println(classify(9223372036854775807, "b", Ok(Some(1))))
+
+    println(run([Step.Go("a"), Step.Go("b"), Step.Stop, Step.Go("c")]))
+    println(run([Step.Go("a"), Step.Go("b")]))
+
+    let mut o: str? = Some("text {shapes.len}")
+    let kept = o
+    println(take(o) + " " + take(o) + " " + (kept ?? "-"))
+}

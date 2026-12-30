@@ -1,0 +1,19 @@
+// A trap inside nested calls reports the place of the operation, after the output of the calls before it.
+struct Box2 { items: [i64], names: {str: [i64]} }
+
+fn log(text: str, value: i64) -> i64 { println(text) return value }
+fn set(slot: mut i64, value: i64) { slot = value }
+fn find(b: Box2, name: str, i: i64) -> i64 { return b.names[name][i] }
+fn outer(b: mut Box2, depth: i64) -> i64 {
+    if depth > 0 { return outer(b, depth - 1) + log("up {depth}", 1) }
+    set(b.names["x"][0], log("first", 7))
+    println("{find(b, "x", 0)} {b.items[0]}")
+    set(b.names["x"][log("index", 1)], log("second", find(b, "x", 0)))
+    return find(b, "y", 0)
+}
+
+fn main() {
+    let xs = [1, 2]
+    let mut b = Box2 { items: xs, names: {"x": xs} }
+    println("{outer(b, 3)}")
+}

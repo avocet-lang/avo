@@ -1,6 +1,6 @@
 # 값 레이아웃 설계
 
-- **상태**: 구현됨 (배치 계산과 검증). C 백엔드와 런타임은 후속 단계다.
+- **상태**: 구현됨. 런타임과 [C 백엔드](calls-and-patterns.md)가 이 배치를 쓴다.
 - **관련 문서**: [RFC-0002](../rfcs/0002-value-layout.md)(배치 규칙의 원본), [값 의미론](value-semantics.md), [Week 16 계획](../weekplan/weekplan-16.md)
 
 ## 구성

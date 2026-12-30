@@ -1,0 +1,77 @@
+// Awaiting an async function runs it to its end, like a call of any other function.
+struct Counter { n: i64, log: [str] }
+
+trait Step {
+    async fn step(mut self, by: i64) -> i64
+}
+
+impl Step for Counter {
+    async fn step(mut self, by: i64) -> i64 {
+        self.n += by
+        self.log.push("step {by}")
+        return self.n
+    }
+}
+
+impl Counter {
+    pub async fn total(self) -> i64 { return self.n + self.log.len }
+}
+
+async fn half(n: i64) -> Result<i64, str> {
+    if n % 2 != 0 { return Err("odd {n}") }
+    return Ok(n / 2)
+}
+
+async fn quarter(n: i64) -> Result<i64, str> {
+    let h = await half(n)?
+    return await half(h)
+}
+
+async fn add_to(out: mut [i64], n: i64) {
+    out.push(n)
+    if n > 0 { await add_to(out, n - 1) }
+}
+
+async fn drive<T: Step>(s: mut T, times: i64) -> i64 {
+    let mut last: i64 = 0
+    for i in 0..times { last = await s.step(i + 1) }
+    return last
+}
+
+fn show(r: Result<i64, str>) -> str {
+    return match r {
+        Ok(n) => "ok {n}"
+        Err(e) => "err {e}"
+    }
+}
+
+async fn first_even(xs: [i64]) -> i64? {
+    for x in xs {
+        match await half(x) {
+            Ok(_) => return Some(x)
+            Err(_) => {}
+        }
+    }
+    return none
+}
+
+async fn main() -> i32 {
+    println(show(await quarter(12)))
+    println(show(await quarter(6)))
+    println(show(await quarter(7)))
+    let mut out: [i64] = []
+    await add_to(out, 3)
+    for n in out { println(n) }
+    let mut c = Counter { n: 0, log: [] }
+    println(await drive(c, 3))
+    println("{await c.total()} {c.log.join(", ")}")
+    println(await first_even([1, 3, 8, 10]) ?? -1)
+    let both = (await half(8), await half(9))
+    println("{show(both.0)}, {show(both.1)}")
+    if await c.total() > 100 { return 1 }
+    return 7
+}
+
+test "tests may await" {
+    assert await half(4) == Ok(2)
+}

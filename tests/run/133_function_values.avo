@@ -1,0 +1,50 @@
+// Functions and closures as values: in variables, lists, records, results and arguments, with owned captures.
+struct Rule { name: str, matches: fn(i64) -> bool }
+
+fn twice(n: i64) -> i64 { return n * 2 }
+fn negative(n: i64) -> bool { return n < 0 }
+fn adder(n: i64) -> fn(i64) -> i64 { return |x| x + n }
+fn joiner(words: [str]) -> fn(str) -> str { return |sep| words.join(sep) }
+fn compose(f: fn(i64) -> i64, g: fn(i64) -> i64) -> fn(i64) -> i64 { return |x| g(f(x)) }
+fn apply_n(f: fn(i64) -> i64, n: i64, x: i64) -> i64 { return if n == 0 { x } else { apply_n(f, n - 1, f(x)) } }
+fn pick(flag: bool) -> (fn(i64) -> i64)? { return if flag { Some(adder(1)) } else { none } }
+fn both<T, U>(a: T, f: fn(T) -> U) -> (T, U) { return (a, f(a)) }
+
+fn main() {
+    let f = twice
+    let add = adder(5)
+    println("{f(4)} {add(4)} {compose(f, add)(4)} {compose(add, f)(4)} {compose(twice, twice)(3)}")
+    println("{apply_n(add, 10, 0)} {apply_n(compose(twice, adder(1)), 5, 0)}")
+
+    let mut words = ["a", "b"]
+    let join = joiner(words)
+    words.push("c")
+    println(join("-") + " " + joiner(words)("+"))
+
+    let steps: [fn(i64) -> i64] = [twice, adder(3), |x| x * x, compose(twice, adder(-1))]
+    let mut value = 1
+    for step in steps { value = step(value) }
+    println("{value}")
+
+    let limit = 10
+    let rules = [Rule { name: "negative", matches: negative }, Rule { name: "large", matches: |n| n > limit }]
+    for n in [-1, 5, 11] {
+        let mut names: [str] = []
+        for rule in rules {
+            let matches = rule.matches
+            if matches(n) { names.push(rule.name) }
+        }
+        println("{n}:" + names.join(","))
+    }
+
+    match pick(true) {
+        Some(g) => println("{g(41)}")
+        none => println("none")
+    }
+    println("{pick(false) == none}")
+    let (a, b) = both("key", |s| s.len)
+    let (c, d) = both(3, |n| [n, n + 1])
+    println("{a} {b} {c} {d[0]}{d[1]}")
+    let sorted = ["ccc", "a", "bb"].sort_by(|x, y| x.len < y.len).map(|s| s + "{limit}")
+    println(sorted.join(" "))
+}

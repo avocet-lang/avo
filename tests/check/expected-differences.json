@@ -1,5 +1,26 @@
 {
   "check_intentional_diffs": {
+    "check/async_calls.avo": {
+      "extra_avo": [],
+      "missing_avo": [
+        {
+          "diag": "async_calls.avo:E4017@40:13",
+          "reason": "The pinned compiler reports its missing native lowering of an 'await' outside async code or of a function value on top of E4018 or E4029; Avo reports only the rule that was broken."
+        },
+        {
+          "diag": "async_calls.avo:E4017@46:13",
+          "reason": "The pinned compiler reports its missing native lowering of an 'await' outside async code or of a function value on top of E4018 or E4029; Avo reports only the rule that was broken."
+        },
+        {
+          "diag": "async_calls.avo:E4017@47:13",
+          "reason": "The pinned compiler reports its missing native lowering of an 'await' outside async code or of a function value on top of E4018 or E4029; Avo reports only the rule that was broken."
+        },
+        {
+          "diag": "async_calls.avo:E4017@48:16",
+          "reason": "The pinned compiler reports its missing native lowering of an 'await' outside async code or of a function value on top of E4018 or E4029; Avo reports only the rule that was broken."
+        }
+      ]
+    },
     "check/value_errors.avo": {
       "extra_avo": [
         {
@@ -160,8 +181,8 @@
       "cause": "Week 15 contracts: matches E2042@11:21, plus E4017 on requires contract clause at line 1"
     },
     "fail_hir/err_await_outside_async.avo": {
-      "cause": "Avo rejects the unsupported async function declaration while matching the reference await diagnostics.",
-      "expected_avo": ["err_await_outside_async.avo:E4017@1:1", "err_await_outside_async.avo:E4018@6:13", "err_await_outside_async.avo:E4017@6:13"],
+      "cause": "The pinned compiler reports its missing native lowering of an 'await' outside async code or of a function value on top of E4018 or E4029; Avo reports only the rule that was broken.",
+      "expected_avo": ["err_await_outside_async.avo:E4018@6:13"],
       "expected_ref": ["err_await_outside_async.avo:E4018@6:13", "err_await_outside_async.avo:E4017@6:13"]
     },
     "fail_mir/err_orphan_task_escape.avo": {

@@ -1,0 +1,66 @@
+trait Store {
+    async fn load(self) -> i64
+    fn size(self) -> i64
+}
+struct S { n: i64 }
+impl Store for S {
+    fn load(self) -> i64 { return self.n }
+    async fn size(self) -> i64 { return self.n }
+}
+struct T { n: i64 }
+impl Store for T {
+    async fn load(self) -> i64 { return self.n }
+    fn size(self) -> i64 { return self.n }
+}
+impl T {
+    async fn grow(mut self) { self.n += 1 }
+}
+async fn f(x: i64) -> i64 { return x }
+async fn g() -> Result<i64, str> { return Ok(1) }
+async fn id<A>(a: A) -> A { return a }
+fn plain(x: i64) -> i64 { return x }
+async fn missing(t: mut T, s: S) -> i64 {
+    f(1)
+    let a = f(f(1))
+    let b = await f(f(1))
+    let c = f(await f(1))
+    t.grow()
+    let d = t.load() + plain(f(2))
+    let r = g()
+    let e = [f(1), await f(2)]
+    let h = "{f(3)}"
+    return a + b + c + d + id(1) + s.load()
+}
+async fn generic<X: Store>(x: X) -> i64 {
+    let a = x.load()
+    let b = await x.load()
+    return a + b + x.size()
+}
+async fn values() {
+    let a = f
+    let b = [1, 2].map(f)
+    let c = id<i64>
+}
+fn sync() -> i64 {
+    let a = f(1)
+    let b = await f(1)
+    let c = await plain(1)
+    let d = || await f(1)
+    return a + b + c
+}
+async fn propagate() -> Result<i64, str> {
+    let a = await g()?
+    let b = (await g())?
+    let c = await plain(a)
+    await g()
+    return Ok(a + b + c)
+}
+async fn wrong_target() -> i64 {
+    let a = await g()?
+    let b = await f(1)?
+    return a + b
+}
+test "t" {
+    assert await f(1) == 1
+    assert f(1) == 1
+}

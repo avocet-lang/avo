@@ -88,7 +88,7 @@ C11 런타임(`runtime/avo_value.c`, `avo_list.c`, `avo_map.c`, `avo_str.c`)은 
 
 ### 복제
 
-`avo_unique`는 한 단계만 복제하고 자식은 공유한다. 중첩된 장소 `a.b[i].c = v`를 바꿀 때는 MIR이 경로의 바깥 객체부터 차례로 `MakeUnique`를 실행하므로, 경로에 있는 객체만 복제된다. 복제에 필요한 메모리를 모두 얻은 뒤에 계수를 바꾼다. 문자열은 바뀌지 않으므로 복제하지 않는다.
+`avo_unique`는 한 단계만 복제하고 자식은 공유한다. MIR의 `MakeUnique P`는 `P`의 바깥 객체부터 `P`까지 차례로 `avo_unique`를 부르는 것이다. 중첩된 장소 `a.b[i].c = v`를 바꾸면 경로에 있는 객체만 복제된다. 복제에 필요한 메모리를 모두 얻은 뒤에 계수를 바꾼다. 문자열은 바뀌지 않으므로 복제하지 않는다.
 
 ### 인자와 결과
 
@@ -126,4 +126,4 @@ C11 런타임(`runtime/avo_value.c`, `avo_list.c`, `avo_map.c`, `avo_str.c`)은 
 
 - Linux에서 `avocet test` 176/176 통과, `check-own.mjs` (`tests/run` 103/103 + `tests/ui/pass` 96/96에서 `avo rc` 및 `avo interp --rc` 동등성 확인, `dup=767, drop=2352, make_unique=122`), `compare-run.mjs` (`avo interp --rc`로 `tests/run` 103/103 및 UI 인라인 테스트 76건 일치), `check-scale.mjs` 81개 축 전부 통과(RC 축 9개 포함, 최대 증가율 6.3배 < 제한 7.0배).
 - 런타임은 `runtime/tests/collections.c`, `strings.c`, `value.c`를 GCC `-O2`, 검사 빌드, ASan·UBSan·LSan, clang `-O2`에서 실행해 확인했다. 맵은 무작위 연산 60,000회를 단순 배열 모형과 비교했다. 모든 실행 예제의 타입은 `scripts/check-release.mjs`가 복제와 비교까지 확인한다. 계수 누락, 해제 누락, 색인 손상, 불안정 정렬 등 결함 8개를 하나씩 넣었을 때 모두 검출됐다.
-- 생성된 프로그램이 이 런타임을 부르는 경로는 C 백엔드(Week 22)에서 검증한다. Windows에서는 실행하지 못했다.
+- 생성된 프로그램이 이 런타임을 부르는 경로는 `scripts/compare-native.mjs`가 검증한다. Windows에서는 실행하지 못했다.

@@ -43,7 +43,7 @@ async function main() {
     const builds = configs.flatMap((c) => tests.map((test) => {
       const name = path.basename(test, ".c");
       const exe = path.join(dir, `${name}-${c.name}${ctx.targetLinux ? "" : ".exe"}`);
-      return { label: `${name} [${c.name}]`, name, config: c, exe, spec: { bin: c.cc, args: [...FLAGS, ...c.flags, "-DAVO_RT_TEST", ...sources, toTargetPath(ctx, test), "-o", toTargetPath(ctx, exe)] } };
+      return { label: `${name} [${c.name}]`, name, config: c, exe, spec: { bin: c.cc, args: [...FLAGS, ...c.flags, "-DAVO_RT_TEST", ...sources, toTargetPath(ctx, test), "-lm", "-o", toTargetPath(ctx, exe)] } };
     }));
     // The library as programs use it: no test hooks, and no test symbol may remain.
     const plain = sources.map((source, i) => ({ source, object: toTargetPath(ctx, path.join(dir, `plain-${i}.o`)) }));

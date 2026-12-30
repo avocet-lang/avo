@@ -1,0 +1,111 @@
+#!/usr/bin/env node
+// `avo build`, `avo run` and `avo test` as a user calls them. See docs/design/link-notes.md.
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { createContext, normLf, parseCommonArgs, repoRoot, runBatch, toTargetPath } from "./lib.mjs";
+
+const HELLO = `fn main() -> i32 {
+    println("hello \\u{ac00}")
+    return 7
+}
+test "sum" { assert 1 + 1 == 2 }
+`;
+const TRAP = `fn at(xs: [i64], i: i64) -> i64 { return xs[i] }
+fn main() {
+    println("before")
+    println(at([1, 2], 2))
+}
+test "good" { assert at([1], 0) == 1 }
+test "bad" { assert at([1], 0) == 2 }
+`;
+
+async function main() {
+  const start = Date.now();
+  const ctx = await createContext(parseCommonArgs(process.argv));
+  const base = path.join(repoRoot, ".avocet", "tmp");
+  mkdirSync(base, { recursive: true });
+  const dir = mkdtempSync(path.join(base, "build-"));
+  const exe = ctx.targetLinux ? "" : ".exe";
+  const file = (...parts) => path.join(dir, ...parts);
+  const target = (...parts) => toTargetPath(ctx, file(...parts));
+  const failures = [];
+  let checks = 0;
+  const run = async (bin, args, env = {}) => {
+    const extra = { TMPDIR: target("temp"), TMP: target("temp"), TEMP: target("temp"), ...env };
+    const spec = { bin, args, timeoutMs: 120000 };
+    if (ctx.useWsl) {
+      const [r] = await runBatch(ctx, [{ ...spec, bin: "env", args: [...Object.entries(extra).map(([k, v]) => `${k}=${v}`), bin, ...args] }]);
+      return r;
+    }
+    const [r] = await runBatch({ ...ctx, env: { ...ctx.env, ...extra } }, [spec]);
+    return r;
+  };
+  const check = (label, r, code, stdout, stderr) => {
+    checks++;
+    const same = (actual, expected) => (expected instanceof RegExp ? expected.test(normLf(actual)) : normLf(actual) === expected);
+    if (r.code !== code || !same(r.stdout, stdout) || !same(r.stderr, stderr)) {
+      failures.push(`${label}: exit ${r.code}, stdout ${JSON.stringify(r.stdout)}, stderr ${JSON.stringify(r.stderr)}`);
+    }
+  };
+  const avo = (args, env) => run(ctx.targetAvo, args, env);
+  try {
+    mkdirSync(file("temp"));
+    mkdirSync(file("app folder", "src"), { recursive: true });
+    mkdirSync(file("elsewhere", "bin"), { recursive: true });
+    writeFileSync(file("hello.avo"), HELLO);
+    writeFileSync(file("trap.avo"), TRAP);
+    writeFileSync(file("wrong.avo"), 'fn main() { let x: i64 = "a" }\n');
+    writeFileSync(file("library.avo"), "fn helper() -> i64 { return 1 }\n");
+    writeFileSync(file("app folder", "src", "main.avo"), "use part\nfn main() { println(part.text()) }\n");
+    writeFileSync(file("app folder", "src", "part.avo"), 'pub fn text() -> str { return "from a folder" }\n');
+    const lonely = `elsewhere/bin/avo${exe}`;
+    copyFileSync(ctx.avoHost, file(lonely));
+
+    await Promise.all([
+      (async () => {
+        check("build with the default name", await avo(["build", target("hello.avo")]), 0, "", "");
+        check("the built program", await run(target(`hello${exe}`), []), 7, "hello \uac00\n", "");
+      })(),
+      (async () => {
+        check("build a folder", await avo(["build", target("app folder"), "-o", target(`app folder/out${exe}`)]), 0, "", "");
+        check("the program of the folder", await run(target(`app folder/out${exe}`), []), 0, "from a folder\n", "");
+      })(),
+      (async () => {
+        check("--emit-c only writes the C code", await avo(["build", target("trap.avo"), "--emit-c", target("trap.c")]), 0, "", "");
+        checks++;
+        if (!existsSync(file("trap.c")) || existsSync(file(`trap${exe}`))) failures.push("--emit-c: wrong set of files");
+      })(),
+      (async () => {
+        check("build the tests", await avo(["build", "--test", target("trap.avo"), "-o", target(`tests${exe}`)]), 0, "", "");
+        check("the built tests", await run(target(`tests${exe}`), []), 1, /^test "good" \.\.\. ok\ntest "bad" \.\.\. FAILED\ntest result: FAILED\. 1 passed; 1 failed/, /error\[E3099\]/);
+      })(),
+      (async () => check("run", await avo(["run", target("hello.avo")]), 7, "hello \uac00\n", ""))(),
+      (async () => check("run a folder", await avo(["run", target("app folder")]), 0, "from a folder\n", ""))(),
+      (async () => check("run with a trap", await avo(["run", target("trap.avo")]), 101, "before\n", /^error\[E3023\]: .*\n --> .*trap\.avo:1:44\n$/))(),
+      (async () => check("test", await avo(["test", target("hello.avo")]), 0, /^test "sum" \.\.\. ok\ntest result: ok\. 1 passed; 0 failed/, ""))(),
+      (async () => check("test with a failure", await avo(["test", target("trap.avo")]), 1, /1 passed; 1 failed/, /error\[E3099\]/))(),
+      (async () => check("a folder needs a name", await avo(["build", target("app folder")]), 2, "", /has no default output name/))(),
+      (async () => check("an invalid program", await avo(["build", target("wrong.avo")]), 1, "", /^error\[E4001\]/))(),
+      (async () => check("no main", await avo(["build", target("library.avo")]), 2, "", /no 'fn main\(\)' entry point/))(),
+      (async () => check("a missing file", await avo(["build", target("none.avo")]), 2, "", /none\.avo/))(),
+      (async () => check("AVO_HOME without a runtime", await avo(["run", target("hello.avo")], { AVO_HOME: target("elsewhere") }), 1, "", /runtime was not found.*AVO_HOME/))(),
+      (async () => check("AVO_HOME with a runtime", await avo(["run", target("hello.avo")], { AVO_HOME: ctx.targetRepoRoot }), 7, "hello \uac00\n", ""))(),
+      (async () => check("an executable without a runtime", await run(target(lonely), ["run", target("hello.avo")]), 1, "", /runtime was not found/))(),
+      (async () => check("no C compiler", await avo(["run", target("hello.avo")], { AVO_CC: "no-such-compiler" }), 1, "", /no C compiler was found.*no-such-compiler.*AVO_CC/))(),
+      (async () => check("a failing C compiler", await avo(["run", target("hello.avo")], { AVO_CFLAGS: "-include no-such-header.h" }), 1, "", /the C compiler '.*' failed/))(),
+      (async () => check("usage", await avo(["build"]), 2, "", /usage: avo build/))(),
+    ]);
+    checks++;
+    const left = readdirSync(file("temp"));
+    if (left.length) failures.push(`temporary files remain: ${left.join(", ")}`);
+  } catch (err) {
+    failures.push(err.stack || String(err));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  for (const f of failures) console.log(`FAIL ${f}`);
+  console.log(`SUMMARY: ${failures.length ? "FAIL" : "PASS"} test-build (${checks} checks, failures=${failures.length}, ${Date.now() - start} ms)`);
+  process.exitCode = failures.length ? 1 : 0;
+}
+
+main();
