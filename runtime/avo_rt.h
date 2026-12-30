@@ -1,4 +1,5 @@
-/* Avo runtime interface. Contracts: docs/rfcs/0002-value-layout.md (layout), 0003-runtime-memory.md (memory). */
+/* Avo runtime interface. Contracts: docs/rfcs/0002-value-layout.md (layout), 0003-runtime-memory.md (memory),
+   0004-value-descriptors.md (descriptors and release). */
 #ifndef AVO_RT_H
 #define AVO_RT_H
 
@@ -26,7 +27,9 @@ typedef enum avo_class {
 } avo_class;
 
 #define AVO_CLASS_MASK 0xffu
-#define AVO_F_IMMORTAL 0x100u /* static object: never counted, changed in place or freed */
+/* The checked build fills freed memory with 0xdd, which reads as a dead object. */
+#define AVO_F_DEAD 0x100u     /* the last reference is gone, the object waits for its release */
+#define AVO_F_IMMORTAL 0x200u /* static object: never counted, changed in place or freed */
 
 typedef struct avo_str {
     avo_obj h;
@@ -46,7 +49,7 @@ typedef struct avo_map {
     avo_obj h;
     uint64_t length;
     uint64_t capacity;
-    void *entries;
+    void *entries; /* `length` entries without gaps, room for `capacity`, then the uint32_t hash index */
 } avo_map;
 
 typedef void (*avo_code)(void);
@@ -73,13 +76,48 @@ static inline avo_class avo_class_of(const avo_obj *o) { return (avo_class)(o->f
 
 /* Descriptor index of `str`; the compiler's primitive type ids 0..14 are the first descriptors. */
 #define AVO_T_STR 14u
+#define AVO_T_FIRST 15u /* first descriptor that is not a primitive type */
+
+/* --- Value descriptors ----------------------------------------------------------------------- */
+
+/* How a value is stored in a variable, field, element or capture. */
+typedef enum avo_slot {
+    AVO_S_NONE, AVO_S_UNIT, AVO_S_BOOL, AVO_S_I8, AVO_S_I16, AVO_S_I32, AVO_S_I64, AVO_S_U8, AVO_S_U16, AVO_S_U32,
+    AVO_S_U64, AVO_S_F32, AVO_S_F64, AVO_S_ID,
+    AVO_S_PTR, /* foreign pointer, not owned */
+    AVO_S_OBJ  /* counted reference to an object, or NULL while the slot is not initialised */
+} avo_slot;
+
+/* A value inside an object: byte offset and descriptor index. */
+typedef struct avo_field {
+    uint32_t offset;
+    uint32_t desc;
+} avo_field;
+
+/* One per type, and one per closure body for its captures. `avo_obj.kind` is the index of the descriptor.
+   Offsets start at the object (record, tagged), the element (list), the entry (map) or the captures. */
+typedef struct avo_desc {
+    const char *name;
+    const avo_field *fields;  /* list: the element; map: key and value; tagged: grouped by variant */
+    const uint32_t *variants; /* tagged: variant v owns the fields variants[v] .. variants[v + 1] */
+    uint32_t field_count;
+    uint32_t variant_count;
+    uint32_t size; /* object (record, tagged), element (list), entry (map) or all captures (closure) */
+    uint8_t slot;
+    uint8_t cls;
+    uint8_t counted; /* objects of this type can hold counted references */
+} avo_desc;
+
+/* The table that avo_rt_start received. */
+extern const avo_desc *avo_rt_descs;
+extern uint32_t avo_rt_desc_count;
 
 /* --- Process --------------------------------------------------------------------------------- */
 
 #define AVO_EXIT_TRAP 101
 
-/* Must run before any other runtime function. */
-void avo_rt_start(void);
+/* Must run before any other runtime function. `descs` stays in use until the process ends. */
+void avo_rt_start(const avo_desc *descs, uint32_t count);
 
 /* Writes buffered output and ends the process. Values still owned by the program are not released. */
 _Noreturn void avo_exit(int code);
@@ -119,6 +157,10 @@ void avo_list_reserve(avo_list *l, uint64_t extra, uint64_t stride);
 /* Frees the storage of one object: its own buffer and the object. The caller has already released or moved
    out all values stored in it. */
 void avo_obj_free(avo_obj *o);
+
+/* Gives up one reference. After the last one, the object and everything that only it owned are released
+   without recursion and without allocating memory. NULL and static objects are ignored. */
+void avo_drop(void *object);
 
 /* --- Test build ------------------------------------------------------------------------------ */
 

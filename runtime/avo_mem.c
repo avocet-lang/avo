@@ -33,7 +33,12 @@ const char *avo_test_trap_text;
 #define TEST_TRAP(text) ((void)0)
 #endif
 
-void avo_rt_start(void) {
+const avo_desc *avo_rt_descs;
+uint32_t avo_rt_desc_count;
+
+void avo_rt_start(const avo_desc *descs, uint32_t count) {
+    avo_rt_descs = descs;
+    avo_rt_desc_count = count;
 #ifdef _WIN32
     /* Text mode would turn "\n" into "\r\n" and stop reading at Ctrl-Z. */
     _setmode(0, _O_BINARY);

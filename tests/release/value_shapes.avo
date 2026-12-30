@@ -1,0 +1,33 @@
+struct Leaf { a: i64, b: u8 }
+struct Node { name: str, next: Node?, kids: [Node], leaf: Leaf }
+enum Shape { Empty, Dot(u8), Line(Leaf, Leaf), Group { items: [Shape], label: str? } }
+struct Bag<T> { first: T, rest: [T], by_name: {str: T} }
+
+fn node(name: str) -> Node {
+    return Node { name: name, next: none, kids: [], leaf: Leaf { a: 1, b: 2 } }
+}
+
+fn shape(n: i64) -> Shape {
+    if n == 0 { return Shape.Empty }
+    return Shape.Group { items: [shape(n - 1), Shape.Dot(1)], label: Some("g{n}") }
+}
+
+fn adder(prefix: str, bag: Bag<[i64]>) -> fn(i64) -> str {
+    return |x: i64| "{prefix}{bag.first.len() + x}"
+}
+
+fn main() {
+    let mut a = node("a")
+    a.kids = [node("b"), a]
+    a.next = Some(node("c"))
+    let s = shape(3)
+    let bag = Bag { first: [1, 2], rest: [[3], []], by_name: {"x": [4]} }
+    let r: Result<Bag<[i64]>, (str, Shape)> = Ok(bag)
+    let e: Result<Bag<[i64]>, (str, Shape)> = Err(("no", s))
+    let nested: ((str, [i64])?)? = Some(Some(("t", [1])))
+    let flags: {bool: (u8, str)?} = {true: Some((1, "y")), false: none}
+    let f = adder("n", bag)
+    println("{a.kids.len()} {f(1)} {flags.len} {nested == none}")
+    let results = [r, e]
+    println("{results.len}")
+}

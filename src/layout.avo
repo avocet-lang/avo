@@ -52,6 +52,7 @@ pub struct LayoutResult {
     pub closures: [ClosureLayout]
     pub fields: [LayoutField]
     pub errors: [str]
+    pub by_type: {i64: i64} // type ID to index in `layouts`
     unsupported_names: {str: bool}
 }
 
@@ -60,6 +61,11 @@ pub fn target_from_name(name: str) -> Target? {
         return Some(Target { name: name, pointer_size: 8, pointer_align: 8 })
     }
     return none
+}
+
+// Both supported targets have the same layouts, so code that is compiled on the host uses this one.
+pub fn host_target() -> Target {
+    return Target { name: "x86_64-linux", pointer_size: 8, pointer_align: 8 }
 }
 
 // All arithmetic remains within signed i64, independent of host integer overflow.
@@ -207,23 +213,40 @@ fn collect_required(h: hir.HirProgram) -> {i64: bool} {
 
 // --- Closure capture storage ---
 
-fn add_closure_layout(r: mut LayoutResult, h: hir.HirProgram, expr_id: i64, instance_id: i64, args: [i64]) {
-    let e = h.exprs[expr_id]
+fn place_captures(r: mut LayoutResult, names: [str], tys: [i64], expr_id: i64, instance_id: i64) {
     let start = r.fields.len
-    let mut substitutions: {i64: i64} = {:}
     let mut pos: i64 = 0
     let mut max_align: i64 = 1
     let mut i: i64 = 0
-    while i < e.captures_len and pos >= 0 {
-        let local = h.locals[h.id_pool[e.captures_start + i]]
-        let ty = substitute_field(r, substitutions, local.ty, args)
-        let (_, al) = slot(r.types, ty, r.target)
+    while i < tys.len and pos >= 0 {
+        let (_, al) = slot(r.types, tys[i], r.target)
         if al > max_align { max_align = al }
-        pos = append_typed_field(r, local.name, ty, pos, -1)
+        pos = append_typed_field(r, names[i], tys[i], pos, -1)
         i += 1
     }
     let size = finalize_size(r, pos, max_align)
     r.closures.push(ClosureLayout { expr_id: expr_id, instance_id: instance_id, size: size, align: max_align, fields_start: start, fields_len: r.fields.len - start })
+}
+
+// Adds the capture storage of a closure body whose captures have these concrete types.
+pub fn add_captures(r: mut LayoutResult, names: [str], tys: [i64]) -> ClosureLayout {
+    place_captures(r, names, tys, -1, -1)
+    return r.closures[r.closures.len - 1]
+}
+
+fn add_closure_layout(r: mut LayoutResult, h: hir.HirProgram, expr_id: i64, instance_id: i64, args: [i64]) {
+    let e = h.exprs[expr_id]
+    let mut substitutions: {i64: i64} = {:}
+    let mut names: [str] = []
+    let mut tys: [i64] = []
+    let mut i: i64 = 0
+    while i < e.captures_len {
+        let local = h.locals[h.id_pool[e.captures_start + i]]
+        names.push(local.name)
+        tys.push(substitute_field(r, substitutions, local.ty, args))
+        i += 1
+    }
+    place_captures(r, names, tys, expr_id, instance_id)
 }
 
 // Computes the capture storage of every first-class lambda, once per concrete instance of its function.
@@ -312,8 +335,7 @@ fn buffer_object(r: mut LayoutResult, l: mut TypeLayout, entry: types.TypeEntry)
     }
     if entry.tag == types.TypeTag.Map {
         push_field(r, "hash", types.TY_U64, 0, 8, 8, -2)
-        push_field(r, "state", types.TY_U8, 8, 1, 1, -2)
-        let key_end = append_typed_field(r, "key", entry.arg0, 9, -2)
+        let key_end = append_typed_field(r, "key", entry.arg0, 8, -2)
         let value_end = if key_end >= 0 { append_typed_field(r, "value", entry.arg1, key_end, -2) } else { -1 }
         l.entry_align = 8
         l.entry_size = finalize_size(r, value_end, l.entry_align)
@@ -454,14 +476,15 @@ pub fn compute(h: hir.HirProgram, target: Target) -> LayoutResult {
     return compute_selected(h, target, [])
 }
 
-// Computes slots for all concrete types and objects for all types of the checked program. Nominal types that
-// appear only through substitution get an object when `selected` names them, so recursion stays finite.
-pub fn compute_selected(h: hir.HirProgram, target: Target, selected: [i64]) -> LayoutResult {
-    let mut r = LayoutResult { target: target, types: h.types, layouts: [], closures: [], fields: [], errors: [], unsupported_names: {:} }
+fn result_new(table: types.TypeTable, target: Target) -> LayoutResult {
+    let mut r = LayoutResult { target: target, types: table, layouts: [], closures: [], fields: [], errors: [], by_type: {:}, unsupported_names: {:} }
     if (target.name != "x86_64-linux" and target.name != "x86_64-windows") or target.pointer_size != 8 or target.pointer_align != 8 {
         r.errors.push("Layout target '{target.name}' is not supported.")
-        return r
     }
+    return r
+}
+
+fn index_nominals(r: mut LayoutResult, h: hir.HirProgram) -> NominalIndex {
     let mut index = NominalIndex { structs: {:}, enums: {:} }
     for def in h.structs {
         // Library records with declared fields are ordinary records; the other built-ins are opaque.
@@ -472,6 +495,44 @@ pub fn compute_selected(h: hir.HirProgram, target: Target, selected: [i64]) -> L
         }
     }
     for def in h.enums { index.enums[def.canonical_name] = def.id }
+    return index
+}
+
+fn is_nominal(entry: types.TypeEntry) -> bool {
+    return (entry.tag == types.TypeTag.Struct and entry.name != "std.arena.Pool") or entry.tag == types.TypeTag.Enum
+}
+
+// Adds the layout of one concrete type that has a slot. Without `object`, only the slot is known.
+fn add_type(r: mut LayoutResult, h: hir.HirProgram, index: NominalIndex, id: i64, object: bool) {
+    let entry = r.types.entries[id]
+    let (size, alignment) = slot(r.types, id, r.target)
+    let mut l = empty_layout(id, size, alignment, r.fields.len)
+    if entry.name == "std.arena.Id" and entry.tag == types.TypeTag.Struct {
+        push_field(r, "pool_id", types.TY_U64, 0, 8, 8, -1)
+        push_field(r, "index", types.TY_U32, 8, 4, 4, -1)
+        push_field(r, "generation", types.TY_U32, 12, 4, 4, -1)
+    } else if entry.name == "ffi.Ptr" and entry.tag == types.TypeTag.Struct {
+        l.object_size = 0
+    } else if object {
+        add_object(r, l, h, index)
+    } else {
+        l.object_size = -1
+    }
+    l.fields_len = r.fields.len - l.fields_start
+    r.by_type[id] = r.layouts.len
+    r.layouts.push(l)
+}
+
+fn is_concrete(t: types.TypeTable, id: i64) -> bool {
+    return not types.type_contains_param(t, id) and not types.type_contains_error(t, id)
+}
+
+// Computes slots for all concrete types and objects for all types of the checked program. Nominal types that
+// appear only through substitution get an object when `selected` names them, so recursion stays finite.
+pub fn compute_selected(h: hir.HirProgram, target: Target, selected: [i64]) -> LayoutResult {
+    let mut r = result_new(h.types, target)
+    if not r.errors.is_empty() { return r }
+    let index = index_nominals(r, h)
     let required = collect_required(h)
     let mut requested: {i64: bool} = {:}
     for id in selected { requested[id] = false }
@@ -481,31 +542,88 @@ pub fn compute_selected(h: hir.HirProgram, target: Target, selected: [i64]) -> L
     // Substitution appends types while the loop runs; they are visited as well.
     while id < r.types.entries.len {
         let entry = r.types.entries[id]
-        let (size, alignment) = slot(r.types, id, target)
+        let (size, _) = slot(r.types, id, target)
         if r.unsupported_names.contains(entry.name) {
             if required.contains(id) { r.errors.push("Layout of type '{types.type_display(r.types, id)}' is not supported.") }
-        } else if size > 0 and not types.type_contains_param(r.types, id) and not types.type_contains_error(r.types, id) {
-            let mut l = empty_layout(id, size, alignment, r.fields.len)
-            let nominal = (entry.tag == types.TypeTag.Struct and entry.name != "std.arena.Pool") or entry.tag == types.TypeTag.Enum
-            if entry.name == "std.arena.Id" and entry.tag == types.TypeTag.Struct {
-                push_field(r, "pool_id", types.TY_U64, 0, 8, 8, -1)
-                push_field(r, "index", types.TY_U32, 8, 4, 4, -1)
-                push_field(r, "generation", types.TY_U32, 12, 4, 4, -1)
-            } else if entry.name == "ffi.Ptr" and entry.tag == types.TypeTag.Struct {
-                l.object_size = 0
-            } else if nominal and id >= roots and not requested.contains(id) {
-                l.object_size = -1
-            } else {
-                add_object(r, l, h, index)
-            }
+        } else if size > 0 and is_concrete(r.types, id) {
+            add_type(r, h, index, id, id < roots or requested.contains(id) or not is_nominal(entry))
             if requested.contains(id) { requested[id] = true }
-            l.fields_len = r.fields.len - l.fields_start
-            r.layouts.push(l)
         }
         id += 1
     }
     for wanted in selected {
         if not (requested.get(wanted) ?? false) { r.errors.push("Requested type ID {wanted} has no concrete layout.") }
+    }
+    return r
+}
+
+// Types whose terms nest deeper than this come from a generic type that contains ever larger instances of itself.
+const MAX_TERM_DEPTH: i64 = 64
+
+// Extends `depths` to all interned terms. The parts of a term are always interned before it.
+fn extend_depths(t: types.TypeTable, depths: mut [i64]) {
+    while depths.len < t.entries.len {
+        let id = depths.len
+        let e = t.entries[id]
+        let mut deepest: i64 = 0
+        if e.tag != types.TypeTag.TypeParam {
+            if e.arg0 >= 0 and e.arg0 < id and depths[e.arg0] > deepest { deepest = depths[e.arg0] }
+            if e.arg1 >= 0 and e.arg1 < id and depths[e.arg1] > deepest { deepest = depths[e.arg1] }
+            let mut j: i64 = 0
+            while j < e.args_len {
+                let part = t.type_args[e.args_start + j]
+                if part >= 0 and part < id and depths[part] > deepest { deepest = depths[part] }
+                j += 1
+            }
+        }
+        depths.push(deepest + 1)
+    }
+}
+
+// Names the generic type inside a too deep term, for example `Grow` in `[Grow<[[i64]]>]`.
+fn too_deep_error(t: types.TypeTable, ty: i64) -> str {
+    let mut id = ty
+    while id >= 0 and t.entries[id].tag != types.TypeTag.TypeParam {
+        let e = t.entries[id]
+        if is_nominal(e) { return "Generic type '{e.name}' contains ever larger instances of itself and has no finite layout." }
+        id = if e.args_len > 0 { t.type_args[e.args_start] } else { e.arg0 }
+    }
+    return "A type nests deeper than {MAX_TERM_DEPTH} levels."
+}
+
+// Computes the objects of `roots` and of every value that these objects can hold. `table` extends the type
+// table of `h`; the IDs stay valid in the result.
+pub fn compute_reachable(h: hir.HirProgram, table: types.TypeTable, target: Target, roots: [i64]) -> LayoutResult {
+    let mut r = result_new(table, target)
+    if not r.errors.is_empty() { return r }
+    let index = index_nominals(r, h)
+    let mut depths: [i64] = []
+    let mut work = roots
+    let mut next: i64 = 0
+    while next < work.len {
+        let id = work[next]
+        next += 1
+        if id >= 0 and not r.by_type.contains(id) and is_concrete(r.types, id) {
+            let entry = r.types.entries[id]
+            let (size, _) = slot(r.types, id, target)
+            extend_depths(r.types, depths)
+            if r.unsupported_names.contains(entry.name) {
+                r.by_type[id] = -1
+                r.errors.push("Layout of type '{types.type_display(r.types, id)}' is not supported.")
+            } else if depths[id] > MAX_TERM_DEPTH {
+                r.by_type[id] = -1
+                r.errors.push(too_deep_error(r.types, id))
+            } else if size > 0 {
+                add_type(r, h, index, id, true)
+                let l = r.layouts[r.layouts.len - 1]
+                if l.element_ty >= 0 { work.push(l.element_ty) }
+                let mut j: i64 = 0
+                while j < l.fields_len {
+                    work.push(r.fields[l.fields_start + j].ty)
+                    j += 1
+                }
+            }
+        }
     }
     return r
 }
@@ -652,14 +770,14 @@ test "map entries include aligned key and value storage" {
     assert r.errors.is_empty()
     let a = test_layout_by_name(r, "\{bool: u8\}") ?? r.layouts[0]
     assert a.entry_size == 16 and a.entry_align == 8
-    let ak = r.fields[a.fields_start + 8]
-    let av = r.fields[a.fields_start + 9]
-    assert ak.name == "key" and ak.offset == 9
-    assert av.name == "value" and av.offset == 10
+    let ak = r.fields[a.fields_start + 7]
+    let av = r.fields[a.fields_start + 8]
+    assert ak.name == "key" and ak.offset == 8
+    assert av.name == "value" and av.offset == 9
     let b = test_layout_by_name(r, "\{i64: std.arena.Id<i64>\}") ?? r.layouts[0]
-    assert b.entry_size == 40 and b.entry_align == 8
-    let bv = r.fields[b.fields_start + 9]
-    assert bv.offset == 24 and bv.size == 16
+    assert b.entry_size == 32 and b.entry_align == 8
+    let bv = r.fields[b.fields_start + 8]
+    assert bv.offset == 16 and bv.size == 16
 }
 
 test "library records use the record layout and opaque built-ins are named in the error" {

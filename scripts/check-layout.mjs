@@ -66,7 +66,7 @@ function generate(entries) {
     }
     const mapFields = e.fields.filter((f) => f.variant === -2);
     if (e.entrySize) {
-      if (mapFields.length !== 4) throw new Error(`invalid map entry fields for ${e.name}`);
+      if (mapFields.length !== 3) throw new Error(`invalid map entry fields for ${e.name}`);
       out.push(`struct entry_${e.id} {`);
       mapFields.forEach((f, i) => out.push(`  slot_${f.ty} f${i};`));
       out.push("};");
@@ -85,7 +85,7 @@ function generate(entries) {
       variants.get(f.variant).push(f);
     }
     out.push(`struct obj_${e.id} {`);
-    regular.forEach((f, i) => out.push(f.name === "code" ? `  void (*f${i})(void);` : `  ${f.ty < 0 ? "void *" : `slot_${f.ty}`} f${i};`));
+    regular.forEach((f, i) => out.push(f.name === "code" && f.ty < 0 ? `  void (*f${i})(void);` : `  ${f.ty < 0 ? "void *" : `slot_${f.ty}`} f${i};`));
     if (variants.size) {
       out.push("  union {");
       for (const [v, fields] of variants) {
@@ -101,7 +101,7 @@ function generate(entries) {
     regular.forEach((f, i) => {
       out.push(`_Static_assert(offsetof(struct obj_${e.id}, f${i}) == ${f.offset}, "object ${e.id} field ${i} offset");`);
       out.push(`_Static_assert(sizeof(((struct obj_${e.id} *)0)->f${i}) == ${f.size}, "object ${e.id} field ${i} size");`);
-      out.push(`_Static_assert(_Alignof(${f.name === "code" ? "void (*)(void)" : f.ty < 0 ? "void *" : `slot_${f.ty}`}) == ${f.align}, "object ${e.id} field ${i} align");`);
+      out.push(`_Static_assert(_Alignof(${f.name === "code" && f.ty < 0 ? "void (*)(void)" : f.ty < 0 ? "void *" : `slot_${f.ty}`}) == ${f.align}, "object ${e.id} field ${i} align");`);
     });
     for (const [v, fields] of variants) fields.forEach((f, i) => {
       out.push(`_Static_assert(offsetof(struct obj_${e.id}, payload.v${v}.f${i}) == ${f.offset}, "object ${e.id} variant ${v} field ${i} offset");`);

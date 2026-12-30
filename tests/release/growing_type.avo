@@ -1,0 +1,5 @@
+struct Grow<T> { value: T, children: [Grow<[T]>] }
+fn main() {
+    let g = Grow { value: 1, children: [] }
+    println("{g.value}")
+}

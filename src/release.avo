@@ -1,0 +1,415 @@
+// SC-05: value descriptors and release classes (RFC-0004). One descriptor per type tells the runtime which
+// slots of an object hold counted references, so that every object can be released without static types.
+use source
+use types
+use hir
+use mir
+use layout
+use check
+use lower
+use own
+use own_borrow
+use own_rc
+
+// Descriptor indexes 0..14 are the primitive type IDs, so the runtime knows `str` without a table lookup.
+pub const PRIMITIVE_DESCS: i64 = 15
+
+// Values must match `avo_slot` in runtime/avo_rt.h.
+pub const SLOT_NONE: i64 = 0
+pub const SLOT_ID: i64 = 13
+pub const SLOT_PTR: i64 = 14
+pub const SLOT_OBJ: i64 = 15
+
+// Values must match `avo_class` in runtime/avo_rt.h; 0 means that there is no object.
+pub const CLASS_NONE: i64 = 0
+pub const CLASS_RECORD: i64 = 1
+pub const CLASS_TAGGED: i64 = 2
+pub const CLASS_STR: i64 = 3
+pub const CLASS_LIST: i64 = 4
+pub const CLASS_MAP: i64 = 5
+pub const CLASS_CLOSURE: i64 = 6
+
+pub struct DescField {
+    pub offset: i64
+    pub desc: i64
+}
+
+pub struct Descriptor {
+    pub name: str
+    pub ty: i64 // -1 for the captures of a closure body
+    pub body: i64 // MIR body of a closure, else -1
+    pub slot: i64
+    pub class: i64
+    pub size: i64 // object size; stride of a list; entry size of a map; capture size of a closure
+    pub fields_start: i64
+    pub fields_len: i64
+    pub variants_start: i64 // variants_len + 1 offsets into the fields of this descriptor
+    pub variants_len: i64
+    pub counted: bool // the object can hold counted references
+}
+
+pub struct DropSite {
+    pub body: i64
+    pub block: i64
+    pub statement: i64
+    pub desc: i64
+}
+
+pub struct ReleaseProgram {
+    pub layouts: layout.LayoutResult
+    pub descs: [Descriptor]
+    pub fields: [DescField]
+    pub variants: [i64]
+    pub by_type: {i64: i64}
+    pub by_body: {i64: i64} // closure body to the descriptor of its captures
+    pub drops: [DropSite]
+    pub errors: [str]
+}
+
+fn slot_kind(t: types.TypeTable, id: i64) -> i64 {
+    let e = t.entries[id]
+    return match e.tag {
+        types.TypeTag.Unit => 1
+        types.TypeTag.Bool => 2
+        types.TypeTag.I8 => 3
+        types.TypeTag.I16 => 4
+        types.TypeTag.I32 => 5
+        types.TypeTag.I64 => 6
+        types.TypeTag.U8 => 7
+        types.TypeTag.U16 => 8
+        types.TypeTag.U32 => 9
+        types.TypeTag.U64 => 10
+        types.TypeTag.F32 => 11
+        types.TypeTag.F64 => 12
+        types.TypeTag.Error => SLOT_NONE
+        types.TypeTag.Never => SLOT_NONE
+        types.TypeTag.TypeParam => SLOT_NONE
+        types.TypeTag.Struct => if e.name == "std.arena.Id" { SLOT_ID } else if e.name == "ffi.Ptr" { SLOT_PTR } else { SLOT_OBJ }
+        _ => SLOT_OBJ
+    }
+}
+
+fn object_class(t: types.TypeTable, id: i64) -> i64 {
+    let e = t.entries[id]
+    return match e.tag {
+        types.TypeTag.Str => CLASS_STR
+        types.TypeTag.List => CLASS_LIST
+        types.TypeTag.Map => CLASS_MAP
+        types.TypeTag.Fn => CLASS_CLOSURE
+        types.TypeTag.Tuple => CLASS_RECORD
+        types.TypeTag.Struct => CLASS_RECORD
+        types.TypeTag.Option => CLASS_TAGGED
+        types.TypeTag.Result => CLASS_TAGGED
+        types.TypeTag.Enum => CLASS_TAGGED
+        _ => CLASS_NONE
+    }
+}
+
+fn is_counted(t: types.TypeTable, ty: i64) -> bool {
+    return slot_kind(t, ty) == SLOT_OBJ
+}
+
+fn mark(seen: mut {i64: bool}, roots: mut [i64], ty: i64) {
+    if ty >= 0 and not seen.contains(ty) {
+        seen[ty] = true
+        roots.push(ty)
+    }
+}
+
+// All types that the program computes with. Every value passes through a local, an operand or a projection.
+fn program_types(p: mir.MirProgram) -> [i64] {
+    let mut seen: {i64: bool} = {:}
+    let mut roots: [i64] = []
+    for l in p.locals { mark(seen, roots, l.ty) }
+    for b in p.bodies { mark(seen, roots, b.ret_ty) }
+    for v in p.values { mark(seen, roots, v.ty) }
+    for o in p.operands { mark(seen, roots, o.ty) }
+    for pr in p.projections { mark(seen, roots, pr.ty) }
+    return roots
+}
+
+fn variant_count(r: ReleaseProgram, h: hir.HirProgram, enums: {str: i64}, ty: i64) -> i64 {
+    let e = r.layouts.types.entries[ty]
+    if e.tag != types.TypeTag.Enum { return 2 }
+    return h.enums[enums.get(e.name) ?? 0].variants_len
+}
+
+fn add_field(r: mut ReleaseProgram, f: layout.LayoutField) -> bool {
+    r.fields.push(DescField { offset: f.offset, desc: r.by_type.get(f.ty) ?? 0 })
+    return is_counted(r.layouts.types, f.ty)
+}
+
+fn add_descriptor(r: mut ReleaseProgram, h: hir.HirProgram, enums: {str: i64}, l: layout.TypeLayout) {
+    let class = object_class(r.layouts.types, l.ty)
+    let mut d = Descriptor {
+        name: types.type_display(r.layouts.types, l.ty), ty: l.ty, body: -1, slot: slot_kind(r.layouts.types, l.ty), class: class,
+        size: l.object_size, fields_start: r.fields.len, fields_len: 0, variants_start: r.variants.len, variants_len: 0, counted: false,
+    }
+    if d.slot != SLOT_OBJ { d.class = CLASS_NONE }
+    if d.class == CLASS_LIST {
+        d.size = l.stride
+        r.fields.push(DescField { offset: 0, desc: r.by_type.get(l.element_ty) ?? 0 })
+        d.counted = is_counted(r.layouts.types, l.element_ty)
+    } else if d.class == CLASS_MAP {
+        d.size = l.entry_size
+        let mut j: i64 = 0
+        while j < l.fields_len {
+            let f = r.layouts.fields[l.fields_start + j]
+            if f.name == "key" or f.name == "value" { if f.variant == -2 and add_field(r, f) { d.counted = true } }
+            j += 1
+        }
+    } else if d.class == CLASS_RECORD {
+        // The header has three fields.
+        let mut j: i64 = 3
+        while j < l.fields_len {
+            if add_field(r, r.layouts.fields[l.fields_start + j]) { d.counted = true }
+            j += 1
+        }
+    } else if d.class == CLASS_TAGGED {
+        d.variants_len = variant_count(r, h, enums, l.ty)
+        // Header and tag come first, then the payloads in variant order.
+        let mut j: i64 = 4
+        let mut v: i64 = 0
+        while v < d.variants_len {
+            r.variants.push(r.fields.len - d.fields_start)
+            while j < l.fields_len and r.layouts.fields[l.fields_start + j].variant == v {
+                if add_field(r, r.layouts.fields[l.fields_start + j]) { d.counted = true }
+                j += 1
+            }
+            v += 1
+        }
+        r.variants.push(r.fields.len - d.fields_start)
+    } else if d.class == CLASS_CLOSURE {
+        // A function type does not know the captures; the descriptor of the closure body does.
+        d.size = 0
+    }
+    d.fields_len = r.fields.len - d.fields_start
+    r.descs.push(d)
+}
+
+fn add_closure_body(r: mut ReleaseProgram, p: mir.MirProgram, body_id: i64) {
+    let b = p.bodies[body_id]
+    let mut names: [str] = []
+    let mut tys: [i64] = []
+    let mut i = b.param_count - b.capture_count
+    while i < b.param_count {
+        let l = p.locals[b.locals_start + i]
+        names.push(l.name)
+        tys.push(l.ty)
+        i += 1
+    }
+    let c = layout.add_captures(r.layouts, names, tys)
+    let mut d = Descriptor {
+        name: b.name, ty: -1, body: body_id, slot: SLOT_OBJ, class: CLASS_CLOSURE, size: c.size,
+        fields_start: r.fields.len, fields_len: c.fields_len, variants_start: r.variants.len, variants_len: 0, counted: false,
+    }
+    let mut j: i64 = 0
+    while j < c.fields_len {
+        if add_field(r, r.layouts.fields[c.fields_start + j]) { d.counted = true }
+        j += 1
+    }
+    r.by_body[body_id] = r.descs.len
+    r.descs.push(d)
+}
+
+// `p` is the MIR after `own_rc`. `h` is the program that it was lowered from.
+pub fn plan(h: hir.HirProgram, p: mir.MirProgram, target: layout.Target) -> ReleaseProgram {
+    let layouts = layout.compute_reachable(h, p.types, target, program_types(p))
+    let mut r = ReleaseProgram { layouts: layouts, descs: [], fields: [], variants: [], by_type: {:}, by_body: {:}, drops: [], errors: layouts.errors }
+    if not r.errors.is_empty() { return r }
+    // Indexes are fixed first, because types refer to each other in cycles.
+    let mut id: i64 = 0
+    while id < PRIMITIVE_DESCS {
+        r.by_type[id] = id
+        id += 1
+    }
+    let mut order: [i64] = []
+    for l in layouts.layouts {
+        if l.ty >= PRIMITIVE_DESCS {
+            r.by_type[l.ty] = PRIMITIVE_DESCS + order.len
+            order.push(l.ty)
+        }
+    }
+    let mut enums: {str: i64} = {:}
+    for def in h.enums { enums[def.canonical_name] = def.id }
+    id = 0
+    while id < PRIMITIVE_DESCS {
+        r.descs.push(Descriptor {
+            name: types.type_display(p.types, id), ty: id, body: -1, slot: slot_kind(p.types, id), class: object_class(p.types, id), size: 0,
+            fields_start: 0, fields_len: 0, variants_start: 0, variants_len: 0, counted: false,
+        })
+        id += 1
+    }
+    for ty in order { add_descriptor(r, h, enums, layouts.layouts[layouts.by_type.get(ty) ?? 0]) }
+    let mut bi: i64 = 0
+    while bi < p.bodies.len {
+        if p.bodies[bi].kind == mir.BodyKind.Closure { add_closure_body(r, p, bi) }
+        bi += 1
+    }
+    connect_mir(r, p)
+    return r
+}
+
+// Every counting instruction must act on a place whose descriptor is a counted object.
+fn connect_mir(r: mut ReleaseProgram, p: mir.MirProgram) {
+    let mut bi: i64 = 0
+    while bi < p.blocks.len {
+        for sid in p.blocks[bi].statements {
+            let s = p.statements[sid]
+            if s.kind == mir.StatementKind.Drop or s.kind == mir.StatementKind.Dup or s.kind == mir.StatementKind.MakeUnique {
+                let desc = r.by_type.get(p.places[s.place].ty) ?? 0
+                if r.descs[desc].slot != SLOT_OBJ {
+                    r.errors.push("block {bi}, statement {sid}: counting instruction on the uncounted type '{r.descs[desc].name}'")
+                }
+                if s.kind == mir.StatementKind.Drop {
+                    r.drops.push(DropSite { body: p.blocks[bi].body, block: bi, statement: sid, desc: desc })
+                }
+            }
+        }
+        bi += 1
+    }
+}
+
+fn class_name(class: i64) -> str {
+    return match class {
+        1 => "record"
+        2 => "tagged"
+        3 => "str"
+        4 => "list"
+        5 => "map"
+        6 => "closure"
+        _ => "scalar"
+    }
+}
+
+pub fn dump(r: ReleaseProgram, p: mir.MirProgram) -> str {
+    let mut lines: [str] = []
+    let mut i = 0
+    for d in r.descs {
+        if d.slot != SLOT_NONE {
+            let release = if d.slot != SLOT_OBJ { "none" } else if d.counted { "children, storage" } else { "storage" }
+            lines.push("desc {i} {d.name} class={class_name(d.class)} slot={d.slot} size={d.size} release={release}")
+            let mut j: i64 = 0
+            let mut v: i64 = 0
+            while j < d.fields_len {
+                while d.variants_len > 0 and r.variants[d.variants_start + v + 1] <= j { v += 1 }
+                let f = r.fields[d.fields_start + j]
+                let variant = if d.variants_len > 0 { " variant={v}" } else { "" }
+                let counted = if r.descs[f.desc].slot == SLOT_OBJ { " counted" } else { "" }
+                lines.push("  value offset={f.offset} desc={f.desc}{variant}{counted}")
+                j += 1
+            }
+        }
+        i += 1
+    }
+    for s in r.drops {
+        lines.push("drop {p.bodies[s.body].name} bb{s.block} {mir.format_place(p, p.statements[s.statement].place)} desc={s.desc}")
+    }
+    return lines.join("\n")
+}
+
+// A C string literal. `?` is escaped because C11 still has trigraphs, and `i64??)` would be one.
+pub fn c_string(s: str) -> str {
+    if s.is_empty() { return "\"\"" }
+    let mut parts: [str] = ["\""]
+    for ch in s.chars() {
+        if ch == "\\" { parts.push("\\\\") }
+        else if ch == "\"" { parts.push("\\\"") }
+        else if ch == "?" { parts.push("\\?") }
+        else if ch == "\n" { parts.push("\\n") }
+        else { parts.push(ch) }
+    }
+    parts.push("\"")
+    return parts.join("")
+}
+
+// The descriptor table as C definitions of `avo_descs` and `avo_desc_count`.
+pub fn emit_c(r: ReleaseProgram) -> str {
+    let mut lines: [str] = []
+    lines.push("static const avo_field desc_fields[] = \{")
+    for f in r.fields { lines.push("    \{{f.offset}, {f.desc}\},") }
+    lines.push("    \{0, 0\},\n\};")
+    lines.push("static const uint32_t desc_variants[] = \{")
+    for v in r.variants { lines.push("    {v},") }
+    lines.push("    0,\n\};")
+    lines.push("const avo_desc avo_descs[] = \{")
+    let mut i = 0
+    for d in r.descs {
+        let counted = if d.counted { "1" } else { "0" }
+        lines.push("    /* {i} */ \{{c_string(d.name)}, desc_fields + {d.fields_start}, desc_variants + {d.variants_start}, {d.fields_len}, {d.variants_len}, {d.size}, {d.slot}, {d.class}, {counted}\},")
+        i += 1
+    }
+    lines.push("\};")
+    lines.push("const uint32_t avo_desc_count = {r.descs.len};")
+    return lines.join("\n") + "\n"
+}
+
+fn test_plan(src: str) -> (ReleaseProgram, mir.MirProgram) {
+    let checked = check.check_source(source.source_new(0, "release.avo", src))
+    assert checked.diagnostics.is_empty()
+    let mut p = lower.lower(checked.hir).program
+    let (_, errors) = own.analyze_and_check(p)
+    assert errors.is_empty()
+    let counted = own_rc.insert_rc(p, own_borrow.analyze_program(p))
+    return (plan(checked.hir, counted, layout.host_target()), counted)
+}
+
+fn test_desc(r: ReleaseProgram, name: str) -> Descriptor {
+    for d in r.descs { if d.name == name { return d } }
+    assert false
+    return r.descs[0]
+}
+
+// Offset and type name of each value in the object.
+fn test_values(r: ReleaseProgram, d: Descriptor) -> str {
+    let mut parts: [str] = []
+    let mut j: i64 = 0
+    while j < d.fields_len {
+        let f = r.fields[d.fields_start + j]
+        parts.push("{f.offset}:{r.descs[f.desc].name}")
+        j += 1
+    }
+    return parts.join(" ")
+}
+
+test "descriptors name every value of nested and recursive objects" {
+    let (r, _) = test_plan("struct Leaf \{ a: i64, b: u8 \}\nstruct Node \{ name: str, next: Node?, kids: [Node], leaf: Leaf, n: i64 \}\nfn main() \{ let n = Node \{ name: \"a\", next: none, kids: [], leaf: Leaf \{ a: 1, b: 2 \}, n: 1 \} println(n.name) \}\n")
+    assert r.errors.is_empty()
+    let node = test_desc(r, "Node")
+    assert node.class == CLASS_RECORD and node.counted and node.size == 56
+    assert test_values(r, node) == "16:str 24:Node? 32:[Node] 40:Leaf 48:i64"
+    let leaf = test_desc(r, "Leaf")
+    assert leaf.class == CLASS_RECORD and not leaf.counted
+    let list = test_desc(r, "[Node]")
+    assert list.class == CLASS_LIST and list.size == 8 and list.counted
+    assert r.descs[types.TY_STR].class == CLASS_STR and not r.descs[types.TY_STR].counted
+}
+
+test "variant ranges separate the payloads of an enum" {
+    let (r, _) = test_plan("enum E \{ Empty, One(str), Two(u8, [i64]), Last \}\nfn main() \{ let e = E.One(\"a\") let l = [e, E.Empty] println(\"\{l.len\}\") \}\n")
+    let e = test_desc(r, "E")
+    assert e.class == CLASS_TAGGED and e.variants_len == 4 and e.counted
+    assert test_values(r, e) == "24:str 24:u8 32:[i64]"
+    let mut ranges: [i64] = []
+    let mut v: i64 = 0
+    while v <= e.variants_len {
+        ranges.push(r.variants[e.variants_start + v])
+        v += 1
+    }
+    assert ranges == [0, 0, 1, 3, 3]
+}
+
+test "closure bodies describe their captures and drops name their descriptor" {
+    let (r, p) = test_plan("fn make(s: str, n: i64) -> fn() -> i64 \{ return || s.len + n \}\nfn main() \{ let f = make(\"ab\", 1) println(\"\{f()\}\") \}\n")
+    assert r.errors.is_empty() and not r.drops.is_empty()
+    let mut closures = 0
+    for d in r.descs {
+        if d.body >= 0 {
+            closures += 1
+            assert d.class == CLASS_CLOSURE and d.counted and d.size == 16
+            assert test_values(r, d) == "0:str 8:i64"
+        }
+    }
+    assert closures == 1
+    for s in r.drops { assert r.descs[s.desc].slot == SLOT_OBJ and r.descs[s.desc].ty == p.places[p.statements[s.statement].place].ty }
+}

@@ -1,0 +1,84 @@
+// L9: runs the compiler stages in order and reports their diagnostics on stderr.
+use std.io
+use source
+use diag
+use types
+use hir
+use mir
+use check
+use lower
+use verify
+use own
+use own_borrow
+use own_rc
+use own_rc_verify
+use own_escape
+
+// How far `compile` goes. Each stage includes the checks of the stages before it.
+pub enum Stage {
+    Hir
+    Mir // lowered and verified, without ownership marks
+    Own // with ownership marks and borrow diagnostics
+    Rc // with explicit reference counting and escape classes
+}
+
+// `code` is 0 only if the requested stage was reached without errors; otherwise it is the exit code.
+pub struct Compiled {
+    pub code: i32
+    pub hir: hir.HirProgram
+    pub mir: mir.MirProgram
+    pub borrow: own_borrow.BorrowAnalysis? // for Stage.Own
+}
+
+fn failed(h: hir.HirProgram, code: i32) -> Compiled {
+    return Compiled { code: code, hir: h, mir: mir.mir_new(types.type_table_new()), borrow: none }
+}
+
+fn report(sources: [source.SourceFile], ds: [diag.Diagnostic]) -> bool {
+    if ds.is_empty() { return false }
+    io.eprintln(diag.diag_render_all_files(sources, ds))
+    return diag.diag_has_errors(ds)
+}
+
+fn report_internal(stage: str, errors: [str]) -> bool {
+    for error in errors { io.eprintln("internal compiler error: {stage}: {error}") }
+    return not errors.is_empty()
+}
+
+pub fn compile(path: str, stage: Stage) -> Compiled {
+    let checked = match check.check_file(path) {
+        Ok(r) => r
+        Err(err) => {
+            io.eprintln("error: failed to read '{path}': {err}")
+            return failed(hir.hir_program_new([], types.type_table_new()), 2)
+        }
+    }
+    let h = checked.hir
+    if report(h.sources, checked.diagnostics) { return failed(h, 1) }
+    if report_internal("HIR verification", checked.verify_errors) { return failed(h, 1) }
+    if stage == Stage.Hir { return failed(h, 0) }
+
+    let lowered = lower.lower(h)
+    if report(h.sources, lowered.diagnostics) { return failed(h, 1) }
+    let mut p = lowered.program
+    if stage == Stage.Mir {
+        if report_internal("MIR verification", verify.verify(p)) { return failed(h, 1) }
+        return Compiled { code: 0, hir: h, mir: p, borrow: none }
+    }
+
+    if report_internal("MIR verification", verify.verify_structural(p)) { return failed(h, 1) }
+    let (_, own_errors) = own.analyze_and_check(p)
+    if not own_errors.is_empty() {
+        for oe in own_errors { io.eprintln("internal compiler error: MIR ownership: {own.format_error(oe)}") }
+        return failed(h, 1)
+    }
+    if report_internal("MIR verification (post-own)", verify.verify_post_own(p)) { return failed(h, 1) }
+    let borrow = own_borrow.analyze_program(p)
+    if report(h.sources, diag.diag_sort_by_files(h.sources, borrow.diagnostics)) { return failed(h, 1) }
+    if stage == Stage.Own { return Compiled { code: 0, hir: h, mir: p, borrow: Some(borrow) } }
+
+    let mut counted = own_rc.insert_rc(p, borrow)
+    if report_internal("MIR RC verification", own_rc_verify.verify_rc_program(counted)) { return failed(h, 1) }
+    own_escape.classify_program(counted)
+    return Compiled { code: 0, hir: h, mir: counted, borrow: none }
+}

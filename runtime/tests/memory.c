@@ -4,6 +4,8 @@
 
 #define KIND 40u
 
+static void some_code(void) {}
+
 static void memory_is_zeroed_and_aligned(void) {
     static const uint64_t sizes[] = {0, 1, 7, 8, 16, 24, 40, 100, 4096};
     void *p[9];
@@ -141,7 +143,7 @@ static void failed_constructors_keep_nothing(void) {
     avo_test_fail_alloc(1);
     EXPECT_TRAP("memory", avo_list_new(KIND, 4, 8));
     avo_test_fail_alloc(1);
-    EXPECT_TRAP("memory", avo_closure_new(KIND, avo_rt_start, 2, 16));
+    EXPECT_TRAP("memory", avo_closure_new(KIND, some_code, 2, 16));
 }
 
 static void failed_growth_keeps_the_list(void) {
@@ -155,9 +157,9 @@ static void failed_growth_keeps_the_list(void) {
 }
 
 static void closures_own_their_captures(void) {
-    avo_closure *none = avo_closure_new(KIND, avo_rt_start, 0, 0);
-    CHECK(none->captures == NULL && none->code == avo_rt_start);
-    avo_closure *two = avo_closure_new(KIND, avo_rt_start, 2, 16);
+    avo_closure *none = avo_closure_new(KIND, some_code, 0, 0);
+    CHECK(none->captures == NULL && none->code == some_code);
+    avo_closure *two = avo_closure_new(KIND, some_code, 2, 16);
     ((int64_t *)two->captures)[1] = 5;
     CHECK(two->capture_count == 2);
     avo_obj_free(&none->h);
@@ -181,7 +183,7 @@ static void defects_are_reported(void) {
 }
 
 int main(int argc, char **argv) {
-    avo_rt_start();
+    avo_rt_start(NULL, 0);
     if (argc > 1) {
         printf("before\n");
         if (strcmp(argv[1], "exit") == 0) avo_exit(7);

@@ -21,6 +21,8 @@ use own_rc
 use own_rc_verify
 use own_escape
 use layout
+use driver
+use release
 use own_test
 use interp
 use check
@@ -158,182 +160,37 @@ pub fn run_hir_file(path: str) -> i32 {
 }
 
 pub fn run_mir_file(path: str) -> i32 {
-    let res = match check.check_file(path) {
-        Ok(r) => r
-        Err(err) => { io.eprintln("error: failed to read '{path}': {err}") return 2 }
-    }
-    if not res.diagnostics.is_empty() {
-        io.eprintln(diag.diag_render_all_files(res.hir.sources, res.diagnostics))
-    }
-    if diag.diag_has_errors(res.diagnostics) {
-        return 1
-    }
-    if not res.verify_errors.is_empty() {
-        for ve in res.verify_errors { io.eprintln("internal compiler error: HIR verification: {ve}") }
-        return 1
-    }
-    let lowered = lower.lower(res.hir)
-    if not lowered.diagnostics.is_empty() {
-        io.eprintln(diag.diag_render_all_files(res.hir.sources, lowered.diagnostics))
-        return 1
-    }
-    let errors = verify.verify(lowered.program)
-    if not errors.is_empty() {
-        for error in errors { io.eprintln("internal compiler error: MIR verification: {error}") }
-        return 1
-    }
-    println(mir.mir_dump(lowered.program))
-    return 0
+    let c = driver.compile(path, driver.Stage.Mir)
+    if c.code == 0 { println(mir.mir_dump(c.mir)) }
+    return c.code
 }
 
 pub fn run_own_file(path: str) -> i32 {
-    let res = match check.check_file(path) {
-        Ok(r) => r
-        Err(err) => { io.eprintln("error: failed to read '{path}': {err}") return 2 }
+    let c = driver.compile(path, driver.Stage.Own)
+    if c.code != 0 { return c.code }
+    println(mir.mir_dump(c.mir))
+    match c.borrow {
+        Some(borrow) => {
+            if not borrow.call_borrows.is_empty() { println(own_borrow.dump_call_borrows(c.mir, borrow.call_borrows)) }
+            if not borrow.mutations.is_empty() { println(own_alias.dump_mutations(c.mir, borrow.mutations)) }
+            let releases = own_borrow.dump_release_plan(c.mir, borrow.release_plan)
+            if not releases.is_empty() { println(releases) }
+        }
+        none => {}
     }
-    if not res.diagnostics.is_empty() {
-        io.eprintln(diag.diag_render_all_files(res.hir.sources, res.diagnostics))
-    }
-    if diag.diag_has_errors(res.diagnostics) {
-        return 1
-    }
-    if not res.verify_errors.is_empty() {
-        for ve in res.verify_errors { io.eprintln("internal compiler error: HIR verification: {ve}") }
-        return 1
-    }
-    let mut lowered = lower.lower(res.hir)
-    if not lowered.diagnostics.is_empty() {
-        io.eprintln(diag.diag_render_all_files(res.hir.sources, lowered.diagnostics))
-        return 1
-    }
-    let errors = verify.verify_structural(lowered.program)
-    if not errors.is_empty() {
-        for error in errors { io.eprintln("internal compiler error: MIR verification: {error}") }
-        return 1
-    }
-    let (_, own_errors) = own.analyze_and_check(lowered.program)
-    if not own_errors.is_empty() {
-        for oe in own_errors { io.eprintln("internal compiler error: MIR ownership: {own.format_error(oe)}") }
-        return 1
-    }
-    let post_errors = verify.verify_post_own(lowered.program)
-    if not post_errors.is_empty() {
-        for error in post_errors { io.eprintln("internal compiler error: MIR verification (post-own): {error}") }
-        return 1
-    }
-    let borrow = own_borrow.analyze_program(lowered.program)
-    if not borrow.diagnostics.is_empty() {
-        io.eprintln(diag.diag_render_all_files(res.hir.sources, diag.diag_sort_by_files(res.hir.sources, borrow.diagnostics)))
-        return 1
-    }
-    println(mir.mir_dump(lowered.program))
-    if not borrow.call_borrows.is_empty() { println(own_borrow.dump_call_borrows(lowered.program, borrow.call_borrows)) }
-    if not borrow.mutations.is_empty() { println(own_alias.dump_mutations(lowered.program, borrow.mutations)) }
-    let rel_dump = own_borrow.dump_release_plan(lowered.program, borrow.release_plan)
-    if not rel_dump.is_empty() { println(rel_dump) }
     return 0
 }
 
 pub fn run_rc_file(path: str) -> i32 {
-    let res = match check.check_file(path) {
-        Ok(r) => r
-        Err(err) => { io.eprintln("error: failed to read '{path}': {err}") return 2 }
-    }
-    if not res.diagnostics.is_empty() {
-        io.eprintln(diag.diag_render_all_files(res.hir.sources, res.diagnostics))
-    }
-    if diag.diag_has_errors(res.diagnostics) {
-        return 1
-    }
-    if not res.verify_errors.is_empty() {
-        for ve in res.verify_errors { io.eprintln("internal compiler error: HIR verification: {ve}") }
-        return 1
-    }
-    let mut lowered = lower.lower(res.hir)
-    if not lowered.diagnostics.is_empty() {
-        io.eprintln(diag.diag_render_all_files(res.hir.sources, lowered.diagnostics))
-        return 1
-    }
-    let errors = verify.verify_structural(lowered.program)
-    if not errors.is_empty() {
-        for error in errors { io.eprintln("internal compiler error: MIR verification: {error}") }
-        return 1
-    }
-    let (_, own_errors) = own.analyze_and_check(lowered.program)
-    if not own_errors.is_empty() {
-        for oe in own_errors { io.eprintln("internal compiler error: MIR ownership: {own.format_error(oe)}") }
-        return 1
-    }
-    let post_errors = verify.verify_post_own(lowered.program)
-    if not post_errors.is_empty() {
-        for error in post_errors { io.eprintln("internal compiler error: MIR verification (post-own): {error}") }
-        return 1
-    }
-    let borrow = own_borrow.analyze_program(lowered.program)
-    if not borrow.diagnostics.is_empty() {
-        io.eprintln(diag.diag_render_all_files(res.hir.sources, diag.diag_sort_by_files(res.hir.sources, borrow.diagnostics)))
-        return 1
-    }
-    let mut rc_prog = own_rc.insert_rc(lowered.program, borrow)
-    let rc_errors = own_rc_verify.verify_rc_program(rc_prog)
-    if not rc_errors.is_empty() {
-        for err in rc_errors { io.eprintln("internal compiler error: MIR RC verification: {err}") }
-        return 1
-    }
-    own_escape.classify_program(rc_prog)
-    println(mir.mir_dump(rc_prog))
-    return 0
+    let c = driver.compile(path, driver.Stage.Rc)
+    if c.code == 0 { println(mir.mir_dump(c.mir)) }
+    return c.code
 }
 
 pub fn run_escape_file(path: str) -> i32 {
-    let res = match check.check_file(path) {
-        Ok(r) => r
-        Err(err) => { io.eprintln("error: failed to read '{path}': {err}") return 2 }
-    }
-    if not res.diagnostics.is_empty() {
-        io.eprintln(diag.diag_render_all_files(res.hir.sources, res.diagnostics))
-    }
-    if diag.diag_has_errors(res.diagnostics) {
-        return 1
-    }
-    if not res.verify_errors.is_empty() {
-        for ve in res.verify_errors { io.eprintln("internal compiler error: HIR verification: {ve}") }
-        return 1
-    }
-    let mut lowered = lower.lower(res.hir)
-    if not lowered.diagnostics.is_empty() {
-        io.eprintln(diag.diag_render_all_files(res.hir.sources, lowered.diagnostics))
-        return 1
-    }
-    let errors = verify.verify_structural(lowered.program)
-    if not errors.is_empty() {
-        for error in errors { io.eprintln("internal compiler error: MIR verification: {error}") }
-        return 1
-    }
-    let (_, own_errors) = own.analyze_and_check(lowered.program)
-    if not own_errors.is_empty() {
-        for oe in own_errors { io.eprintln("internal compiler error: MIR ownership: {own.format_error(oe)}") }
-        return 1
-    }
-    let post_errors = verify.verify_post_own(lowered.program)
-    if not post_errors.is_empty() {
-        for error in post_errors { io.eprintln("internal compiler error: MIR verification (post-own): {error}") }
-        return 1
-    }
-    let borrow = own_borrow.analyze_program(lowered.program)
-    if not borrow.diagnostics.is_empty() {
-        io.eprintln(diag.diag_render_all_files(res.hir.sources, diag.diag_sort_by_files(res.hir.sources, borrow.diagnostics)))
-        return 1
-    }
-    let mut rc_prog = own_rc.insert_rc(lowered.program, borrow)
-    let rc_errors = own_rc_verify.verify_rc_program(rc_prog)
-    if not rc_errors.is_empty() {
-        for err in rc_errors { io.eprintln("internal compiler error: MIR RC verification: {err}") }
-        return 1
-    }
-    own_escape.classify_program(rc_prog)
-    println(own_escape.dump_escapes(rc_prog))
-    return 0
+    let c = driver.compile(path, driver.Stage.Rc)
+    if c.code == 0 { println(own_escape.dump_escapes(c.mir)) }
+    return c.code
 }
 
 fn render_interp_failure(sources: [source.SourceFile], r: interp.InterpResult) -> i32 {
@@ -352,64 +209,10 @@ fn render_interp_failure(sources: [source.SourceFile], r: interp.InterpResult) -
 }
 
 pub fn run_interp_file(path: str, run_tests: bool, run_own: bool, run_rc: bool) -> i32 {
-    let res = match check.check_file(path) {
-        Ok(r) => r
-        Err(err) => { io.eprintln("error: failed to read '{path}': {err}") return 2 }
-    }
-    if not res.diagnostics.is_empty() {
-        io.eprintln(diag.diag_render_all_files(res.hir.sources, res.diagnostics))
-    }
-    if diag.diag_has_errors(res.diagnostics) {
-        return 1
-    }
-    if not res.verify_errors.is_empty() {
-        for ve in res.verify_errors { io.eprintln("internal compiler error: HIR verification: {ve}") }
-        return 1
-    }
-    let mut lowered = lower.lower(res.hir)
-    if not lowered.diagnostics.is_empty() {
-        io.eprintln(diag.diag_render_all_files(res.hir.sources, lowered.diagnostics))
-        return 1
-    }
-    let mut exec_prog = lowered.program
-    if run_own or run_rc {
-        let pre_errors = verify.verify_structural(exec_prog)
-        if not pre_errors.is_empty() {
-            for error in pre_errors { io.eprintln("internal compiler error: MIR verification: {error}") }
-            return 1
-        }
-        let (_, own_errors) = own.analyze_and_check(exec_prog)
-        if not own_errors.is_empty() {
-            for oe in own_errors { io.eprintln("internal compiler error: MIR ownership: {own.format_error(oe)}") }
-            return 1
-        }
-        let post_errors = verify.verify_post_own(exec_prog)
-        if not post_errors.is_empty() {
-            for error in post_errors { io.eprintln("internal compiler error: MIR verification (post-own): {error}") }
-            return 1
-        }
-        let borrow = own_borrow.analyze_program(exec_prog)
-        if not borrow.diagnostics.is_empty() {
-            io.eprintln(diag.diag_render_all_files(res.hir.sources, diag.diag_sort_by_files(res.hir.sources, borrow.diagnostics)))
-            return 1
-        }
-        if run_rc {
-            let mut rc_prog = own_rc.insert_rc(exec_prog, borrow)
-            let rc_errors = own_rc_verify.verify_rc_program(rc_prog)
-            if not rc_errors.is_empty() {
-                for err in rc_errors { io.eprintln("internal compiler error: MIR RC verification: {err}") }
-                return 1
-            }
-            own_escape.classify_program(rc_prog)
-            exec_prog = rc_prog
-        }
-    } else {
-        let errors = verify.verify(exec_prog)
-        if not errors.is_empty() {
-            for error in errors { io.eprintln("internal compiler error: MIR verification: {error}") }
-            return 1
-        }
-    }
+    let stage = if run_rc { driver.Stage.Rc } else if run_own { driver.Stage.Own } else { driver.Stage.Mir }
+    let res = driver.compile(path, stage)
+    if res.code != 0 { return res.code }
+    let exec_prog = res.mir
     let interp_unsupported = interp.check_supported(exec_prog, res.hir.sources)
     if not interp_unsupported.is_empty() {
         io.eprintln(diag.diag_render_all_files(res.hir.sources, interp_unsupported))
@@ -478,23 +281,29 @@ pub fn run_interp_file(path: str, run_tests: bool, run_own: bool, run_rc: bool) 
     return 0
 }
 
+// Prints the value descriptors and drop sites of the program, or the descriptor table as C.
+pub fn run_release_plan_file(path: str, emit_c: bool) -> i32 {
+    let c = driver.compile(path, driver.Stage.Rc)
+    if c.code != 0 { return c.code }
+    let target = layout.host_target()
+    let r = release.plan(c.hir, c.mir, target)
+    if not r.errors.is_empty() {
+        let mut ds: [diag.Diagnostic] = []
+        for error in r.errors { ds.push(diag.diag_error("E4017", error, source.span_point(0, 0), "unsupported value")) }
+        io.eprintln(diag.diag_render_all_files(c.hir.sources, ds))
+        return 1
+    }
+    if emit_c { print(release.emit_c(r)) } else { println(release.dump(r, c.mir)) }
+    return 0
+}
+
 pub fn run_layout_file(path: str, target_name: str, selected: [i64]) -> i32 {
     let target = match layout.target_from_name(target_name) {
         Some(t) => t
         none => { io.eprintln("error: unsupported layout target '{target_name}'") return 2 }
     }
-    let checked = match check.check_file(path) {
-        Ok(r) => r
-        Err(err) => { io.eprintln("error: failed to read '{path}': {err}") return 2 }
-    }
-    if not checked.diagnostics.is_empty() {
-        io.eprintln(diag.diag_render_all_files(checked.hir.sources, checked.diagnostics))
-    }
-    if diag.diag_has_errors(checked.diagnostics) { return 1 }
-    if not checked.verify_errors.is_empty() {
-        for error in checked.verify_errors { io.eprintln("hir-verify error: {error}") }
-        return 1
-    }
+    let checked = driver.compile(path, driver.Stage.Hir)
+    if checked.code != 0 { return checked.code }
     let result = layout.compute_selected(checked.hir, target, selected)
     if not result.errors.is_empty() {
         let mut ds: [diag.Diagnostic] = []
@@ -508,6 +317,7 @@ pub fn run_layout_file(path: str, target_name: str, selected: [i64]) -> i32 {
 
 fn print_usage() {
     io.eprintln("usage: avo <lex|parse|check|hir|mir|own|rc|escape|layout|interp [--own|--rc] [--test]> <file>")
+    io.eprintln("       avo release-plan <file> [--emit-c]")
 }
 
 pub fn main() -> i32 {
@@ -560,6 +370,13 @@ pub fn main() -> i32 {
     if cmd == "escape" {
         if args.len != 3 { io.eprintln("usage: avo escape <file>") return 2 }
         return run_escape_file(args[2])
+    }
+    if cmd == "release-plan" {
+        if args.len != 3 and not (args.len == 4 and args[3] == "--emit-c") {
+            io.eprintln("usage: avo release-plan <file> [--emit-c]")
+            return 2
+        }
+        return run_release_plan_file(args[2], args.len == 4)
     }
     if cmd == "layout" {
         if args.len < 5 or args[3] != "--target" {
