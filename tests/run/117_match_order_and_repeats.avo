@@ -1,0 +1,38 @@
+enum Tree { Leaf Node { v: i64, l: [Tree], r: [Tree] } }
+enum Msg { Quit Move(i64, i64) Write(str) Nested(Inner) }
+enum Inner { A(str?) B([i64]) }
+fn sum(t: Tree) -> i64 { return match t { Tree.Leaf => 0 Tree.Node { v, l, r } => v + (if l.is_empty() { 0 } else { sum(l[0]) }) + r.map(|x| sum(x)).sum() } }
+fn f(m: Msg) -> str {
+    return match m {
+        Msg.Move(0, y) => "y{y}"
+        Msg.Quit => "q"
+        Msg.Move(x, 0) if x > 5 => "big{x}"
+        Msg.Write("hi") => "hi!"
+        Msg.Move(x, 0) => "x{x}"
+        Msg.Nested(Inner.A(Some(s))) => "s{s}"
+        Msg.Nested(Inner.B(xs)) if xs.len > 1 => "xs{xs.len}"
+        Msg.Write(s) => s
+        Msg.Nested(_) => "nested"
+        Msg.Move(a, b) => "m{a + b}"
+    }
+}
+
+fn strs(s: str) -> i64 { return match s { "a" => 1 "" => 2 "a" => 3 "é" => 4 x if x.len > 3 => 5 _ => 6 } }
+fn big(n: u64) -> str { return match n { 18446744073709551615 => "max" 0 => "min" _ => "mid" } }
+fn i(n: i8) -> str { return match n { -128 => "lo" 127 => "hi" 0x0 => "0" _ => "-" } }
+fn dup(n: i64) -> str { return match n { 1 if n > 5 => "a" 1 => "b" 0b1 => "c" 2 => "d" n if n > 10 => "e" 2 => "f" 3 => "g" _ => "h" } }
+fn main() {
+    let t = Tree.Node { v: 1, l: [Tree.Node { v: 2, l: [], r: [Tree.Leaf] }], r: [Tree.Node { v: 4, l: [], r: [] }, Tree.Leaf] }
+    println("{sum(t)}")
+    for m in [Msg.Quit, Msg.Move(0, 3), Msg.Move(9, 0), Msg.Move(3, 0), Msg.Move(1, 2), Msg.Write("hi"), Msg.Write("yo"), Msg.Nested(Inner.A(Some("k"))), Msg.Nested(Inner.A(none)), Msg.Nested(Inner.B([1])), Msg.Nested(Inner.B([1, 2]))] { println(f(m)) }
+    println("{strs("a")}{strs("")}{strs("é")}{strs("abcd")}{strs("abc")}")
+    println("{big(18446744073709551615)} {big(0)} {big(7)} {i(-128)} {i(127)} {i(0)} {i(3)} {dup(1)}{dup(2)}{dup(3)}{dup(11)}{dup(4)}")
+    let v: (i64?)? = Some(none)
+    println(match v { none => "n" Some(none) => "sn" Some(Some(x)) => "ss{x}" })
+    let u = () 
+    match u { _ => println("unit") }
+    let z = match (1, "x") { (a, b) => "{a}{b}" }
+    println(z)
+    let fs = [|x: i64| x + 1, |x: i64| x * 3]
+    println(match fs { gs => "{gs[1](4)}" })
+}

@@ -674,6 +674,8 @@ fn walk_hir_expr_mono(
                             ti += 1
                         }
                         enqueue_fn_instance(c, mc, ml.fn_id, full_targs, depth + 1, e.span)
+                        let (ts, tl) = hir.hir_push_ids(c.hir, full_targs)
+                        c.hir.trait_targets.push(hir.HirTraitTarget { expr_id: expr_id, recv_ty: conc_recv, fn_id: ml.fn_id, targs_start: ts, targs_len: tl })
                     }
                 }
             }

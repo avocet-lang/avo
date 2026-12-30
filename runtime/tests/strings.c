@@ -95,6 +95,8 @@ static void splitting(void) {
     CHECK(list_is(avo_str_lines(text(""), L_STR), 0, ""));
     CHECK(list_is(avo_str_lines(text("x\r\n"), L_STR), 1, "x"));
     CHECK(list_is(avo_str_chars(text("aé한😀"), L_STR), 4, "a|é|한|😀"));
+    CHECK(is(avo_str_char_at(text("aé한😀"), 0), "a") && is(avo_str_char_at(text("aé한😀"), 1), "é"));
+    CHECK(is(avo_str_char_at(text("aé한😀"), 3), "한") && is(avo_str_char_at(text("aé한😀"), 6), "😀"));
 }
 
 static void searching(void) {

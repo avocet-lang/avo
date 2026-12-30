@@ -1,0 +1,29 @@
+struct Counter { n: i64 log: [str] }
+impl Counter {
+    fn get(self) -> i64 { return self.n }
+    fn add(mut self, k: i64) -> i64 { self.n += k self.log.push("add {k}") return self.n }
+    fn chain(self, k: i64) -> Counter { let mut c = self c.n += k return c }
+}
+trait Named { fn name(self) -> str fn rename(mut self, s: str) }
+impl Named for Counter { fn name(self) -> str { return "counter{self.n}" } fn rename(mut self, s: str) { self.log.push("rename {s}") } }
+struct Pt<T> { x: T y: T }
+impl<T> Pt<T> { fn swap(self) -> Pt<T> { return Pt<T> { x: self.y, y: self.x } } fn put(mut self, v: T) { self.x = v } }
+struct Dog { nm: str }
+impl Named for Dog { fn name(self) -> str { return "dog {self.nm}" } fn rename(mut self, s: str) { self.nm = s } }
+fn greet<T: Named>(x: T) -> str { return "hi {x.name()}" }
+fn change<T: Named>(x: mut T, s: str) -> str { x.rename(s) return greet(x) }
+trait Display { fn show(self) -> str }
+impl Display for Dog { fn show(self) -> str { return "<{self.nm}>" } }
+fn pr<T: Display>(x: T) { println(x.show()) }
+fn main() {
+    let mut c = Counter { n: 5, log: [] }
+    println("{c.get()} {c.add(3)} {c.get()} {c.chain(10).chain(5).get()} {c.log.len}")
+    let mut cs = [c, c]
+    println("{cs[1].add(100)} {cs[0].get()} {cs[1].get()} {c.get()}")
+    let mut p = Pt { x: 1, y: 2 }
+    p.put(9) let q = p.swap() println("{q.x} {q.y}")
+    let mut d = Dog { nm: "rex" }
+    println(greet(c)) println(change(d, "max")) println(d.nm) println(change(c, "z")) println("{c.log.join(";")}")
+    pr(d)
+    println("{d} {d:<8}|")
+}

@@ -1,0 +1,32 @@
+enum Msg {
+    Quit
+    Move(i64, i64)
+    Write { text: str }
+}
+
+fn run(m: Msg) -> i64 {
+    return match m {
+        Msg.Move(0, y) => y
+        Msg.Write { text } if text.len > 3 => 1
+        Msg.Move(x, _) => x
+        Msg.Write { text: _ } => 2
+        Msg.Quit => 3
+    }
+}
+
+fn pick(n: i64, s: str) -> str {
+    match n {
+        1 => return "one"
+        0x2 => {}
+        _ => return s
+    }
+    return match s {
+        "a" => "x"
+        _ => "y"
+    }
+}
+
+fn main() {
+    let _ = run(Msg.Quit)
+    let _ = pick(1, "a")
+}

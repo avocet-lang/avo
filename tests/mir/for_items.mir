@@ -1,0 +1,184 @@
+body #0 main -> () entry=bb0
+  local _0 m: {str: i64?} (binding)
+  local _1 k: str (binding)
+  local _2 v: i64? (binding)
+  local _3 x: i64 (binding)
+  local _4 entry: (str, i64?) (binding)
+  local _5 k: str (binding)
+  local _6 n: i64 (binding)
+  local _7 x: i64 (binding)
+  local _8 ch: str (binding)
+  local _9 c: str (binding)
+  local _10 : str (temp)
+  local _11 : i64? (temp)
+  local _12 : {str: i64?} (temp)
+  local _13 : {str: i64?} (temp)
+  local _14 : i64 (temp)
+  local _15 : i64 (temp)
+  local _16 : bool (temp)
+  local _17 : i64 (temp)
+  local _18 : str (temp)
+  local _19 : i64? (temp)
+  local _20 : i64? (temp)
+  local _21 : i64 (temp)
+  local _22 : bool (temp)
+  local _23 : i64 (temp)
+  local _24 : i64 (temp)
+  local _25 : i64 (temp)
+  local _26 : () (temp)
+  local _27 : i64 (temp)
+  local _28 : {str: i64?} (temp)
+  local _29 : i64 (temp)
+  local _30 : i64 (temp)
+  local _31 : bool (temp)
+  local _32 : i64 (temp)
+  local _33 : str (temp)
+  local _34 : i64? (temp)
+  local _35 : (str, i64?) (temp)
+  local _36 : (str, i64?) (temp)
+  local _37 : str (temp)
+  local _38 : () (temp)
+  local _39 : i64 (temp)
+  local _40 : {str: i64?} (temp)
+  local _41 : i64 (temp)
+  local _42 : i64 (temp)
+  local _43 : bool (temp)
+  local _44 : i64 (temp)
+  local _45 : i64? (temp)
+  local _46 : i64 (temp)
+  local _47 : i64 (temp)
+  local _48 : () (temp)
+  local _49 : i64 (temp)
+  local _50 : str (temp)
+  local _51 : i64 (temp)
+  local _52 : i64 (temp)
+  local _53 : bool (temp)
+  local _54 : i64 (temp)
+  local _55 : str (temp)
+  local _56 : i64 (temp)
+  local _57 : str (temp)
+  local _58 : () (temp)
+  local _59 : i64 (temp)
+  local _60 : () (temp)
+  bb0:
+    assign _10 = use[;](str("a"))
+    assign _11 = use[;](none)
+    assign _12 = map[;](copy(_10), copy(_11))
+    storage_live _0
+    assign _0 = use[;](copy(_12))
+    assign _13 = use[;](copy(_0))
+    assign _14 = len[;](copy(_13))
+    assign _15 = use[;](const(0))
+    goto operand=- targets=1,-1 cases=[] code="" message=""
+  bb1:
+    assign _16 = binary[<;](copy(_15), copy(_14))
+    branch operand=copy(_16) targets=2,3 cases=[] code="" message=""
+  bb2:
+    assign _17 = use[;](copy(_15))
+    call _18 = builtin#85(copy(_13), copy(_17))
+    call _19 = builtin#86(copy(_13), copy(_17))
+    storage_live _1
+    assign _1 = use[;](copy(_18))
+    storage_live _2
+    assign _2 = use[;](copy(_19))
+    assign _20 = use[;](copy(_2))
+    assign _21 = discriminant[;](copy(_20))
+    assign _22 = binary[==;](copy(_21), const(1))
+    branch operand=copy(_22) targets=4,5 cases=[] code="" message=""
+  bb3:
+    assign _28 = use[;](copy(_0))
+    assign _29 = len[;](copy(_28))
+    assign _30 = use[;](const(0))
+    goto operand=- targets=7,-1 cases=[] code="" message=""
+  bb4:
+    assign _24 = use[;](copy(_20.option_payload(0,variant=-1,def=-1)))
+    assign _23 = use[;](copy(_24))
+    goto operand=- targets=6,-1 cases=[] code="" message=""
+  bb5:
+    assign _25 = use[;](const(0))
+    assign _23 = use[;](copy(_25))
+    goto operand=- targets=6,-1 cases=[] code="" message=""
+  bb6:
+    storage_live _3
+    assign _3 = use[;](copy(_23))
+    assign _26 = use[;](unit)
+    storage_dead _3
+    storage_dead _2
+    storage_dead _1
+    assign _27 = binary[+;](copy(_15), const(1))
+    assign _15 = use[;](copy(_27))
+    goto operand=- targets=1,-1 cases=[] code="" message=""
+  bb7:
+    assign _31 = binary[<;](copy(_30), copy(_29))
+    branch operand=copy(_31) targets=8,9 cases=[] code="" message=""
+  bb8:
+    assign _32 = use[;](copy(_30))
+    call _33 = builtin#85(copy(_28), copy(_32))
+    call _34 = builtin#86(copy(_28), copy(_32))
+    assign _35 = tuple[;](copy(_33), copy(_34))
+    storage_live _4
+    assign _4 = use[;](copy(_35))
+    assign _36 = use[;](copy(_4))
+    assign _37 = use[;](copy(_36.tuple(0,variant=-1,def=-1)))
+    storage_live _5
+    assign _5 = use[;](copy(_37))
+    assign _38 = use[;](unit)
+    storage_dead _5
+    storage_dead _4
+    assign _39 = binary[+;](copy(_30), const(1))
+    assign _30 = use[;](copy(_39))
+    goto operand=- targets=7,-1 cases=[] code="" message=""
+  bb9:
+    assign _40 = use[;](copy(_0))
+    assign _41 = len[;](copy(_40))
+    assign _42 = use[;](const(0))
+    goto operand=- targets=10,-1 cases=[] code="" message=""
+  bb10:
+    assign _43 = binary[<;](copy(_42), copy(_41))
+    branch operand=copy(_43) targets=11,12 cases=[] code="" message=""
+  bb11:
+    assign _44 = use[;](copy(_42))
+    call _45 = builtin#86(copy(_40), copy(_44))
+    assign _46 = discriminant[;](copy(_45))
+    switch operand=copy(_46) targets=13,-1 cases=[const(1):bb14] code="" message=""
+  bb12:
+    assign _50 = use[;](str("ab"))
+    assign _51 = len[;](copy(_50))
+    assign _52 = use[;](const(0))
+    goto operand=- targets=15,-1 cases=[] code="" message=""
+  bb13:
+    assign _49 = binary[+;](copy(_42), const(1))
+    assign _42 = use[;](copy(_49))
+    goto operand=- targets=10,-1 cases=[] code="" message=""
+  bb14:
+    storage_live _6
+    assign _6 = use[;](copy(_45.option_payload(0,variant=-1,def=-1)))
+    assign _47 = use[;](copy(_6))
+    storage_live _7
+    assign _7 = use[;](copy(_47))
+    assign _48 = use[;](unit)
+    storage_dead _7
+    storage_dead _6
+    goto operand=- targets=13,-1 cases=[] code="" message=""
+  bb15:
+    assign _53 = binary[<;](copy(_52), copy(_51))
+    branch operand=copy(_53) targets=16,17 cases=[] code="" message=""
+  bb16:
+    assign _54 = use[;](copy(_52))
+    call _55 = builtin#41(copy(_50), copy(_54))
+    assign _56 = len[;](copy(_55))
+    storage_live _8
+    assign _8 = use[;](copy(_55))
+    assign _57 = use[;](copy(_8))
+    storage_live _9
+    assign _9 = use[;](copy(_57))
+    assign _58 = use[;](unit)
+    storage_dead _9
+    storage_dead _8
+    assign _59 = binary[+;](copy(_52), copy(_56))
+    assign _52 = use[;](copy(_59))
+    goto operand=- targets=15,-1 cases=[] code="" message=""
+  bb17:
+    assign _60 = use[;](unit)
+    storage_dead _0
+    return operand=- targets=-1,-1 cases=[] code="" message=""

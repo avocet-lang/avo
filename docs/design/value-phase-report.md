@@ -52,10 +52,8 @@ Week 08–10에 걸쳐 평탄 배열 기반 L5 MIR, 불변식 검증기(M-01–M
 
 Phase 2(SC-02 값 모델)를 닫으면서 다음 항목을 명시적 공백과 후속 단계 인수 항목으로 기록한다.
 
-1. **제어 흐름·패턴·오류 전파 (`match`, `?`, `for` 맵/문자열, `defer`) — Phase 2/5 후속:**
-   - `match` 식과 중첩 패턴(리터럴·열거형·Optional·Result·가드), `?` 조기 전파, `for (k, v) in map`, `for ch in str`, `defer`는 아직 `lower.avo`에서 `E4017`로 거부한다. (예: `tests/mir/unsupported_match.avo`, `unsupported_for_map.avo` 및 `avo mir src/main.avo`의 남은 1,943건 대부분.)
-2. **사용자 정의 `impl` 메서드·트레이트 디스패치·일급 클로저·간접 호출 — 후속 단계:**
-   - `HirExprKind.CallMethod` 중 사용자 `impl` 메서드(`extra_id >= 0`), `CallTrait`(`Display.show` 포함), 일급 함수값·클로저 변수(`FnRef` 값, `Lambda` 캡처 객체, `CallIndirect`)는 아직 `E4017`이다. 현재 `Option.map`/`Result.map`/`Result.map_err`와 리스트 어댑터는 인라인 람다(`|...| ...`)와 직접 함수 이름(`FnRef`)만 지원하며, 변수에 담은 클로저 전달(`result_and_optional_map.avo`의 `let inc = |p| p + 1; checked(1).map(inc)`)은 `E4017`로 명시 거부한다.
+1. **제어 흐름·패턴·오류 전파 (`match`, `?`, `for` 맵/문자열, `defer`):** Week 20–21에서 구현했다([실행 순서](execution-order.md), [RFC-0005](../rfcs/0005-resources-and-pool-id.md)).
+2. **사용자 정의 `impl` 메서드·트레이트 호출·일급 클로저·간접 호출:** Week 15와 21에서 구현했다([탈출과 스레드 경계](escape-and-threads.md), [실행 순서](execution-order.md)).
 3. **`Pool<T>` / `Id<T>` 런타임 및 `E3026` — Phase 4:**
    - L3/L4 타입 검사·메서드·읽기 전용 필드는 완료했으나, MIR lowering과 128비트 핸들·세대 소진 트랩(`E3026`)·COW 풀 정체성 공유 실행은 Phase 4 레이아웃·런타임 단계 범위다.
 4. **정적 배타적 가변 별칭 분석 (`E2041`) 및 소유권 변환(`own*`) — Phase 3:**

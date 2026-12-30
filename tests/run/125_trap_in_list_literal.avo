@@ -1,0 +1,6 @@
+fn t(s: str, v: i64) -> i64 { print("{s} ") return v }
+fn three(a: i64, b: i64, c: i64) -> i64 { return a }
+fn main() {
+    defer println("defer")
+    let xs = [t("a", 1), i64(u8(t("b", 300))), t("c", 1)] println("{xs.len}")
+}

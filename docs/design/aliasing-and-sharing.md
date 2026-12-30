@@ -78,7 +78,7 @@ Avocet의 메모리 모델(MVS + Perceus + COW)은 두 가지 상보적 메커�
 
 ### 2.3 HIR과 MIR의 이중 검사 역할 및 계산량
 
-- **HIR (`src/check_safety.avo`, `src/check_expr.avo`):** `avo check` 단계에서 모든 호출(`CallFn`, `CallMethod`, `CallTrait`, 교차 모듈 호출, 제네릭 함수/메서드 본문)에 대해 `E2041`을 검사한다. 아직 MIR lowering 대상이 아닌 구문(`match`, 사용자 메서드)에서도 즉시 정확한 진단을 보고한다. `src/check.avo`는 모든 모듈의 `const` 선언을 역순(의존 모듈 우선)으로 먼저 평가한 뒤 본문을 검사하므로 교차 모듈 상수(`lib.K0`)도 항상 해석된다.
+- **HIR (`src/check_safety.avo`, `src/check_expr.avo`):** `avo check` 단계에서 모든 호출(`CallFn`, `CallMethod`, `CallTrait`, 교차 모듈 호출, 제네릭 함수/메서드 본문)에 대해 `E2041`을 검사한다. `src/check.avo`는 모든 모듈의 `const` 선언을 역순(의존 모듈 우선)으로 먼저 평가한 뒤 본문을 검사하므로 교차 모듈 상수(`lib.K0`)도 항상 해석된다.
 - **MIR (`src/own_alias.avo`, `src/own_borrow.avo`):** lowering과 소유권 표시를 마친 MIR에 대해 `MirPlace` 기준으로 `E2041`을 다시 검증한다. `avo own`과 `avo interp --own`이 이를 소비한다.
 - **선형 시간 보장:** 두 계층 모두 호출 내 `mut` 인자들을 루트 지역 ID별 연결 리스트(HIR은 해시 맵 헤드, MIR은 스탬프 배열 헤드)로 묶어 서로 다른 변수를 가진 많은 `mut` 인자 사이에서 제곱 비교가 발생하지 않는다.
 
@@ -172,7 +172,6 @@ L6 소유권 파이프라인과 런타임 사이의 책임은 다음과 같이 �
 
 ## 5. 미지원·후속 범위 경계
 
-- `match`, `?`, 사용자 `impl`/`trait` 메서드의 MIR lowering은 후속 주차 범위이므로 현재 `E4017`이다. 단, HIR 단계(`avo check`)는 이 구문들에 대해서도 `E2041`을 완전 검사한다.
-- 계약 절(`requires`/`ensures`)과 `defer`, `async`/`task.scope`, `View`/`MutRef` 기반 `E2043` 탈출 검사는 각각 Week 15 및 Phase 6·8 범위다.
+- 계약 절(`requires`/`ensures`), `async`/`task.scope`, `View`/`MutRef` 기반 `E2043` 탈출 검사는 각각 Week 15 및 Phase 6·8 범위다.
 - `avo own` 출력은 `mutation-site ...` 줄을 추가해 각 힙 변경 지점의 `unique`/`may-share` 상태와 `skip-root-cow`/`check-cow-path` 판정을 결정적으로 노출하며, Week 14가 `MutationSite` 구조체를 직접 소비한다.
 - 허용·거부 및 실행 동등성은 `tests/check/aliasing_nested_branches_calls.avo`, `tests/check/aliasing_contexts_and_generics.avo`, `tests/check/modules/aliasing_cross.avo`, `tests/check/aliasing_spec_soundness.avo`, `tests/own/aliasing_and_sharing.avo`, `tests/run/83_*`–`86_*`와 `scripts/compare-check.mjs`, `scripts/check-own.mjs`, `scripts/compare-run.mjs`, `scripts/check-scale.mjs`로 검증한다.

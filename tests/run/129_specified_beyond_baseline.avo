@@ -1,0 +1,14 @@
+// Programs that the specification allows and the baseline compiler rejects.
+trait Display { fn show(self) -> str }
+struct Num { n: i64 }
+impl Num { fn of(n: i64) -> Num { return Num { n: n } } }
+impl Display for Num { fn show(self) -> str { return "#{self.n}" } }
+fn label<T: Display>(x: T) -> str { return "<{x:>4}>" }
+
+fn main() {
+    println(label(Num.of(7)))
+    for "l" in "hello" { println("l") }
+    for 3 in 0..5 { println("three") }
+    let next = |s: str| { let n = s.parse_int()? return Some(n + 1) }
+    println("{next("5") ?? -1} {next("x") ?? -1}")
+}

@@ -1,0 +1,128 @@
+body #0 run -> i64 entry=bb0
+  local _0 m: Msg (param)
+  local _1 y: i64 (binding)
+  local _2 text: str (binding)
+  local _3 x: i64 (binding)
+  local _4 : Msg (temp)
+  local _5 : i64 (temp)
+  local _6 : i64 (temp)
+  local _7 : i64 (temp)
+  local _8 : str (temp)
+  local _9 : i64 (temp)
+  local _10 : i64 (temp)
+  local _11 : bool (temp)
+  local _12 : i64 (temp)
+  local _13 : i64 (temp)
+  local _14 : i64 (temp)
+  local _15 : i64 (temp)
+  local _16 : i64 (temp)
+  bb0:
+    assign _4 = use[;](copy(_0))
+    assign _6 = discriminant[;](copy(_4))
+    switch operand=copy(_6) targets=3,-1 cases=[const(1):bb1,const(2):bb2] code="" message=""
+  bb1:
+    switch operand=copy(_4.enum_payload(0,variant=1,def=7)) targets=5,-1 cases=[const(0):bb4] code="" message=""
+  bb2:
+    storage_live _2
+    assign _2 = use[;](copy(_4.enum_payload(0,variant=2,def=7)))
+    assign _8 = use[;](copy(_2))
+    assign _9 = len[;](copy(_8))
+    assign _10 = use[;](const(3))
+    assign _11 = binary[>;](copy(_9), copy(_10))
+    branch operand=copy(_11) targets=6,8 cases=[] code="" message=""
+  bb3:
+    assign _15 = use[;](const(3))
+    assign _5 = use[;](copy(_15))
+    goto operand=- targets=9,-1 cases=[] code="" message=""
+  bb4:
+    storage_live _1
+    assign _1 = use[;](copy(_4.enum_payload(1,variant=1,def=7)))
+    assign _7 = use[;](copy(_1))
+    assign _5 = use[;](copy(_7))
+    storage_dead _1
+    goto operand=- targets=9,-1 cases=[] code="" message=""
+  bb5:
+    storage_live _3
+    assign _3 = use[;](copy(_4.enum_payload(0,variant=1,def=7)))
+    assign _13 = use[;](copy(_3))
+    assign _5 = use[;](copy(_13))
+    storage_dead _3
+    goto operand=- targets=9,-1 cases=[] code="" message=""
+  bb6:
+    assign _12 = use[;](const(1))
+    assign _5 = use[;](copy(_12))
+    storage_dead _2
+    goto operand=- targets=9,-1 cases=[] code="" message=""
+  bb7:
+    assign _14 = use[;](const(2))
+    assign _5 = use[;](copy(_14))
+    goto operand=- targets=9,-1 cases=[] code="" message=""
+  bb8:
+    storage_dead _2
+    goto operand=- targets=7,-1 cases=[] code="" message=""
+  bb9:
+    assign _16 = use[;](copy(_5))
+    goto operand=- targets=10,-1 cases=[] code="" message=""
+  bb10:
+    return operand=copy(_16) targets=-1,-1 cases=[] code="" message=""
+body #1 pick -> str entry=bb11
+  local _17 n: i64 (param)
+  local _18 s: str (param)
+  local _19 : i64 (temp)
+  local _20 : str (temp)
+  local _21 : str (temp)
+  local _22 : () (temp)
+  local _23 : str (temp)
+  local _24 : () (temp)
+  local _25 : str (temp)
+  local _26 : str (temp)
+  local _27 : bool (temp)
+  local _28 : str (temp)
+  local _29 : str (temp)
+  bb11:
+    assign _19 = use[;](copy(_17))
+    switch operand=copy(_19) targets=14,-1 cases=[const(1):bb12,const(2):bb13] code="" message=""
+  bb12:
+    assign _20 = use[;](str("one"))
+    assign _21 = use[;](copy(_20))
+    goto operand=- targets=15,-1 cases=[] code="" message=""
+  bb13:
+    assign _22 = use[;](unit)
+    goto operand=- targets=16,-1 cases=[] code="" message=""
+  bb14:
+    assign _23 = use[;](copy(_18))
+    assign _21 = use[;](copy(_23))
+    goto operand=- targets=15,-1 cases=[] code="" message=""
+  bb15:
+    return operand=copy(_21) targets=-1,-1 cases=[] code="" message=""
+  bb16:
+    assign _24 = use[;](unit)
+    assign _25 = use[;](copy(_18))
+    assign _27 = binary[==;](copy(_25), str("a"))
+    branch operand=copy(_27) targets=17,18 cases=[] code="" message=""
+  bb17:
+    assign _28 = use[;](str("x"))
+    assign _26 = use[;](copy(_28))
+    goto operand=- targets=19,-1 cases=[] code="" message=""
+  bb18:
+    assign _29 = use[;](str("y"))
+    assign _26 = use[;](copy(_29))
+    goto operand=- targets=19,-1 cases=[] code="" message=""
+  bb19:
+    assign _21 = use[;](copy(_26))
+    goto operand=- targets=15,-1 cases=[] code="" message=""
+body #2 main -> () entry=bb20
+  local _30 : Msg (temp)
+  local _31 : i64 (temp)
+  local _32 : i64 (temp)
+  local _33 : str (temp)
+  local _34 : str (temp)
+  local _35 : () (temp)
+  bb20:
+    assign _30 = enum[def=7,variant=0;]()
+    call _31 = body#0(copy(_30))
+    assign _32 = use[;](const(1))
+    assign _33 = use[;](str("a"))
+    call _34 = body#1(copy(_32), copy(_33))
+    assign _35 = use[;](unit)
+    return operand=- targets=-1,-1 cases=[] code="" message=""

@@ -39,6 +39,7 @@ pub const BUILTIN_STR_PARSE_INT: i64 = 37
 pub const BUILTIN_STR_PARSE_FLOAT: i64 = 38
 pub const BUILTIN_STR_PAD_LEFT: i64 = 39
 pub const BUILTIN_STR_PAD_RIGHT: i64 = 40
+pub const BUILTIN_STR_CHAR_AT: i64 = 41
 
 pub const BUILTIN_LIST_IS_EMPTY: i64 = 50
 pub const BUILTIN_LIST_PUSH: i64 = 51
@@ -66,6 +67,9 @@ pub const BUILTIN_MAP_GET: i64 = 81
 pub const BUILTIN_MAP_REMOVE: i64 = 82
 pub const BUILTIN_MAP_KEYS: i64 = 83
 pub const BUILTIN_MAP_ENUMERATE: i64 = 84
+// Steps of `for`: the key and the value of the entry at a position, the character at a byte offset.
+pub const BUILTIN_MAP_KEY_AT: i64 = 85
+pub const BUILTIN_MAP_VALUE_AT: i64 = 86
 
 pub const BUILTIN_POOL_NEW: i64 = 90
 pub const BUILTIN_POOL_WITH_CAPACITY: i64 = 91

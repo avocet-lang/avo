@@ -242,6 +242,10 @@ avo_str *avo_str_repeat(const avo_str *s, int64_t times) {
     return result;
 }
 
+avo_str *avo_str_char_at(const avo_str *s, int64_t at) {
+    return part_of(s, (uint64_t)at, (uint64_t)at + width_of(s->data[at]));
+}
+
 avo_str *avo_str_slice(const avo_str *s, int64_t start, int64_t end) {
     uint64_t from = start < 0 ? 0 : (uint64_t)start < s->length ? (uint64_t)start : s->length;
     uint64_t to = end < 0 ? 0 : (uint64_t)end < s->length ? (uint64_t)end : s->length;

@@ -450,6 +450,7 @@ fn check_lambda_expr_mode(
     let saved_ret_ty = c.current_ret_ty
     let saved_infer = c.in_closure_ret_infer
     let saved_inferred = c.closure_inferred_ret
+    let first_try = c.closure_tries.len
     if not is_inline_adapter {
         c.in_inline_closure = 0
         c.inline_closure_escaped = false
@@ -489,6 +490,13 @@ fn check_lambda_expr_mode(
                     "expected '{es}', found '{as_s}'",
                 )
             }
+        }
+    }
+    if not is_inline_adapter and c.in_closure_ret_infer {
+        while c.closure_tries.len > first_try {
+            let try_expr = c.hir.exprs[c.closure_tries[c.closure_tries.len - 1]]
+            let _ = c.closure_tries.pop()
+            check_try_target(c, c.hir.exprs[try_expr.node0].ty, ret_ty, try_expr.span)
         }
     }
     if not is_inline_adapter {
@@ -3201,6 +3209,37 @@ fn check_index_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
     return hir.hir_add_expr(c.hir, he)
 }
 
+// `?` on an optional or a `Result` leaves a function whose result can hold the `none` or the `Err`.
+fn check_try_target(c: mut check_env.Checker, op_ty: i64, ret_ty: i64, span: source.Span) {
+    if ret_ty == types.TY_ERROR { return }
+    let is_result = types.type_is_result(c.hir.types, op_ty)
+    if if is_result { types.type_is_result(c.hir.types, ret_ty) } else { types.type_is_option(c.hir.types, ret_ty) } {
+        if not is_result { return }
+        let (_, fn_err) = types.type_unwrap_result(c.hir.types, ret_ty) ?? (types.TY_ERROR, types.TY_ERROR)
+        let (_, err_t) = types.type_unwrap_result(c.hir.types, op_ty) ?? (types.TY_ERROR, types.TY_ERROR)
+        if types.type_is_compatible(c.hir.types, fn_err, err_t) { return }
+        let es1 = types.type_display(c.hir.types, fn_err)
+        let es2 = types.type_display(c.hir.types, err_t)
+        check_env.emit_error(
+            c,
+            "E4001",
+            "Incompatible error type for '?': function returns error '{es1}', found '{es2}'.",
+            span,
+            "expected error type '{es1}', found '{es2}'",
+        )
+        return
+    }
+    let op_s = types.type_display(c.hir.types, op_ty)
+    let ret_s = types.type_display(c.hir.types, ret_ty)
+    check_env.emit_error(
+        c,
+        "E4001",
+        "Cannot use '?' on '{op_s}' in a function returning '{ret_s}'.",
+        span,
+        if is_result { "enclosing function must return 'Result<_, E>'" } else { "enclosing function must return an optional type" },
+    )
+}
+
 fn check_try_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
     let e = c.cur_ast.exprs[ast_expr_id]
     if c.in_inline_closure > 0 {
@@ -3211,72 +3250,27 @@ fn check_try_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
     if op_ty == types.TY_ERROR {
         return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
     }
-    match types.type_unwrap_option(c.hir.types, op_ty) {
-        Some(inner) => {
-            if c.current_ret_ty != types.TY_ERROR and not types.type_is_option(c.hir.types, c.current_ret_ty) {
-                let op_s = types.type_display(c.hir.types, op_ty)
-                let ret_s = types.type_display(c.hir.types, c.current_ret_ty)
-                check_env.emit_error(
-                    c,
-                    "E4001",
-                    "Cannot use '?' on '{op_s}' in a function returning '{ret_s}'.",
-                    e.span,
-                    "enclosing function must return an optional type",
-                )
-            }
-            let mut he = hir.hir_make_expr(hir.HirExprKind.Try, inner, e.span)
-            he.flag = false
-            he.node0 = op_hir
-            return hir.hir_add_expr(c.hir, he)
-        }
-        none => {}
+    let is_result = types.type_is_result(c.hir.types, op_ty)
+    if not is_result and not types.type_is_option(c.hir.types, op_ty) {
+        let op_s = types.type_display(c.hir.types, op_ty)
+        check_env.emit_error(
+            c,
+            "E4001",
+            "Operator '?' can only be applied to 'Option<T>' ('T?') or 'Result<T, E>', found '{op_s}'.",
+            e.span,
+            "expected optional or Result type",
+        )
+        return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
     }
-    match types.type_unwrap_result(c.hir.types, op_ty) {
-        Some((ok_t, err_t)) => {
-            if c.current_ret_ty != types.TY_ERROR {
-                match types.type_unwrap_result(c.hir.types, c.current_ret_ty) {
-                    Some((_, fn_err)) => {
-                        if not types.type_is_compatible(c.hir.types, fn_err, err_t) {
-                            let es1 = types.type_display(c.hir.types, fn_err)
-                            let es2 = types.type_display(c.hir.types, err_t)
-                            check_env.emit_error(
-                                c,
-                                "E4001",
-                                "Incompatible error type for '?': function returns error '{es1}', found '{es2}'.",
-                                e.span,
-                                "expected error type '{es1}', found '{es2}'",
-                            )
-                        }
-                    }
-                    none => {
-                        let op_s = types.type_display(c.hir.types, op_ty)
-                        let ret_s = types.type_display(c.hir.types, c.current_ret_ty)
-                        check_env.emit_error(
-                            c,
-                            "E4001",
-                            "Cannot use '?' on '{op_s}' in a function returning '{ret_s}'.",
-                            e.span,
-                            "enclosing function must return 'Result<_, E>'",
-                        )
-                    }
-                }
-            }
-            let mut he = hir.hir_make_expr(hir.HirExprKind.Try, ok_t, e.span)
-            he.flag = true
-            he.node0 = op_hir
-            return hir.hir_add_expr(c.hir, he)
-        }
-        none => {}
-    }
-    let op_s = types.type_display(c.hir.types, op_ty)
-    check_env.emit_error(
-        c,
-        "E4001",
-        "Operator '?' can only be applied to 'Option<T>' ('T?') or 'Result<T, E>', found '{op_s}'.",
-        e.span,
-        "expected optional or Result type",
-    )
-    return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
+    check_try_target(c, op_ty, c.current_ret_ty, e.span)
+    let (ok_ty, _) = types.type_unwrap_result(c.hir.types, op_ty) ?? (types.TY_ERROR, types.TY_ERROR)
+    let ty = if is_result { ok_ty } else { types.type_unwrap_option(c.hir.types, op_ty) ?? types.TY_ERROR }
+    let mut he = hir.hir_make_expr(hir.HirExprKind.Try, ty, e.span)
+    he.flag = is_result
+    he.node0 = op_hir
+    let id = hir.hir_add_expr(c.hir, he)
+    if c.in_closure_ret_infer { c.closure_tries.push(id) }
+    return id
 }
 
 fn coerce_block_tail(c: mut check_env.Checker, blk_id: i64, target_ty: i64) {

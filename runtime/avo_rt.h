@@ -251,6 +251,9 @@ void *avo_map_find(const avo_map *m, const void *key);
 void avo_map_set(avo_map *m, const void *key, const void *value);
 avo_tagged *avo_map_get(const avo_map *m, const void *key, uint32_t opt);
 avo_tagged *avo_map_remove(avo_map *m, const void *key, uint32_t opt);
+/* The slots of the entry at a position below `length`, for loops. */
+const void *avo_map_key_at(const avo_map *m, int64_t at);
+const void *avo_map_value_at(const avo_map *m, int64_t at);
 avo_list *avo_map_keys(const avo_map *m, uint32_t kind);
 avo_list *avo_map_enumerate(const avo_map *m, uint32_t kind);
 
@@ -287,6 +290,7 @@ avo_str *avo_str_repeat(const avo_str *s, int64_t times);
 avo_list *avo_str_split(const avo_str *s, const avo_str *separator, uint32_t kind);
 avo_list *avo_str_lines(const avo_str *s, uint32_t kind);
 avo_list *avo_str_chars(const avo_str *s, uint32_t kind);
+avo_str *avo_str_char_at(const avo_str *s, int64_t at); /* the character that starts at a byte offset, for loops */
 avo_str *avo_str_slice(const avo_str *s, int64_t start, int64_t end);
 avo_tagged *avo_str_parse_int(const avo_str *s, uint32_t opt);
 avo_str *avo_str_pad(const avo_str *s, int64_t width, const avo_str *fill, bool left);

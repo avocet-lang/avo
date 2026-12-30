@@ -1,0 +1,28 @@
+// ? inside first-class and inline closures, defer + ?, nested functions
+fn p(s: str) -> i64? { return s.parse_int() }
+fn r(s: str) -> Result<i64, str> { return match s.parse_int() { Some(n) => Ok(n) none => Err("bad {s}") } }
+fn b(xs: [str]) -> Result<i64, str> {
+    defer println("done b")
+    let mut ys: [i64] = []
+    for x in xs { let v = r(x)? defer println("each {v}") if v == 9 { return Ok(-9) } ys.push(v * 2) }
+    return Ok(ys.sum())
+}
+fn g(n: i64) -> i64? {
+    defer { if n == 3 { println("in defer") } }
+    let v = match n { 0 => none 1 => Some(1) _ => { defer println("arm") p("5") } }?
+    while v > 0 { defer println("w") return Some(v + { if n == 2 { none } else { Some(n) } }?) }
+    return Some(0)
+}
+fn d(x: str) -> i64? {
+    let f: fn(str) -> i64? = |s| Some(p(s)? + 1)
+    println("{f("zz") ?? -9}")
+    return f(x)
+}
+fn rr(n: i64) -> Result<i64?, str> { if n == 0 { return Err("zero") } if n == 1 { return Ok(none) } return Ok(Some(n)) }
+fn opt2(n: i64) -> Result<str, str> { return Ok(match rr(n)? { Some(v) => "v{v}" none => "nil" }) }
+fn main() {
+    for xs in [["1", "2"], ["1", "k", "3"], ["4", "9", "1"]] { println(match b(xs) { Ok(n) => "ok {n}" Err(e) => e }) }
+    for n in 0..4 { println("{g(n) ?? -1}") }
+    println("{d("4") ?? -1} {d("y") ?? -1}")
+    for i in 0..3 { match opt2(i) { Ok(s) => println(s) Err(e) => println("E {e}") } }
+}

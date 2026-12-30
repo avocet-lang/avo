@@ -248,6 +248,7 @@ pub struct Checker {
     pub inline_closure_escaped: bool
     pub in_closure_ret_infer: bool
     pub closure_inferred_ret: i64
+    pub closure_tries: [i64] // `?` expressions of closures whose result type is still open
     pub had_error_in_fn: bool
     pub active_gparam_idx: {str: i64}
     pub active_gbounds: [GenericBoundSpec]
@@ -463,6 +464,7 @@ pub fn checker_new(loaded: loader.LoadedProgram) -> Checker {
         inline_closure_escaped: false,
         in_closure_ret_infer: false,
         closure_inferred_ret: -1,
+        closure_tries: [],
         had_error_in_fn: false,
         active_gparam_idx: {:},
         active_gbounds: [],

@@ -33,6 +33,15 @@ const AXES = {
   nested_mut_reborrow: [1000, (n) => `fn append(xs: mut [i64], n: i64) { xs.push(n) }\nfn update(xs: mut [i64], snapshot: [i64]) -> i64 { append(xs, snapshot.len)\n return snapshot.len }\nfn g() -> i64 {\n let mut xs = [1]\n let mut result = 0\n${rep(n, () => ` result += update(xs, xs)`)}\n return result\n}${MAIN}`],
   nested_scopes: [12, (n) => rep(100, (f) => `fn g${f}() {\n${rep(n, (i) => ` if true { let s${i} = "${i}"`)}\n println("inside")\n${rep(n, () => ` }`)}\n}`) + MAIN],
   many_defers: [400, (n) => `fn g(k: i64) -> str {\n let mut s = "a"\n${rep(n, (i) => ` defer { s = s + "${i}" println(s) }\n if k == ${i} { return s }`)}\n return s\n}` + MAIN],
+  match_int_arms: [1000, (n) => `fn g(x: i64) -> i64 {\n return match x {\n${rep(n, (i) => ` ${i} => ${i + 1}`)}\n _ => 0 } }` + MAIN],
+  match_str_arms: [500, (n) => `fn g(x: str) -> i64 {\n return match x {\n${rep(n, (i) => ` "k${i}" => ${i}`)}\n _ => 0 } }` + MAIN],
+  match_enum_arms: [500, (n) => `enum E {\n${rep(n, (i) => ` V${i}(str, i64)`)}\n}\nfn g(e: E) -> str {\n return match e {\n${rep(n, (i) => ` E.V${i}(s, 0) => s\n E.V${i}(s, k) if k > ${i} => "{s}{k}"`)}\n _ => "" } }` + MAIN],
+  matches: [500, (n) => `fn g(o: str?, r: Result<[str], str>) -> i64 {\n let mut a = 0\n${rep(n, () => ` match (o, r) { (Some(s), Ok(xs)) if xs.len > a => { a += s.len }\n (none, Err(e)) => { a += e.len }\n _ => {} }`)}\n return a\n}` + MAIN],
+  match_in_loop: [200, (n) => `fn g(xs: [str?]) -> str {\n let mut last = ""\n for x in xs {\n${rep(n, (i) => ` match x { Some(s) => { if s.len == ${i} { return s }\n last = s } none => {} }`)}\n }\n return last\n}` + MAIN],
+  try_chain: [500, (n) => `fn f(s: str) -> Result<str, str> { return Ok(s) }\nfn g(s: str) -> Result<str, str> {\n let v0 = s\n${rep(n, (i) => ` let v${i + 1} = f(v${i})?`)}\n return Ok(v${n})\n}` + MAIN],
+  try_with_defer: [250, (n) => `fn f(s: str) -> str? { return Some(s) }\nfn g(s: str) -> str? {\n let mut log: [str] = []\n${rep(n, (i) => ` let v${i} = f(s)?\n defer log.push(v${i})`)}\n return Some(s)\n}` + MAIN],
+  for_maps_and_strings: [300, (n) => `fn g(m: {str: [i64]}, s: str) -> i64 {\n let mut a = 0\n${rep(n, () => ` for (k, v) in m { a += k.len + v.len }\n for c in s { a += c.len }`)}\n return a\n}` + MAIN],
+  trait_calls: [500, (n) => `trait T { fn t(self, x: i64) -> i64 }\nfn b<X: T>(x: X) -> i64 { return ${rep(20, (i) => `x.t(${i})`, " + ")} }\n` + rep(n, (i) => `struct C${i} { s: str }\nimpl T for C${i} { fn t(self, x: i64) -> i64 { return self.s.len + x } }\nfn u${i}(c: C${i}) -> i64 { return b(c) }`) + MAIN],
   // Every level can leave its body early; copying the inner body per exit would double it at each level.
   nested_defers: [15, (n) => `fn g(k: i64) -> i64 {\n${rep(n, (i) => ` defer {\n if k == ${i} { return ${i} }`)}\n${" }".repeat(n)}\n return 0\n}` + MAIN],
   pool_updates: [1500, (n) => `fn g(p: mut Pool<str>, q: mut Pool<str>) {\n${rep(n, (i) => ` let a${i} = p.insert("x")\n let r${i} = q.remove(a${i})\n let s${i} = p.set(a${i}, r${i} ?? "y")`)}\n}` + MAIN],
@@ -134,9 +143,8 @@ const AXES = {
     ["main.avo", rep(n, (i) => `use m${i}`) + `\nfn main() {\n${rep(n, (i) => ` let v${i} = m${i}.f0(1)`)}\n}\n`]])],
 };
 
-// Axes that must be rejected. The others must pass, or stop only at lowering that is not written yet.
+// Axes that must be rejected with these codes. All others must pass.
 const REJECTED = { nested_scope_diagnostics: "E2044", nested_capture_reports: "E", scope_callable_instances: "E2044", scope_callable_fields: "E2044", task_capture_checks: "E4017", task_scope_checks: "E4017", recursive_type: "E4001", type_errors: "E4001", name_errors: "E4002", syntax_errors: "E102" };
-const MUST_SUCCEED = new Set(["many_defers", "nested_defers", "pool_updates", "release_descriptors", "release_closures", "layout_map_entries", "layout_closure_envs", "layout_generic_envs", "layout_records", "layout_generic", "layout_variants", "many_nested_escape_stores", "nested_escape_stores", "closure_values", "escape_flow", "exit_cleanup_product", "nested_mut_reborrow", "nested_scopes", "early_returns", "nested_loop_returns", "call_borrow_regions", "many_borrowed_args", "disjoint_mut_borrows", "many_mut_places", "shared_mutations", "cross_block_move_share", "scope_release_edges", "loop_move_reassign", "loop_return_fixed_live", "loop_live_fixed_returns", "branch_chain_moves", "rc_dup_drop_chain", "rc_cow_mutations", "rc_branch_asymmetric_drops", "rc_loop_cow_snapshots"]);
 const MULTI_COMMANDS = {
   layout_map_entries: ["layout"],
   layout_closure_envs: ["layout"],
@@ -146,6 +154,12 @@ const MULTI_COMMANDS = {
   layout_variants: ["layout"],
   release_descriptors: ["release-plan"],
   release_closures: ["release-plan"],
+  match_enum_arms: ["rc"],
+  matches: ["rc", "escape"],
+  match_in_loop: ["rc", "escape"],
+  try_chain: ["rc", "escape"],
+  try_with_defer: ["rc"],
+  for_maps_and_strings: ["rc", "escape"],
   many_defers: ["rc"],
   nested_defers: ["rc"],
   pool_updates: ["rc", "escape"],
@@ -172,18 +186,24 @@ function writeAxis(root, axis, n) {
   return path.join(dir, "main.avo");
 }
 
+// Other work on the machine changes the elapsed time but hardly the processor time. Windows has only the former here.
+const LINUX_RUN = 'ulimit -v 8000000; TIMEFORMAT="cpu=%U"; time "$@"';
+
 function runOnce(ctx, file, command) {
   const args = command === "layout" ? [command, toTargetPath(ctx, file), "--target", "x86_64-linux"] : [command, toTargetPath(ctx, file)];
   const cmd = ctx.useWsl
-    ? ["wsl.exe", ["-e", "bash", "-c", 'ulimit -v 8000000; exec "$@"', "_", ctx.targetAvo, ...args]]
-    : ctx.targetLinux ? ["bash", ["-c", 'ulimit -v 8000000; exec "$@"', "_", ctx.targetAvo, ...args]] : [ctx.targetAvo, args];
+    ? ["wsl.exe", ["-e", "bash", "-c", LINUX_RUN, "_", ctx.targetAvo, ...args]]
+    : ctx.targetLinux ? ["bash", ["-c", LINUX_RUN, "_", ctx.targetAvo, ...args]] : [ctx.targetAvo, args];
   return new Promise((resolve) => {
     const start = process.hrtime.bigint();
     let err = "";
     const child = spawn(cmd[0], cmd[1], { cwd: repoRoot, env: ctx.env, stdio: ["ignore", "ignore", "pipe"], timeout: TIMEOUT_S * 1000, killSignal: "SIGKILL" });
     child.stderr.on("data", (d) => { err += d; });
     child.on("error", (e) => resolve({ time: 0, code: -1, err: String(e) }));
-    child.on("close", (code) => resolve({ time: Number(process.hrtime.bigint() - start) / 1e9, code: code ?? 124, err }));
+    child.on("close", (code) => {
+      const cpu = /^cpu=([\d.]+)$/m.exec(err);
+      resolve({ time: cpu ? Number(cpu[1]) : Number(process.hrtime.bigint() - start) / 1e9, code: code ?? 124, err });
+    });
   });
 }
 
@@ -191,13 +211,15 @@ function judge(axis, small, large) {
   for (const r of [small, large]) {
     if (r.code !== 0 && r.code !== 1) return `did not finish normally (exit=${r.code}) ${r.err.slice(0, 200)}`;
     if (r.err.includes("internal compiler error")) return `internal compiler error: ${r.err.slice(0, 200)}`;
-    if (MUST_SUCCEED.has(axis) && r.code !== 0) return `expected successful lowering (exit=${r.code}): ${r.err.slice(0, 200)}`;
+    if (!(axis in REJECTED)) {
+      if (r.code !== 0) return `expected success (exit=${r.code}): ${r.err.slice(0, 200)}`;
+      continue;
+    }
     const codes = [...r.err.matchAll(/^error\[(E\d+)\]/gm)].map((m) => m[1]);
     if (axis === "nested_capture_reports" && (!codes.includes("E2043") || !codes.includes("E4017") || codes.some((c) => c !== "E2043" && c !== "E4017"))) {
       return `unexpected capture diagnostics (exit=${r.code}): ${r.err.slice(0, 200)}`;
     }
-    const want = REJECTED[axis] || "E4017";
-    if ((r.code === 1 || axis in REJECTED) && (!codes.length || codes.some((c) => !c.startsWith(want)))) {
+    if (!codes.length || codes.some((c) => !c.startsWith(REJECTED[axis]))) {
       return `unexpected result (exit=${r.code}): ${r.err.slice(0, 200)}`;
     }
   }

@@ -18,14 +18,13 @@ Week 11 범위에서 구현하고 검증하는 항목은 다음과 같다.
 3. 4비트 부분집합 상태 격자 기반의 정방향·역방향 소유권 불변식 검사기(이동 후 사용, 이중 이동, 이중 해제, 합류 상태 불일치, 빌린 매개변수 이동/해제, `mut` 매개변수 반환 미초기화 등).
 4. 표시 전후 MIR의 독립 인터프리터 실행 결과 보존 검증(`avo interp` 대 `avo interp --own`, `src/own_test.avo`).
 
-### 제어 흐름 lowering 범위 결정 (기존 코드·설계와의 정합성)
+### 제어 흐름의 범위
 
-Week 11 작업 지시서의 초기 문안은 실제 CFG를 확보하기 위해 필요 시 `if`/`while`/`for`/`match`/`break`류 제어 흐름과 단락 연산을 낮추도록 언급한다. 현재 저장소(`src/lower.avo`, `src/token.avo`)와 대조한 결과와 결정은 다음과 같다.
+소유권 분석은 `src/lower.avo`가 만드는 모든 제어 흐름을 다룬다. 변환 규칙은 [실행 순서](execution-order.md)에 있다.
 
-- `if`/`else`/`else if`, `while`, 범위 `for`, 리스트 `for`, `return`, `and`/`or` 단락 연산, `??`/`unwrap_or` 지연 병합은 Week 08–10에서 이미 다중 기본 블록 CFG(`Goto`, `Branch`, `Trap`, `Return`, `Unreachable`)로 lowering되어 있다.
+- `if`, `while`, `for`, `match`, `return`, `?`, `and`/`or`, `??`/`unwrap_or`는 다중 기본 블록 CFG(`Goto`, `Branch`, `Switch`, `Trap`, `Return`, `Unreachable`)로 변환된다.
 - Avocet 언어 명세([spec.md](../spec.md), `src/token.avo`)에는 `break`와 `continue` 문이 존재하지 않는다.
-- `match` 식과 중첩 패턴 분해는 현재 `src/lower.avo`에서 의도적으로 `E4017`로 거부하며 `tests/mir/unsupported_match.avo`와 `tests/mir/expected-errors.json`이 이 계약을 검증하고 있다. 전체 패턴 결정 트리 컴파일은 Phase 5(X-02/R-01) 범위이므로 Week 11에서는 `match`의 `E4017` 계약을 유지한다.
-- 대신 `src/own.avo`는 `TerminatorKind.Switch`와 `RvalueKind.Discriminant`를 포함한 **모든 MIR 종결자**를 완전 지원하여, 손으로 작성한 `Switch` MIR 테스트로 검증하고 향후 `match` lowering 연결 시 추가 수정 없이 동작하도록 설계한다.
+- `src/own.avo`는 `TerminatorKind.Switch`와 `RvalueKind.Discriminant`를 포함한 모든 MIR 종결자를 지원한다.
 
 ---
 

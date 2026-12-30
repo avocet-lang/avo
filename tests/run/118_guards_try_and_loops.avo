@@ -1,0 +1,42 @@
+fn t(s: str, v: i64) -> i64 { println(s) return v }
+fn o(s: str, v: i64?) -> i64? { println(s) return v }
+fn f(k: i64) -> i64? {
+    defer println("defer f {k}")
+    let xs = [t("a", 1), o("b", if k == 0 { none } else { Some(k) })?, t("c", 3)]
+    defer { println("late {xs.len}") }
+    return Some(xs[1] + xs[2])
+}
+fn guardy(n: i64) -> str {
+    return match t("scrut", n) {
+        x if t("g1 {x}", x) > 10 => "big"
+        3 if t("g2", 0) == 1 => "never"
+        3 => "three"
+        y if y < 0 => "neg {y}"
+        _ => "rest"
+    }
+}
+fn esc(xs: [i64]) -> str {
+    for x in xs { match x { 1 => {} 2 => return "two" _ => { println("skip {x}") } } }
+    return "end"
+}
+fn main() {
+    println("{f(0) ?? -1}") println("{f(5) ?? -1}")
+    println(guardy(11)) println(guardy(3)) println(guardy(-1)) println(guardy(5))
+    println(esc([1, 5, 2, 7])) println(esc([]))
+    let s = match "b" { "a" => 1 "b" => 2 _ => 3 }
+    let u: u8 = 200
+    let v = match u { 0 => "z" 200 => "th" _ => "?" }
+    let b = match s > 1 { true => "T" false => "F" }
+    let fl = match 1.5 { 1.5 => "ff" _ => "no" }
+    println("{s} {v} {b} {fl}")
+    let mut m = {1: [1], 2: [2, 3]}
+    let mut tot = 0
+    for (k, v) in m { m[k + 10] = v tot += v.len }
+    println("{tot} {m.len}")
+    let mut st = "xyz" let mut acc = ""
+    for c in st { st = st + c acc = c + acc }
+    println("{st} {acc}")
+    let tm = {true: 1} let qm = {"q": 7}
+    for e in tm { println("{e.0} {e.1}") }
+    for (_, v) in qm { println("{v}") }
+}

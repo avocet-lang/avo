@@ -1315,6 +1315,19 @@ pub fn type_int_literal_fits(id: i64, raw: str) -> bool {
     return true
 }
 
+// The decimal text of an integer literal that fits in 64 bits, so that `0x10`, `1_6` and `16` are equal.
+pub fn type_int_literal_decimal(raw: str) -> str {
+    let mut s = raw.replace("_", "")
+    let negative = s.starts_with("-")
+    if negative { s = s.slice(1, s.len) }
+    let prefix = s.slice(0, if s.len < 2 { s.len } else { 2 }).to_lower()
+    let base: i64 = if prefix == "0x" { 16 } else if prefix == "0b" { 2 } else if prefix == "0o" { 8 } else { 10 }
+    if base != 10 { s = s.slice(2, s.len) }
+    let mut value = u64(0)
+    for ch in s.chars() { value = value * u64(base) + u64(digit_value_in_base(ch, base)) }
+    return if negative and value != u64(0) { "-{value}" } else { "{value}" }
+}
+
 // --- Display names matching reference avocet-hir/src/ty.rs ---
 
 // Bounded display for diagnostics (e.g., infinite monomorphization) so deeply nested types stay concise.
@@ -1771,4 +1784,15 @@ test "nested composite type identity and structural interning" {
     let opt_fn = type_option(t, type_fn(t, [TY_I64], TY_I64))
     let fn_opt = type_fn(t, [TY_I64], type_option(t, TY_I64))
     assert not type_eq(opt_fn, fn_opt)
+}
+
+test "integer literals of the same value have the same decimal text" {
+    assert type_int_literal_decimal("0x10") == "16"
+    assert type_int_literal_decimal("1_6") == "16"
+    assert type_int_literal_decimal("-0b101") == "-5"
+    assert type_int_literal_decimal("-0") == "0"
+    assert type_int_literal_decimal("0") == "0"
+    assert type_int_literal_decimal("0o17") == "15"
+    assert type_int_literal_decimal("18446744073709551615") == "18446744073709551615"
+    assert type_int_literal_decimal("-9223372036854775808") == "-9223372036854775808"
 }

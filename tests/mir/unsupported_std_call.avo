@@ -1,0 +1,14 @@
+use std.time
+
+fn wait(n: i64) -> i64 {
+    match n {
+        0 => return n
+        _ => return n + 1
+    }
+    let d = time.ms(n)
+    return d.as_millis()
+}
+
+fn main() {
+    let _ = wait(1)
+}

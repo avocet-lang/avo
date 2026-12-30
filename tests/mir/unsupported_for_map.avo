@@ -1,6 +1,0 @@
-fn main() {
-    let m: {str: i64?} = {"a": none}
-    for (k, v) in m {
-        let x = v ?? 0
-    }
-}

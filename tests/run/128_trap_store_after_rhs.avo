@@ -1,0 +1,6 @@
+fn t(s: str, v: i64) -> i64 { print("{s} ") return v }
+fn three(a: i64, b: i64, c: i64) -> i64 { return a }
+fn main() {
+    defer println("defer")
+    let mut m = {"a": [1]} m["a"][t("i", 0)] = { m = {:} t("r", 2) } println("x")
+}

@@ -350,6 +350,7 @@ static void maps_follow_the_model(void) {
             const entry *e = m->entries;
             for (int i = 0; i < count; i++) {
                 avo_str *want = numbered(keys[i]);
+                CHECK(avo_map_key_at(m, i) == &e[i].key && avo_map_value_at(m, i) == &e[i].value);
                 CHECK(avo_str_equal(want, e[i].key) && e[i].value == values[i] && *(int64_t *)avo_map_find(m, &want) == values[i]);
                 avo_drop(want);
             }

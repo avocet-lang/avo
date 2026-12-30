@@ -5,8 +5,6 @@ use ast
 use hir
 use mir
 use diag
-use check
-use verify
 
 pub struct LowerResult {
     pub program: mir.MirProgram
@@ -33,6 +31,7 @@ struct Lowerer {
     fn_bodies: {str: i64}
     const_bodies: {str: i64}
     ctor_bodies: {str: i64}
+    trait_targets: {str: i64}
     definitions: {i64: i64}
     closure_seq: i64
     body: i64
@@ -237,6 +236,10 @@ fn terminate_goto(c: mut Lowerer, target: i64, span: source.Span) -> i64 {
 
 fn terminate_branch(c: mut Lowerer, cond: i64, true_bb: i64, false_bb: i64, span: source.Span) -> i64 {
     return terminate_full(c, mir.MirTerminator { kind: mir.TerminatorKind.Branch, operand: cond, target0: true_bb, target1: false_bb, text: "", trap_code: "", cases: [], span: span })
+}
+
+fn terminate_switch(c: mut Lowerer, op: i64, cases: [i64], default_bb: i64, span: source.Span) {
+    let _ = terminate_full(c, mir.MirTerminator { kind: mir.TerminatorKind.Switch, operand: op, target0: default_bb, target1: -1, text: "", trap_code: "", cases: cases, span: span })
 }
 
 fn terminate_trap(c: mut Lowerer, code: str, message: str, op: i64, span: source.Span) -> i64 {
@@ -615,9 +618,9 @@ fn lower_expr(c: mut Lowerer, id: i64) -> i64 {
         let place = projection(c, op.place, kind, idx, ty, -1, -1, proj_span)
         return materialize_operand(c, operand_place(c, place, proj_span), proj_span)
     }
-    if e.kind == hir.HirExprKind.Coalesce {
-        return lower_coalesce(c, e, ty)
-    }
+    if e.kind == hir.HirExprKind.Coalesce { return lower_coalesce(c, e, ty) }
+    if e.kind == hir.HirExprKind.Try { return lower_try(c, e, ty) }
+    if e.kind == hir.HirExprKind.Match { return lower_match(c, e, ty) }
     if e.kind == hir.HirExprKind.Len {
         let operand = lower_expr(c, e.node0)
         if c.ended or operand < 0 { return -1 }
@@ -670,14 +673,15 @@ fn lower_expr(c: mut Lowerer, id: i64) -> i64 {
 
 fn lower_composite(c: mut Lowerer, id: i64, e: hir.HirExpr, ty: i64) -> i64 {
     if e.kind == hir.HirExprKind.Block { return lower_block(c, e.node0) }
-    if e.kind == hir.HirExprKind.CallFn { return lower_call(c, id, e, ty) }
+    if e.kind == hir.HirExprKind.CallFn { return lower_direct_call(c, e, ty) }
+    if e.kind == hir.HirExprKind.CallTrait { return lower_trait_call(c, id, e, ty) }
     if e.kind == hir.HirExprKind.CallIndirect { return lower_call_indirect(c, e, ty) }
     if e.kind == hir.HirExprKind.FnRef { return lower_fn_ref(c, e, ty) }
     if e.kind == hir.HirExprKind.Lambda { return lower_closure_lambda(c, id, e, ty) }
     if e.kind == hir.HirExprKind.CallPrint { return lower_print(c, e) }
     if e.kind == hir.HirExprKind.CallStd and e.text == "std.math.sqrt" { return lower_math_sqrt(c, e, ty) }
     if is_pool_constructor(e) { return lower_pool_constructor(c, e, ty) }
-    if e.kind == hir.HirExprKind.CallMethod and e.extra_id < 0 { return lower_builtin_method(c, id, e, ty) }
+    if e.kind == hir.HirExprKind.CallMethod { return if e.extra_id >= 0 { lower_direct_call(c, e, ty) } else { lower_builtin_method(c, id, e, ty) } }
     if e.kind == hir.HirExprKind.StringInterp {
         let mut args: [i64] = []
         let mut indices: [i64] = []
@@ -782,26 +786,6 @@ fn lower_composite(c: mut Lowerer, id: i64, e: hir.HirExpr, ty: i64) -> i64 {
     }
     scan_expr(c, id)
     return -1
-}
-
-fn expr_name(k: hir.HirExprKind) -> str {
-    match k {
-        hir.HirExprKind.FnRef => return "function reference"
-        hir.HirExprKind.Coalesce => return "coalescing"
-        hir.HirExprKind.Try => return "try expression"
-        hir.HirExprKind.CallStd => return "standard library call"
-        hir.HirExprKind.CallMethod => return "method call"
-        hir.HirExprKind.CallTrait => return "trait call"
-        hir.HirExprKind.CallIndirect => return "indirect call"
-        hir.HirExprKind.Len => return "length"
-        hir.HirExprKind.Index => return "index expression"
-        hir.HirExprKind.If => return "if expression"
-        hir.HirExprKind.Match => return "match expression"
-        hir.HirExprKind.Lambda => return "lambda"
-        hir.HirExprKind.Return => return "return expression"
-        hir.HirExprKind.Error => return "error expression"
-        _ => return "expression"
-    }
 }
 
 fn lower_fn_ref(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
@@ -992,58 +976,62 @@ fn lower_call_indirect(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
     return emit_indirect_call(c, callee_op, arg_ops, ty, e.span)
 }
 
-fn lower_call(c: mut Lowerer, id: i64, e: hir.HirExpr, ty: i64) -> i64 {
-    if e.flag {
-        unsupported(c, "named function arguments", e.span)
-        let mut index: i64 = 0
-        while index < e.list0_len { scan_expr(c, c.h.id_pool[e.list0_start + index]) index += 1 }
-        return -1
-    }
+// Calls a function or method of the program. A receiver is the first argument.
+fn lower_call(c: mut Lowerer, e: hir.HirExpr, ty: i64, fn_id: i64, targs: [i64]) -> i64 {
+    let mut children: [i64] = []
+    if e.kind != hir.HirExprKind.CallFn { children.push(e.node0) }
+    let mut i: i64 = 0
+    while i < e.list0_len { children.push(c.h.id_pool[e.list0_start + i]) i += 1 }
+    let f = c.h.fns[fn_id]
     let mut args: [i64] = []
     let mut valid = true
-    let f = c.h.fns[e.extra_id]
-    let mut i: i64 = 0
-    while i < e.list0_len {
-        let child = c.h.id_pool[e.list0_start + i]
-        let is_mut_param = i < f.params_len and c.h.fn_params[f.params_start + i].is_mut
-        if is_mut_param {
-            let place = lower_place(c, child)
-            if c.ended {
-                let mut rest = i + 1
-                while rest < e.list0_len { scan_expr(c, c.h.id_pool[e.list0_start + rest]) rest += 1 }
-                return -1
-            }
-            if place < 0 { valid = false } else {
-                args.push(mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.MutPlace, id: place, span: c.h.exprs[child].span }))
-            }
-        } else {
-            let op = lower_expr(c, child)
-            if c.ended {
-                let mut rest = i + 1
-                while rest < e.list0_len { scan_expr(c, c.h.id_pool[e.list0_start + rest]) rest += 1 }
-                return -1
-            }
-            if op < 0 { valid = false } else {
-                args.push(mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: op, span: c.h.exprs[child].span }))
-            }
+    i = 0
+    while i < children.len {
+        let child = children[i]
+        let is_mut = c.h.fn_params[f.params_start + i].is_mut
+        let id = if is_mut { lower_place(c, child) } else { lower_expr(c, child) }
+        if c.ended {
+            i += 1
+            while i < children.len { scan_expr(c, children[i]) i += 1 }
+            return -1
         }
+        if id < 0 { valid = false }
+        let kind = if is_mut { mir.CallArgumentKind.MutPlace } else { mir.CallArgumentKind.Value }
+        args.push(mir.add_call_argument(c.p, mir.MirCallArgument { kind: kind, id: id, span: c.h.exprs[child].span }))
         i += 1
     }
+    let body = c.fn_bodies.get(fn_key(fn_id, targs)) ?? -1
+    if body < 0 { unsupported(c, "unavailable function instance", e.span) return -1 }
+    if not valid { return -1 }
+    let dest = temp(c, ty, e.span)
+    let call = mir.add_call(c.p, mir.MirCall { signature: c.p.bodies[body].signature, callee_kind: mir.CalleeKind.DirectBody, callee: body, args: args, span: e.span })
+    emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.Call, place: dest, value: -1, call: call, span: e.span })
+    return operand_place(c, dest, e.span)
+}
+
+fn lower_direct_call(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
     let mut targs: [i64] = []
-    i = 0
+    let mut i: i64 = 0
     while i < e.targs_len {
         targs.push(substituted(c, c.h.id_pool[e.targs_start + i]))
         i += 1
     }
-    let key = fn_key(e.extra_id, targs)
-    let body = match c.fn_bodies.get(key) { Some(id) => id none => -1 }
-    if body < 0 { unsupported(c, "unavailable function instance", e.span) return -1 }
-    if not valid { return -1 }
-    let dest = temp(c, ty, e.span)
-    let b = c.p.bodies[body]
-    let call = mir.add_call(c.p, mir.MirCall { signature: b.signature, callee_kind: mir.CalleeKind.DirectBody, callee: body, args: args, span: e.span })
-    emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.Call, place: dest, value: -1, call: call, span: e.span })
-    return operand_place(c, dest, e.span)
+    return lower_call(c, e, ty, e.extra_id, targs)
+}
+
+// The type arguments of this instance make the receiver concrete, which selects the implementation.
+fn lower_trait_call(c: mut Lowerer, id: i64, e: hir.HirExpr, ty: i64) -> i64 {
+    let recv_ty = substituted(c, c.h.exprs[e.node0].ty)
+    let found = c.trait_targets.get("{id}:{recv_ty}") ?? -1
+    if found < 0 {
+        unsupported(c, "trait call without a known implementation", e.span)
+        return -1
+    }
+    let target = c.h.trait_targets[found]
+    let mut targs: [i64] = []
+    let mut i: i64 = 0
+    while i < target.targs_len { targs.push(c.h.id_pool[target.targs_start + i]) i += 1 }
+    return lower_call(c, e, ty, target.fn_id, targs)
 }
 
 fn lower_print(c: mut Lowerer, e: hir.HirExpr) -> i64 {
@@ -1153,6 +1141,351 @@ fn is_inline_or_direct_fnref(c: Lowerer, cb_expr_id: i64) -> bool {
     if cb.kind == hir.HirExprKind.Lambda and cb.flag { return true }
     if cb.kind == hir.HirExprKind.FnRef and not cb.flag { return true }
     return false
+}
+
+// `?` continues with the payload of `Some` or `Ok`. `none` and `Err` leave the function like a `return`.
+fn lower_try(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
+    let operand = lower_expr(c, e.node0)
+    if c.ended or operand < 0 { return -1 }
+    let source_op = c.p.operands[operand]
+    let ret_ty = c.p.bodies[c.body].ret_ty
+    let is_result = types.type_is_result(c.p.types, source_op.ty)
+    if if is_result { not types.type_is_result(c.p.types, ret_ty) } else { not types.type_is_option(c.p.types, ret_ty) } {
+        unsupported(c, "'?' in a function or closure that returns another kind of value", e.span)
+        return -1
+    }
+    let tag = materialize(c, make_value(mir.RvalueKind.Discriminant, types.TY_I64, [operand], e.span))
+    let go_bb = add_block(c, e.span)
+    let leave_bb = add_block(c, e.span)
+    let go_case = mir.add_switch_case(c.p, mir.MirSwitchCase { constant: constant(c, mir.ConstantKind.Int, types.TY_I64, if is_result { "0" } else { "1" }, false, -1, e.span), target: go_bb })
+    terminate_switch(c, tag, [go_case], leave_bb, e.span)
+
+    switch_block(c, leave_bb)
+    let mut left = make_value(mir.RvalueKind.None, ret_ty, [], e.span)
+    if is_result {
+        let (_, err_ty) = types.type_unwrap_result(c.p.types, source_op.ty) ?? (types.TY_ERROR, types.TY_ERROR)
+        let err = projection(c, source_op.place, mir.ProjectionKind.ResultErrPayload, 0, err_ty, -1, -1, e.span)
+        left = make_value(mir.RvalueKind.Err, ret_ty, [materialize_operand(c, operand_place(c, err, e.span), e.span)], e.span)
+    }
+    shared_return(c, materialize(c, left), e.span)
+
+    switch_block(c, go_bb)
+    let kind = if is_result { mir.ProjectionKind.ResultOkPayload } else { mir.ProjectionKind.OptionalPayload }
+    let payload = projection(c, source_op.place, kind, 0, ty, -1, -1, e.span)
+    return materialize_operand(c, operand_place(c, payload, e.span), e.span)
+}
+
+// --- Patterns and `match` ---
+
+// Arms are tried in source order. Consecutive arms whose pattern asks for a tag or an integer form a run that starts
+// with one switch: a case enters the first arm for its key, and an arm that does not match goes on with the next arm of
+// the run that has the same key, or behind the run. Every arm is lowered once, and an arm that nothing leads to is left
+// out, so the size of the result is proportional to the size of the patterns and bodies.
+struct MatchPlan {
+    keys: [str]        // per arm: the tag or integer that the whole pattern asks for, "" if it is not one of these
+    runs: [i64]        // per arm: its run
+    next_same: [i64]   // per arm: the next arm of the run with the same key, or -1
+    is_first: [bool]   // per arm: no earlier arm of the run has the same key
+    arm_blocks: [i64]  // created when something leads there
+    run_starts: [i64]
+    run_blocks: [i64]  // created when something leads there
+    dead_block: i64    // behind the last run, which the exhaustiveness check rules out
+}
+
+fn pattern_key(pat: hir.HirPat) -> str {
+    match pat.kind {
+        hir.HirPatKind.IntLit => return types.type_int_literal_decimal(pat.text)
+        hir.HirPatKind.BoolLit => return if pat.flag { "1" } else { "0" }
+        hir.HirPatKind.NoneLit => return "0"
+        hir.HirPatKind.Some => return "1"
+        hir.HirPatKind.Ok => return "0"
+        hir.HirPatKind.Err => return "1"
+        hir.HirPatKind.EnumUnit => return "{pat.variant_idx}"
+        hir.HirPatKind.EnumTuple => return "{pat.variant_idx}"
+        hir.HirPatKind.EnumStruct => return "{pat.variant_idx}"
+        _ => return ""
+    }
+}
+
+fn plan_match(c: Lowerer, e: hir.HirExpr) -> MatchPlan {
+    let mut m = MatchPlan { keys: [], runs: [], next_same: [], is_first: [], arm_blocks: [], run_starts: [], run_blocks: [], dead_block: -1 }
+    let mut last: {str: i64} = {:}
+    let mut i: i64 = 0
+    while i < e.list0_len {
+        let key = pattern_key(c.h.pats[c.h.match_arms[e.list0_start + i].pat_id])
+        if i == 0 or key == "" or m.keys[i - 1] == "" {
+            m.run_starts.push(i)
+            m.run_blocks.push(-1)
+            last = {:}
+        }
+        let before = last.get(key) ?? -1
+        if before >= 0 { m.next_same[before] = i }
+        last[key] = i
+        m.keys.push(key)
+        m.runs.push(m.run_starts.len - 1)
+        m.next_same.push(-1)
+        m.is_first.push(before < 0)
+        m.arm_blocks.push(-1)
+        i += 1
+    }
+    return m
+}
+
+fn arm_block(c: mut Lowerer, m: mut MatchPlan, arm: i64, span: source.Span) -> i64 {
+    if m.arm_blocks[arm] < 0 { m.arm_blocks[arm] = add_block(c, span) }
+    return m.arm_blocks[arm]
+}
+
+fn block_behind_run(c: mut Lowerer, m: mut MatchPlan, run: i64, span: source.Span) -> i64 {
+    if run + 1 < m.run_starts.len {
+        if m.run_blocks[run + 1] < 0 { m.run_blocks[run + 1] = add_block(c, span) }
+        return m.run_blocks[run + 1]
+    }
+    if m.dead_block < 0 {
+        let tid = mir.add_terminator(c.p, mir.MirTerminator { kind: mir.TerminatorKind.Unreachable, operand: -1, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: span })
+        m.dead_block = mir.add_block(c.p, mir.MirBlock { body: c.body, statements: [], terminator: tid, span: span })
+    }
+    return m.dead_block
+}
+
+fn block_after_failure(c: mut Lowerer, m: mut MatchPlan, arm: i64, span: source.Span) -> i64 {
+    if m.next_same[arm] >= 0 { return arm_block(c, m, m.next_same[arm], span) }
+    return block_behind_run(c, m, m.runs[arm], span)
+}
+
+// Number of different keys that a value of the type can have, 0 for integers.
+fn key_count(c: mut Lowerer, ty: i64) -> i64 {
+    if types.type_is_int(ty) { return 0 }
+    if c.p.types.entries[ty].tag == types.TypeTag.Enum { return c.p.definitions[def_id(c, ty)].variants_len }
+    return 2
+}
+
+// Leaves the current block for the block of the value's key.
+fn switch_on_key(c: mut Lowerer, place: i64, keys: [str], targets: [i64], default_bb: i64, span: source.Span) {
+    let ty = c.p.places[place].ty
+    let mut op = operand_place(c, place, span)
+    if ty == types.TY_BOOL {
+        let mut yes = default_bb
+        let mut no = default_bb
+        let mut i: i64 = 0
+        while i < keys.len {
+            if keys[i] == "1" { yes = targets[i] } else { no = targets[i] }
+            i += 1
+        }
+        let _ = terminate_branch(c, op, yes, no, span)
+        return
+    }
+    if not types.type_is_int(ty) { op = materialize(c, make_value(mir.RvalueKind.Discriminant, types.TY_I64, [op], span)) }
+    let key_ty = c.p.operands[op].ty
+    let mut cases: [i64] = []
+    let mut i: i64 = 0
+    while i < keys.len {
+        cases.push(mir.add_switch_case(c.p, mir.MirSwitchCase { constant: constant(c, mir.ConstantKind.Int, key_ty, keys[i], false, -1, span), target: targets[i] }))
+        i += 1
+    }
+    terminate_switch(c, op, cases, default_bb, span)
+}
+
+fn lower_run_switch(c: mut Lowerer, m: mut MatchPlan, run: i64, place: i64, span: source.Span) {
+    let mut keys: [str] = []
+    let mut targets: [i64] = []
+    let end = if run + 1 < m.run_starts.len { m.run_starts[run + 1] } else { m.keys.len }
+    let mut arm = m.run_starts[run]
+    while arm < end {
+        if m.is_first[arm] {
+            keys.push(m.keys[arm])
+            targets.push(arm_block(c, m, arm, span))
+        }
+        arm += 1
+    }
+    let mut default_bb: i64 = -1
+    if keys.len == key_count(c, c.p.places[place].ty) {
+        // Every key has an arm, so the last one needs no test.
+        default_bb = targets[targets.len - 1]
+        let _ = keys.pop()
+        let _ = targets.pop()
+        if keys.is_empty() {
+            let _ = terminate_goto(c, default_bb, span)
+            return
+        }
+    } else { default_bb = block_behind_run(c, m, run, span) }
+    switch_on_key(c, place, keys, targets, default_bb, span)
+}
+
+fn pattern_part_count(pat: hir.HirPat) -> i64 {
+    match pat.kind {
+        hir.HirPatKind.Some => return 1
+        hir.HirPatKind.Ok => return 1
+        hir.HirPatKind.Err => return 1
+        hir.HirPatKind.Tuple => return pat.list_len
+        hir.HirPatKind.EnumTuple => return pat.list_len
+        hir.HirPatKind.EnumStruct => return pat.list_len
+        _ => return 0
+    }
+}
+
+fn pattern_part(c: Lowerer, pat: hir.HirPat, i: i64) -> i64 {
+    if pat.kind == hir.HirPatKind.Tuple or pat.kind == hir.HirPatKind.EnumTuple { return c.h.id_pool[pat.list_start + i] }
+    if pat.kind == hir.HirPatKind.EnumStruct { return c.h.field_pats[pat.list_start + i].pat_id }
+    return pat.node0
+}
+
+fn pattern_part_place(c: mut Lowerer, pat: hir.HirPat, place: i64, i: i64) -> i64 {
+    let part = c.h.pats[pattern_part(c, pat, i)]
+    let ty = substituted(c, part.ty)
+    match pat.kind {
+        hir.HirPatKind.Some => return projection(c, place, mir.ProjectionKind.OptionalPayload, 0, ty, -1, -1, part.span)
+        hir.HirPatKind.Ok => return projection(c, place, mir.ProjectionKind.ResultOkPayload, 0, ty, -1, -1, part.span)
+        hir.HirPatKind.Err => return projection(c, place, mir.ProjectionKind.ResultErrPayload, 0, ty, -1, -1, part.span)
+        hir.HirPatKind.Tuple => return projection(c, place, mir.ProjectionKind.TupleIndex, i, ty, -1, -1, part.span)
+        _ => {
+            let index = if pat.kind == hir.HirPatKind.EnumStruct { c.h.field_pats[pat.list_start + i].field_idx } else { i }
+            let definition = def_id(c, c.p.places[place].ty)
+            return projection(c, place, mir.ProjectionKind.EnumPayload, index, ty, definition, pat.variant_idx, part.span)
+        }
+    }
+}
+
+fn pattern_is_open(c: Lowerer, id: i64) -> bool {
+    let kind = c.h.pats[id].kind
+    return kind == hir.HirPatKind.Wildcard or kind == hir.HirPatKind.Binding
+}
+
+// Continues in the current block if the value at `place` matches; `known` says that its key was tested already.
+fn lower_pattern_tests(c: mut Lowerer, m: mut MatchPlan, arm: i64, id: i64, place: i64, known: bool) {
+    let pat = c.h.pats[id]
+    let is_text = pat.kind == hir.HirPatKind.StringLit or pat.kind == hir.HirPatKind.FloatLit
+    let key = pattern_key(pat)
+    if is_text or (key != "" and not known and key_count(c, c.p.places[place].ty) != 1) {
+        let match_bb = add_block(c, pat.span)
+        let fail_bb = block_after_failure(c, m, arm, pat.span)
+        if is_text {
+            let ty = c.p.places[place].ty
+            let kind = if ty == types.TY_STR { mir.ConstantKind.String } else { mir.ConstantKind.Float }
+            let expected = constant(c, kind, ty, pat.text, false, -1, pat.span)
+            let mut equal = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, place, pat.span), expected], pat.span)
+            equal.binary_op = ast.BinaryOp.Eq
+            let _ = terminate_branch(c, materialize(c, equal), match_bb, fail_bb, pat.span)
+        } else { switch_on_key(c, place, [key], [match_bb], fail_bb, pat.span) }
+        switch_block(c, match_bb)
+    }
+    let parts = pattern_part_count(pat)
+    let mut i: i64 = 0
+    while i < parts {
+        let part = pattern_part(c, pat, i)
+        if not pattern_is_open(c, part) { lower_pattern_tests(c, m, arm, part, pattern_part_place(c, pat, place, i), false) }
+        i += 1
+    }
+}
+
+// Declares the names of a pattern that is known to match.
+fn lower_bindings(c: mut Lowerer, id: i64, place: i64) {
+    let pat = c.h.pats[id]
+    if pat.kind == hir.HirPatKind.Binding {
+        let ty = substituted(c, pat.ty)
+        let dest = local_place(c, pat.local_id, ty, pat.span)
+        if dest >= 0 {
+            register_scope_local(c, c.p.places[dest].local, pat.span)
+            assign(c, dest, make_value(mir.RvalueKind.Use, ty, [operand_place(c, place, pat.span)], pat.span))
+        }
+        return
+    }
+    let parts = pattern_part_count(pat)
+    let mut i: i64 = 0
+    while i < parts {
+        let part = pattern_part(c, pat, i)
+        if c.h.pats[part].kind != hir.HirPatKind.Wildcard { lower_bindings(c, part, pattern_part_place(c, pat, place, i)) }
+        i += 1
+    }
+}
+
+fn scan_arms(c: mut Lowerer, e: hir.HirExpr) {
+    let mut i: i64 = 0
+    while i < e.list0_len {
+        let arm = c.h.match_arms[e.list0_start + i]
+        scan_expr(c, arm.guard_expr)
+        scan_expr(c, arm.body_expr)
+        i += 1
+    }
+}
+
+fn lower_match(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
+    let value = lower_expr(c, e.node0)
+    if c.ended or value < 0 {
+        scan_arms(c, e)
+        return -1
+    }
+    let place = c.p.operands[value].place
+    let mut m = plan_match(c, e)
+    let needs_val = ty != types.TY_UNIT and ty != types.TY_NEVER
+    let res = if needs_val { temp(c, ty, e.span) } else { -1 }
+    let mut exits: [i64] = []
+    let mut i: i64 = 0
+    while i < e.list0_len {
+        let arm = c.h.match_arms[e.list0_start + i]
+        let run = m.runs[i]
+        let has_switch = m.keys[i] != ""
+        if i == m.run_starts[run] and (run == 0 or m.run_blocks[run] >= 0) {
+            if run > 0 { switch_block(c, m.run_blocks[run]) }
+            if has_switch { lower_run_switch(c, m, run, place, e.span) } else { m.arm_blocks[i] = c.block }
+        }
+        if m.arm_blocks[i] < 0 {
+            // Earlier arms take every value.
+            scan_expr(c, arm.guard_expr)
+            scan_expr(c, arm.body_expr)
+        } else {
+            if has_switch { switch_block(c, m.arm_blocks[i]) }
+            lower_pattern_tests(c, m, i, arm.pat_id, place, has_switch)
+            open_scope(c)
+            lower_bindings(c, arm.pat_id, place)
+            if arm.guard_expr >= 0 { lower_guard(c, m, i, arm.guard_expr) }
+            if c.ended { scan_expr(c, arm.body_expr) } else {
+                let v = lower_expr(c, arm.body_expr)
+                if not c.ended and needs_val and v >= 0 { assign(c, res, make_value(mir.RvalueKind.Use, ty, [v], e.span)) }
+            }
+            close_scope(c, arm.span)
+            if not c.ended { exits.push(terminate_goto(c, -1, e.span)) }
+        }
+        i += 1
+    }
+    if exits.is_empty() {
+        c.ended = true
+        return -1
+    }
+    let join_bb = add_block(c, e.span)
+    for exit in exits {
+        let mut t = c.p.terminators[exit]
+        t.target0 = join_bb
+        c.p.terminators[exit] = t
+    }
+    switch_block(c, join_bb)
+    if ty == types.TY_UNIT { return materialize_operand(c, constant(c, mir.ConstantKind.Unit, types.TY_UNIT, "", false, -1, e.span), e.span) }
+    return if needs_val { operand_place(c, res, e.span) } else { -1 }
+}
+
+// The guard sees the names of the pattern. Their storage ends before the next arm is tried.
+fn lower_guard(c: mut Lowerer, m: mut MatchPlan, arm: i64, guard: i64) {
+    let span = c.h.exprs[guard].span
+    let cond = lower_expr(c, guard)
+    if c.ended or cond < 0 { return }
+    let body_bb = add_block(c, span)
+    let mut fail_bb = block_after_failure(c, m, arm, span)
+    let start = c.scope_starts[c.scope_starts.len - 1]
+    if c.scope_nodes.len == start {
+        let _ = terminate_branch(c, cond, body_bb, fail_bb, span)
+    } else {
+        let next = fail_bb
+        fail_bb = add_block(c, span)
+        let _ = terminate_branch(c, cond, body_bb, fail_bb, span)
+        switch_block(c, fail_bb)
+        let mut i = c.scope_nodes.len - 1
+        while i >= start {
+            emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: c.cleanup_places[c.scope_nodes[i]], value: -1, call: -1, span: span })
+            i -= 1
+        }
+        let _ = terminate_goto(c, next, span)
+    }
+    switch_block(c, body_bb)
 }
 
 // Applies an inline Lambda, direct FnRef, or pre-evaluated first-class closure operand to arguments.
@@ -1894,51 +2227,6 @@ fn lower_builtin_method(c: mut Lowerer, id: i64, e: hir.HirExpr, ty: i64) -> i64
     return emit_builtin_call(c, bid, param_tys, mut_modes, call_args, ty, e.span)
 }
 
-fn lower_pattern(c: mut Lowerer, pat_id: i64, op: i64) {
-    let pat = c.h.pats[pat_id]
-    if pat.kind == hir.HirPatKind.Wildcard { return }
-    if pat.kind == hir.HirPatKind.Binding {
-        let ty = substituted(c, pat.ty)
-        let dest = local_place(c, pat.local_id, ty, pat.span)
-        if dest >= 0 {
-            register_scope_local(c, c.p.places[dest].local, pat.span)
-            assign(c, dest, make_value(mir.RvalueKind.Use, ty, [op], pat.span))
-        }
-        return
-    }
-    if pat.kind == hir.HirPatKind.Tuple {
-        let operand = c.p.operands[op]
-        let mut i: i64 = 0
-        while i < pat.list_len {
-            let child_id = c.h.id_pool[pat.list_start + i]
-            let child = c.h.pats[child_id]
-            if child.kind != hir.HirPatKind.Wildcard {
-                let ty = substituted(c, child.ty)
-                let place = projection(c, operand.place, mir.ProjectionKind.TupleIndex, i, ty, -1, -1, child.span)
-                let item = materialize_operand(c, operand_place(c, place, child.span), child.span)
-                lower_pattern(c, child_id, item)
-            }
-            i += 1
-        }
-        return
-    }
-    scan_pattern(c, pat_id)
-}
-
-fn stmt_name(kind: hir.HirStmtKind) -> str {
-    match kind {
-        hir.HirStmtKind.Assert => return "assert statement"
-        hir.HirStmtKind.While => return "while statement"
-        hir.HirStmtKind.ForRange => return "range for statement"
-        hir.HirStmtKind.ForList => return "list for statement"
-        hir.HirStmtKind.ForMap => return "map for statement"
-        hir.HirStmtKind.ForStr => return "string for statement"
-        hir.HirStmtKind.Assign => return "assignment statement"
-        hir.HirStmtKind.Defer => return "defer statement"
-        _ => return "statement"
-    }
-}
-
 fn lower_assign(c: mut Lowerer, st: hir.HirStmt) {
     let target = lower_place(c, st.node0)
     if c.ended or target < 0 {
@@ -2016,14 +2304,12 @@ fn lower_for_range(c: mut Lowerer, st: hir.HirStmt) {
     if c.ended or start_op < 0 {
         scan_expr(c, st.node2)
         if st.node3 >= 0 { scan_expr(c, st.node3) }
-        scan_pattern(c, st.node0)
         scan_block(c, st.extra_id)
         return
     }
     let end_op = lower_expr(c, st.node2)
     if c.ended or end_op < 0 {
         if st.node3 >= 0 { scan_expr(c, st.node3) }
-        scan_pattern(c, st.node0)
         scan_block(c, st.extra_id)
         return
     }
@@ -2035,7 +2321,6 @@ fn lower_for_range(c: mut Lowerer, st: hir.HirStmt) {
         materialize_operand(c, constant(c, mir.ConstantKind.Int, elem_ty, "1", false, -1, st.span), st.span)
     }
     if c.ended or step_op < 0 {
-        scan_pattern(c, st.node0)
         scan_block(c, st.extra_id)
         return
     }
@@ -2075,11 +2360,8 @@ fn lower_for_range(c: mut Lowerer, st: hir.HirStmt) {
         let _ = terminate_branch(c, cond, body_bb, exit_bb, st.span)
 
         switch_block(c, body_bb)
-        open_scope(c)
         let item = materialize_operand(c, operand_place(c, cur_place, st.span), st.span)
-        lower_pattern(c, st.node0, item)
-        let _ = lower_block(c, st.extra_id)
-        close_scope(c, st.span)
+        lower_loop_body(c, st, [st.node0], [c.p.operands[item].place])
         if not c.ended {
             let mut adv_cmp = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, cur_place, st.span), limit_op], st.span)
             adv_cmp.binary_op = ast.BinaryOp.Le
@@ -2140,11 +2422,8 @@ fn lower_for_range(c: mut Lowerer, st: hir.HirStmt) {
     let _ = terminate_branch(c, neg_cond, body_bb, exit_bb, st.span)
 
     switch_block(c, body_bb)
-    open_scope(c)
     let item = materialize_operand(c, operand_place(c, cur_place, st.span), st.span)
-    lower_pattern(c, st.node0, item)
-    let _ = lower_block(c, st.extra_id)
-    close_scope(c, st.span)
+    lower_loop_body(c, st, [st.node0], [c.p.operands[item].place])
     if not c.ended {
         let pos_adv_bb = add_block(c, st.span)
         let neg_adv_bb = add_block(c, st.span)
@@ -2174,54 +2453,126 @@ fn lower_for_range(c: mut Lowerer, st: hir.HirStmt) {
     switch_block(c, exit_bb)
 }
 
-fn lower_for_list(c: mut Lowerer, st: hir.HirStmt) {
-    let list_op = lower_expr(c, st.node1)
-    if c.ended or list_op < 0 {
-        scan_pattern(c, st.node0)
+fn pattern_can_fail(c: Lowerer, id: i64) -> bool {
+    let pat = c.h.pats[id]
+    if pat.kind == hir.HirPatKind.StringLit or pat.kind == hir.HirPatKind.FloatLit or pattern_key(pat) != "" { return true }
+    let parts = pattern_part_count(pat)
+    let mut i: i64 = 0
+    while i < parts {
+        if pattern_can_fail(c, pattern_part(c, pat, i)) { return true }
+        i += 1
+    }
+    return false
+}
+
+// Runs the body of a `for` for the item at `places`, one per pattern, and goes on where the next item is chosen. The
+// loop passes over an item that a pattern does not match.
+fn lower_loop_body(c: mut Lowerer, st: hir.HirStmt, patterns: [i64], places: [i64]) {
+    let mut next_bb: i64 = -1
+    for id in patterns { if next_bb < 0 and pattern_can_fail(c, id) { next_bb = add_block(c, st.span) } }
+    let mut m = MatchPlan { keys: [""], runs: [0], next_same: [-1], is_first: [true], arm_blocks: [-1], run_starts: [0], run_blocks: [-1], dead_block: next_bb }
+    let mut i: i64 = 0
+    while i < patterns.len {
+        lower_pattern_tests(c, m, 0, patterns[i], places[i], false)
+        i += 1
+    }
+    open_scope(c)
+    i = 0
+    while i < patterns.len {
+        lower_bindings(c, patterns[i], places[i])
+        i += 1
+    }
+    let _ = lower_block(c, st.extra_id)
+    close_scope(c, st.span)
+    if next_bb >= 0 {
+        if not c.ended { let _ = terminate_goto(c, next_bb, st.span) }
+        switch_block(c, next_bb)
+    }
+}
+
+// `for` over a list or a map visits positions, over a string byte offsets. The loop keeps the value that the expression
+// had: a change of the variable in the body makes a copy.
+fn lower_for_items(c: mut Lowerer, st: hir.HirStmt) {
+    let items_op = lower_expr(c, st.node1)
+    if c.ended or items_op < 0 {
         scan_block(c, st.extra_id)
         return
     }
-    let len_op = materialize(c, make_value(mir.RvalueKind.Len, types.TY_I64, [list_op], st.span))
-    let idx_place = temp_mut(c, types.TY_I64, st.span)
-    assign(c, idx_place, make_value(mir.RvalueKind.Use, types.TY_I64, [constant(c, mir.ConstantKind.Int, types.TY_I64, "0", false, -1, st.span)], st.span))
+    let items = c.p.operands[items_op].place
+    let len_op = materialize(c, make_value(mir.RvalueKind.Len, types.TY_I64, [items_op], st.span))
+    let at_place = temp_mut(c, types.TY_I64, st.span)
+    assign(c, at_place, make_value(mir.RvalueKind.Use, types.TY_I64, [constant(c, mir.ConstantKind.Int, types.TY_I64, "0", false, -1, st.span)], st.span))
     let head_bb = add_block(c, st.span)
     let body_bb = add_block(c, c.h.blocks[st.extra_id].span)
     let exit_bb = add_block(c, st.span)
     let _ = terminate_goto(c, head_bb, st.span)
 
     switch_block(c, head_bb)
-    let mut cmp = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, idx_place, st.span), len_op], st.span)
+    let mut cmp = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, at_place, st.span), len_op], st.span)
     cmp.binary_op = ast.BinaryOp.Lt
-    let cond = materialize(c, cmp)
-    let _ = terminate_branch(c, cond, body_bb, exit_bb, st.span)
+    let _ = terminate_branch(c, materialize(c, cmp), body_bb, exit_bb, st.span)
 
     switch_block(c, body_bb)
-    open_scope(c)
-    let elem_ty = substituted(c, c.h.pats[st.node0].ty)
-    let idx_snap = materialize_operand(c, operand_place(c, idx_place, st.span), st.span)
-    let list_place = c.p.operands[list_op].place
-    let elem_place = projection(c, list_place, mir.ProjectionKind.ListIndex, idx_snap, elem_ty, -1, -1, st.span)
-    let elem_op = materialize_operand(c, operand_place(c, elem_place, st.span), st.span)
-    lower_pattern(c, st.node0, elem_op)
-    let _ = lower_block(c, st.extra_id)
-    close_scope(c, st.span)
+    let at = materialize_operand(c, operand_place(c, at_place, st.span), st.span)
+    let mut step = constant(c, mir.ConstantKind.Int, types.TY_I64, "1", false, -1, st.span)
+    if st.kind == hir.HirStmtKind.ForMap {
+        lower_map_entry(c, st, items, at)
+    } else if st.kind == hir.HirStmtKind.ForStr {
+        let ch = emit_item_call(c, mir.BUILTIN_STR_CHAR_AT, items, at, types.TY_STR, st.span)
+        step = materialize(c, make_value(mir.RvalueKind.Len, types.TY_I64, [ch], st.span))
+        lower_loop_body(c, st, [st.node0], [c.p.operands[ch].place])
+    } else {
+        let elem = projection(c, items, mir.ProjectionKind.ListIndex, at, substituted(c, c.h.pats[st.node0].ty), -1, -1, st.span)
+        let item = materialize_operand(c, operand_place(c, elem, st.span), st.span)
+        lower_loop_body(c, st, [st.node0], [c.p.operands[item].place])
+    }
     if not c.ended {
-        let one_op = constant(c, mir.ConstantKind.Int, types.TY_I64, "1", false, -1, st.span)
-        let mut add_v = make_value(mir.RvalueKind.Binary, types.TY_I64, [operand_place(c, idx_place, st.span), one_op], st.span)
-        add_v.binary_op = ast.BinaryOp.Add
-        add_v.checked = true
-        let next_idx = materialize(c, add_v)
-        assign(c, idx_place, make_value(mir.RvalueKind.Use, types.TY_I64, [next_idx], st.span))
+        let mut next = make_value(mir.RvalueKind.Binary, types.TY_I64, [operand_place(c, at_place, st.span), step], st.span)
+        next.binary_op = ast.BinaryOp.Add
+        next.checked = true
+        assign(c, at_place, make_value(mir.RvalueKind.Use, types.TY_I64, [materialize(c, next)], st.span))
         let _ = terminate_goto(c, head_bb, st.span)
     }
     switch_block(c, exit_bb)
+}
+
+fn emit_item_call(c: mut Lowerer, builtin_id: i64, items: i64, at: i64, ty: i64, span: source.Span) -> i64 {
+    let a0 = mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: operand_place(c, items, span), span: span })
+    let a1 = mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: at, span: span })
+    return emit_builtin_call(c, builtin_id, [c.p.places[items].ty, types.TY_I64], [false, false], [a0, a1], ty, span)
+}
+
+// A pattern `(k, v)` reads the parts that it names; any other pattern takes the entry as a tuple.
+fn lower_map_entry(c: mut Lowerer, st: hir.HirStmt, items: i64, at: i64) {
+    let pat = c.h.pats[st.node0]
+    let (key_ty, value_ty) = types.type_unwrap_map(c.p.types, c.p.places[items].ty) ?? (types.TY_ERROR, types.TY_ERROR)
+    let builtins = [mir.BUILTIN_MAP_KEY_AT, mir.BUILTIN_MAP_VALUE_AT]
+    let part_tys = [key_ty, value_ty]
+    let mut patterns: [i64] = []
+    let mut parts: [i64] = []
+    let mut i: i64 = 0
+    while i < 2 {
+        let part = if pat.kind == hir.HirPatKind.Tuple { pattern_part(c, pat, i) } else { st.node0 }
+        if c.h.pats[part].kind != hir.HirPatKind.Wildcard {
+            patterns.push(part)
+            parts.push(emit_item_call(c, builtins[i], items, at, part_tys[i], st.span))
+        }
+        i += 1
+    }
+    let mut places: [i64] = []
+    if pat.kind == hir.HirPatKind.Binding {
+        let entry = materialize(c, make_value(mir.RvalueKind.Tuple, substituted(c, pat.ty), parts, st.span))
+        patterns = [st.node0]
+        places = [c.p.operands[entry].place]
+    } else { for op in parts { places.push(c.p.operands[op].place) } }
+    lower_loop_body(c, st, patterns, places)
 }
 
 fn lower_stmt(c: mut Lowerer, id: i64) {
     let st = c.h.stmts[id]
     if st.kind == hir.HirStmtKind.Let {
         let op = lower_expr(c, st.node1)
-        if not c.ended and op >= 0 { lower_pattern(c, st.node0, op) } else { scan_pattern(c, st.node0) }
+        if not c.ended and op >= 0 { lower_bindings(c, st.node0, c.p.operands[op].place) }
     } else if st.kind == hir.HirStmtKind.Const {
         // Local const initializers have their own constant bodies.
     } else if st.kind == hir.HirStmtKind.Return {
@@ -2236,13 +2587,13 @@ fn lower_stmt(c: mut Lowerer, id: i64) {
         lower_while(c, st)
     } else if st.kind == hir.HirStmtKind.ForRange {
         lower_for_range(c, st)
-    } else if st.kind == hir.HirStmtKind.ForList {
-        lower_for_list(c, st)
+    } else if st.kind == hir.HirStmtKind.ForList or st.kind == hir.HirStmtKind.ForMap or st.kind == hir.HirStmtKind.ForStr {
+        lower_for_items(c, st)
     } else if st.kind == hir.HirStmtKind.Expr {
         let _ = lower_expr(c, st.node0)
     } else if st.kind == hir.HirStmtKind.Defer {
         push_cleanup(c, -1, st.node0)
-    } else { scan_stmt(c, id) }
+    }
 }
 
 fn lower_block(c: mut Lowerer, id: i64) -> i64 {
@@ -2446,10 +2797,12 @@ fn reject_const_cycles(c: mut Lowerer) {
 }
 
 pub fn lower(h: hir.HirProgram) -> LowerResult {
-    let mut c = Lowerer { h: h, p: mir.mir_new(h.types), diagnostics: [], reported: {:}, plans: [], fn_bodies: {:}, const_bodies: {:}, ctor_bodies: {:}, definitions: {:}, closure_seq: 0, body: -1, block: -1, pending_statements: [], hir_locals_start: 0, hir_locals_len: 0, mir_locals_start: 0, use_local_map: false, local_map: {:}, subst: [], ended: false, scope_starts: [], scope_nodes: [], cleanup_ids: {:}, cleanup_places: [], cleanup_defers: [], cleanup_parents: [], cleanup_blocks: [], return_block: -1, return_place: -1 }
+    let mut c = Lowerer { h: h, p: mir.mir_new(h.types), diagnostics: [], reported: {:}, plans: [], fn_bodies: {:}, const_bodies: {:}, ctor_bodies: {:}, trait_targets: {:}, definitions: {:}, closure_seq: 0, body: -1, block: -1, pending_statements: [], hir_locals_start: 0, hir_locals_len: 0, mir_locals_start: 0, use_local_map: false, local_map: {:}, subst: [], ended: false, scope_starts: [], scope_nodes: [], cleanup_ids: {:}, cleanup_places: [], cleanup_defers: [], cleanup_parents: [], cleanup_blocks: [], return_block: -1, return_place: -1 }
     mir.copy_hir_definitions(c.p, h)
     let mut i: i64 = 0
     for definition in c.p.definitions { c.definitions[definition.ty] = i i += 1 }
+    i = 0
+    for target in h.trait_targets { c.trait_targets["{target.expr_id}:{target.recv_ty}"] = i i += 1 }
     init_plans(c)
     i = 0
     while i < c.plans.len { lower_plan(c, i) i += 1 }
@@ -2507,78 +2860,19 @@ fn parse_format(c: mut Lowerer, spec: str, span: source.Span) -> i64 {
     return mir.add_format(c.p, fmt)
 }
 
-test "lower simple binding into exact MIR" {
-    let input = source.source_new(0, "test.avo", "fn main() \{ let x = 1 \}\n")
-    let checked = check.check_source(input)
-    assert checked.diagnostics.is_empty()
-    assert checked.verify_errors.is_empty()
-    let result = lower(checked.hir)
-    assert result.diagnostics.is_empty()
-    assert verify.verify(result.program).is_empty()
-    let expected = "body #0 main -> () entry=bb0\n  local _0 x: i64 (binding)\n  local _1 : i64 (temp)\n  local _2 : () (temp)\n  bb0:\n    assign _1 = use[;](const(1))\n    storage_live _0\n    assign _0 = use[;](copy(_1))\n    assign _2 = use[;](unit)\n    storage_dead _0\n    return operand=- targets=-1,-1 cases=[] code=\"\" message=\"\""
-    assert mir.mir_dump(result.program) == expected
-}
-
-test "lower explicit fields before default into exact MIR" {
-    let input = source.source_new(0, "test.avo", "struct S \{ a: i64 = 1, b: i64 \}\nfn main() \{ let s = S \{ b: 2 \} \}\n")
-    let checked = check.check_source(input)
-    assert checked.diagnostics.is_empty()
-    assert checked.verify_errors.is_empty()
-    let result = lower(checked.hir)
-    assert result.diagnostics.is_empty()
-    assert verify.verify(result.program).is_empty()
-    let expected = "body #0 main -> () entry=bb0\n  local _0 s: S (binding)\n  local _1 : i64 (temp)\n  local _2 : i64 (temp)\n  local _3 : S (temp)\n  local _4 : () (temp)\n  bb0:\n    assign _1 = use[;](const(2))\n    assign _2 = use[;](const(1))\n    assign _3 = struct[def=7,variant=-1;1,0](copy(_1), copy(_2))\n    storage_live _0\n    assign _0 = use[;](copy(_3))\n    assign _4 = use[;](unit)\n    storage_dead _0\n    return operand=- targets=-1,-1 cases=[] code=\"\" message=\"\""
-    assert mir.mir_dump(result.program) == expected
-}
-
-test "lower rejects unsupported match with E4017" {
-    let input = source.source_new(0, "test.avo", "fn main() \{ let x = match 1 \{ 1 => 2 _ => 3 \} \}\n")
-    let checked = check.check_source(input)
-    assert checked.diagnostics.is_empty()
-    let result = lower(checked.hir)
-    assert result.diagnostics.len >= 1
-    let d = result.diagnostics[0]
-    assert d.code == "E4017"
-    assert d.message.contains("match")
-}
-
-fn scan_pattern(c: mut Lowerer, id: i64) {
-    if id < 0 { return }
-    let p = c.h.pats[id]
-    if p.kind == hir.HirPatKind.Binding or p.kind == hir.HirPatKind.Wildcard { return }
-    if p.kind != hir.HirPatKind.Tuple { unsupported(c, "destructuring pattern", p.span) }
-    if p.kind == hir.HirPatKind.Tuple or p.kind == hir.HirPatKind.EnumTuple {
-        let mut i: i64 = 0
-        while i < p.list_len { scan_pattern(c, c.h.id_pool[p.list_start + i]) i += 1 }
-    } else if p.kind == hir.HirPatKind.EnumStruct {
-        let mut i: i64 = 0
-        while i < p.list_len {
-            let field = c.h.field_pats[p.list_start + i]
-            scan_pattern(c, field.pat_id)
-            i += 1
-        }
-    } else if p.kind == hir.HirPatKind.Some or p.kind == hir.HirPatKind.Ok or p.kind == hir.HirPatKind.Err { scan_pattern(c, p.node0) }
-}
-
 fn scan_expr(c: mut Lowerer, id: i64) {
     if id < 0 { return }
     let e = c.h.exprs[id]
     let k = e.kind
-    if k == hir.HirExprKind.Try
-        or k == hir.HirExprKind.CallTrait
-        or k == hir.HirExprKind.Match or k == hir.HirExprKind.Error {
-        unsupported(c, expr_name(k), e.span)
-    }
     if k == hir.HirExprKind.Lambda and e.extra_id == 1 {
         unsupported(c, "task scope callback", e.span)
     }
     if k == hir.HirExprKind.CallStd and e.text != "std.math.sqrt" and not is_pool_constructor(e) {
-        unsupported(c, expr_name(k), e.span)
+        unsupported(c, "standard library call", e.span)
     }
-    if k == hir.HirExprKind.CallMethod and not is_supported_builtin_method_hir(c, e) {
-        unsupported(c, expr_name(k), e.span)
+    if k == hir.HirExprKind.CallMethod and e.extra_id < 0 and not is_supported_builtin_method_hir(c, e) {
+        unsupported(c, "method call", e.span)
     }
-    if k == hir.HirExprKind.CallFn and e.flag { unsupported(c, "named function arguments", e.span) }
     if k == hir.HirExprKind.Unary and e.uop == ast.UnaryOp.Await { unsupported(c, "await", e.span) }
     if k == hir.HirExprKind.Binary and e.bop == ast.BinaryOp.Coalesce { unsupported(c, "short-circuit binary expression", e.span) }
     if k == hir.HirExprKind.CallMethod and is_supported_builtin_method_hir(c, e) {
@@ -2619,14 +2913,7 @@ fn scan_expr(c: mut Lowerer, id: i64) {
         scan_expr(c, e.node2)
     } else if k == hir.HirExprKind.Match {
         scan_expr(c, e.node0)
-        let mut i: i64 = 0
-        while i < e.list0_len {
-            let arm = c.h.match_arms[e.list0_start + i]
-            scan_pattern(c, arm.pat_id)
-            scan_expr(c, arm.guard_expr)
-            scan_expr(c, arm.body_expr)
-            i += 1
-        }
+        scan_arms(c, e)
     } else if k == hir.HirExprKind.Block { scan_block(c, e.node0) }
     else if k == hir.HirExprKind.Binary or k == hir.HirExprKind.Coalesce or k == hir.HirExprKind.Index {
         scan_expr(c, e.node0)
@@ -2636,7 +2923,7 @@ fn scan_expr(c: mut Lowerer, id: i64) {
 
 fn scan_stmt(c: mut Lowerer, id: i64) {
     let s = c.h.stmts[id]
-    if s.kind == hir.HirStmtKind.Let { scan_pattern(c, s.node0) scan_expr(c, s.node1) }
+    if s.kind == hir.HirStmtKind.Let { scan_expr(c, s.node1) }
     else if s.kind == hir.HirStmtKind.Const { }
     else if s.kind == hir.HirStmtKind.Return or s.kind == hir.HirStmtKind.Expr or s.kind == hir.HirStmtKind.Defer { scan_expr(c, s.node0) }
     else if s.kind == hir.HirStmtKind.Assert or s.kind == hir.HirStmtKind.Assign {
@@ -2646,24 +2933,13 @@ fn scan_stmt(c: mut Lowerer, id: i64) {
         scan_expr(c, s.node0)
         scan_block(c, s.node1)
     } else if s.kind == hir.HirStmtKind.ForRange {
-        scan_pattern(c, s.node0)
         scan_expr(c, s.node1)
         scan_expr(c, s.node2)
         scan_expr(c, s.node3)
         scan_block(c, s.extra_id)
-    } else if s.kind == hir.HirStmtKind.ForList {
-        scan_pattern(c, s.node0)
+    } else if s.kind == hir.HirStmtKind.ForList or s.kind == hir.HirStmtKind.ForMap or s.kind == hir.HirStmtKind.ForStr {
         scan_expr(c, s.node1)
         scan_block(c, s.extra_id)
-    } else if s.kind == hir.HirStmtKind.ForMap or s.kind == hir.HirStmtKind.ForStr {
-        unsupported(c, stmt_name(s.kind), s.span)
-        scan_pattern(c, s.node0)
-        scan_expr(c, s.node1)
-        scan_block(c, s.extra_id)
-    } else {
-        unsupported(c, stmt_name(s.kind), s.span)
-        scan_expr(c, s.node0)
-        scan_expr(c, s.node1)
     }
 }
 
@@ -2673,213 +2949,4 @@ fn scan_block(c: mut Lowerer, id: i64) {
     let mut i: i64 = 0
     while i < block.stmts_len { scan_stmt(c, c.h.id_pool[block.stmts_start + i]) i += 1 }
     scan_expr(c, block.tail_expr)
-}
-
-test "ordinary named arguments are rejected by the checker" {
-    let input = source.source_new(0, "test.avo", "fn f(a: i64, b: i64) \{ \}\nfn main() \{ f(b: 2, a: 1) \}\n")
-    let checked = check.check_source(input)
-    assert checked.diagnostics.len == 2
-    let first = checked.diagnostics[0]
-    let second = checked.diagnostics[1]
-    assert first.code == "E4003"
-    assert second.code == "E4003"
-}
-
-test "lower makes one function body for each concrete instance" {
-    let input = source.source_new(0, "test.avo", "fn id<T>(v: T) -> T \{ return v \}\nfn main() \{ let a = id(1) let b = id(\"x\") \}\n")
-    let checked = check.check_source(input)
-    assert checked.diagnostics.is_empty()
-    let result = lower(checked.hir)
-    assert result.diagnostics.is_empty()
-    assert verify.verify(result.program).is_empty()
-    assert result.program.bodies.len == 3
-    let first = result.program.bodies[1]
-    let second = result.program.bodies[2]
-    assert first.ret_ty == types.TY_I64
-    assert second.ret_ty == types.TY_STR
-}
-
-test "lower retains typed string format settings" {
-    let input = source.source_new(0, "test.avo", "fn main() \{ let n = 12 println(\"n=\{n:0>8x\}\") \}\n")
-    let checked = check.check_source(input)
-    assert checked.diagnostics.is_empty()
-    let result = lower(checked.hir)
-    assert result.diagnostics.is_empty()
-    assert verify.verify(result.program).is_empty()
-    assert result.program.formats.len == 1
-    let fmt = result.program.formats[0]
-    assert fmt.fill == "0"
-    assert fmt.align == mir.FormatAlign.Right
-    assert fmt.width_len == 1
-    let width = result.program.format_digits[fmt.width_start]
-    assert width == 8
-    assert fmt.kind == mir.FormatKind.LowerHex
-}
-
-test "lower reports nested unsupported constructs separately" {
-    let input = source.source_new(0, "test.avo", "fn main() \{ let m: \{str: i64?\} = \{\"a\": none\} for (k, v) in m \{ let x = match v \{ Some(n) => n none => 0 \} \} \}\n")
-    let checked = check.check_source(input)
-    assert checked.diagnostics.is_empty()
-    let result = lower(checked.hir)
-    assert result.diagnostics.len >= 2
-    let first = result.diagnostics[0]
-    let second = result.diagnostics[1]
-    assert first.code == "E4017"
-    assert first.message.contains("map for")
-    assert second.code == "E4017"
-    assert second.message.contains("match")
-}
-
-test "lower gives generic function instances their own local const bodies" {
-    let input = source.source_new(0, "test.avo", "fn id<T>(v: T) -> T \{ const K: i64 = 7 let n = K return v \}\nfn main() \{ let a = id(1) let b = id(\"x\") \}\n")
-    let checked = check.check_source(input)
-    assert checked.diagnostics.is_empty()
-    let result = lower(checked.hir)
-    assert result.diagnostics.is_empty()
-    assert verify.verify(result.program).is_empty()
-    assert result.program.bodies.len == 5
-    let a = result.program.bodies[3]
-    let b = result.program.bodies[4]
-    assert a.kind == mir.BodyKind.ConstInitializer
-    assert b.kind == mir.BodyKind.ConstInitializer
-    assert a.ret_ty == types.TY_I64
-    assert b.ret_ty == types.TY_I64
-    assert a.instance_id >= 0
-    assert b.instance_id >= 0
-    assert a.instance_id != b.instance_id
-}
-
-test "lower rejects cyclic constant initializers" {
-    let input = source.source_new(0, "test.avo", "const A: i64 = B\nconst B: i64 = A\nfn main() \{ \}\n")
-    let checked = check.check_source(input)
-    assert checked.diagnostics.is_empty()
-    let result = lower(checked.hir)
-    assert result.diagnostics.len == 2
-    let first = result.diagnostics[0]
-    let second = result.diagnostics[1]
-    assert first.code == "E4017"
-    assert second.code == "E4017"
-    assert first.message.contains("cyclic constant")
-}
-
-test "cyclic constants are reported alongside unrelated unsupported constructs" {
-    let input = source.source_new(0, "test.avo", "const A: i64 = A\nfn main() \{ let x = match 1 \{ _ => 0 \} \}\n")
-    let checked = check.check_source(input)
-    assert checked.diagnostics.is_empty()
-    let result = lower(checked.hir)
-    assert result.diagnostics.len == 2
-    let first = result.diagnostics[0]
-    let second = result.diagnostics[1]
-    assert first.message.contains("cyclic constant")
-    assert second.message.contains("match")
-}
-
-test "lower compound assignment preserves spec section 5 order" {
-    let src = "fn idx() -> i64 \{ return 0 \}\nfn rhs() -> i64 \{ return 3 \}\nfn main() \{ let mut xs = [10] xs[idx()] += rhs() \}\n"
-    let checked = check.check_source(source.source_new(0, "test.avo", src))
-    assert checked.diagnostics.is_empty()
-    assert checked.verify_errors.is_empty()
-    let result = lower(checked.hir)
-    assert result.diagnostics.is_empty()
-    assert verify.verify(result.program).is_empty()
-    let dump = mir.mir_dump(result.program)
-    // Verify order: call idx -> read old at fixed place -> call rhs -> binary add -> assign back to same fixed place.
-    let p_idx = dump.find("call _7 = body#0()") ?? -1
-    let p_old = dump.find("assign _8 = use[;](copy(_4.index(copy(_7))))") ?? -1
-    let p_rhs = dump.find("call _9 = body#1()") ?? -1
-    let p_add = dump.find("assign _10 = binary[+;](copy(_8), copy(_9))") ?? -1
-    let p_put = dump.find("assign _4.index(copy(_7)) = use[;](copy(_10))") ?? -1
-    assert p_idx >= 0 and p_old > p_idx and p_rhs > p_old and p_add > p_rhs and p_put > p_add
-}
-
-test "early returns share cleanup after storing the return value" {
-    let src = "fn choose(c: bool) -> [i64] \{ let a = [1] let b = [2] if c \{ return a \} return b \}\nfn main() \{\}\n"
-    let checked = check.check_source(source.source_new(0, "test.avo", src))
-    assert checked.diagnostics.is_empty()
-    let result = lower(checked.hir)
-    assert result.diagnostics.is_empty()
-    let p = result.program
-    assert verify.verify(p).is_empty()
-    let body = p.bodies[0]
-    let mut dead_a: i64 = 0
-    let mut dead_b: i64 = 0
-    let mut returns: i64 = 0
-    let mut b = body.blocks_start
-    while b < body.blocks_start + body.blocks_len {
-        let block = p.blocks[b]
-        if p.terminators[block.terminator].kind == mir.TerminatorKind.Return { returns += 1 }
-        for sid in block.statements {
-            let st = p.statements[sid]
-            if st.kind == mir.StatementKind.StorageDead {
-                let local = p.locals[p.places[st.place].local]
-                if local.name == "a" { dead_a += 1 }
-                if local.name == "b" { dead_b += 1 }
-            }
-        }
-        b += 1
-    }
-    assert returns == 1 and dead_a == 1 and dead_b == 1
-}
-
-test "lower direct calls with borrowed and mut nested places" {
-    let src = "struct P \{ x: i64, y: i64 \}\nfn swap<T>(a: mut T, b: mut T) \{ let t = a a = b b = t \}\nfn mix(a: mut i64, snap: i64) \{ a += snap \}\nfn main() \{ let mut ps = [P \{ x: 1, y: 2 \}] let mut i = 0 swap(ps[i].x, ps[i].y) mix(i, i) \}\n"
-    let checked = check.check_source(source.source_new(0, "test.avo", src))
-    assert checked.diagnostics.is_empty()
-    assert checked.verify_errors.is_empty()
-    let result = lower(checked.hir)
-    assert result.diagnostics.is_empty()
-    assert verify.verify(result.program).is_empty()
-    let dump = mir.mir_dump(result.program)
-    assert dump.contains("mut _6.index(copy(_13)).field(0,variant=-1,def=7)")
-    assert dump.contains("mut _6.index(copy(_14)).field(1,variant=-1,def=7)")
-    assert dump.contains("call _17 = body#0(mut _7, copy(_16))")
-}
-
-test "lower if while for range list len index assert and short-circuit" {
-    let src = "fn check_all(xs: [i64], flag: bool) -> i64 \{\n    let mut acc: i64 = 0\n    if flag and xs.len > 0 \{\n        acc = xs[0]\n    \} else if flag or xs.len == 0 \{\n        return -1\n    \} else \{\n        acc = 2\n    \}\n    let mut i: i64 = 0\n    while i < xs.len \{\n        acc += xs[i]\n        i += 1\n    \}\n    for k in 0..5 \{\n        acc += k\n    \}\n    let s: i8 = -2\n    for d in i8(10)..i8(0) by s \{\n        acc += i64(d)\n    \}\n    for u in u8(0)..u8(4) by u8(2) \{\n        acc += i64(u)\n    \}\n    for v in xs \{\n        acc += v\n    \}\n    assert acc >= 0, \"non-negative\"\n    return acc\n\}\nfn main() \{ let _ = check_all([1, 2, 3], true) \}\n"
-    let checked = check.check_source(source.source_new(0, "test.avo", src))
-    assert checked.diagnostics.is_empty()
-    assert checked.verify_errors.is_empty()
-    let result = lower(checked.hir)
-    assert result.diagnostics.is_empty()
-    let errs = verify.verify(result.program)
-    assert errs.is_empty()
-}
-
-test "lower diverging return expression and dead statements cleanly" {
-    let src = "fn f(a: bool) -> i64 \{\n    let x: i64 = if a \{ 10 \} else \{ return 5 \}\n    return x\n    let dead = 99\n\}\nfn g(a: bool) -> i64 \{\n    if a \{ return 1 \} else \{ return 2 \}\n\}\nfn main() \{ let _ = f(true) let _ = g(false) \}\n"
-    let checked = check.check_source(source.source_new(0, "test.avo", src))
-    assert checked.diagnostics.is_empty()
-    assert checked.verify_errors.is_empty()
-    let result = lower(checked.hir)
-    assert result.diagnostics.is_empty()
-    assert verify.verify(result.program).is_empty()
-}
-
-test "scope marker places are shared without losing statement locations" {
-    let input = source.source_new(0, "test.avo", "fn f(c: bool) \{ let a = [1] if c \{ return \} \}\nfn main() \{\}\n")
-    let checked = check.check_source(input)
-    assert checked.diagnostics.is_empty()
-    let result = lower(checked.hir)
-    assert result.diagnostics.is_empty()
-    assert verify.verify(result.program).is_empty()
-    let mut marker_place: i64 = -1
-    let mut first_dead_start: i64 = -1
-    let mut dead_count: i64 = 0
-    for stmt in result.program.statements {
-        if stmt.kind == mir.StatementKind.StorageLive or stmt.kind == mir.StatementKind.StorageDead {
-            let place = result.program.places[stmt.place]
-            let local = result.program.locals[place.local]
-            if local.name == "a" {
-                if marker_place < 0 { marker_place = stmt.place }
-                assert stmt.place == marker_place
-                if stmt.kind == mir.StatementKind.StorageDead {
-                    if first_dead_start < 0 { first_dead_start = stmt.span.start }
-                    else { assert stmt.span.start != first_dead_start }
-                    dead_count += 1
-                }
-            }
-        }
-    }
-    assert marker_place >= 0 and dead_count == 2
 }

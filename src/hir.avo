@@ -121,6 +121,15 @@ pub struct HirMonoInstance {
     pub origin_span: source.Span
 }
 
+// The implementation that a `CallTrait` expression calls for a concrete receiver type.
+pub struct HirTraitTarget {
+    pub expr_id: i64
+    pub recv_ty: i64
+    pub fn_id: i64
+    pub targs_start: i64
+    pub targs_len: i64
+}
+
 pub struct HirConst {
     pub id: i64
     pub module_id: i64
@@ -390,6 +399,7 @@ pub struct HirProgram {
     pub trait_method_param_muts: [bool]
     pub impls: [HirImpl]
     pub mono_instances: [HirMonoInstance]
+    pub trait_targets: [HirTraitTarget]
     pub consts: [HirConst]
     pub fns: [HirFn]
     pub fn_params: [HirParam]
@@ -425,6 +435,7 @@ pub fn hir_program_new(sources: [source.SourceFile], tt: types.TypeTable) -> Hir
         trait_method_param_muts: [],
         impls: [],
         mono_instances: [],
+        trait_targets: [],
         consts: [],
         fns: [],
         fn_params: [],

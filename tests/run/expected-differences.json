@@ -3,6 +3,10 @@
     "run/112_defer_return_and_nesting.avo": {
       "reason": "Spec section 6.1 runs every `defer` in LIFO order on scope exit. Pinned skips a `defer` registered by a deferred body and the pending outer bodies after a `return` in a deferred body (RFC-0005).",
       "avo_stdout": "three 0\nzero\nin loop\nend\ns3!\nfour\ntwo,loop,s0,loop,s1,s2,s3,s4\nbody,n4,n3,n2,n1\n1 aAbBcC\n10 abBcC\n20 aAbcC\n30 aAbBc\n2 aAbBcC\n"
+    },
+    "run/129_specified_beyond_baseline.avo": {
+      "reason": "The specification allows associated functions (section 1 rule 2), printing a type parameter with a `Display` bound, a literal as a loop pattern, and `?` in a closure whose own result is optional. Pinned rejects them with E4002, E4001 and E4017 (docs/design/execution-order.md).",
+      "avo_stdout": "<  #7>\nl\nl\nthree\n6 -1\n"
     }
   },
   "pass_test_known_mismatches": {

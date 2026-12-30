@@ -1,0 +1,40 @@
+trait Named {
+    fn name(self) -> str
+}
+
+struct Item {
+    n: i64
+}
+
+impl Item {
+    fn add(mut self, k: i64) -> i64 {
+        self.n += k
+        return self.n
+    }
+}
+
+impl Named for Item {
+    fn name(self) -> str {
+        return "item"
+    }
+}
+
+fn title<T: Named>(x: T) -> str {
+    return x.name()
+}
+
+fn half(n: i64) -> Result<i64, str> {
+    if n % 2 == 1 { return Err("odd") }
+    return Ok(n / 2)
+}
+
+fn quarter(n: i64) -> Result<str, str> {
+    let mut items = [Item { n: n }]
+    defer { items[0].n = 0 }
+    let h = half(items[0].add(half(n)?))?
+    return Ok("{title(items[0])}{h}")
+}
+
+fn main() {
+    let _ = quarter(8)
+}

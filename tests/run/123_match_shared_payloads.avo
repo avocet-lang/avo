@@ -1,0 +1,57 @@
+struct Node { name: str kids: [Node] tag: Tag }
+enum Tag { None Text(str) Many([str]) Pair(str, [i64]) Rec { inner: Node?, n: i64 } }
+fn mk(n: str, t: Tag) -> Node { return Node { name: n, kids: [], tag: t } }
+fn desc(n: Node) -> str {
+    return match n.tag {
+        Tag.None => n.name
+        Tag.Text(s) => s + n.name
+        Tag.Many(xs) => { let mut ys = xs ys.push(n.name) ys.join("+") }
+        Tag.Pair(s, ns) if ns.is_empty() => s
+        Tag.Pair(s, ns) => "{s}{ns.sum()}"
+        Tag.Rec { inner, n: k } => match inner { Some(i) => "{desc(i)}/{k}" none => "end{k}" }
+    }
+}
+fn take(m: mut {str: [i64]}, k: str) -> Result<[i64], str> {
+    let xs = match m.remove(k) { Some(v) => v none => { return Err("no {k}") } }
+    return Ok(xs)
+}
+fn both(m: mut {str: [i64]}) -> Result<i64, str> {
+    defer { m["seen"] = [m.len] }
+    let a = take(m, "a")?
+    let b = take(m, "b")?
+    return Ok(a.sum() + b.sum())
+}
+fn walk(root: Node) -> [str] {
+    let mut out: [str] = []
+    let mut stack = [root]
+    while not stack.is_empty() {
+        match stack.pop() {
+            Some(n) => { out.push(n.name) for k in n.kids.reversed() { stack.push(k) } }
+            none => { return out }
+        }
+    }
+    return out
+}
+fn main() {
+    let r = Tag.Rec { inner: Some(mk("in", Tag.Text("t"))), n: 4 }
+    let ts = [Tag.None, Tag.Text("x"), Tag.Many(["p", "q"]), Tag.Pair("z", []), Tag.Pair("w", [1, 2]), r, Tag.Rec { inner: none, n: 5 }]
+    for t in ts { println(desc(mk("n", t))) }
+    let mut m = {"a": [1, 2], "b": [3]}
+    println(match both(m) { Ok(n) => "{n}" Err(e) => e }) println("{m.len} {m["seen"][0]}")
+    println(match both(m) { Ok(n) => "{n}" Err(e) => e }) println("{m.len} {m["seen"][0]}")
+    let mut root = mk("r", Tag.None)
+    let mut a = mk("a", Tag.None) a.kids = [mk("a1", Tag.None), mk("a2", Tag.None)]
+    root.kids = [a, mk("b", Tag.None)]
+    println(walk(root).join(" "))
+    // the arm keeps the value that was matched while the variable changes
+    let mut v: [str]? = Some(["one"])
+    match v { Some(xs) => { v = none println(xs[0]) let mut ys = xs ys.push("two") v = Some(ys) println("{xs.len}") } none => {} }
+    println("{(v ?? []).len}")
+    let mut o = Some(Tag.Many(["k"]))
+    while match o { Some(Tag.Many(q)) if q.len < 3 => { let mut w = q w.push("k") o = Some(Tag.Many(w)) true } _ => false } { print(".") }
+    println(match o { Some(Tag.Many(q)) => q.join("") _ => "?" })
+    let mut lists = {1: ["a"], 2: ["b", "c"]}
+    let mut total = ""
+    for (k, xs) in lists { lists[k + 5] = xs lists[k + 5].push("x{k}") let _ = lists.remove(1) for x in xs { total = total + x } }
+    println("{total.len} {lists.len}")
+}

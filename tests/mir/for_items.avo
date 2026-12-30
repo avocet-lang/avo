@@ -1,0 +1,15 @@
+fn main() {
+    let m: {str: i64?} = {"a": none}
+    for (k, v) in m {
+        let x = v ?? 0
+    }
+    for entry in m {
+        let k = entry.0
+    }
+    for (_, Some(n)) in m {
+        let x = n
+    }
+    for ch in "ab" {
+        let c = ch
+    }
+}

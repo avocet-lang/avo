@@ -132,6 +132,9 @@ fn builtin_extracts_children(bid: i64) -> bool {
         or bid == mir.BUILTIN_MAP_REMOVE
         or bid == mir.BUILTIN_MAP_KEYS
         or bid == mir.BUILTIN_MAP_ENUMERATE
+        or bid == mir.BUILTIN_MAP_KEY_AT
+        or bid == mir.BUILTIN_MAP_VALUE_AT
+        or bid == mir.BUILTIN_STR_CHAR_AT
         or bid == mir.BUILTIN_STR_SLICE
         or bid == mir.BUILTIN_STR_SPLIT
         or bid == mir.BUILTIN_STR_LINES

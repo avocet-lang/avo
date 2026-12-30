@@ -26,6 +26,12 @@ function normLf(s) {
   return String(s || "").replace(/\r\n/g, "\n");
 }
 
+// A program that compiles may still print warnings; anything else on stderr is a failure.
+function onlyWarnings(stderr) {
+  const headers = normLf(stderr).split("\n").filter((line) => /^(?:error|warning|internal)\b/.test(line));
+  return !normLf(stderr).trim() || (headers.length > 0 && headers.every((line) => /^warning\[W\d+\]:/.test(line)));
+}
+
 function collectGolden(dir) {
   if (!existsSync(dir)) return [];
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -177,7 +183,7 @@ async function main() {
     const out2 = normLf(own2.stdout);
     const rcOut1 = normLf(rc1.stdout);
     const rcOut2 = normLf(rc2.stdout);
-    if (own1.code !== 0 || own2.code !== 0 || own1.stderr || own2.stderr) {
+    if (own1.code !== 0 || own2.code !== 0 || !onlyWarnings(own1.stderr) || !onlyWarnings(own2.stderr)) {
       errors.push(`${rel}: avo own failed (code=${own1.code}): ${own1.stderr.slice(0, 400)}`);
       continue;
     }
@@ -185,7 +191,7 @@ async function main() {
       errors.push(`${rel}: avo own dump is non-deterministic`);
       continue;
     }
-    if (rc1.code !== 0 || rc2.code !== 0 || rc1.stderr || rc2.stderr) {
+    if (rc1.code !== 0 || rc2.code !== 0 || !onlyWarnings(rc1.stderr) || !onlyWarnings(rc2.stderr)) {
       errors.push(`${rel}: avo rc failed (code=${rc1.code}): ${rc1.stderr.slice(0, 400)}`);
       continue;
     }
@@ -224,7 +230,7 @@ async function main() {
     const res = batch1[at++];
     if (/^internal compiler error:/m.test(res.stderr)) {
       errors.push(`${item.label}: internal compiler error: ${res.stderr.slice(0, 400)}`);
-    } else if (res.code === 0 && !res.stderr && (normLf(res.stdout) === "\n" || res.stdout.startsWith("body #"))) {
+    } else if (res.code === 0 && onlyWarnings(res.stderr) && (normLf(res.stdout) === "\n" || res.stdout.startsWith("body #"))) {
       loweredSweep.push({ item, firstOut: normLf(res.stdout) });
     } else if (isPureE4017(res)) {
       sweepUnsupported++;

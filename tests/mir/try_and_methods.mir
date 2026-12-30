@@ -1,0 +1,173 @@
+body #0 half -> Result<i64, str> entry=bb0
+  local _0 n: i64 (param)
+  local _1 : i64 (temp)
+  local _2 : i64 (temp)
+  local _3 : i64 (temp)
+  local _4 : i64 (temp)
+  local _5 : bool (temp)
+  local _6 : str (temp)
+  local _7 : Result<i64, str> (temp)
+  local _8 : Result<i64, str> (temp)
+  local _9 : () (temp)
+  local _10 : i64 (temp)
+  local _11 : i64 (temp)
+  local _12 : i64 (temp)
+  local _13 : Result<i64, str> (temp)
+  bb0:
+    assign _1 = use[;](copy(_0))
+    assign _2 = use[;](const(2))
+    assign _3 = binary[%;](copy(_1), copy(_2))
+    assign _4 = use[;](const(1))
+    assign _5 = binary[==;](copy(_3), copy(_4))
+    branch operand=copy(_5) targets=1,2 cases=[] code="" message=""
+  bb1:
+    assign _6 = use[;](str("odd"))
+    assign _7 = err[;](copy(_6))
+    assign _8 = use[;](copy(_7))
+    goto operand=- targets=3,-1 cases=[] code="" message=""
+  bb2:
+    assign _9 = use[;](unit)
+    assign _10 = use[;](copy(_0))
+    assign _11 = use[;](const(2))
+    assign _12 = binary[/;](copy(_10), copy(_11))
+    assign _13 = ok[;](copy(_12))
+    assign _8 = use[;](copy(_13))
+    goto operand=- targets=3,-1 cases=[] code="" message=""
+  bb3:
+    return operand=copy(_8) targets=-1,-1 cases=[] code="" message=""
+body #1 quarter -> Result<str, str> entry=bb4
+  local _14 n: i64 (param)
+  local _15 items: [Item] (binding)
+  local _16 h: i64 (binding)
+  local _17 : i64 (temp)
+  local _18 : Item (temp)
+  local _19 : [Item] (temp)
+  local _20 : i64 (temp)
+  local _21 : i64 (temp)
+  local _22 : Result<i64, str> (temp)
+  local _23 : i64 (temp)
+  local _24 : str (temp)
+  local _25 : Result<str, str> (temp)
+  local _26 : Result<str, str> (temp)
+  local _27 : i64 (temp)
+  local _28 : i64 (temp)
+  local _29 : () (temp)
+  local _30 : i64 (temp)
+  local _31 : i64 (temp)
+  local _32 : Result<i64, str> (temp)
+  local _33 : i64 (temp)
+  local _34 : str (temp)
+  local _35 : Result<str, str> (temp)
+  local _36 : i64 (temp)
+  local _37 : [Item] (temp)
+  local _38 : i64 (temp)
+  local _39 : Item (temp)
+  local _40 : str (temp)
+  local _41 : i64 (temp)
+  local _42 : str (temp)
+  local _43 : Result<str, str> (temp)
+  bb4:
+    assign _17 = use[;](copy(_14))
+    assign _18 = struct[def=7,variant=-1;0](copy(_17))
+    assign _19 = list[;0](copy(_18))
+    storage_live _15
+    assign _15 = use[;](copy(_19))
+    assign _20 = use[;](const(0))
+    assign _21 = use[;](copy(_14))
+    call _22 = body#0(copy(_21))
+    assign _23 = discriminant[;](copy(_22))
+    switch operand=copy(_23) targets=6,-1 cases=[const(0):bb5] code="" message=""
+  bb5:
+    assign _30 = use[;](copy(_22.ok_payload(0,variant=-1,def=-1)))
+    call _31 = body#3(mut _15.index(copy(_20)), copy(_30))
+    call _32 = body#0(copy(_31))
+    assign _33 = discriminant[;](copy(_32))
+    switch operand=copy(_33) targets=11,-1 cases=[const(0):bb10] code="" message=""
+  bb6:
+    assign _24 = use[;](copy(_22.err_payload(0,variant=-1,def=-1)))
+    assign _25 = err[;](copy(_24))
+    assign _26 = use[;](copy(_25))
+    goto operand=- targets=9,-1 cases=[] code="" message=""
+  bb7:
+    return operand=copy(_26) targets=-1,-1 cases=[] code="" message=""
+  bb8:
+    storage_dead _15
+    goto operand=- targets=7,-1 cases=[] code="" message=""
+  bb9:
+    assign _27 = use[;](const(0))
+    assign _28 = use[;](const(0))
+    assign _15.index(copy(_27)).field(0,variant=-1,def=7) = use[;](copy(_28))
+    assign _29 = use[;](unit)
+    goto operand=- targets=8,-1 cases=[] code="" message=""
+  bb10:
+    assign _36 = use[;](copy(_32.ok_payload(0,variant=-1,def=-1)))
+    storage_live _16
+    assign _16 = use[;](copy(_36))
+    assign _37 = use[;](copy(_15))
+    assign _38 = use[;](const(0))
+    assign _39 = use[;](copy(_37.index(copy(_38))))
+    call _40 = body#5(copy(_39))
+    assign _41 = use[;](copy(_16))
+    assign _42 = interpolate[;format(fill="",align=default,sign=false,zero=false,width=-1,precision=-1,kind=default),format(fill="",align=default,sign=false,zero=false,width=-1,precision=-1,kind=default)](copy(_40), copy(_41))
+    assign _43 = ok[;](copy(_42))
+    assign _26 = use[;](copy(_43))
+    goto operand=- targets=12,-1 cases=[] code="" message=""
+  bb11:
+    assign _34 = use[;](copy(_32.err_payload(0,variant=-1,def=-1)))
+    assign _35 = err[;](copy(_34))
+    assign _26 = use[;](copy(_35))
+    goto operand=- targets=9,-1 cases=[] code="" message=""
+  bb12:
+    storage_dead _16
+    goto operand=- targets=9,-1 cases=[] code="" message=""
+body #2 main -> () entry=bb13
+  local _44 : i64 (temp)
+  local _45 : Result<str, str> (temp)
+  local _46 : () (temp)
+  bb13:
+    assign _44 = use[;](const(8))
+    call _45 = body#1(copy(_44))
+    assign _46 = use[;](unit)
+    return operand=- targets=-1,-1 cases=[] code="" message=""
+body #3 add -> i64 entry=bb14
+  local _47 self: Item (param)
+  local _48 k: i64 (param)
+  local _49 : i64 (temp)
+  local _50 : i64 (temp)
+  local _51 : i64 (temp)
+  local _52 : Item (temp)
+  local _53 : i64 (temp)
+  local _54 : i64 (temp)
+  bb14:
+    assign _49 = use[;](copy(_47.field(0,variant=-1,def=7)))
+    assign _50 = use[;](copy(_48))
+    assign _51 = binary[+;](copy(_49), copy(_50))
+    assign _47.field(0,variant=-1,def=7) = use[;](copy(_51))
+    assign _52 = use[;](copy(_47))
+    assign _53 = use[;](copy(_52.field(0,variant=-1,def=7)))
+    assign _54 = use[;](copy(_53))
+    goto operand=- targets=15,-1 cases=[] code="" message=""
+  bb15:
+    return operand=copy(_54) targets=-1,-1 cases=[] code="" message=""
+body #4 name -> str entry=bb16
+  local _55 self: Item (param)
+  local _56 : str (temp)
+  local _57 : str (temp)
+  bb16:
+    assign _56 = use[;](str("item"))
+    assign _57 = use[;](copy(_56))
+    goto operand=- targets=17,-1 cases=[] code="" message=""
+  bb17:
+    return operand=copy(_57) targets=-1,-1 cases=[] code="" message=""
+body #5 title -> str entry=bb18
+  local _58 x: Item (param)
+  local _59 : Item (temp)
+  local _60 : str (temp)
+  local _61 : str (temp)
+  bb18:
+    assign _59 = use[;](copy(_58))
+    call _60 = body#4(copy(_59))
+    assign _61 = use[;](copy(_60))
+    goto operand=- targets=19,-1 cases=[] code="" message=""
+  bb19:
+    return operand=copy(_61) targets=-1,-1 cases=[] code="" message=""

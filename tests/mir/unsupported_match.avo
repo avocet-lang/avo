@@ -1,7 +1,0 @@
-fn main() {
-    let xs = [1, 2]
-    let n = match xs.len {
-        0 => 0
-        _ => xs.is_empty().to_str().len
-    }
-}

@@ -1,0 +1,14 @@
+enum E { A(i64) B C { s: str } }
+fn main() {
+    for Some(v) in [Some(1), none, Some(3)] { println("{v}") }
+    for (1, b) in [(1, "x"), (2, "y"), (1, "z")] { println(b) }
+    let m = {"a": Some(1), "b": none}
+    for (k, Some(v)) in m { println("{k}{v}") }
+    for ("b", v) in m { println("{v ?? 0}") }
+    for (_, none) in m { println("n") }
+    for i in 0..5 by 2 { println("{i}") }
+    let es = [E.A(1), E.B, E.C { s: "cc" }] for E.C { s } in es { println(s) }
+    for true in [true, false] { defer println("d") println("t") }
+    for Ok((a, _)) in [Ok((1, 2)), Err("x")] { println("{a}") }
+    for _ in m { println("u") }
+}

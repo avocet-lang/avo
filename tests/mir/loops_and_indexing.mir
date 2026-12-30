@@ -97,12 +97,10 @@ body #0 sum_all -> i64 entry=bb0
   local _95 : i64 (temp)
   local _96 : i64 (temp)
   local _97 : i64 (temp)
-  local _98 : i64 (temp)
+  local _98 : () (temp)
   local _99 : i64 (temp)
-  local _100 : () (temp)
+  local _100 : i64 (temp)
   local _101 : i64 (temp)
-  local _102 : i64 (temp)
-  local _103 : i64 (temp)
   bb0:
     assign _11 = use[;](copy(_0))
     assign _12 = len[;](copy(_11))
@@ -260,30 +258,28 @@ body #0 sum_all -> i64 entry=bb0
   bb26:
     assign _91 = use[;](copy(_89))
     assign _92 = use[;](copy(_87.index(copy(_91))))
-    assign _93 = use[;](copy(_92.tuple(0,variant=-1,def=-1)))
     storage_live _9
-    assign _9 = use[;](copy(_93))
-    assign _94 = use[;](copy(_92.tuple(1,variant=-1,def=-1)))
+    assign _9 = use[;](copy(_92.tuple(0,variant=-1,def=-1)))
     storage_live _10
-    assign _10 = use[;](copy(_94))
-    assign _95 = use[;](copy(_4))
-    assign _96 = use[;](copy(_9))
-    assign _97 = use[;](copy(_10))
-    assign _98 = binary[+;](copy(_96), copy(_97))
-    assign _99 = binary[+;](copy(_95), copy(_98))
-    assign _4 = use[;](copy(_99))
-    assign _100 = use[;](unit)
+    assign _10 = use[;](copy(_92.tuple(1,variant=-1,def=-1)))
+    assign _93 = use[;](copy(_4))
+    assign _94 = use[;](copy(_9))
+    assign _95 = use[;](copy(_10))
+    assign _96 = binary[+;](copy(_94), copy(_95))
+    assign _97 = binary[+;](copy(_93), copy(_96))
+    assign _4 = use[;](copy(_97))
+    assign _98 = use[;](unit)
     storage_dead _10
     storage_dead _9
-    assign _101 = binary[+;](copy(_89), const(1))
-    assign _89 = use[;](copy(_101))
+    assign _99 = binary[+;](copy(_89), const(1))
+    assign _89 = use[;](copy(_99))
     goto operand=- targets=25,-1 cases=[] code="" message=""
   bb27:
-    assign _102 = use[;](copy(_4))
-    assign _103 = use[;](copy(_102))
+    assign _100 = use[;](copy(_4))
+    assign _101 = use[;](copy(_100))
     goto operand=- targets=30,-1 cases=[] code="" message=""
   bb28:
-    return operand=copy(_103) targets=-1,-1 cases=[] code="" message=""
+    return operand=copy(_101) targets=-1,-1 cases=[] code="" message=""
   bb29:
     storage_dead _4
     goto operand=- targets=28,-1 cases=[] code="" message=""
@@ -291,31 +287,31 @@ body #0 sum_all -> i64 entry=bb0
     storage_dead _6
     goto operand=- targets=29,-1 cases=[] code="" message=""
 body #1 main -> () entry=bb31
-  local _104 : i64 (temp)
+  local _102 : i64 (temp)
+  local _103 : i64 (temp)
+  local _104 : [i64] (temp)
   local _105 : i64 (temp)
-  local _106 : [i64] (temp)
-  local _107 : i64 (temp)
-  local _108 : i64 (temp)
-  local _109 : (i64, i64) (temp)
-  local _110 : [(i64, i64)] (temp)
-  local _111 : str (temp)
-  local _112 : i64 (temp)
-  local _113 : {str: i64} (temp)
-  local _114 : str (temp)
-  local _115 : i64 (temp)
-  local _116 : () (temp)
+  local _106 : i64 (temp)
+  local _107 : (i64, i64) (temp)
+  local _108 : [(i64, i64)] (temp)
+  local _109 : str (temp)
+  local _110 : i64 (temp)
+  local _111 : {str: i64} (temp)
+  local _112 : str (temp)
+  local _113 : i64 (temp)
+  local _114 : () (temp)
   bb31:
-    assign _104 = use[;](const(1))
-    assign _105 = use[;](const(2))
-    assign _106 = list[;0,1](copy(_104), copy(_105))
-    assign _107 = use[;](const(3))
-    assign _108 = use[;](const(4))
-    assign _109 = tuple[;0,1](copy(_107), copy(_108))
-    assign _110 = list[;0](copy(_109))
-    assign _111 = use[;](str("k"))
-    assign _112 = use[;](const(5))
-    assign _113 = map[;](copy(_111), copy(_112))
-    assign _114 = use[;](str("hi"))
-    call _115 = body#0(copy(_106), copy(_110), copy(_113), copy(_114))
-    assign _116 = use[;](unit)
+    assign _102 = use[;](const(1))
+    assign _103 = use[;](const(2))
+    assign _104 = list[;0,1](copy(_102), copy(_103))
+    assign _105 = use[;](const(3))
+    assign _106 = use[;](const(4))
+    assign _107 = tuple[;0,1](copy(_105), copy(_106))
+    assign _108 = list[;0](copy(_107))
+    assign _109 = use[;](str("k"))
+    assign _110 = use[;](const(5))
+    assign _111 = map[;](copy(_109), copy(_110))
+    assign _112 = use[;](str("hi"))
+    call _113 = body#0(copy(_104), copy(_108), copy(_111), copy(_112))
+    assign _114 = use[;](unit)
     return operand=- targets=-1,-1 cases=[] code="" message=""

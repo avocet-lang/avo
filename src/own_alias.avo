@@ -815,6 +815,7 @@ fn is_fresh_alloc_builtin_id(bid: i64) -> bool {
         or (bid >= mir.BUILTIN_STR_TRIM and bid <= mir.BUILTIN_STR_SLICE)
         or bid == mir.BUILTIN_STR_PAD_LEFT
         or bid == mir.BUILTIN_STR_PAD_RIGHT
+        or bid == mir.BUILTIN_STR_CHAR_AT
         or (bid >= mir.BUILTIN_LIST_SLICE and bid <= mir.BUILTIN_LIST_SORTED)
         or bid == mir.BUILTIN_LIST_JOIN
         or bid == mir.BUILTIN_LIST_ENUMERATE
@@ -830,7 +831,7 @@ fn is_non_escaping_builtin_id(bid: i64) -> bool {
     return bid == mir.BUILTIN_PRINT
         or bid == mir.BUILTIN_PRINTLN
         or (bid >= mir.BUILTIN_NUM_TO_STR and bid <= mir.BUILTIN_FLOAT_SQRT)
-        or (bid >= mir.BUILTIN_STR_IS_EMPTY and bid <= mir.BUILTIN_STR_PAD_RIGHT)
+        or (bid >= mir.BUILTIN_STR_IS_EMPTY and bid <= mir.BUILTIN_STR_CHAR_AT)
         or bid == mir.BUILTIN_LIST_IS_EMPTY
         or bid == mir.BUILTIN_LIST_CONTAINS
         or bid == mir.BUILTIN_LIST_INDEX_OF

@@ -1,0 +1,50 @@
+enum Shape { Circle(f64) Rect { w: i64, h: i64 } Empty Tag(str, i64) }
+fn area(s: Shape) -> i64 {
+    return match s {
+        Shape.Circle(r) => i64(r * r)
+        Shape.Rect { w, h } => w * h
+        Shape.Empty => 0
+        Shape.Tag(name, n) => name.len + n
+    }
+}
+fn classify(n: i64) -> str {
+    match n {
+        0 => return "zero"
+        1 => return "one"
+        -5 => return "minus five"
+        0x10 => return "sixteen"
+        k => { if k > 100 { return "big" } return "other {k}" }
+    }
+}
+fn parse_all(xs: [str]) -> i64? {
+    let mut total = 0
+    for x in xs { total += x.parse_int()? }
+    return Some(total)
+}
+fn half(n: i64) -> Result<i64, str> { if n % 2 == 1 { return Err("odd {n}") } return Ok(n / 2) }
+fn quarter(n: i64) -> Result<str, str> { let h = half(n)? let q = half(h)? return Ok("q={q}") }
+fn show(r: Result<str, str>) -> str { return match r { Ok(s) => "ok {s}" Err(e) => "err {e}" } }
+fn nest(p: (i64?, Result<bool, str>)) -> str {
+    return match p {
+        (Some(1), Ok(true)) => "a"
+        (Some(n), Ok(b)) => "b {n} {b}"
+        (none, Ok(false)) => "c"
+        (none, Ok(true)) => "d"
+        (_, Err("x")) => "e"
+        (_, Err(m)) => "f {m}"
+    }
+}
+fn main() {
+    println("{area(Shape.Circle(2.5))} {area(Shape.Rect { w: 3, h: 4 })} {area(Shape.Empty)} {area(Shape.Tag("abc", 9))}")
+    for n in [0, 1, -5, 16, 7, 1000] { println(classify(n)) }
+    println("{parse_all(["1", "2", "3"]) ?? -1} {parse_all(["1", "x", "3"]) ?? -1}")
+    println(show(quarter(8))) println(show(quarter(6))) println(show(quarter(3)))
+    println(nest((Some(1), Ok(true)))) println(nest((Some(1), Ok(false)))) println(nest((none, Ok(false))))
+    println(nest((none, Ok(true)))) println(nest((none, Err("x")))) println(nest((Some(4), Err("y"))))
+    let m = {"a": 1, "b": 2, "c": 3}
+    let mut sum = 0
+    let mut keys: [str] = []
+    for (k, v) in m { sum += v keys.push(k) }
+    println("{sum} {keys.sorted().join(",")}")
+    for ch in "aé한😀" { println(ch) }
+}

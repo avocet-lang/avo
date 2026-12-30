@@ -13,7 +13,7 @@
    - `mut` 인자는 변경 가능한 지역 또는 그 필드·튜플 원소·리스트 원소·맵 항목이다. 수신자와 인덱스는 인자 순서로 한 번 평가하며, 위치 검사와 호출은 나머지 인자 평가 이후다. 불변 위치 변경은 `E2042`다.
 2. **수신자와 `match` scrutinee:**
    - 일반 수신자는 읽기 전용 값이고 `mut self` 수신자는 변경 위치다. 일반 인자가 수신자의 일부를 읽어도 평가 시점 스냅샷을 유지한다(기준 컴파일러와 `tests/check/lifetime_receiver_snapshot.avo`로 대조).
-   - `match`의 scrutinee는 한 번 평가한 값이며 갈래 바인딩은 논리적 사본이다(`tests/check/lifetime_match_snapshot.avo` 대조). 사용자 메서드와 `match`의 MIR lowering은 후속 범위(`E4017`)다.
+   - `match`의 scrutinee는 한 번 평가한 값이며 갈래 바인딩은 논리적 사본이다(`tests/check/lifetime_match_snapshot.avo` 대조).
 3. **배타적 가변 접근(`E2041`):**
    - 단일 호출에서 두 `mut` 인자(또는 `mut self` 수신자와 `mut` 인자)가 겹치는 위치를 가리키면 `E2041`이다.
    - 같은 루트 지역의 전체 대 필드(`f(p, p.x)`), 동일 경로(`swap(x, x)`, `swap(xs[0], xs[0])`), 동적 인덱스(`swap(xs[i], xs[j])`, `swap(xs[0], xs[i])`)는 겹침으로 거부한다.
@@ -75,7 +75,7 @@
 
 - **Week 13 (별칭과 공유, 구현 완료):** [별칭과 공유](aliasing-and-sharing.md) 및 `src/own_alias.avo`에 경로 충돌 `E2041`과 비트 병렬 공유·유일성 분석(`MutationSite`)을 구현했다.
 - **Week 14 (RC와 COW 계약):** `ReleasePlan`과 `MutationSite`를 소비해 실제 `Dup`·`Drop`·`MakeUnique` 문장을 MIR에 삽입하고, 비대칭 분기 `Drop` 보충 및 변환 전후 불변식을 검증한다.
-- **Week 18+ / Phase 5–8:** `ReleasePlan`의 C11 코드 생성 연결, `match`/`?`/사용자 메서드 lowering의 빌림·해제 통합, FFI 뷰·태스크 스코프·일급 클로저의 `E2043`/`E2044`/`E6010` 런타임·탈출 검사.
+- **Week 18+ / Phase 5–8:** `ReleasePlan`의 C11 코드 생성 연결, FFI 뷰·태스크 스코프·일급 클로저의 `E2043`/`E2044`/`E6010` 런타임·탈출 검사.
 - **미검증 환경:** Linux에서만 검증했으며 Windows 검증은 미수행이다.
 
 스토리지 마커는 같은 지역의 장소 객체를 공유하며, 각 마커 문장은 자신의 발생 위치를 별도로 보존한다. 구조 검증은 같은 본문과 장소에서 성공한 마커 검증 결과를 재사용하고 실패는 각 문장에 대해 반복 보고한다.

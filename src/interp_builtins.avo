@@ -212,7 +212,7 @@ pub fn exec_builtin(
     }
 
     // --- Strings ---
-    if builtin_id >= 20 and builtin_id <= 40 {
+    if builtin_id >= 20 and builtin_id <= 41 {
         let s = a.strings[args[0].ref_id]
         if builtin_id == mir.BUILTIN_STR_IS_EMPTY { return br_ok(interp_val.val_bool(s.is_empty())) }
         if builtin_id == mir.BUILTIN_STR_CONTAINS { return br_ok(interp_val.val_bool(s.contains(a.strings[args[1].ref_id]))) }
@@ -238,6 +238,10 @@ pub fn exec_builtin(
             let mut elems: [interp_val.Val] = []
             for part in parts { elems.push(interp_val.arena_new_str(a, part)) }
             return br_ok(interp_val.arena_new_list(a, ret_ty, elems))
+        }
+        if builtin_id == mir.BUILTIN_STR_CHAR_AT {
+            // `slice` moves its end back to the last complete character of these four bytes.
+            return br_ok(interp_val.arena_new_str(a, s.slice(args[1].i, args[1].i + 4).chars()[0]))
         }
         if builtin_id == mir.BUILTIN_STR_SLICE { return br_ok(interp_val.arena_new_str(a, s.slice(args[1].i, args[2].i))) }
         if builtin_id == mir.BUILTIN_STR_COMPARE { return br_ok(interp_val.val_int(types.TY_I64, s.compare(a.strings[args[1].ref_id]))) }
@@ -482,7 +486,7 @@ pub fn exec_builtin(
     }
 
     // --- Maps ---
-    if builtin_id >= 80 and builtin_id <= 84 {
+    if builtin_id >= 80 and builtin_id <= 86 {
         let mv = args[0]
         let mid = mv.ref_id
         if builtin_id == mir.BUILTIN_MAP_CONTAINS {
@@ -517,6 +521,13 @@ pub fn exec_builtin(
             let _ = a.map_vals[uid].pop()
             if rem_k.ref_id >= 0 { interp_val.val_release(a, rem_k) }
             return br_ok_mut(uniq, interp_val.arena_new_some(a, ret_ty, rem_v))
+        }
+        if builtin_id == mir.BUILTIN_MAP_KEY_AT or builtin_id == mir.BUILTIN_MAP_VALUE_AT {
+            let at = args[1].i
+            if at < 0 or at >= a.map_keys[mid].len { return br_internal("map position out of range") }
+            let v = if builtin_id == mir.BUILTIN_MAP_KEY_AT { a.map_keys[mid][at] } else { a.map_vals[mid][at] }
+            if v.ref_id >= 0 { interp_val.val_retain(a, v) }
+            return br_ok(v)
         }
         if builtin_id == mir.BUILTIN_MAP_KEYS {
             let mut out: [interp_val.Val] = []

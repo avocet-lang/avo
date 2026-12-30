@@ -161,6 +161,14 @@ avo_tagged *avo_map_remove(avo_map *m, const void *key, uint32_t opt) {
     return removed;
 }
 
+static const void *part_at(const avo_map *m, int64_t at, int part) {
+    const avo_desc *d = avo_desc_of(&m->h);
+    return entry_at(m, d, (uint64_t)at) + d->fields[part].offset;
+}
+
+const void *avo_map_key_at(const avo_map *m, int64_t at) { return part_at(m, at, 0); }
+const void *avo_map_value_at(const avo_map *m, int64_t at) { return part_at(m, at, 1); }
+
 avo_list *avo_map_keys(const avo_map *m, uint32_t kind) {
     const avo_desc *d = avo_desc_of(&m->h);
     uint32_t stride = avo_rt_descs[kind].size;
