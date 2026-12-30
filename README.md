@@ -11,23 +11,23 @@ Avo는 Avocet 언어로 작성하는 Avocet 컴파일러 프로젝트입니다. 
 
 Avo는 소스를 C11로 옮기고 외부 C 컴파일러로 실행 파일을 만듭니다. FFI, 태스크, 네트워크 등 표준 라이브러리의 일부는 아직 지원하지 않습니다. Avo 자신을 컴파일한 결과는 아직 검증하지 않았습니다. 주차별 진행은 [개발 일정](docs/schedule.md#진행-현황)에 있습니다. Week 07부터의 결과는 Linux에서만 검증했습니다. 구현된 부분은 다음과 같습니다.
 
-- `src/source.avo`, `src/diag.avo`: 바이트 오프셋 기반 소스 위치, 줄·열(1-based Unicode scalar) 매핑, 진단 구조와 결정적 텍스트 출력
-- `src/token.avo`, `src/lexer.avo`: Avocet 전체 어휘 문법(식별자·키워드·수치 리터럴·이스케이프·삼중 문자열·보간 중첩·중첩 블록/문서 주석·shebang·연산자·어휘 진단)을 처리하는 선형 시간 렉서
-- `src/types.avo`, `docs/design/type-model.md`: 평탄한 배열 기반 인터닝 타입 표(SC-01), 동일성·분류 술어·`u64` 포함 정수 범위·표준 표시 이름
-- `src/ast.avo`, `src/parser*.avo`: 전체 문법의 파서와 평탄한 배열 AST, 구문 진단과 오류 복구
-- `src/ieee754.avo`: RFC-0001 자기 빌드 부분집합을 준수하는 순수 정수(`u64`/`i64`) 기반 IEEE 754 `f32`/`f64` 연산·비교·변환·파싱·Dragon4 최단/고정/과학 형식화 엔진
-- `src/loader.avo`, `src/check*.avo`: 다중 모듈 적재, 이름·타입 분석, 제네릭·트레잇·`impl`, 가변성(`E2042`), 배타적 가변 별칭(`E2041`, 제네릭 트레이트 경계 `mut` 메서드·교차 모듈 상수·진법 정규화 포함), 패턴 완전성, 전체 스칼라 `const` 평가(`E3020`/`E3021`/`E3024`/`E3025`), 불변 리스트 정적 범위 검사(`E3023`), 알려진 0 범위 보폭 거부(`E4001`), 형식 지정자 검사(`E4016`)
-- `src/check_contract.avo`: 계약 절(`requires`·`ensures`·`old`)과 구조체 불변식의 실행 시 검사(`E3012`–`E3014`, [오류와 정리](docs/design/errors-and-cleanup.md))
-- `src/hir.avo`: 타입이 확정된 HIR과 불변식 검증기
-- `src/mir.avo`, `src/lower.avo`, `src/verify.avo`: 값 생성·초기화, 변수·중첩 place 대입, 복합 대입(명세 §5 순서), 일반/`mut` 인자 직접 호출, 반환, 인덱스 읽기/쓰기, `.len`, `if`/`else`·`while`·`match`·범위/리스트/맵/문자열 `for`·`?`·`and`/`or`·`??`/`unwrap_or`·`assert`([실행 순서](docs/design/execution-order.md)), 사용자 메서드와 트레이트 호출, 전체 내장 메서드(`str`/`[T]`/`{K: V}`/수치/`bool`/`Option`/`Result`/`std.math.sqrt`/`range.enumerate`), 인라인 람다/`FnRef` 컬렉션 어댑터, `defer`, `Pool<T>`/`Id<T>`([RFC-0005](docs/rfcs/0005-resources-and-pool-id.md)), 어휘 스코프 `StorageLive`/`StorageDead` 마커의 HIR → MIR 변환과 희소 데이터 흐름 MIR·스코프 검증기(M-01–M-06)
-- `src/interp_val.avo`, `src/interp_ops.avo`, `src/interp_builtins.avo`, `src/interp.avo`: 세대 번호(`gen`)와 활성 객체 수(`live_objects`)를 추적하는 COW 평탄 아레나, 8종 정수 폭(`u64` 전 범위 포함)과 IEEE 754 `f32`/`f64` 연산·변환·형식화, 구조적 동등성(NaN 비반사성), 전체 내장 메서드, 트랩(`E3020`/`E3021`/`E3023`/`E3024`/`E3025`/`E3099`, 종료 코드 `101`), 단계·호출 깊이 제한(100,000 프레임) 및 명시적 RC 검사 모드(`--rc`: 누수·이중 해제·해제 후 사용·공유 객체 제자리 변경 검출)를 갖춘 MIR 참조 인터프리터
-- `src/own.avo`, `src/own_alias.avo`, `src/own_borrow.avo`, `src/own_rc.avo`, `src/own_rc_verify.avo`, `src/own_escape.avo`, `src/own_test.avo`: 타입별 소유권 분류, 희소 CFG 생존 분석과 MIR `Copy`/`Move`/`Borrow` 표시, 이동 상태 불변식 검사, 공유 CFG(`MirCfg`)·메모화 상수 본문 평가(`ConstBodyCache`) 기반 MIR `E2041` 경로 충돌 분석, 비트 병렬 공유·유일성 분석 및 변경 지점 COW 분류(`MutationSite`), 호출·재빌림·반복 빌림 영역 분석, 해제 계획(`ReleasePlan`), 명시적 `Dup`/`Drop`/`MakeUnique` 삽입 패스(`own_rc.insert_rc`, 공유 종료 정리 및 비대칭 임계 간선 분할), 보수적 탈출 분류와 변환 후 모든 CFG 경로의 소유권 균형·유일성·스코프 검증기(`own_rc_verify.verify_rc_program`)
-- `src/layout.avo`: 두 x86-64 대상의 값 슬롯·객체·필드·태그·리스트 stride·맵 엔트리·클로저 캡처 레이아웃 계산
-- `src/release.avo`: 타입별 값 기술자와 해제 지점 계산, C 표 출력([RFC-0004](docs/rfcs/0004-value-descriptors.md))
+- `src/base/source.avo`, `src/base/diag.avo`: 바이트 오프셋 기반 소스 위치, 줄·열(1-based Unicode scalar) 매핑, 진단 구조와 결정적 텍스트 출력
+- `src/syntax/token.avo`, `src/syntax/lexer.avo`: Avocet 전체 어휘 문법(식별자·키워드·수치 리터럴·이스케이프·삼중 문자열·보간 중첩·중첩 블록/문서 주석·shebang·연산자·어휘 진단)을 처리하는 선형 시간 렉서
+- `src/sema/types.avo`, `docs/design/type-model.md`: 평탄한 배열 기반 인터닝 타입 표(SC-01), 동일성·분류 술어·`u64` 포함 정수 범위·표준 표시 이름
+- `src/syntax/ast.avo`, `src/syntax/parser*.avo`: 전체 문법의 파서와 평탄한 배열 AST, 구문 진단과 오류 복구
+- `src/base/ieee754.avo`: RFC-0001 자기 빌드 부분집합을 준수하는 순수 정수(`u64`/`i64`) 기반 IEEE 754 `f32`/`f64` 연산·비교·변환·파싱·Dragon4 최단/고정/과학 형식화 엔진
+- `src/syntax/loader.avo`, `src/sema/check*.avo`: 다중 모듈 적재, 이름·타입 분석, 제네릭·트레잇·`impl`, 가변성(`E2042`), 배타적 가변 별칭(`E2041`, 제네릭 트레이트 경계 `mut` 메서드·교차 모듈 상수·진법 정규화 포함), 패턴 완전성, 전체 스칼라 `const` 평가(`E3020`/`E3021`/`E3024`/`E3025`), 불변 리스트 정적 범위 검사(`E3023`), 알려진 0 범위 보폭 거부(`E4001`), 형식 지정자 검사(`E4016`)
+- `src/sema/check_contract.avo`: 계약 절(`requires`·`ensures`·`old`)과 구조체 불변식의 실행 시 검사(`E3012`–`E3014`, [오류와 정리](docs/design/errors-and-cleanup.md))
+- `src/sema/hir.avo`: 타입이 확정된 HIR과 불변식 검증기
+- `src/ir/mir.avo`, `src/ir/lower.avo`, `src/ir/verify.avo`: 값 생성·초기화, 변수·중첩 place 대입, 복합 대입(명세 §5 순서), 일반/`mut` 인자 직접 호출, 반환, 인덱스 읽기/쓰기, `.len`, `if`/`else`·`while`·`match`·범위/리스트/맵/문자열 `for`·`?`·`and`/`or`·`??`/`unwrap_or`·`assert`([실행 순서](docs/design/execution-order.md)), 사용자 메서드와 트레이트 호출, 전체 내장 메서드(`str`/`[T]`/`{K: V}`/수치/`bool`/`Option`/`Result`/`std.math.sqrt`/`range.enumerate`), 인라인 람다/`FnRef` 컬렉션 어댑터, `defer`, `Pool<T>`/`Id<T>`([RFC-0005](docs/rfcs/0005-resources-and-pool-id.md)), 어휘 스코프 `StorageLive`/`StorageDead` 마커의 HIR → MIR 변환과 희소 데이터 흐름 MIR·스코프 검증기(M-01–M-06)
+- `src/interpreter/interp_val.avo`, `src/interpreter/interp_ops.avo`, `src/interpreter/interp_builtins.avo`, `src/interpreter/interp.avo`: 세대 번호(`gen`)와 활성 객체 수(`live_objects`)를 추적하는 COW 평탄 아레나, 8종 정수 폭(`u64` 전 범위 포함)과 IEEE 754 `f32`/`f64` 연산·변환·형식화, 구조적 동등성(NaN 비반사성), 전체 내장 메서드, 트랩(`E3020`/`E3021`/`E3023`/`E3024`/`E3025`/`E3099`, 종료 코드 `101`), 단계·호출 깊이 제한(100,000 프레임) 및 명시적 RC 검사 모드(`--rc`: 누수·이중 해제·해제 후 사용·공유 객체 제자리 변경 검출)를 갖춘 MIR 참조 인터프리터
+- `src/ownership/own.avo`, `src/ownership/own_alias.avo`, `src/ownership/own_borrow.avo`, `src/ownership/own_rc.avo`, `src/ownership/own_rc_verify.avo`, `src/ownership/own_escape.avo`, `src/ownership/own_test.avo`: 타입별 소유권 분류, 희소 CFG 생존 분석과 MIR `Copy`/`Move`/`Borrow` 표시, 이동 상태 불변식 검사, 공유 CFG(`MirCfg`)·메모화 상수 본문 평가(`ConstBodyCache`) 기반 MIR `E2041` 경로 충돌 분석, 비트 병렬 공유·유일성 분석 및 변경 지점 COW 분류(`MutationSite`), 호출·재빌림·반복 빌림 영역 분석, 해제 계획(`ReleasePlan`), 명시적 `Dup`/`Drop`/`MakeUnique` 삽입 패스(`own_rc.insert_rc`, 공유 종료 정리 및 비대칭 임계 간선 분할), 보수적 탈출 분류와 변환 후 모든 CFG 경로의 소유권 균형·유일성·스코프 검증기(`own_rc_verify.verify_rc_program`)
+- `src/codegen/layout.avo`: 두 x86-64 대상의 값 슬롯·객체·필드·태그·리스트 stride·맵 엔트리·클로저 캡처 레이아웃 계산
+- `src/codegen/release.avo`: 타입별 값 기술자와 해제 지점 계산, C 표 출력([RFC-0004](docs/rfcs/0004-value-descriptors.md))
 - `runtime/avo_rt.h`, `runtime/*.c`: 할당과 트랩([RFC-0003](docs/rfcs/0003-runtime-memory.md)), 참조 계수와 COW, 리스트·맵·문자열·pool 연산([RC와 COW](docs/design/rc-cow.md#런타임-계약))을 맡는 C11 런타임
-- `src/emit_c*.avo`: 소유권 변환을 마친 MIR을 C11로 변환([백엔드 인터페이스](docs/design/backend-interface.md), [호출과 패턴](docs/design/calls-and-patterns.md))
+- `src/codegen/emit_c*.avo`: 소유권 변환을 마친 MIR을 C11로 변환([백엔드 인터페이스](docs/design/backend-interface.md), [호출과 패턴](docs/design/calls-and-patterns.md))
 - `src/build.avo`: 생성한 C 코드와 런타임을 C 컴파일러로 빌드하고 실행([링크 노트](docs/design/link-notes.md))
-- `src/std_ops.avo`, `src/interp_std.avo`, `runtime/avo_sys.c`, `runtime/avo_os_*.c`: `std.fs`(비동기 함수 제외)·`path`·`env`·`io`·`process`·`time`([클로저와 외부 효과](docs/design/closures-and-effects.md))
+- `src/ir/std_ops.avo`, `src/interpreter/interp_std.avo`, `runtime/avo_sys.c`, `runtime/avo_os_*.c`: `std.fs`(비동기 함수 제외)·`path`·`env`·`io`·`process`·`time`([클로저와 외부 효과](docs/design/closures-and-effects.md))
 - `runtime/avo_json.c`, `runtime/avo_url.c`: `std.json`·`url`·`mime`([JSON과 URL](docs/design/json-and-url.md))
 - `src/driver.avo`, `src/main.avo`: 컴파일 단계의 실행, 진단 출력, CLI
 
@@ -44,6 +44,7 @@ export AVOCET_RT_DIR="$PWD/.avocet/week03-pinned-40cfdff/target-linux-opt/debug"
 export AVOCET_BIN="$AVOCET_RT_DIR/avocet"
 ulimit -v 8000000
 timeout 180 "$AVOCET_BIN" test           # 전체 모듈 인라인 테스트 실행
+timeout 180 "$AVOCET_BIN" test --filter sema.check # 이름에 sema.check가 든 테스트만 실행
 timeout 180 "$AVOCET_BIN" build -o target-linux/debug/avo # avo 실행 파일 빌드 (Linux 기준)
 ./target-linux/debug/avo build <file> -o <program> # 실행 파일 빌드 (GCC나 clang 필요)
 ./target-linux/debug/avo run <file>      # 빌드해서 실행
@@ -73,6 +74,7 @@ node scripts/test-abi.mjs --no-build          # 따로 컴파일한 C 코드와�
 node scripts/check-runtime-abi.mjs --no-build # 런타임 기호·소유권 표시·버전 검사 (--write: 기호 목록 갱신)
 node scripts/test-windows-target.mjs --no-build # Windows x64용 코드를 Linux에서 실행해 인터프리터와 대조
 node scripts/test-build.mjs --no-build        # avo build·run·test 명령 검사
+node scripts/check-modules.mjs                # src/의 폴더와 import 방향 검사
 node scripts/check-scale.mjs --no-build       # 컴파일 시간 증가율 검증
 node scripts/check-layout.mjs --no-build      # GCC·clang(Windows 대상 포함) C11 정적 크기·정렬·오프셋 검증
 node scripts/test-runtime.mjs --no-build      # C 런타임 시험(GCC·clang, 검사 빌드, ASan/UBSan)
@@ -81,7 +83,7 @@ node scripts/check-layout.mjs --no-build --sanitize # Linux ASan/UBSan 실행 (L
 node scripts/env-info.mjs --no-build          # 도구와 입력의 버전·해시 출력 (--write: docs/reports/에 기록)
 ```
 
-`avo`는 기존 `avocet`으로 빌드합니다. `avocet build`와 `avocet run`에 `src/main.avo`처럼 파일을 지정하면 그 파일 옆에 캐시 폴더 `src/target`이 생기므로, 저장소 루트에서 위와 같이 파일 없이 실행합니다. `avo build`의 옵션과 환경 변수는 [링크 노트](docs/design/link-notes.md)에 있습니다.
+`avo`는 기존 `avocet`으로 빌드합니다. `avocet build`와 `avocet run`에 `src/main.avo`처럼 파일을 지정하면 그 파일 옆에 캐시 폴더 `src/target`이 생기므로, 저장소 루트에서 위와 같이 파일 없이 실행합니다. `use` 경로의 기준은 진입 파일의 폴더이므로 `src/sema/check.avo` 같은 하위 모듈은 진입 파일로 쓸 수 없습니다. 한 모듈의 테스트는 `--filter`로 고릅니다. `avo build`의 옵션과 환경 변수는 [링크 노트](docs/design/link-notes.md)에 있습니다.
 
 ## 개발 방향
 
@@ -98,20 +100,14 @@ Windows와 Linux를 우선 지원하고, 다른 환경은 안정성과 효율성
 ```text
 avo/
 ├── Avocet.toml                  # 패키지 매니페스트
-├── src/
-│   ├── source.avo, diag.avo     # 소스 위치, 줄·열 매핑, 진단 출력
-│   ├── token.avo, lexer.avo     # 선형 시간 어휘 분석기
-│   ├── types.avo                # 인터닝 타입 표 (SC-01)
-│   ├── ieee754.avo              # 순수 정수 소프트웨어 IEEE 754 f32/f64 엔진
-│   ├── ast*.avo, parser*.avo    # 평탄 배열 AST와 구문 분석기
-│   ├── loader.avo, check*.avo   # 다중 모듈 적재, 타입·상수·정적 경계 검사기
-│   ├── hir.avo                  # 타입 확정 HIR과 불변식 검증기
-│   ├── mir.avo, lower.avo       # 평탄 배열 MIR과 HIR → MIR 변환기
-│   ├── verify.avo               # MIR 구조·선형 시간 초기화·스코프 검증기
-│   ├── own*.avo                 # 소유권 분류·이동·별칭(E2041)·공유/유일성·빌림·RC/COW 변환(`own_rc`) 및 검증(`own_rc_verify`)
-│   ├── interp*.avo              # 세대 번호 기반 COW 평탄 아레나 MIR 참조 인터프리터(RC 검사 모드 포함)와 내장 메서드
-│   ├── layout.avo, release.avo  # 값 배치, 값 기술자와 해제 계획
-│   ├── emit_c*.avo              # MIR → C11
+├── src/                         # 층마다 폴더 하나. 앞의 층만 import한다 (RFC-0001)
+│   ├── base/                    # 소스 위치, 진단 출력, 정수 기반 IEEE 754 연산
+│   ├── syntax/                  # 어휘 분석기, 평탄 배열 AST, 구문 분석기, 다중 모듈 적재
+│   ├── sema/                    # 타입 표, 이름·타입·상수·정적 경계 검사, 타입 확정 HIR
+│   ├── ir/                      # MIR, HIR → MIR 변환, 검증기, 표준 라이브러리 연산 표
+│   ├── interpreter/             # MIR 참조 인터프리터 (RC 검사 모드 포함)
+│   ├── ownership/               # 이동·빌림·별칭·공유 분석, RC/COW 변환과 검증
+│   ├── codegen/                 # 값 배치, 값 기술자와 해제 계획, MIR → C11
 │   ├── driver.avo, build.avo    # 컴파일 단계 실행, C 컴파일과 링크
 │   └── main.avo                 # CLI 진입점
 ├── runtime/                     # C11 런타임과 시험

@@ -1,0 +1,1089 @@
+// Pattern checking, let-destructuring irrefutability (E4012),
+// match exhaustiveness (E4012 naming missing nested cases), and unreachable arm warnings (W4013).
+
+use base.source
+use sema.types
+use syntax.ast
+use sema.hir
+use sema.check_env
+
+// --- Pattern type checking and HIR construction ---
+
+fn resolve_enum_variant_in_pat(
+    c: mut check_env.Checker,
+    path_id: i64,
+) -> (i64, i64, str, source.Span) {
+    // Returns (enum_id, variant_idx, display_name, variant_span); enum_id == -1 on error.
+    let pnode = c.cur_ast.paths[path_id]
+    if pnode.segs_len == 2 {
+        let s0 = c.cur_ast.ident_pool[pnode.segs_start]
+        let s1 = c.cur_ast.ident_pool[pnode.segs_start + 1]
+        let sym_id = check_env.lookup_module_global(c, c.cur_mod_id, s0.name)
+        if sym_id >= 0 {
+            let sym = c.symbols[sym_id]
+            if sym.kind == check_env.SymbolKind.Enum {
+                let en_id = sym.def_idx
+                let en = c.hir.enums[en_id]
+                let vi = check_env.enum_variant_position(c, en_id, s1.name)
+                if vi >= 0 {
+                    return (en_id, vi, en.name + "." + s1.name, s1.span)
+                }
+                check_env.emit_error(
+                    c,
+                    "E4008",
+                    "Unknown variant '{s1.name}' on enum '{en.name}'.",
+                    s1.span,
+                    "unknown variant",
+                )
+                return (-1, -1, "", s1.span)
+            }
+        }
+        check_env.emit_error(
+            c,
+            "E4002",
+            "Undefined enum '{s0.name}'.",
+            s0.span,
+            "unknown enum",
+        )
+        return (-1, -1, "", s1.span)
+    }
+    if pnode.segs_len == 3 {
+        let s0 = c.cur_ast.ident_pool[pnode.segs_start]
+        let s1 = c.cur_ast.ident_pool[pnode.segs_start + 1]
+        let s2 = c.cur_ast.ident_pool[pnode.segs_start + 2]
+        match check_env.lookup_import(c, s0.name) {
+            Some(imp) => {
+                if imp.target_mod_id == -2 {
+                    return (-1, -1, "", s2.span)
+                }
+                if imp.target_mod_id >= 0 {
+                    let sym_id = check_env.lookup_module_global(c, imp.target_mod_id, s1.name)
+                    if sym_id < 0 {
+                        check_env.emit_error(
+                            c,
+                            "E4002",
+                            "Undefined enum '{s1.name}' in module '{imp.mod_path}'.",
+                            s1.span,
+                            "unknown enum",
+                        )
+                        return (-1, -1, "", s2.span)
+                    }
+                    let sym = c.symbols[sym_id]
+                    if sym.kind != check_env.SymbolKind.Enum {
+                        check_env.emit_error(
+                            c,
+                            "E4002",
+                            "'{s1.name}' is not an enum.",
+                            s1.span,
+                            "not an enum",
+                        )
+                        return (-1, -1, "", s2.span)
+                    }
+                    if not sym.is_pub {
+                        check_env.emit_error(
+                            c,
+                            "E4011",
+                            "Enum '{s1.name}' from module '{imp.mod_path}' is private.",
+                            s1.span,
+                            "private enum",
+                        )
+                    }
+                    let en_id = sym.def_idx
+                    let en = c.hir.enums[en_id]
+                    let vi = check_env.enum_variant_position(c, en_id, s2.name)
+                    if vi >= 0 {
+                        return (en_id, vi, s0.name + "." + en.name + "." + s2.name, s2.span)
+                    }
+                    check_env.emit_error(
+                        c,
+                        "E4008",
+                        "Unknown variant '{s2.name}' on enum '{en.canonical_name}'.",
+                        s2.span,
+                        "unknown variant",
+                    )
+                    return (-1, -1, "", s2.span)
+                }
+            }
+            none => {}
+        }
+    }
+    let full = ast.ast_path_string(c.cur_ast, path_id)
+    check_env.emit_error(c, "E4002", "Undefined pattern path '{full}'.", pnode.span, "unknown pattern")
+    return (-1, -1, "", pnode.span)
+}
+
+fn enum_subst_from_expect(c: check_env.Checker, en_id: i64, expect_ty: i64) -> (i64, [i64]) {
+    let en = c.hir.enums[en_id]
+    if en.gparams_count == 0 {
+        return (en.ty, [])
+    }
+    if expect_ty >= 0 and expect_ty < c.hir.types.entries.len {
+        let e = c.hir.types.entries[expect_ty]
+        if e.tag == types.TypeTag.Enum and e.name == en.canonical_name and e.args_len == en.gparams_count {
+            return (expect_ty, types.type_args_of(c.hir.types, expect_ty))
+        }
+    }
+    return (en.ty, [])
+}
+
+pub fn check_pat(c: mut check_env.Checker, pat_id: i64, expect_ty: i64, is_mut: bool) -> i64 {
+    if pat_id < 0 {
+        return hir.hir_add_pat(c.hir, hir.hir_make_pat(hir.HirPatKind.Error, types.TY_ERROR, source.span_point(c.cur_mod_id, 0)))
+    }
+    let p = c.cur_ast.pats[pat_id]
+    match p.kind {
+        ast.PatKind.Error => {
+            return hir.hir_add_pat(c.hir, hir.hir_make_pat(hir.HirPatKind.Error, types.TY_ERROR, p.span))
+        }
+        ast.PatKind.Wildcard => {
+            let ty = if expect_ty >= 0 { expect_ty } else { types.TY_ERROR }
+            return hir.hir_add_pat(c.hir, hir.hir_make_pat(hir.HirPatKind.Wildcard, ty, p.span))
+        }
+        ast.PatKind.Ident => {
+            let ty = if expect_ty >= 0 { expect_ty } else { types.TY_ERROR }
+            let lid = hir.hir_add_local(c.hir, p.text, ty, is_mut, p.span)
+            let _ = check_env.define_symbol(
+                c,
+                p.text,
+                check_env.SymbolKind.Local,
+                ty,
+                is_mut,
+                false,
+                lid,
+                p.span,
+                pat_id,
+            )
+            let mut hp = hir.hir_make_pat(hir.HirPatKind.Binding, ty, p.span)
+            hp.local_id = lid
+            hp.text = p.text
+            return hir.hir_add_pat(c.hir, hp)
+        }
+        ast.PatKind.IntLit => {
+            let ty = if expect_ty >= 0 and types.type_is_int(expect_ty) { expect_ty } else { types.TY_I64 }
+            if expect_ty >= 0 and expect_ty != types.TY_ERROR and not types.type_is_int(expect_ty) {
+                let es = types.type_display(c.hir.types, expect_ty)
+                check_env.emit_error(c, "E4001", "Integer pattern cannot match type '{es}'.", p.span, "expected '{es}'")
+            } else if not types.type_int_literal_fits(ty, p.text) {
+                let ts = types.type_display(c.hir.types, ty)
+                check_env.emit_error(c, "E4001", "Integer literal '{p.text}' does not fit in '{ts}'.", p.span, "out of range")
+            }
+            let mut hp = hir.hir_make_pat(hir.HirPatKind.IntLit, ty, p.span)
+            hp.text = p.text
+            return hir.hir_add_pat(c.hir, hp)
+        }
+        ast.PatKind.FloatLit => {
+            let ty = if expect_ty >= 0 and types.type_is_float(expect_ty) { expect_ty } else { types.TY_F64 }
+            if expect_ty >= 0 and expect_ty != types.TY_ERROR and not types.type_is_float(expect_ty) {
+                let es = types.type_display(c.hir.types, expect_ty)
+                check_env.emit_error(c, "E4001", "Float pattern cannot match type '{es}'.", p.span, "expected '{es}'")
+            }
+            let mut hp = hir.hir_make_pat(hir.HirPatKind.FloatLit, ty, p.span)
+            hp.text = p.text
+            return hir.hir_add_pat(c.hir, hp)
+        }
+        ast.PatKind.StringLit => {
+            if expect_ty >= 0 and expect_ty != types.TY_ERROR and expect_ty != types.TY_STR {
+                let es = types.type_display(c.hir.types, expect_ty)
+                check_env.emit_error(c, "E4001", "String pattern cannot match type '{es}'.", p.span, "expected '{es}'")
+            }
+            let mut hp = hir.hir_make_pat(hir.HirPatKind.StringLit, types.TY_STR, p.span)
+            hp.text = p.text
+            return hir.hir_add_pat(c.hir, hp)
+        }
+        ast.PatKind.BoolLit => {
+            if expect_ty >= 0 and expect_ty != types.TY_ERROR and expect_ty != types.TY_BOOL {
+                let es = types.type_display(c.hir.types, expect_ty)
+                check_env.emit_error(c, "E4001", "Bool pattern cannot match type '{es}'.", p.span, "expected '{es}'")
+            }
+            let mut hp = hir.hir_make_pat(hir.HirPatKind.BoolLit, types.TY_BOOL, p.span)
+            hp.flag = p.flag
+            return hir.hir_add_pat(c.hir, hp)
+        }
+        ast.PatKind.NoneLit => {
+            if expect_ty >= 0 and expect_ty != types.TY_ERROR and not types.type_is_option(c.hir.types, expect_ty) {
+                let es = types.type_display(c.hir.types, expect_ty)
+                check_env.emit_error(c, "E4001", "'none' pattern requires an optional type, found '{es}'.", p.span, "expected optional type")
+                return hir.hir_add_pat(c.hir, hir.hir_make_pat(hir.HirPatKind.Error, types.TY_ERROR, p.span))
+            }
+            let ty = if expect_ty >= 0 and types.type_is_option(c.hir.types, expect_ty) {
+                expect_ty
+            } else {
+                types.type_option(c.hir.types, types.TY_ERROR)
+            }
+            return hir.hir_add_pat(c.hir, hir.hir_make_pat(hir.HirPatKind.NoneLit, ty, p.span))
+        }
+        ast.PatKind.Tuple => {
+            if p.list_len == 0 {
+                if expect_ty >= 0 and expect_ty != types.TY_ERROR and expect_ty != types.TY_UNIT {
+                    let es = types.type_display(c.hir.types, expect_ty)
+                    check_env.emit_error(c, "E4001", "Unit pattern '()' cannot match type '{es}'.", p.span, "expected '{es}'")
+                }
+                return hir.hir_add_pat(c.hir, hir.hir_make_pat(hir.HirPatKind.Tuple, types.TY_UNIT, p.span))
+            }
+            let mut elem_tys: [i64] = []
+            if expect_ty >= 0 and types.type_is_tuple(c.hir.types, expect_ty) {
+                elem_tys = types.type_args_of(c.hir.types, expect_ty)
+                if elem_tys.len != p.list_len {
+                    check_env.emit_error(
+                        c,
+                        "E4003",
+                        "Tuple pattern has {p.list_len} element(s), but matched tuple has {elem_tys.len}.",
+                        p.span,
+                        "tuple arity mismatch",
+                    )
+                }
+            } else if expect_ty >= 0 and expect_ty != types.TY_ERROR {
+                let es = types.type_display(c.hir.types, expect_ty)
+                check_env.emit_error(c, "E4001", "Tuple pattern cannot match type '{es}'.", p.span, "expected tuple type")
+            }
+            let mut child_ids: [i64] = []
+            let mut out_tys: [i64] = []
+            let mut i: i64 = 0
+            while i < p.list_len {
+                let c_exp = if i < elem_tys.len { elem_tys[i] } else { types.TY_ERROR }
+                let cid = check_pat(c, c.cur_ast.id_pool[p.list_start + i], c_exp, is_mut)
+                child_ids.push(cid)
+                out_tys.push(c.hir.pats[cid].ty)
+                i += 1
+            }
+            let (ls, ll) = hir.hir_push_ids(c.hir, child_ids)
+            let tup_ty = if expect_ty >= 0 and types.type_is_tuple(c.hir.types, expect_ty) {
+                expect_ty
+            } else {
+                types.type_tuple(c.hir.types, out_tys)
+            }
+            let mut hp = hir.hir_make_pat(hir.HirPatKind.Tuple, tup_ty, p.span)
+            hp.list_start = ls
+            hp.list_len = ll
+            return hir.hir_add_pat(c.hir, hp)
+        }
+        ast.PatKind.Variant => {
+            let pnode = c.cur_ast.paths[p.path_id]
+            if pnode.segs_len == 1 {
+                let seg = c.cur_ast.ident_pool[pnode.segs_start]
+                if seg.name == "Some" {
+                    let mut inner_exp = types.TY_ERROR
+                    if expect_ty >= 0 and expect_ty != types.TY_ERROR {
+                        match types.type_unwrap_option(c.hir.types, expect_ty) {
+                            Some(in_ty) => { inner_exp = in_ty }
+                            none => {
+                                let es = types.type_display(c.hir.types, expect_ty)
+                                check_env.emit_error(c, "E4001", "'Some' pattern requires an optional type, found '{es}'.", p.span, "expected optional type")
+                            }
+                        }
+                    }
+                    if p.list_len != 1 {
+                        check_env.emit_error(c, "E4003", "'Some' pattern expects 1 argument, found {p.list_len}.", p.span, "expected 1 argument")
+                        return hir.hir_add_pat(c.hir, hir.hir_make_pat(hir.HirPatKind.Error, types.TY_ERROR, p.span))
+                    }
+                    let inner_pat = check_pat(c, c.cur_ast.id_pool[p.list_start], inner_exp, is_mut)
+                    let ty = if expect_ty >= 0 and types.type_is_option(c.hir.types, expect_ty) {
+                        expect_ty
+                    } else {
+                        types.type_option(c.hir.types, c.hir.pats[inner_pat].ty)
+                    }
+                    let mut hp = hir.hir_make_pat(hir.HirPatKind.Some, ty, p.span)
+                    hp.node0 = inner_pat
+                    return hir.hir_add_pat(c.hir, hp)
+                }
+                if seg.name == "Ok" or seg.name == "Err" {
+                    let is_ok = seg.name == "Ok"
+                    let mut inner_exp = types.TY_ERROR
+                    if expect_ty >= 0 and expect_ty != types.TY_ERROR {
+                        match types.type_unwrap_result(c.hir.types, expect_ty) {
+                            Some((ok_t, err_t)) => {
+                                inner_exp = if is_ok { ok_t } else { err_t }
+                            }
+                            none => {
+                                let es = types.type_display(c.hir.types, expect_ty)
+                                check_env.emit_error(c, "E4001", "'{seg.name}' pattern requires 'Result<T, E>', found '{es}'.", p.span, "expected Result type")
+                            }
+                        }
+                    }
+                    if p.list_len != 1 {
+                        check_env.emit_error(c, "E4003", "'{seg.name}' pattern expects 1 argument, found {p.list_len}.", p.span, "expected 1 argument")
+                        return hir.hir_add_pat(c.hir, hir.hir_make_pat(hir.HirPatKind.Error, types.TY_ERROR, p.span))
+                    }
+                    let inner_pat = check_pat(c, c.cur_ast.id_pool[p.list_start], inner_exp, is_mut)
+                    let ty = if expect_ty >= 0 and types.type_is_result(c.hir.types, expect_ty) {
+                        expect_ty
+                    } else if is_ok {
+                        types.type_result(c.hir.types, c.hir.pats[inner_pat].ty, types.TY_ERROR)
+                    } else {
+                        types.type_result(c.hir.types, types.TY_ERROR, c.hir.pats[inner_pat].ty)
+                    }
+                    let kind = if is_ok { hir.HirPatKind.Ok } else { hir.HirPatKind.Err }
+                    let mut hp = hir.hir_make_pat(kind, ty, p.span)
+                    hp.node0 = inner_pat
+                    return hir.hir_add_pat(c.hir, hp)
+                }
+            }
+
+            let (en_id, vi, disp, _) = resolve_enum_variant_in_pat(c, p.path_id)
+            if en_id < 0 {
+                return hir.hir_add_pat(c.hir, hir.hir_make_pat(hir.HirPatKind.Error, types.TY_ERROR, p.span))
+            }
+            check_env.record_api_use_key(c, "enum:" + en_id.to_str(), c.cur_ast.paths[p.path_id].span)
+            let en = c.hir.enums[en_id]
+            let v = c.hir.enum_variants[en.variants_start + vi]
+            let (inst_en_ty, subst) = enum_subst_from_expect(c, en_id, expect_ty)
+            if expect_ty >= 0 and expect_ty != types.TY_ERROR and expect_ty != inst_en_ty {
+                let es = types.type_display(c.hir.types, expect_ty)
+                let as_s = types.type_display(c.hir.types, inst_en_ty)
+                check_env.emit_error(c, "E4001", "Enum pattern '{disp}' has type '{as_s}', expected '{es}'.", p.span, "expected '{es}'")
+            }
+            if v.kind == ast.EnumVariantKind.Unit {
+                if p.list_len > 0 {
+                    check_env.emit_error(c, "E4003", "Unit variant '{disp}' takes no payload patterns.", p.span, "unexpected payload")
+                }
+                let mut hp = hir.hir_make_pat(hir.HirPatKind.EnumUnit, inst_en_ty, p.span)
+                hp.enum_id = en_id
+                hp.variant_idx = vi
+                hp.text = disp
+                return hir.hir_add_pat(c.hir, hp)
+            }
+            if v.kind == ast.EnumVariantKind.Tuple {
+                if p.list_len != v.payload_len {
+                    check_env.emit_error(c, "E4003", "Variant '{disp}' expects {v.payload_len} payload pattern(s), found {p.list_len}.", p.span, "payload arity mismatch")
+                }
+                let mut child_ids: [i64] = []
+                let mut i: i64 = 0
+                while i < p.list_len {
+                    let raw_pt = if i < v.payload_len { c.hir.variant_payload_tys[v.payload_start + i] } else { types.TY_ERROR }
+                    let pt = if subst.is_empty() { raw_pt } else { types.type_substitute(c.hir.types, raw_pt, subst) }
+                    child_ids.push(check_pat(c, c.cur_ast.id_pool[p.list_start + i], pt, is_mut))
+                    i += 1
+                }
+                let (ls, ll) = hir.hir_push_ids(c.hir, child_ids)
+                let mut hp = hir.hir_make_pat(hir.HirPatKind.EnumTuple, inst_en_ty, p.span)
+                hp.enum_id = en_id
+                hp.variant_idx = vi
+                hp.text = disp
+                hp.list_start = ls
+                hp.list_len = ll
+                return hir.hir_add_pat(c.hir, hp)
+            }
+            // Struct variant matched without `{ ... }`
+            check_env.emit_error(c, "E4001", "Struct variant '{disp}' must be matched with '{{ ... }}'.", p.span, "expected struct variant pattern")
+            return hir.hir_add_pat(c.hir, hir.hir_make_pat(hir.HirPatKind.Error, types.TY_ERROR, p.span))
+        }
+        ast.PatKind.Struct => {
+            let (en_id, vi, disp, _) = resolve_enum_variant_in_pat(c, p.path_id)
+            if en_id < 0 {
+                return hir.hir_add_pat(c.hir, hir.hir_make_pat(hir.HirPatKind.Error, types.TY_ERROR, p.span))
+            }
+            check_env.record_api_use_key(c, "enum:" + en_id.to_str(), c.cur_ast.paths[p.path_id].span)
+            let en = c.hir.enums[en_id]
+            let v = c.hir.enum_variants[en.variants_start + vi]
+            let (inst_en_ty, subst) = enum_subst_from_expect(c, en_id, expect_ty)
+            if expect_ty >= 0 and expect_ty != types.TY_ERROR and expect_ty != inst_en_ty {
+                let es = types.type_display(c.hir.types, expect_ty)
+                let as_s = types.type_display(c.hir.types, inst_en_ty)
+                check_env.emit_error(c, "E4001", "Enum pattern '{disp}' has type '{as_s}', expected '{es}'.", p.span, "expected '{es}'")
+            }
+            if v.kind != ast.EnumVariantKind.Struct {
+                check_env.emit_error(c, "E4001", "Variant '{disp}' is not a struct variant.", p.span, "not a struct variant")
+                return hir.hir_add_pat(c.hir, hir.hir_make_pat(hir.HirPatKind.Error, types.TY_ERROR, p.span))
+            }
+            let mut hfps: [hir.HirFieldPat] = []
+            let mut i: i64 = 0
+            while i < p.list_len {
+                let fp = c.cur_ast.field_pats[p.list_start + i]
+                let found_idx = check_env.variant_field_position(c, en.variants_start + vi, fp.name.name)
+                let found_ty = if found_idx >= 0 {
+                    types.type_substitute(c.hir.types, c.hir.variant_fields[v.fields_start + found_idx].ty, subst)
+                } else {
+                    types.TY_ERROR
+                }
+                if found_idx < 0 {
+                    check_env.emit_error(c, "E4008", "Unknown field '{fp.name.name}' on struct variant '{disp}'.", fp.name.span, "unknown field")
+                }
+                let sub_pat = if fp.pat >= 0 {
+                    check_pat(c, fp.pat, found_ty, is_mut)
+                } else {
+                    // Shorthand `{ x }` binds `x` to field `x`.
+                    let lid = hir.hir_add_local(c.hir, fp.name.name, found_ty, is_mut, fp.name.span)
+                    let _ = check_env.define_symbol(
+                        c,
+                        fp.name.name,
+                        check_env.SymbolKind.Local,
+                        found_ty,
+                        is_mut,
+                        false,
+                        lid,
+                        fp.name.span,
+                        pat_id,
+                    )
+                    let mut bp = hir.hir_make_pat(hir.HirPatKind.Binding, found_ty, fp.name.span)
+                    bp.local_id = lid
+                    bp.text = fp.name.name
+                    hir.hir_add_pat(c.hir, bp)
+                }
+                hfps.push(hir.HirFieldPat {
+                    name: fp.name.name,
+                    field_idx: found_idx,
+                    pat_id: sub_pat,
+                    span: fp.span,
+                })
+                i += 1
+            }
+            let (ls, ll) = hir.hir_push_field_pats(c.hir, hfps)
+            let mut hp = hir.hir_make_pat(hir.HirPatKind.EnumStruct, inst_en_ty, p.span)
+            hp.enum_id = en_id
+            hp.variant_idx = vi
+            hp.text = disp
+            hp.list_start = ls
+            hp.list_len = ll
+            return hir.hir_add_pat(c.hir, hp)
+        }
+    }
+}
+
+pub fn pat_is_irrefutable(h: hir.HirProgram, pat_id: i64) -> bool {
+    if pat_id < 0 or pat_id >= h.pats.len {
+        return true
+    }
+    let p = h.pats[pat_id]
+    return match p.kind {
+        hir.HirPatKind.Wildcard => true
+        hir.HirPatKind.Binding => true
+        hir.HirPatKind.Error => true
+        hir.HirPatKind.Tuple => {
+            let mut i: i64 = 0
+            while i < p.list_len {
+                if not pat_is_irrefutable(h, h.id_pool[p.list_start + i]) {
+                    return false
+                }
+                i += 1
+            }
+            return true
+        }
+        _ => false
+    }
+}
+
+// --- Match Exhaustiveness (E4012) & Reachability (W4013) via Maranget pattern matrix ---
+
+// Flat pattern node pool for exhaustiveness analysis.
+enum MPatKind {
+    Wild
+    BoolTrue
+    BoolFalse
+    OptSome
+    OptNone
+    ResOk
+    ResErr
+    Tuple
+    EnumVar
+    Lit
+}
+
+struct MPat {
+    kind: MPatKind
+    tag: str
+    args_start: i64
+    args_len: i64
+}
+
+struct MatCtx {
+    pats: [MPat]
+    args: [i64]
+    wild_id: i64
+}
+
+fn mat_ctx_new() -> MatCtx {
+    let w = MPat { kind: MPatKind.Wild, tag: "_", args_start: 0, args_len: 0 }
+    return MatCtx { pats: [w], args: [], wild_id: 0 }
+}
+
+fn mat_add(ctx: mut MatCtx, kind: MPatKind, tag: str, sub: [i64]) -> i64 {
+    let start = ctx.args.len
+    for s in sub {
+        ctx.args.push(s)
+    }
+    let id = ctx.pats.len
+    ctx.pats.push(MPat { kind: kind, tag: tag, args_start: start, args_len: sub.len })
+    return id
+}
+
+fn lower_hir_pat(ctx: mut MatCtx, h: hir.HirProgram, pat_id: i64) -> i64 {
+    if pat_id < 0 or pat_id >= h.pats.len {
+        return ctx.wild_id
+    }
+    let p = h.pats[pat_id]
+    return match p.kind {
+        hir.HirPatKind.Wildcard => ctx.wild_id
+        hir.HirPatKind.Binding => ctx.wild_id
+        hir.HirPatKind.Error => ctx.wild_id
+        hir.HirPatKind.BoolLit => {
+            if p.flag { mat_add(ctx, MPatKind.BoolTrue, "true", []) } else { mat_add(ctx, MPatKind.BoolFalse, "false", []) }
+        }
+        hir.HirPatKind.NoneLit => mat_add(ctx, MPatKind.OptNone, "none", [])
+        hir.HirPatKind.Some => {
+            let inner = lower_hir_pat(ctx, h, p.node0)
+            mat_add(ctx, MPatKind.OptSome, "Some", [inner])
+        }
+        hir.HirPatKind.Ok => {
+            let inner = lower_hir_pat(ctx, h, p.node0)
+            mat_add(ctx, MPatKind.ResOk, "Ok", [inner])
+        }
+        hir.HirPatKind.Err => {
+            let inner = lower_hir_pat(ctx, h, p.node0)
+            mat_add(ctx, MPatKind.ResErr, "Err", [inner])
+        }
+        hir.HirPatKind.Tuple => {
+            let mut subs: [i64] = []
+            let mut i: i64 = 0
+            while i < p.list_len {
+                subs.push(lower_hir_pat(ctx, h, h.id_pool[p.list_start + i]))
+                i += 1
+            }
+            mat_add(ctx, MPatKind.Tuple, "tuple", subs)
+        }
+        hir.HirPatKind.EnumUnit => mat_add(ctx, MPatKind.EnumVar, p.variant_idx.to_str(), [])
+        hir.HirPatKind.EnumTuple => {
+            let mut subs: [i64] = []
+            let mut i: i64 = 0
+            while i < p.list_len {
+                subs.push(lower_hir_pat(ctx, h, h.id_pool[p.list_start + i]))
+                i += 1
+            }
+            mat_add(ctx, MPatKind.EnumVar, p.variant_idx.to_str(), subs)
+        }
+        hir.HirPatKind.EnumStruct => {
+            // Normalize struct variant fields into declaration order (missing fields = wildcard).
+            let en = h.enums[p.enum_id]
+            let v = h.enum_variants[en.variants_start + p.variant_idx]
+            let mut subs: [i64] = []
+            let mut fi: i64 = 0
+            while fi < v.fields_len {
+                subs.push(ctx.wild_id)
+                fi += 1
+            }
+            let mut pi: i64 = 0
+            while pi < p.list_len {
+                let fp = h.field_pats[p.list_start + pi]
+                if fp.field_idx >= 0 and fp.field_idx < subs.len {
+                    subs[fp.field_idx] = lower_hir_pat(ctx, h, fp.pat_id)
+                }
+                pi += 1
+            }
+            mat_add(ctx, MPatKind.EnumVar, p.variant_idx.to_str(), subs)
+        }
+        hir.HirPatKind.IntLit => mat_add(ctx, MPatKind.Lit, "i:" + p.text, [])
+        hir.HirPatKind.FloatLit => mat_add(ctx, MPatKind.Lit, "f:" + p.text, [])
+        hir.HirPatKind.StringLit => mat_add(ctx, MPatKind.Lit, "s:" + p.text, [])
+    }
+}
+
+struct CtorSpec {
+    kind: MPatKind
+    tag: str
+    display: str
+    sub_tys: [i64]
+    is_struct_variant: bool
+    field_names: [str]
+}
+
+// Returns finite constructor set for `ty`, or empty list for infinite types (int/str/float).
+fn ctors_for_type(c: mut check_env.Checker, ty: i64) -> [CtorSpec] {
+    if ty == types.TY_BOOL {
+        return [
+            CtorSpec { kind: MPatKind.BoolTrue, tag: "true", display: "true", sub_tys: [], is_struct_variant: false, field_names: [] },
+            CtorSpec { kind: MPatKind.BoolFalse, tag: "false", display: "false", sub_tys: [], is_struct_variant: false, field_names: [] },
+        ]
+    }
+    if ty == types.TY_UNIT {
+        return [
+            CtorSpec { kind: MPatKind.Tuple, tag: "tuple", display: "()", sub_tys: [], is_struct_variant: false, field_names: [] },
+        ]
+    }
+    let e = c.hir.types.entries[ty]
+    if e.tag == types.TypeTag.Option {
+        return [
+            CtorSpec { kind: MPatKind.OptSome, tag: "Some", display: "Some", sub_tys: [e.arg0], is_struct_variant: false, field_names: [] },
+            CtorSpec { kind: MPatKind.OptNone, tag: "none", display: "none", sub_tys: [], is_struct_variant: false, field_names: [] },
+        ]
+    }
+    if e.tag == types.TypeTag.Result {
+        return [
+            CtorSpec { kind: MPatKind.ResOk, tag: "Ok", display: "Ok", sub_tys: [e.arg0], is_struct_variant: false, field_names: [] },
+            CtorSpec { kind: MPatKind.ResErr, tag: "Err", display: "Err", sub_tys: [e.arg1], is_struct_variant: false, field_names: [] },
+        ]
+    }
+    if e.tag == types.TypeTag.Tuple {
+        let sub = types.type_args_of(c.hir.types, ty)
+        return [
+            CtorSpec { kind: MPatKind.Tuple, tag: "tuple", display: "tuple", sub_tys: sub, is_struct_variant: false, field_names: [] },
+        ]
+    }
+    if e.tag == types.TypeTag.Enum {
+        let subst = types.type_args_of(c.hir.types, ty)
+        match c.enum_by_name.get(e.name) {
+            Some(en_id) => {
+                let en = c.hir.enums[en_id]
+                let mut out: [CtorSpec] = []
+                let mut vi: i64 = 0
+                while vi < en.variants_len {
+                    let v = c.hir.enum_variants[en.variants_start + vi]
+                    let mut sub: [i64] = []
+                    let mut fnames: [str] = []
+                    if v.kind == ast.EnumVariantKind.Tuple {
+                        let mut pi: i64 = 0
+                        while pi < v.payload_len {
+                            let raw_pt = c.hir.variant_payload_tys[v.payload_start + pi]
+                            sub.push(if subst.is_empty() { raw_pt } else { types.type_substitute(c.hir.types, raw_pt, subst) })
+                            pi += 1
+                        }
+                    } else if v.kind == ast.EnumVariantKind.Struct {
+                        let mut fi: i64 = 0
+                        while fi < v.fields_len {
+                            let vf = c.hir.variant_fields[v.fields_start + fi]
+                            sub.push(if subst.is_empty() { vf.ty } else { types.type_substitute(c.hir.types, vf.ty, subst) })
+                            fnames.push(vf.name)
+                            fi += 1
+                        }
+                    }
+                    out.push(CtorSpec {
+                        kind: MPatKind.EnumVar,
+                        tag: vi.to_str(),
+                        display: en.name + "." + v.name,
+                        sub_tys: sub,
+                        is_struct_variant: v.kind == ast.EnumVariantKind.Struct,
+                        field_names: fnames,
+                    })
+                    vi += 1
+                }
+                return out
+            }
+            none => return []
+        }
+    }
+    return []
+}
+
+fn specialize_row(ctx: MatCtx, row: [i64], kind: MPatKind, tag: str, arity: i64) -> [i64]? {
+    let head = ctx.pats[row[0]]
+    let mut out: [i64] = []
+    if head.kind == MPatKind.Wild {
+        let mut k: i64 = 0
+        while k < arity {
+            out.push(ctx.wild_id)
+            k += 1
+        }
+    } else if head.kind == kind and head.tag == tag {
+        let mut k: i64 = 0
+        while k < arity {
+            if k < head.args_len {
+                out.push(ctx.args[head.args_start + k])
+            } else {
+                out.push(ctx.wild_id)
+            }
+            k += 1
+        }
+    } else {
+        return none
+    }
+    let mut j: i64 = 1
+    while j < row.len {
+        out.push(row[j])
+        j += 1
+    }
+    return Some(out)
+}
+
+fn default_matrix(ctx: MatCtx, rows: [[i64]]) -> [[i64]] {
+    let mut out: [[i64]] = []
+    for r in rows {
+        let head = ctx.pats[r[0]]
+        if head.kind == MPatKind.Wild {
+            let mut tail: [i64] = []
+            let mut j: i64 = 1
+            while j < r.len {
+                tail.push(r[j])
+                j += 1
+            }
+            out.push(tail)
+        }
+    }
+    return out
+}
+
+fn concat_tys(a: [i64], b: [i64], b_start: i64) -> [i64] {
+    let mut out: [i64] = []
+    for x in a {
+        out.push(x)
+    }
+    let mut j = b_start
+    while j < b.len {
+        out.push(b[j])
+        j += 1
+    }
+    return out
+}
+
+fn format_ctor_witness(ctor: CtorSpec, sub_wits: [str]) -> str {
+    if ctor.kind == MPatKind.Tuple {
+        if sub_wits.is_empty() {
+            return "()"
+        }
+        if sub_wits.len == 1 {
+            return "(" + sub_wits[0] + ",)"
+        }
+        return "(" + sub_wits.join(", ") + ")"
+    }
+    if ctor.is_struct_variant {
+        let mut parts: [str] = []
+        let mut i: i64 = 0
+        while i < ctor.field_names.len and i < sub_wits.len {
+            let fn_name = ctor.field_names[i]
+            let sw = sub_wits[i]
+            parts.push("{fn_name}: {sw}")
+            i += 1
+        }
+        let body = parts.join(", ")
+        return "{ctor.display} \{ {body} \}"
+    }
+    if sub_wits.is_empty() {
+        return ctor.display
+    }
+    return ctor.display + "(" + sub_wits.join(", ") + ")"
+}
+
+// Rows of a matrix by the constructor in their first column. A wildcard row belongs to every group.
+struct RowGroups {
+    slots: {str: i64}
+    buckets: [[i64]]
+}
+
+// One pass over the rows, so that specializing by every constructor does not rescan the matrix.
+fn group_rows(ctx: MatCtx, rows: [[i64]]) -> RowGroups {
+    let mut slots: {str: i64} = {:}
+    let mut buckets: [[i64]] = []
+    let mut wild_rows: [i64] = []
+    let mut ri: i64 = 0
+    while ri < rows.len {
+        let head = ctx.pats[rows[ri][0]]
+        if head.kind == MPatKind.Wild {
+            wild_rows.push(ri)
+            let mut gi: i64 = 0
+            while gi < buckets.len {
+                buckets[gi].push(ri)
+                gi += 1
+            }
+        } else {
+            let mut slot = slots.get(head.tag) ?? -1
+            if slot < 0 {
+                slot = buckets.len
+                slots[head.tag] = slot
+                buckets.push(wild_rows)
+            }
+            buckets[slot].push(ri)
+        }
+        ri += 1
+    }
+    return RowGroups { slots: slots, buckets: buckets }
+}
+
+// Returns missing witness tuples (each element is a list of strings matching `tys`).
+fn find_missing(c: mut check_env.Checker, ctx: MatCtx, rows: [[i64]], tys: [i64], limit: i64) -> [[str]] {
+    if limit <= 0 {
+        return []
+    }
+    if tys.is_empty() {
+        if rows.is_empty() {
+            return [[]]
+        }
+        return []
+    }
+    // Rows whose first pattern is a wildcard match values of every constructor. When no row names a
+    // constructor and the remaining columns are covered, nothing is missing and the constructors
+    // (possibly many, or a recursive type's own) need not be listed.
+    let rem_tys = concat_tys([], tys, 1)
+    let groups = group_rows(ctx, rows)
+    let mut def_wits: [[str]] = []
+    let mut def_known = false
+    if groups.buckets.is_empty() {
+        def_wits = find_missing(c, ctx, default_matrix(ctx, rows), rem_tys, limit)
+        def_known = true
+        if def_wits.is_empty() {
+            return []
+        }
+    }
+    let ctors = ctors_for_type(c, tys[0])
+
+    // Infinite type (int/str/float/etc.): covered only if default matrix covers remaining cols.
+    if ctors.is_empty() {
+        if not def_known {
+            def_wits = find_missing(c, ctx, default_matrix(ctx, rows), rem_tys, limit)
+        }
+        let mut out: [[str]] = []
+        for sw in def_wits {
+            let mut full: [str] = ["_"]
+            for s in sw {
+                full.push(s)
+            }
+            out.push(full)
+        }
+        return out
+    }
+
+    // If all constructors appear, specialize every constructor.
+    // Otherwise, also specialize absent constructors (using wildcards for their payloads when none appear).
+    let mut results: [[str]] = []
+    for ctor in ctors {
+        if results.len >= limit {
+            return results
+        }
+        let arity = ctor.sub_tys.len
+        let group = groups.slots.get(ctor.tag) ?? -1
+        if group < 0 {
+            // Only wildcard rows cover this constructor: report it as a concise ctor(_, ...) witness.
+            if not def_known {
+                def_wits = find_missing(c, ctx, default_matrix(ctx, rows), rem_tys, limit)
+                def_known = true
+            }
+            let mut wilds: [str] = []
+            let mut k: i64 = 0
+            while k < arity {
+                wilds.push("_")
+                k += 1
+            }
+            let head_str = format_ctor_witness(ctor, wilds)
+            for rw in def_wits {
+                let mut full: [str] = [head_str]
+                for s in rw {
+                    full.push(s)
+                }
+                results.push(full)
+                if results.len >= limit {
+                    return results
+                }
+            }
+        } else {
+            let mut spec_rows: [[i64]] = []
+            for ri in groups.buckets[group] {
+                match specialize_row(ctx, rows[ri], ctor.kind, ctor.tag, arity) {
+                    Some(sr) => spec_rows.push(sr)
+                    none => {}
+                }
+            }
+            let next_tys = concat_tys(ctor.sub_tys, tys, 1)
+            let sub_wits = find_missing(c, ctx, spec_rows, next_tys, limit - results.len)
+            for sw in sub_wits {
+                let mut ctor_args: [str] = []
+                let mut k: i64 = 0
+                while k < arity and k < sw.len {
+                    ctor_args.push(sw[k])
+                    k += 1
+                }
+                let head_str = format_ctor_witness(ctor, ctor_args)
+                let mut full: [str] = [head_str]
+                let mut j = arity
+                while j < sw.len {
+                    full.push(sw[j])
+                    j += 1
+                }
+                results.push(full)
+                if results.len >= limit {
+                    return results
+                }
+            }
+        }
+    }
+    return results
+}
+
+fn pat_children_irrefutable(h: hir.HirProgram, start: i64, count: i64) -> bool {
+    let mut i: i64 = 0
+    while i < count {
+        if not pat_is_irrefutable(h, h.id_pool[start + i]) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn pat_fields_irrefutable(h: hir.HirProgram, start: i64, count: i64) -> bool {
+    let mut i: i64 = 0
+    while i < count {
+        if not pat_is_irrefutable(h, h.field_pats[start + i].pat_id) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+fn emit_unreachable_arm(c: mut check_env.Checker, arm_span: source.Span) {
+    check_env.emit_warning(
+        c,
+        "W4013",
+        "Unreachable match arm; already covered by an earlier arm.",
+        arm_span,
+        "unreachable arm",
+    )
+}
+
+pub fn check_match_exhaustiveness(
+    c: mut check_env.Checker,
+    scrut_ty: i64,
+    arms_start: i64,
+    arms_len: i64,
+    match_span: source.Span,
+) {
+    if scrut_ty == types.TY_ERROR or scrut_ty == types.TY_NEVER {
+        return
+    }
+
+    // Reachability (W4013) matches reference avocet-hir/src/exhaustiveness.rs:
+    // - any arm after an unguarded catch-all (_, binding, irrefutable tuple) warns W4013;
+    // - a duplicate literal/constructor already covered by an unguarded irrefutable arm warns W4013;
+    // - a trailing `_` after exhaustive specific arms (e.g. true, false, _) does NOT warn.
+    let mut has_catch_all = false
+    let mut seen_true = false
+    let mut seen_false = false
+    let mut seen_some = false
+    let mut seen_none = false
+    let mut seen_ok = false
+    let mut seen_err_all = false
+    let mut seen_err_vars: {str: bool} = {:}
+    let mut seen_enum_vars: {str: bool} = {:}
+    let mut seen_int_lits: {str: bool} = {:}
+    let mut seen_str_lits: {str: bool} = {:}
+
+    let mut ctx = mat_ctx_new()
+    let mut unguarded_rows: [[i64]] = []
+
+    let mut i: i64 = 0
+    while i < arms_len {
+        let arm = c.hir.match_arms[arms_start + i]
+        let pat = c.hir.pats[arm.pat_id]
+        if has_catch_all {
+            emit_unreachable_arm(c, arm.span)
+            i += 1
+        } else {
+            let unguarded = arm.guard_expr < 0
+            match pat.kind {
+                hir.HirPatKind.Error => {}
+                hir.HirPatKind.Wildcard => {
+                    if unguarded { has_catch_all = true }
+                }
+                hir.HirPatKind.Binding => {
+                    if unguarded { has_catch_all = true }
+                }
+                hir.HirPatKind.Tuple => {
+                    if unguarded and pat_children_irrefutable(c.hir, pat.list_start, pat.list_len) {
+                        has_catch_all = true
+                    }
+                }
+                hir.HirPatKind.BoolLit => {
+                    if pat.flag {
+                        if seen_true { emit_unreachable_arm(c, arm.span) } else if unguarded { seen_true = true }
+                    } else {
+                        if seen_false { emit_unreachable_arm(c, arm.span) } else if unguarded { seen_false = true }
+                    }
+                }
+                hir.HirPatKind.IntLit => {
+                    if seen_int_lits.contains(pat.text) { emit_unreachable_arm(c, arm.span) } else if unguarded { seen_int_lits[pat.text] = true }
+                }
+                hir.HirPatKind.StringLit => {
+                    if seen_str_lits.contains(pat.text) { emit_unreachable_arm(c, arm.span) } else if unguarded { seen_str_lits[pat.text] = true }
+                }
+                hir.HirPatKind.NoneLit => {
+                    if seen_none { emit_unreachable_arm(c, arm.span) } else if unguarded { seen_none = true }
+                }
+                hir.HirPatKind.Some => {
+                    if seen_some {
+                        emit_unreachable_arm(c, arm.span)
+                    } else if unguarded and pat_is_irrefutable(c.hir, pat.node0) {
+                        seen_some = true
+                    }
+                }
+                hir.HirPatKind.Ok => {
+                    if seen_ok {
+                        emit_unreachable_arm(c, arm.span)
+                    } else if unguarded and pat_is_irrefutable(c.hir, pat.node0) {
+                        seen_ok = true
+                    }
+                }
+                hir.HirPatKind.Err => {
+                    if seen_err_all {
+                        emit_unreachable_arm(c, arm.span)
+                    } else if pat_is_irrefutable(c.hir, pat.node0) {
+                        if unguarded { seen_err_all = true }
+                    } else {
+                        let inner = c.hir.pats[pat.node0]
+                        if inner.kind == hir.HirPatKind.EnumUnit {
+                            let vkey = inner.variant_idx.to_str()
+                            if seen_err_vars.contains(vkey) { emit_unreachable_arm(c, arm.span) } else if unguarded { seen_err_vars[vkey] = true }
+                        } else if inner.kind == hir.HirPatKind.EnumTuple {
+                            let vkey = inner.variant_idx.to_str()
+                            if seen_err_vars.contains(vkey) {
+                                emit_unreachable_arm(c, arm.span)
+                            } else if unguarded and pat_children_irrefutable(c.hir, inner.list_start, inner.list_len) {
+                                seen_err_vars[vkey] = true
+                            }
+                        } else if inner.kind == hir.HirPatKind.EnumStruct {
+                            let vkey = inner.variant_idx.to_str()
+                            if seen_err_vars.contains(vkey) {
+                                emit_unreachable_arm(c, arm.span)
+                            } else if unguarded and pat_fields_irrefutable(c.hir, inner.list_start, inner.list_len) {
+                                seen_err_vars[vkey] = true
+                            }
+                        }
+                    }
+                }
+                hir.HirPatKind.EnumUnit => {
+                    let vkey = pat.variant_idx.to_str()
+                    if seen_enum_vars.contains(vkey) { emit_unreachable_arm(c, arm.span) } else if unguarded { seen_enum_vars[vkey] = true }
+                }
+                hir.HirPatKind.EnumTuple => {
+                    let vkey = pat.variant_idx.to_str()
+                    if seen_enum_vars.contains(vkey) {
+                        emit_unreachable_arm(c, arm.span)
+                    } else if unguarded and pat_children_irrefutable(c.hir, pat.list_start, pat.list_len) {
+                        seen_enum_vars[vkey] = true
+                    }
+                }
+                hir.HirPatKind.EnumStruct => {
+                    let vkey = pat.variant_idx.to_str()
+                    if seen_enum_vars.contains(vkey) {
+                        emit_unreachable_arm(c, arm.span)
+                    } else if unguarded and pat_fields_irrefutable(c.hir, pat.list_start, pat.list_len) {
+                        seen_enum_vars[vkey] = true
+                    }
+                }
+                hir.HirPatKind.FloatLit => {}
+            }
+            if unguarded and pat.kind != hir.HirPatKind.Error {
+                unguarded_rows.push([lower_hir_pat(ctx, c.hir, arm.pat_id)])
+            }
+            i += 1
+        }
+    }
+
+    if has_catch_all {
+        return
+    }
+
+    let missing = find_missing(c, ctx, unguarded_rows, [scrut_ty], 6)
+    if not missing.is_empty() {
+        let mut names: [str] = []
+        for m in missing {
+            if not m.is_empty() {
+                names.push(m[0])
+            }
+        }
+        let ts = types.type_display(c.hir.types, scrut_ty)
+        let missing_s = names.join(", ")
+        check_env.emit_error(
+            c,
+            "E4012",
+            "Non-exhaustive 'match' on type '{ts}'; missing pattern(s): {missing_s}.",
+            match_span,
+            "missing: {missing_s}",
+        )
+    }
+}

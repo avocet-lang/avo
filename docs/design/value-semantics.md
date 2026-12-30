@@ -3,7 +3,7 @@
 - **상태**: 채택 (Week 09 기준 논리 계약; 소유권 변환 `own*`과 C 런타임 표현은 Phase 3–4에서 이 계약 위에서 구현)
 - **작성일**: 2026-12-29
 - **관련 문서**: [RFC-0001](../rfcs/0001-compiler-architecture.md), [언어 명세 §3·§5](../spec.md), [타입 모델](type-model.md), [MIR 설계](mir.md), [Week 09 계획](../weekplan/weekplan-09.md)
-- **구현 모듈**: `src/check_safety.avo`, `src/check_expr.avo`, `src/mir.avo`, `src/lower.avo`, `src/verify.avo`, `src/interp_val.avo`, `src/interp_ops.avo`, `src/interp.avo`, `src/main.avo`
+- **구현 모듈**: `src/sema/check_safety.avo`, `src/sema/check_expr.avo`, `src/ir/mir.avo`, `src/ir/lower.avo`, `src/ir/verify.avo`, `src/interpreter/interp_val.avo`, `src/interpreter/interp_ops.avo`, `src/interpreter/interp.avo`, `src/main.avo`
 
 ## 1. 목적과 범위
 

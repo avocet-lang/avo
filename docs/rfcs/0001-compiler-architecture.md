@@ -18,23 +18,35 @@ Windows x86-64와 Linux x86-64에서 소스부터 실행 파일까지의 경로�
 
 ### 파이프라인과 모듈
 
-모든 소스는 `src/` 바로 아래의 Avocet 모듈이다. 모듈은 5,000줄을 넘지 않으며, 커지면 접두어를 유지해 나눈다(예: `check_expr.avo`). 의존 방향은 아래 표의 위에서 아래로만 향하고 순환 import를 두지 않는다.
+모든 소스는 `src/`의 Avocet 모듈이며, 컴파일러의 층마다 폴더가 하나 있다. `src/` 바로 아래에는 층을 잇는 `driver`, `build`, `main`만 둔다. 층의 순서는 다음과 같고, 모듈은 같은 층이나 앞의 층만 import한다. 순환 import를 두지 않는다. `scripts/check-modules.mjs`가 이를 검사한다.
 
-| 모듈 | 책임 |
-| --- | --- |
-| `source`, `diag` | 바이트 오프셋 위치, 줄·열 계산, 진단 코드와 출력 |
-| `token`, `lexer` | L1. 소스 → 토큰 목록과 어휘 진단 |
-| `types` | SC-01. 타입 표의 유일한 정의. 동일성·분류·호환성·변환 |
-| `ast`, `parser` | L2. 토큰 → AST와 구문 진단 |
-| `check*`, `hir` | L3·L4. 이름·타입 분석과 타입이 확정된 HIR |
-| `std_ops` | 표준 라이브러리 연산의 이름과 번호의 유일한 표 |
-| `mir`, `lower*`, `verify` | L5. 명시적 CFG와 불변식 검사 |
-| `own*` | L6. 이동·빌림·별칭 분석과 Dup·Drop·MakeUnique 삽입 |
-| `layout` | SC-04. 대상별 크기·정렬·필드 오프셋 |
-| `release` | SC-05. 값 기술자와 해제 지점. 계약은 [RFC-0004](0004-value-descriptors.md) |
-| `emit_c*` | L8. MIR → C11 |
-| `driver`, `build`, `main` | L9. 모듈 적재와 단계 실행, C 컴파일과 링크, CLI |
-| `runtime/avo_rt.h`, `runtime/*.c` | L10. 새로 작성하는 C11 런타임. 계약은 [RFC-0003](0003-runtime-memory.md). 운영체제에 의존하는 코드는 `avo_os_*.c`에만 둔다 |
+`base` → `syntax` → `sema` → `ir` → `interpreter` → `ownership` → `codegen` → `src/`
+
+모듈은 5,000줄을 넘지 않으며, 커지면 같은 폴더에서 접두어를 유지해 나눈다(예: `sema/check_expr.avo`). 코드는 모듈을 경로의 마지막 이름으로 부르므로(`use sema.check_env` → `check_env.…`) 모듈의 이름은 폴더가 달라도 겹치지 않게 한다.
+
+| 폴더 | 모듈 | 책임 |
+| --- | --- | --- |
+| `base` | `source`, `diag` | 바이트 오프셋 위치, 줄·열 계산, 진단 코드와 출력 |
+| `base` | `ieee754` | `f32`·`f64`의 정수 기반 연산과 형식화 |
+| `syntax` | `token`, `lexer` | L1. 소스 → 토큰 목록과 어휘 진단 |
+| `syntax` | `ast*`, `parser*`, `loader` | L2. 토큰 → AST와 구문 진단, 모듈 적재 |
+| `sema` | `types` | SC-01. 타입 표의 유일한 정의. 동일성·분류·호환성·변환 |
+| `sema` | `check*`, `hir` | L3·L4. 이름·타입 분석과 타입이 확정된 HIR |
+| `ir` | `std_ops` | 표준 라이브러리 연산의 이름과 번호의 유일한 표 |
+| `ir` | `mir`, `lower*`, `verify` | L5. 명시적 CFG와 불변식 검사 |
+| `interpreter` | `interp*` | MIR 참조 인터프리터. 시험과 소유권 변환의 비교 기준 |
+| `ownership` | `own*` | L6. 이동·빌림·별칭 분석과 Dup·Drop·MakeUnique 삽입 |
+| `codegen` | `layout` | SC-04. 대상별 크기·정렬·필드 오프셋 |
+| `codegen` | `release` | SC-05. 값 기술자와 해제 지점. 계약은 [RFC-0004](0004-value-descriptors.md) |
+| `codegen` | `emit_c*` | L8. MIR → C11 |
+| `src/` | `driver`, `build`, `main` | L9. 단계 실행, C 컴파일과 링크, CLI |
+| `runtime/` | `avo_rt.h`, `*.c` | L10. 새로 작성하는 C11 런타임. 계약은 [RFC-0003](0003-runtime-memory.md). 운영체제에 의존하는 코드는 `avo_os_*.c`에만 둔다 |
+
+폴더는 [개발 계획의 레이어](../development-plan.md#레이어)를 따른다.
+
+- `sema`는 L3와 L4를 함께 맡는다. 검사하면서 HIR을 만들고 이미 만든 HIR의 선언을 다시 보므로 둘을 나누면 순환이 생긴다.
+- L7의 최적화를 구현하면 `ownership`과 `codegen` 사이에 `optimize` 폴더를 둔다.
+- Semantic Core(SC-01–SC-12)는 폴더로 나누지 않는다. 한 의미 모델의 규칙이 여러 층에 걸치기 때문이다. 규칙마다의 구현 위치는 [추적표](../design/traceability.md)에 있다.
 
 ### 컴파일 시간의 원칙
 
@@ -109,4 +121,5 @@ Avo의 소스는 다음만 사용한다: 함수, `struct`, `enum`, `match`, `if`
 ## 논의와 결정 이력
 
 - 2026-12-29: 다중 모듈 import, 하위 모듈 테스트 실행, 30만 노드 배열 추가, `await process.run`으로 gcc 실행을 기준 커밋 컴파일러에서 실험으로 확인하고 채택했다.
+- 2026-12-30: `src/` 바로 아래에 모여 있던 모듈 51개를 층별 폴더로 옮겼다. 한 폴더에 둔 것은 언어의 제약이 아니라 이 RFC의 초기 결정이었다. 의존 관계는 이미 한 방향이어서 `use` 경로만 바뀌었다. 접두어(`check_`, `own_`)는 코드가 모듈을 경로의 마지막 이름으로 부르기 때문에 남겼다. 하위 폴더의 모듈은 단독으로 실행할 수 없으므로 한 모듈의 테스트는 `avocet test --filter`로 고른다.
 - 2026-12-29: 크기를 키워 재니 렉서부터 타입 검사까지 시간이 크기의 제곱으로 늘었고, 재귀 타입의 `==` 검사는 지수적으로 늘었다. 원인(원문 전체 재검사, 심볼 표 복사, `impl`·필드·variant 선형 검색, 타입 성질의 반복 계산)을 구조에서 제거하고 "컴파일 시간의 원칙"과 회귀 검사를 추가했다.

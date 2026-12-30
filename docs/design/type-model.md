@@ -3,7 +3,7 @@
 - **상태**: 채택 (Week 04 기준 구현 계약; 추론·제네릭·트레이트·호환성 확장은 후속 주차에서 보강)
 - **작성일**: 2026-12-29
 - **관련 문서**: [RFC-0001](../rfcs/0001-compiler-architecture.md), [개발 계획](../development-plan.md), [언어 명세](../spec.md), [Week 04 계획](../weekplan/weekplan-04.md)
-- **구현 모듈**: `src/types.avo`
+- **구현 모듈**: `src/sema/types.avo`
 
 ## 1. 목적과 범위
 
@@ -96,7 +96,7 @@ TypeTable
 
 ### 4.1 분류 술어 표
 
-모든 분류 술어는 `src/types.avo`가 유일하게 정의하며, `TY_ERROR`와 `TY_NEVER`에 대해서는 엄격하게 동작한다(오류 억제는 L3의 호환성 단계에서 명시적으로 수행).
+모든 분류 술어는 `src/sema/types.avo`가 유일하게 정의하며, `TY_ERROR`와 `TY_NEVER`에 대해서는 엄격하게 동작한다(오류 억제는 L3의 호환성 단계에서 명시적으로 수행).
 
 | 술어 | 참이 되는 타입 | 비고 |
 | --- | --- | --- |

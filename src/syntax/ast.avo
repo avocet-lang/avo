@@ -1,0 +1,872 @@
+// Flat-array AST representation for the complete Avocet grammar (RFC-0001).
+
+use base.source
+
+pub const NO_NODE: i64 = -1
+
+pub struct Ident {
+    pub name: str
+    pub span: source.Span
+}
+
+pub struct PathNode {
+    pub segs_start: i64
+    pub segs_len: i64
+    pub span: source.Span
+}
+
+pub enum AttrValueKind {
+    Str
+    Interpolated
+    Invalid
+}
+
+pub struct AttrArg {
+    pub key: Ident
+    pub value_kind: AttrValueKind
+    pub value_str: str
+    pub value_span: source.Span
+    pub span: source.Span
+}
+
+pub struct Attribute {
+    pub name: Ident
+    pub args_start: i64
+    pub args_len: i64
+    pub has_parens: bool
+    pub span: source.Span
+}
+
+pub struct GenericBound {
+    pub param: Ident
+    pub traits_start: i64
+    pub traits_len: i64
+    pub span: source.Span
+}
+
+pub enum TypeKind {
+    Named
+    List
+    Map
+    Tuple
+    Optional
+    Fn
+    SelfType
+    Error
+}
+
+pub struct TypeNode {
+    pub kind: TypeKind
+    pub path_id: i64
+    pub child0: i64
+    pub child1: i64
+    pub list_start: i64
+    pub list_len: i64
+    pub span: source.Span
+}
+
+pub enum ContractKind {
+    Requires
+    Ensures
+}
+
+pub struct ContractClause {
+    pub kind: ContractKind
+    pub cond_expr: i64
+    pub olds_start: i64 // `old(...)` expressions of the condition in `Ast.olds`, inner ones first
+    pub olds_len: i64
+    pub raw_text: str
+    pub span: source.Span
+}
+
+pub struct InvariantClause {
+    pub cond_expr: i64
+    pub raw_text: str
+    pub span: source.Span
+}
+
+pub struct Param {
+    pub name: Ident
+    pub is_mut: bool
+    pub is_self: bool
+    pub ty: i64
+    pub default_expr: i64
+    pub span: source.Span
+}
+
+pub struct StructField {
+    pub is_pub: bool
+    pub name: Ident
+    pub ty: i64
+    pub default_expr: i64
+    pub attrs_start: i64
+    pub attrs_len: i64
+    pub span: source.Span
+}
+
+pub enum EnumVariantKind {
+    Unit
+    Tuple
+    Struct
+}
+
+pub struct EnumVariant {
+    pub name: Ident
+    pub kind: EnumVariantKind
+    pub tuple_start: i64
+    pub tuple_len: i64
+    pub fields_start: i64
+    pub fields_len: i64
+    pub attrs_start: i64
+    pub attrs_len: i64
+    pub span: source.Span
+}
+
+pub struct FnSig {
+    pub is_async: bool
+    pub name: Ident
+    pub gparams_start: i64
+    pub gparams_len: i64
+    pub gbounds_start: i64
+    pub gbounds_len: i64
+    pub params_start: i64
+    pub params_len: i64
+    pub ret_ty: i64
+    pub contracts_start: i64
+    pub contracts_len: i64
+    pub attrs_start: i64
+    pub attrs_len: i64
+    pub span: source.Span
+}
+
+pub enum ForeignLang {
+    NoneLang
+    C
+    Py
+}
+
+pub struct UseDecl {
+    pub path_id: i64
+    pub has_alias: bool
+    pub alias: Ident
+    pub foreign_lang: ForeignLang
+    pub foreign_source: str
+    pub foreign_span: source.Span
+    pub attrs_start: i64
+    pub attrs_len: i64
+    pub span: source.Span
+}
+
+pub struct ConstDecl {
+    pub is_pub: bool
+    pub name: Ident
+    pub ty: i64
+    pub value_expr: i64
+    pub attrs_start: i64
+    pub attrs_len: i64
+    pub span: source.Span
+}
+
+pub struct StructDecl {
+    pub is_pub: bool
+    pub name: Ident
+    pub gparams_start: i64
+    pub gparams_len: i64
+    pub gbounds_start: i64
+    pub gbounds_len: i64
+    pub fields_start: i64
+    pub fields_len: i64
+    pub invs_start: i64
+    pub invs_len: i64
+    pub attrs_start: i64
+    pub attrs_len: i64
+    pub span: source.Span
+}
+
+pub struct EnumDecl {
+    pub is_pub: bool
+    pub name: Ident
+    pub gparams_start: i64
+    pub gparams_len: i64
+    pub gbounds_start: i64
+    pub gbounds_len: i64
+    pub variants_start: i64
+    pub variants_len: i64
+    pub attrs_start: i64
+    pub attrs_len: i64
+    pub span: source.Span
+}
+
+pub struct TraitDecl {
+    pub is_pub: bool
+    pub name: Ident
+    pub gparams_start: i64
+    pub gparams_len: i64
+    pub gbounds_start: i64
+    pub gbounds_len: i64
+    pub methods_start: i64
+    pub methods_len: i64
+    pub attrs_start: i64
+    pub attrs_len: i64
+    pub span: source.Span
+}
+
+pub struct ImplDecl {
+    pub gparams_start: i64
+    pub gparams_len: i64
+    pub gbounds_start: i64
+    pub gbounds_len: i64
+    pub trait_path: i64
+    pub trait_gargs_start: i64
+    pub trait_gargs_len: i64
+    pub target_ty: i64
+    pub methods_start: i64
+    pub methods_len: i64
+    pub attrs_start: i64
+    pub attrs_len: i64
+    pub span: source.Span
+}
+
+pub struct FnDecl {
+    pub is_pub: bool
+    pub is_async: bool
+    pub name: Ident
+    pub gparams_start: i64
+    pub gparams_len: i64
+    pub gbounds_start: i64
+    pub gbounds_len: i64
+    pub params_start: i64
+    pub params_len: i64
+    pub ret_ty: i64
+    pub contracts_start: i64
+    pub contracts_len: i64
+    pub body_block: i64
+    pub attrs_start: i64
+    pub attrs_len: i64
+    pub span: source.Span
+}
+
+pub struct ExternFnDecl {
+    pub is_pub: bool
+    pub sig_id: i64
+    pub span: source.Span
+}
+
+pub struct TestDecl {
+    pub name: str
+    pub name_span: source.Span
+    pub body_block: i64
+    pub attrs_start: i64
+    pub attrs_len: i64
+    pub span: source.Span
+}
+
+pub enum ItemKind {
+    Use
+    Const
+    Struct
+    Enum
+    Trait
+    Impl
+    Fn
+    ExternFn
+    Test
+}
+
+pub struct ItemNode {
+    pub kind: ItemKind
+    pub decl_idx: i64
+    pub span: source.Span
+}
+
+pub struct BlockNode {
+    pub stmts_start: i64
+    pub stmts_len: i64
+    pub tail_expr: i64
+    pub span: source.Span
+}
+
+pub enum AssignOp {
+    Assign
+    AddAssign
+    SubAssign
+    MulAssign
+    DivAssign
+    ModAssign
+    BitAndAssign
+    BitXorAssign
+    BitOrAssign
+    ShlAssign
+    ShrAssign
+}
+
+pub enum StmtKind {
+    Let
+    Const
+    Return
+    Assert
+    While
+    For
+    Defer
+    Assign
+    Expr
+}
+
+pub struct StmtNode {
+    pub kind: StmtKind
+    pub flag: bool
+    pub op: AssignOp
+    pub name: Ident
+    pub node0: i64
+    pub node1: i64
+    pub node2: i64
+    pub span: source.Span
+}
+
+pub enum PatKind {
+    Wildcard
+    IntLit
+    FloatLit
+    StringLit
+    BoolLit
+    NoneLit
+    Ident
+    Tuple
+    Variant
+    Struct
+    Error
+}
+
+pub struct FieldPat {
+    pub name: Ident
+    pub pat: i64
+    pub span: source.Span
+}
+
+pub struct PatNode {
+    pub kind: PatKind
+    pub text: str
+    pub flag: bool
+    pub path_id: i64
+    pub list_start: i64
+    pub list_len: i64
+    pub span: source.Span
+}
+
+pub enum UnaryOp {
+    Not
+    Neg
+    Await
+    BitNot
+}
+
+pub enum BinaryOp {
+    Coalesce
+    Or
+    And
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    BitAnd
+    BitXor
+    BitOr
+    Shl
+    Shr
+}
+
+pub struct StringPart {
+    pub is_expr: bool
+    pub text: str
+    pub expr: i64
+    pub has_format: bool
+    pub format_spec: str
+    pub span: source.Span
+}
+
+pub struct StructLitField {
+    pub name: Ident
+    pub value_expr: i64
+    pub span: source.Span
+}
+
+pub struct MapEntry {
+    pub key_expr: i64
+    pub value_expr: i64
+    pub span: source.Span
+}
+
+pub struct LambdaParam {
+    pub name: Ident
+    pub is_mut: bool
+    pub ty: i64
+    pub span: source.Span
+}
+
+pub struct MatchArm {
+    pub pat: i64
+    pub guard_expr: i64
+    pub body_expr: i64
+    pub span: source.Span
+}
+
+pub enum ExprKind {
+    IntLit
+    FloatLit
+    StringLit
+    StringInterp
+    BoolLit
+    NoneLit
+    Ident
+    ListLit
+    MapLit
+    TupleLit
+    StructLit
+    Lambda
+    Match
+    Unary
+    Binary
+    Range
+    Call
+    NamedArg
+    Instantiate
+    Field
+    Index
+    Try
+    Old
+    If
+    Block
+    AsyncBlock
+    FfiBlock
+    Return
+    Error
+}
+
+pub struct ExprNode {
+    pub kind: ExprKind
+    pub text: str
+    pub flag: bool
+    pub uop: UnaryOp
+    pub bop: BinaryOp
+    pub node0: i64
+    pub node1: i64
+    pub node2: i64
+    pub list0_start: i64
+    pub list0_len: i64
+    pub list1_start: i64
+    pub list1_len: i64
+    pub ident_span: source.Span
+    pub span: source.Span
+}
+
+pub struct Ast {
+    pub items: [ItemNode]
+    pub program_span: source.Span
+
+    // Declaration tables
+    pub use_decls: [UseDecl]
+    pub const_decls: [ConstDecl]
+    pub struct_decls: [StructDecl]
+    pub enum_decls: [EnumDecl]
+    pub trait_decls: [TraitDecl]
+    pub impl_decls: [ImplDecl]
+    pub fn_decls: [FnDecl]
+    pub extern_fn_decls: [ExternFnDecl]
+    pub test_decls: [TestDecl]
+    pub fn_sigs: [FnSig]
+
+    // Core node tables
+    pub types: [TypeNode]
+    pub blocks: [BlockNode]
+    pub stmts: [StmtNode]
+    pub exprs: [ExprNode]
+    pub pats: [PatNode]
+    pub paths: [PathNode]
+
+    // Auxiliary contiguous slice pools
+    pub id_pool: [i64]
+    pub type_id_pool: [i64]
+    pub ident_pool: [Ident]
+    pub attr_args: [AttrArg]
+    pub attrs: [Attribute]
+    pub generic_bounds: [GenericBound]
+    pub params: [Param]
+    pub contracts: [ContractClause]
+    pub olds: [i64]
+    pub invariants: [InvariantClause]
+    pub struct_fields: [StructField]
+    pub enum_variants: [EnumVariant]
+    pub field_pats: [FieldPat]
+    pub string_parts: [StringPart]
+    pub struct_lit_fields: [StructLitField]
+    pub map_entries: [MapEntry]
+    pub lambda_params: [LambdaParam]
+    pub match_arms: [MatchArm]
+}
+
+pub fn empty_ident(span: source.Span) -> Ident {
+    return Ident { name: "", span: span }
+}
+
+pub fn ast_new(file_id: i64) -> Ast {
+    return Ast {
+        items: [],
+        program_span: source.span_point(file_id, 0),
+        use_decls: [],
+        const_decls: [],
+        struct_decls: [],
+        enum_decls: [],
+        trait_decls: [],
+        impl_decls: [],
+        fn_decls: [],
+        extern_fn_decls: [],
+        test_decls: [],
+        fn_sigs: [],
+        types: [],
+        blocks: [],
+        stmts: [],
+        exprs: [],
+        pats: [],
+        paths: [],
+        id_pool: [],
+        type_id_pool: [],
+        ident_pool: [],
+        attr_args: [],
+        attrs: [],
+        generic_bounds: [],
+        params: [],
+        contracts: [],
+        olds: [],
+        invariants: [],
+        struct_fields: [],
+        enum_variants: [],
+        field_pats: [],
+        string_parts: [],
+        struct_lit_fields: [],
+        map_entries: [],
+        lambda_params: [],
+        match_arms: [],
+    }
+}
+
+// --- Contiguous slice push helpers ---
+
+pub fn ast_push_ids(a: mut Ast, vals: [i64]) -> (i64, i64) {
+    let start = a.id_pool.len
+    for v in vals {
+        a.id_pool.push(v)
+    }
+    return (start, vals.len)
+}
+
+pub fn ast_push_type_ids(a: mut Ast, vals: [i64]) -> (i64, i64) {
+    let start = a.type_id_pool.len
+    for v in vals {
+        a.type_id_pool.push(v)
+    }
+    return (start, vals.len)
+}
+
+pub fn ast_push_idents(a: mut Ast, vals: [Ident]) -> (i64, i64) {
+    let start = a.ident_pool.len
+    for v in vals {
+        a.ident_pool.push(v)
+    }
+    return (start, vals.len)
+}
+
+pub fn ast_push_attr_args(a: mut Ast, vals: [AttrArg]) -> (i64, i64) {
+    let start = a.attr_args.len
+    for v in vals {
+        a.attr_args.push(v)
+    }
+    return (start, vals.len)
+}
+
+pub fn ast_push_attrs(a: mut Ast, vals: [Attribute]) -> (i64, i64) {
+    let start = a.attrs.len
+    for v in vals {
+        a.attrs.push(v)
+    }
+    return (start, vals.len)
+}
+
+pub fn ast_push_generic_bounds(a: mut Ast, vals: [GenericBound]) -> (i64, i64) {
+    let start = a.generic_bounds.len
+    for v in vals {
+        a.generic_bounds.push(v)
+    }
+    return (start, vals.len)
+}
+
+pub fn ast_push_params(a: mut Ast, vals: [Param]) -> (i64, i64) {
+    let start = a.params.len
+    for v in vals {
+        a.params.push(v)
+    }
+    return (start, vals.len)
+}
+
+pub fn ast_push_contracts(a: mut Ast, vals: [ContractClause]) -> (i64, i64) {
+    let start = a.contracts.len
+    for v in vals {
+        a.contracts.push(v)
+    }
+    return (start, vals.len)
+}
+
+pub fn ast_push_invariants(a: mut Ast, vals: [InvariantClause]) -> (i64, i64) {
+    let start = a.invariants.len
+    for v in vals {
+        a.invariants.push(v)
+    }
+    return (start, vals.len)
+}
+
+pub fn ast_push_struct_fields(a: mut Ast, vals: [StructField]) -> (i64, i64) {
+    let start = a.struct_fields.len
+    for v in vals {
+        a.struct_fields.push(v)
+    }
+    return (start, vals.len)
+}
+
+pub fn ast_push_enum_variants(a: mut Ast, vals: [EnumVariant]) -> (i64, i64) {
+    let start = a.enum_variants.len
+    for v in vals {
+        a.enum_variants.push(v)
+    }
+    return (start, vals.len)
+}
+
+pub fn ast_push_field_pats(a: mut Ast, vals: [FieldPat]) -> (i64, i64) {
+    let start = a.field_pats.len
+    for v in vals {
+        a.field_pats.push(v)
+    }
+    return (start, vals.len)
+}
+
+pub fn ast_push_string_parts(a: mut Ast, vals: [StringPart]) -> (i64, i64) {
+    let start = a.string_parts.len
+    for v in vals {
+        a.string_parts.push(v)
+    }
+    return (start, vals.len)
+}
+
+pub fn ast_push_struct_lit_fields(a: mut Ast, vals: [StructLitField]) -> (i64, i64) {
+    let start = a.struct_lit_fields.len
+    for v in vals {
+        a.struct_lit_fields.push(v)
+    }
+    return (start, vals.len)
+}
+
+pub fn ast_push_map_entries(a: mut Ast, vals: [MapEntry]) -> (i64, i64) {
+    let start = a.map_entries.len
+    for v in vals {
+        a.map_entries.push(v)
+    }
+    return (start, vals.len)
+}
+
+pub fn ast_push_lambda_params(a: mut Ast, vals: [LambdaParam]) -> (i64, i64) {
+    let start = a.lambda_params.len
+    for v in vals {
+        a.lambda_params.push(v)
+    }
+    return (start, vals.len)
+}
+
+pub fn ast_push_match_arms(a: mut Ast, vals: [MatchArm]) -> (i64, i64) {
+    let start = a.match_arms.len
+    for v in vals {
+        a.match_arms.push(v)
+    }
+    return (start, vals.len)
+}
+
+// --- Node constructors ---
+
+pub fn ast_add_path(a: mut Ast, segs: [Ident], span: source.Span) -> i64 {
+    let (start, count) = ast_push_idents(a, segs)
+    let id = a.paths.len
+    a.paths.push(PathNode {
+        segs_start: start,
+        segs_len: count,
+        span: span,
+    })
+    return id
+}
+
+pub fn ast_add_type(a: mut Ast, node: TypeNode) -> i64 {
+    let id = a.types.len
+    a.types.push(node)
+    return id
+}
+
+pub fn ast_add_block(a: mut Ast, stmts: [i64], tail_expr: i64, span: source.Span) -> i64 {
+    let (start, count) = ast_push_ids(a, stmts)
+    let id = a.blocks.len
+    a.blocks.push(BlockNode {
+        stmts_start: start,
+        stmts_len: count,
+        tail_expr: tail_expr,
+        span: span,
+    })
+    return id
+}
+
+pub fn ast_add_stmt(a: mut Ast, node: StmtNode) -> i64 {
+    let id = a.stmts.len
+    a.stmts.push(node)
+    return id
+}
+
+pub fn ast_add_expr(a: mut Ast, node: ExprNode) -> i64 {
+    let id = a.exprs.len
+    a.exprs.push(node)
+    return id
+}
+
+pub fn ast_add_pat(a: mut Ast, node: PatNode) -> i64 {
+    let id = a.pats.len
+    a.pats.push(node)
+    return id
+}
+
+pub fn ast_make_expr(kind: ExprKind, span: source.Span) -> ExprNode {
+    return ExprNode {
+        kind: kind,
+        text: "",
+        flag: false,
+        uop: UnaryOp.Not,
+        bop: BinaryOp.Add,
+        node0: NO_NODE,
+        node1: NO_NODE,
+        node2: NO_NODE,
+        list0_start: 0,
+        list0_len: 0,
+        list1_start: 0,
+        list1_len: 0,
+        ident_span: span,
+        span: span,
+    }
+}
+
+pub fn ast_make_stmt(kind: StmtKind, span: source.Span) -> StmtNode {
+    return StmtNode {
+        kind: kind,
+        flag: false,
+        op: AssignOp.Assign,
+        name: empty_ident(span),
+        node0: NO_NODE,
+        node1: NO_NODE,
+        node2: NO_NODE,
+        span: span,
+    }
+}
+
+pub fn ast_make_pat(kind: PatKind, span: source.Span) -> PatNode {
+    return PatNode {
+        kind: kind,
+        text: "",
+        flag: false,
+        path_id: NO_NODE,
+        list_start: 0,
+        list_len: 0,
+        span: span,
+    }
+}
+
+// --- Query helpers ---
+
+pub fn ast_path_string(a: Ast, path_id: i64) -> str {
+    if path_id < 0 {
+        return ""
+    }
+    let p = a.paths[path_id]
+    let mut parts: [str] = []
+    let mut i: i64 = 0
+    while i < p.segs_len {
+        let seg = a.ident_pool[p.segs_start + i]
+        parts.push(seg.name)
+        i += 1
+    }
+    return parts.join(".")
+}
+
+pub fn assign_op_str(op: AssignOp) -> str {
+    return match op {
+        AssignOp.Assign => "="
+        AssignOp.AddAssign => "+="
+        AssignOp.SubAssign => "-="
+        AssignOp.MulAssign => "*="
+        AssignOp.DivAssign => "/="
+        AssignOp.ModAssign => "%="
+        AssignOp.BitAndAssign => "&="
+        AssignOp.BitXorAssign => "^="
+        AssignOp.BitOrAssign => "|="
+        AssignOp.ShlAssign => "<<="
+        AssignOp.ShrAssign => ">>="
+    }
+}
+
+pub fn unary_op_str(op: UnaryOp) -> str {
+    return match op {
+        UnaryOp.Not => "not"
+        UnaryOp.Neg => "-"
+        UnaryOp.Await => "await"
+        UnaryOp.BitNot => "~"
+    }
+}
+
+pub fn binary_op_str(op: BinaryOp) -> str {
+    return match op {
+        BinaryOp.Coalesce => "??"
+        BinaryOp.Or => "or"
+        BinaryOp.And => "and"
+        BinaryOp.Eq => "=="
+        BinaryOp.Ne => "!="
+        BinaryOp.Lt => "<"
+        BinaryOp.Le => "<="
+        BinaryOp.Gt => ">"
+        BinaryOp.Ge => ">="
+        BinaryOp.Add => "+"
+        BinaryOp.Sub => "-"
+        BinaryOp.Mul => "*"
+        BinaryOp.Div => "/"
+        BinaryOp.Mod => "%"
+        BinaryOp.BitAnd => "&"
+        BinaryOp.BitXor => "^"
+        BinaryOp.BitOr => "|"
+        BinaryOp.Shl => "<<"
+        BinaryOp.Shr => ">>"
+    }
+}
+
+test "flat ast pools keep contiguous slices and spans" {
+    let mut a = ast_new(0)
+    let sp0 = source.span_new(0, 0, 3)
+    let sp1 = source.span_new(0, 4, 6)
+    let pid = ast_add_path(a, [Ident { name: "std", span: sp0 }, Ident { name: "io", span: sp1 }], source.span_merge(sp0, sp1))
+    assert ast_path_string(a, pid) == "std.io"
+
+    let mut e0 = ast_make_expr(ExprKind.IntLit, sp0)
+    e0.text = "1"
+    let id0 = ast_add_expr(a, e0)
+    let mut e1 = ast_make_expr(ExprKind.IntLit, sp1)
+    e1.text = "2"
+    let id1 = ast_add_expr(a, e1)
+    assert id0 == 0 and id1 == 1
+    assert binary_op_str(BinaryOp.Shl) == "<<"
+    assert assign_op_str(AssignOp.AddAssign) == "+="
+}

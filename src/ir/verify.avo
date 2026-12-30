@@ -1,0 +1,2539 @@
+// MIR structural and definite-initialization verification.
+use ir.mir
+use base.source
+use sema.types
+use syntax.ast
+
+fn valid(id: i64, len: i64) -> bool { return id >= 0 and id < len }
+fn valid_range(start: i64, len: i64, total: i64) -> bool {
+    return start >= 0 and len >= 0 and start <= total and len <= total - start
+}
+fn complete_type(p: mir.MirProgram, id: i64) -> bool {
+    return valid(id, p.types.entries.len) and id != types.TY_ERROR and not types.type_contains_error(p.types, id) and not types.type_contains_param(p.types, id)
+}
+
+fn operand_valid(p: mir.MirProgram, body: i64, id: i64, errors: mut [str]) {
+    if not valid(id, p.operands.len) { errors.push("operand out of range") return }
+    let op = p.operands[id]
+    if not complete_type(p, op.ty) { errors.push("operand type invalid or unresolved") }
+    if op.kind == mir.OperandKind.Constant {
+        if op.constant_kind == mir.ConstantKind.Int and not types.type_is_int(op.ty) { errors.push("integer constant type mismatch") }
+        if op.constant_kind == mir.ConstantKind.Float and not types.type_is_float(op.ty) { errors.push("float constant type mismatch") }
+        if op.constant_kind == mir.ConstantKind.Bool and op.ty != types.TY_BOOL { errors.push("bool constant type mismatch") }
+        if op.constant_kind == mir.ConstantKind.String and op.ty != types.TY_STR { errors.push("string constant type mismatch") }
+        if op.constant_kind == mir.ConstantKind.Unit and op.ty != types.TY_UNIT { errors.push("unit constant type mismatch") }
+        if op.constant_kind == mir.ConstantKind.None and valid(op.ty, p.types.entries.len) {
+            if not types.type_is_option(p.types, op.ty) { errors.push("none constant type mismatch") }
+        }
+        if op.constant_kind == mir.ConstantKind.ConstRef {
+            if not valid(op.reference_id, p.bodies.len) { errors.push("const body out of range") } else {
+                let b = p.bodies[op.reference_id]
+                if b.kind != mir.BodyKind.ConstInitializer or b.ret_ty != op.ty { errors.push("const body type mismatch") }
+            }
+        }
+        if op.constant_kind == mir.ConstantKind.Function and valid(op.ty, p.types.entries.len) {
+            if not types.type_is_fn(p.types, op.ty) or op.reference_id < 0 { errors.push("function constant invalid") }
+        }
+    }
+    if op.kind != mir.OperandKind.Constant {
+        if not valid(op.place, p.places.len) { errors.push("operand place out of range") return }
+        let place = p.places[op.place]
+        if not valid(place.local, p.locals.len) { errors.push("place local out of range") return }
+        let local = p.locals[place.local]
+        if local.body != body { errors.push("operand local belongs to another body") }
+        if place.ty != op.ty { errors.push("operand type mismatch") }
+        if op.kind == mir.OperandKind.Move and not place.projections.is_empty() { errors.push("move of projected place") }
+    }
+}
+
+fn place_valid(p: mir.MirProgram, body: i64, id: i64, errors: mut [str]) {
+    if not valid(id, p.places.len) { errors.push("place out of range") return }
+    let place = p.places[id]
+    if not valid(place.local, p.locals.len) { errors.push("place local out of range") return }
+    let local = p.locals[place.local]
+    if local.body != body { errors.push("place local belongs to another body") }
+    let mut ty = local.ty
+    for id in place.projections {
+        if not valid(id, p.projections.len) { errors.push("projection out of range") return }
+        let proj = p.projections[id]
+        if not complete_type(p, ty) or not complete_type(p, proj.ty) { errors.push("projection type invalid or unresolved") return }
+        let entry = p.types.entries[ty]
+        if proj.kind == mir.ProjectionKind.Field or proj.kind == mir.ProjectionKind.EnumPayload {
+            if not valid(proj.definition, p.definitions.len) { errors.push("aggregate definition out of range") return }
+            let def = p.definitions[proj.definition]
+            if def.ty != ty { errors.push("aggregate projection type mismatch") return }
+            let mut start = def.fields_start
+            let mut count = def.fields_len
+            if proj.kind == mir.ProjectionKind.Field {
+                if def.kind != mir.AggregateKind.Struct { errors.push("field on non-struct") return }
+            } else {
+                if def.kind != mir.AggregateKind.Enum or proj.variant < 0 or proj.variant >= def.variants_len { errors.push("enum variant out of range") return }
+                let variant = p.variants[def.variants_start + proj.variant]
+                start = variant.fields_start
+                count = variant.fields_len
+            }
+            if proj.index < 0 or proj.index >= count { errors.push("aggregate field out of range") return }
+            if p.field_types[start + proj.index] != proj.ty { errors.push("projection type mismatch") }
+        } else if proj.kind == mir.ProjectionKind.TupleIndex {
+            if entry.tag != types.TypeTag.Tuple or proj.index < 0 or proj.index >= entry.args_len { errors.push("tuple projection out of range") return }
+            if p.types.type_args[entry.args_start + proj.index] != proj.ty { errors.push("projection type mismatch") }
+        } else if proj.kind == mir.ProjectionKind.ListIndex {
+            if entry.tag != types.TypeTag.List or entry.arg0 != proj.ty { errors.push("list projection type mismatch") }
+            operand_valid(p, body, proj.index, errors)
+            if valid(proj.index, p.operands.len) {
+                let index = p.operands[proj.index]
+                if not types.type_is_int(index.ty) { errors.push("list index type mismatch") }
+            }
+        } else if proj.kind == mir.ProjectionKind.MapKey {
+            if entry.tag != types.TypeTag.Map or entry.arg1 != proj.ty { errors.push("map projection type mismatch") }
+            operand_valid(p, body, proj.index, errors)
+            if valid(proj.index, p.operands.len) {
+                let key = p.operands[proj.index]
+                if key.ty != entry.arg0 { errors.push("map key type mismatch") }
+            }
+        } else if proj.kind == mir.ProjectionKind.OptionalPayload {
+            if entry.tag != types.TypeTag.Option or entry.arg0 != proj.ty { errors.push("option projection type mismatch") }
+        } else if proj.kind == mir.ProjectionKind.ResultOkPayload {
+            if entry.tag != types.TypeTag.Result or entry.arg0 != proj.ty { errors.push("result projection type mismatch") }
+        } else if proj.kind == mir.ProjectionKind.ResultErrPayload {
+            if entry.tag != types.TypeTag.Result or entry.arg1 != proj.ty { errors.push("result projection type mismatch") }
+        }
+        ty = proj.ty
+    }
+    if ty != place.ty { errors.push("place type mismatch") }
+}
+
+fn check_value(p: mir.MirProgram, body: i64, id: i64, errors: mut [str]) {
+    if not valid(id, p.values.len) { errors.push("rvalue out of range") return }
+    let value = p.values[id]
+    if not complete_type(p, value.ty) { errors.push("rvalue type invalid or unresolved") return }
+    for op in value.operands { operand_valid(p, body, op, errors) }
+    let mut operands_ok = true
+    for op in value.operands { if not valid(op, p.operands.len) { operands_ok = false } }
+    if not operands_ok { return }
+    let entry = p.types.entries[value.ty]
+    if value.kind == mir.RvalueKind.Use {
+        if value.operands.len != 1 { errors.push("use arity mismatch") } else {
+            let op = p.operands[value.operands[0]]
+            if op.ty != value.ty { errors.push("use type mismatch") }
+        }
+    } else if value.kind == mir.RvalueKind.Tuple {
+        if entry.tag != types.TypeTag.Tuple or entry.args_len != value.operands.len { errors.push("tuple arity mismatch") } else {
+            let mut i: i64 = 0
+            while i < value.operands.len {
+                let op = p.operands[value.operands[i]]
+                if op.ty != p.types.type_args[entry.args_start + i] { errors.push("tuple element type mismatch") }
+                i += 1
+            }
+        }
+    } else if value.kind == mir.RvalueKind.List {
+        if entry.tag != types.TypeTag.List { errors.push("list result type mismatch") } else {
+            for oid in value.operands { let op = p.operands[oid] if op.ty != entry.arg0 { errors.push("list element type mismatch") } }
+        }
+    } else if value.kind == mir.RvalueKind.Map {
+        if entry.tag != types.TypeTag.Map or value.operands.len % 2 != 0 { errors.push("map arity or type mismatch") } else {
+            let mut i: i64 = 0
+            while i < value.operands.len {
+                let key = p.operands[value.operands[i]]
+                let val = p.operands[value.operands[i + 1]]
+                if key.ty != entry.arg0 or val.ty != entry.arg1 { errors.push("map element type mismatch") }
+                i += 2
+            }
+        }
+    } else if value.kind == mir.RvalueKind.Struct or value.kind == mir.RvalueKind.Enum {
+        if not valid(value.definition, p.definitions.len) { errors.push("aggregate definition out of range") return }
+        let def = p.definitions[value.definition]
+        if def.ty != value.ty { errors.push("aggregate result type mismatch") return }
+        let mut start = def.fields_start
+        let mut count = def.fields_len
+        if value.kind == mir.RvalueKind.Struct {
+            if def.kind != mir.AggregateKind.Struct { errors.push("struct definition mismatch") return }
+        } else {
+            if def.kind != mir.AggregateKind.Enum or value.variant < 0 or value.variant >= def.variants_len { errors.push("enum variant out of range") return }
+            let variant = p.variants[def.variants_start + value.variant]
+            start = variant.fields_start
+            count = variant.fields_len
+        }
+        if value.operands.len != count or value.indices.len != count { errors.push("aggregate arity mismatch") return }
+        let mut seen: [bool] = []
+        let mut i: i64 = 0
+        while i < count { seen.push(false) i += 1 }
+        i = 0
+        while i < count {
+            let field = value.indices[i]
+            if field < 0 or field >= count { errors.push("aggregate field out of range") } else {
+                if seen[field] { errors.push("duplicate aggregate field") }
+                seen[field] = true
+                let op = p.operands[value.operands[i]]
+                if op.ty != p.field_types[start + field] { errors.push("aggregate field type mismatch") }
+            }
+            i += 1
+        }
+    } else if value.kind == mir.RvalueKind.Some or value.kind == mir.RvalueKind.None {
+        if entry.tag != types.TypeTag.Option { errors.push("option result type mismatch") } else if value.kind == mir.RvalueKind.None {
+            if value.operands.len != 0 { errors.push("none arity mismatch") }
+        } else if value.operands.len != 1 { errors.push("some arity mismatch") } else {
+            let op = p.operands[value.operands[0]]
+            if op.ty != entry.arg0 { errors.push("some type mismatch") }
+        }
+    } else if value.kind == mir.RvalueKind.Ok or value.kind == mir.RvalueKind.Err {
+        if entry.tag != types.TypeTag.Result or value.operands.len != 1 { errors.push("result arity or type mismatch") } else {
+            let op = p.operands[value.operands[0]]
+            let expected = if value.kind == mir.RvalueKind.Ok { entry.arg0 } else { entry.arg1 }
+            if op.ty != expected { errors.push("result payload type mismatch") }
+        }
+    } else if value.kind == mir.RvalueKind.Unary {
+        if value.operands.len != 1 { errors.push("unary arity mismatch") } else {
+            let op = p.operands[value.operands[0]]
+            if op.ty != value.ty { errors.push("unary type mismatch") }
+            if value.unary_op == ast.UnaryOp.Not and op.ty != types.TY_BOOL { errors.push("not operand type mismatch") }
+            if value.unary_op == ast.UnaryOp.BitNot and not types.type_is_int(op.ty) { errors.push("bitwise operand type mismatch") }
+            if value.unary_op == ast.UnaryOp.Neg and not types.type_is_numeric(op.ty) { errors.push("negation operand type mismatch") }
+            if value.unary_op == ast.UnaryOp.Await { errors.push("await is not a MIR unary operation") }
+        }
+    } else if value.kind == mir.RvalueKind.Binary {
+        if value.operands.len != 2 { errors.push("binary arity mismatch") } else {
+            let left = p.operands[value.operands[0]]
+            let right = p.operands[value.operands[1]]
+            let k = value.binary_op
+            if k == ast.BinaryOp.Shl or k == ast.BinaryOp.Shr {
+                if not types.type_is_int(left.ty) or not types.type_is_int(right.ty) or value.ty != left.ty { errors.push("shift type mismatch") }
+            } else if k == ast.BinaryOp.Eq or k == ast.BinaryOp.Ne or k == ast.BinaryOp.Lt or k == ast.BinaryOp.Le or k == ast.BinaryOp.Gt or k == ast.BinaryOp.Ge {
+                if left.ty != right.ty or value.ty != types.TY_BOOL { errors.push("comparison type mismatch") }
+            } else if k == ast.BinaryOp.And or k == ast.BinaryOp.Or {
+                if left.ty != types.TY_BOOL or right.ty != types.TY_BOOL or value.ty != types.TY_BOOL { errors.push("logical type mismatch") }
+            } else if k == ast.BinaryOp.Coalesce {
+                errors.push("coalesce is not a MIR binary operation")
+            } else {
+                if left.ty != right.ty or value.ty != left.ty { errors.push("binary type mismatch") }
+                if k == ast.BinaryOp.BitAnd or k == ast.BinaryOp.BitOr or k == ast.BinaryOp.BitXor {
+                    if not types.type_is_int(left.ty) { errors.push("bitwise operand type mismatch") }
+                } else if not types.type_is_numeric(left.ty) and not (k == ast.BinaryOp.Add and left.ty == types.TY_STR) {
+                    errors.push("arithmetic operand type mismatch")
+                }
+            }
+        }
+    } else if value.kind == mir.RvalueKind.Cast {
+        if value.operands.len != 1 { errors.push("cast arity mismatch") } else {
+            let op = p.operands[value.operands[0]]
+            if not types.type_check_numeric_cast(value.ty, op.ty) { errors.push("cast type mismatch") }
+        }
+    } else if value.kind == mir.RvalueKind.Len {
+        if value.operands.len != 1 { errors.push("len arity mismatch") } else {
+            let op = p.operands[value.operands[0]]
+            if not valid(op.ty, p.types.entries.len) { errors.push("len operand type invalid") } else {
+                let t = p.types.entries[op.ty]
+                let is_pool = t.tag == types.TypeTag.Struct and t.name == "std.arena.Pool"
+                if (t.tag != types.TypeTag.List and t.tag != types.TypeTag.Map and op.ty != types.TY_STR and not is_pool) or value.ty != types.TY_I64 { errors.push("len type mismatch") }
+            }
+        }
+    } else if value.kind == mir.RvalueKind.Interpolate {
+        if value.ty != types.TY_STR or value.operands.len != value.indices.len { errors.push("interpolation type or arity mismatch") return }
+        let mut i: i64 = 0
+        while i < value.indices.len {
+            let op = p.operands[value.operands[i]]
+            let format = value.indices[i]
+            if format == -1 {
+                if op.ty != types.TY_STR { errors.push("interpolation literal type mismatch") }
+            } else if not valid(format, p.formats.len) { errors.push("interpolation format invalid") }
+            else if valid(op.ty, p.types.entries.len) {
+                let f = p.formats[format]
+                let numeric = types.type_is_numeric(op.ty)
+                if not numeric and op.ty != types.TY_BOOL and op.ty != types.TY_STR { errors.push("interpolation operand is not formattable") }
+                if (f.sign or f.zero) and not numeric { errors.push("interpolation numeric format mismatch") }
+                if f.precision_len > 0 and (op.ty == types.TY_BOOL or types.type_is_int(op.ty)) { errors.push("interpolation precision mismatch") }
+                if (f.kind == mir.FormatKind.LowerHex or f.kind == mir.FormatKind.UpperHex or f.kind == mir.FormatKind.Binary or f.kind == mir.FormatKind.Octal) and not types.type_is_int(op.ty) { errors.push("interpolation integer format mismatch") }
+                if f.kind == mir.FormatKind.Scientific and not types.type_is_float(op.ty) { errors.push("interpolation float format mismatch") }
+            }
+            i += 1
+        }
+    } else if value.kind == mir.RvalueKind.Discriminant {
+        if value.operands.len != 1 { errors.push("discriminant arity mismatch") } else {
+            let op = p.operands[value.operands[0]]
+            if not valid(op.ty, p.types.entries.len) { errors.push("discriminant operand type invalid") } else {
+                let t = p.types.entries[op.ty]
+                if (t.tag != types.TypeTag.Enum and t.tag != types.TypeTag.Option and t.tag != types.TypeTag.Result) or not types.type_is_int(value.ty) { errors.push("discriminant type mismatch") }
+            }
+        }
+    } else if value.kind == mir.RvalueKind.Closure {
+        if entry.tag != types.TypeTag.Fn { errors.push("closure result type mismatch") } else if not valid(value.definition, p.bodies.len) {
+            errors.push("closure target body out of range")
+        } else {
+            let target = p.bodies[value.definition]
+            if target.capture_count < 0 or target.capture_count > target.param_count {
+                errors.push("closure target capture count invalid")
+            } else if value.operands.len != target.capture_count {
+                errors.push("closure capture arity mismatch")
+            } else if not valid(target.signature, p.signatures.len) {
+                errors.push("closure target signature invalid")
+            } else {
+                let tsig = p.signatures[target.signature]
+                if tsig.ty != value.ty { errors.push("closure signature type mismatch") }
+                for is_m in tsig.mut_params {
+                    if is_m { errors.push("closure target cannot have mut parameter") }
+                }
+                let user_params = target.param_count - target.capture_count
+                let mut ci: i64 = 0
+                while ci < target.capture_count {
+                    let op = p.operands[value.operands[ci]]
+                    let cap_idx = target.locals_start + user_params + ci
+                    if not valid(cap_idx, p.locals.len) {
+                        errors.push("closure capture local out of range")
+                    } else {
+                        let cap_loc = p.locals[cap_idx]
+                        if op.ty != cap_loc.ty { errors.push("closure capture type mismatch") }
+                        if cap_loc.is_mut { errors.push("closure capture cannot be mutable") }
+                    }
+                    ci += 1
+                }
+            }
+        }
+    } else {
+        errors.push("rvalue verification not implemented")
+    }
+}
+
+fn block_valid(p: mir.MirProgram, body: i64, block: i64) -> bool {
+    if not valid(block, p.blocks.len) { return false }
+    let b = p.blocks[block]
+    return b.body == body
+}
+
+fn is_mutable_projection(kind: mir.ProjectionKind) -> bool {
+    return kind == mir.ProjectionKind.Field
+        or kind == mir.ProjectionKind.TupleIndex
+        or kind == mir.ProjectionKind.ListIndex
+        or kind == mir.ProjectionKind.MapKey
+}
+
+fn check_mutable_place(p: mir.MirProgram, place_id: i64, imm_msg: str, proj_msg: str, errors: mut [str]) {
+    if not valid(place_id, p.places.len) { return }
+    let place = p.places[place_id]
+    if valid(place.local, p.locals.len) {
+        let local = p.locals[place.local]
+        if not local.is_mut { errors.push(imm_msg) }
+    }
+    for pid in place.projections {
+        if valid(pid, p.projections.len) {
+            let proj = p.projections[pid]
+            if not is_mutable_projection(proj.kind) { errors.push(proj_msg) }
+        }
+    }
+}
+
+fn verify_call(p: mir.MirProgram, body: i64, stmt: mir.MirStatement, errors: mut [str]) {
+    if not valid(stmt.call, p.calls.len) { errors.push("call out of range") return }
+    let call = p.calls[stmt.call]
+    if not valid(call.signature, p.signatures.len) { errors.push("call signature out of range") return }
+    let sig = p.signatures[call.signature]
+    if not complete_type(p, sig.ty) { errors.push("call signature type invalid") return }
+    let ty = p.types.entries[sig.ty]
+    if ty.tag != types.TypeTag.Fn { errors.push("call signature is not function") return }
+    if sig.mut_params.len != ty.args_len or call.args.len != ty.args_len { errors.push("call arity mismatch") return }
+    if valid(stmt.place, p.places.len) {
+        let dest = p.places[stmt.place]
+        if dest.ty != ty.arg0 { errors.push("call result type mismatch") }
+    }
+    if call.callee_kind == mir.CalleeKind.DirectBody {
+        if not valid(call.callee, p.bodies.len) { errors.push("call body out of range") } else {
+            let target = p.bodies[call.callee]
+            if target.signature != call.signature { errors.push("call body signature mismatch") }
+        }
+    } else if call.callee_kind == mir.CalleeKind.DirectInstance {
+        if not valid(call.callee, p.instance_bodies.len) { errors.push("call instance out of range") } else {
+            let target_id = p.instance_bodies[call.callee]
+            if not valid(target_id, p.bodies.len) { errors.push("call instance body out of range") } else {
+                let target = p.bodies[target_id]
+                if target.signature != call.signature { errors.push("call instance signature mismatch") }
+            }
+        }
+    } else if call.callee_kind == mir.CalleeKind.Indirect {
+        operand_valid(p, body, call.callee, errors)
+        if valid(call.callee, p.operands.len) {
+            let op = p.operands[call.callee]
+            if op.ty != sig.ty { errors.push("indirect callee type mismatch") }
+        }
+    } else {
+        if not valid(call.callee, p.callable_defs.len) { errors.push("builtin callee out of range") } else {
+            let def = p.callable_defs[call.callee]
+            if def.kind != call.callee_kind or def.signature != call.signature { errors.push("builtin callee signature mismatch") }
+        }
+    }
+    let mut i: i64 = 0
+    while i < call.args.len {
+        let argid = call.args[i]
+        if not valid(argid, p.call_arguments.len) { errors.push("call argument out of range") } else {
+            let arg = p.call_arguments[argid]
+            let expected = p.types.type_args[ty.args_start + i]
+            if arg.kind == mir.CallArgumentKind.Value {
+                operand_valid(p, body, arg.id, errors)
+                if valid(arg.id, p.operands.len) {
+                    let op = p.operands[arg.id]
+                    if op.ty != expected or sig.mut_params[i] { errors.push("call argument type or mode mismatch") }
+                }
+            } else {
+                place_valid(p, body, arg.id, errors)
+                if valid(arg.id, p.places.len) {
+                    let place = p.places[arg.id]
+                    if place.ty != expected or not sig.mut_params[i] { errors.push("call argument type or mode mismatch") }
+                    check_mutable_place(p, arg.id, "mut argument is immutable", "mut argument has non-mutable projection", errors)
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+fn verify_statement(p: mir.MirProgram, body: i64, sid: i64, marker_valid_body: mut [i64], errors: mut [str]) {
+            if not valid(sid, p.statements.len) { errors.push("statement out of range") return }
+            let stmt = p.statements[sid]
+            let marker = stmt.kind == mir.StatementKind.StorageLive or stmt.kind == mir.StatementKind.StorageDead
+            if marker and valid(stmt.place, p.places.len) and marker_valid_body[stmt.place] == body { return }
+            let prev_errors = errors.len
+            place_valid(p, body, stmt.place, errors)
+            if marker {
+                if valid(stmt.place, p.places.len) {
+                    let place = p.places[stmt.place]
+                    if not place.projections.is_empty() { errors.push("storage marker on projected place") }
+                    if valid(place.local, p.locals.len) and p.locals[place.local].origin == mir.LocalOrigin.Param {
+                        errors.push("storage marker on parameter")
+                    }
+                }
+                if errors.len == prev_errors and valid(stmt.place, p.places.len) { marker_valid_body[stmt.place] = body }
+                return
+            }
+            if stmt.kind == mir.StatementKind.Drop and valid(stmt.place, p.places.len) {
+                let place = p.places[stmt.place]
+                if not place.projections.is_empty() { errors.push("drop of projected place") }
+            }
+            if stmt.kind == mir.StatementKind.Dup and stmt.value >= 0 {
+                place_valid(p, body, stmt.value, errors)
+                if valid(stmt.place, p.places.len) {
+                    let place = p.places[stmt.place]
+                    if not place.projections.is_empty() { errors.push("dup destination cannot be projected") }
+                    if valid(stmt.value, p.places.len) {
+                        let src = p.places[stmt.value]
+                        if place.ty != src.ty { errors.push("dup type mismatch") }
+                    }
+                }
+            }
+            if (stmt.kind == mir.StatementKind.Assign or stmt.kind == mir.StatementKind.Call) and valid(stmt.place, p.places.len) {
+                let place = p.places[stmt.place]
+                if not place.projections.is_empty() {
+                    check_mutable_place(p, stmt.place, "assign to immutable projected place", "assign to non-mutable projection", errors)
+                }
+            }
+            if stmt.kind == mir.StatementKind.Call { verify_call(p, body, stmt, errors) }
+            if stmt.kind == mir.StatementKind.Assign {
+                check_value(p, body, stmt.value, errors)
+                if valid(stmt.place, p.places.len) and valid(stmt.value, p.values.len) {
+                    let place = p.places[stmt.place]
+                    let value = p.values[stmt.value]
+                    if place.ty != value.ty { errors.push("assignment type mismatch") }
+                }
+            }
+}
+
+fn verify_block(p: mir.MirProgram, block: mir.MirBlock, marker_valid_body: mut [i64], errors: mut [str]) {
+        if not valid(block.body, p.bodies.len) { errors.push("block body out of range") return }
+        for sid in block.statements { verify_statement(p, block.body, sid, marker_valid_body, errors) }
+        if not valid(block.terminator, p.terminators.len) { errors.push("missing terminator") return }
+        let term = p.terminators[block.terminator]
+        if term.kind == mir.TerminatorKind.Missing { errors.push("missing terminator") }
+        if term.kind == mir.TerminatorKind.Goto or term.kind == mir.TerminatorKind.Branch {
+            if not block_valid(p, block.body, term.target0) { errors.push("branch target out of range") }
+        }
+        if term.kind == mir.TerminatorKind.Switch {
+            if not block_valid(p, block.body, term.target0) { errors.push("switch default target out of range") }
+            operand_valid(p, block.body, term.operand, errors)
+            for cid in term.cases {
+                if not valid(cid, p.switch_cases.len) { errors.push("switch case out of range") } else {
+                    let case = p.switch_cases[cid]
+                    if not block_valid(p, block.body, case.target) { errors.push("switch target out of range") }
+                    operand_valid(p, block.body, case.constant, errors)
+                    if valid(case.constant, p.operands.len) {
+                        let op = p.operands[case.constant]
+                        if op.kind != mir.OperandKind.Constant { errors.push("switch case is not constant") }
+                        if valid(term.operand, p.operands.len) {
+                            let discr = p.operands[term.operand]
+                            if op.ty != discr.ty { errors.push("switch case type mismatch") }
+                        }
+                    }
+                }
+            }
+        }
+        if term.kind == mir.TerminatorKind.Branch {
+            if not block_valid(p, block.body, term.target1) { errors.push("branch target out of range") }
+            operand_valid(p, block.body, term.operand, errors)
+            if valid(term.operand, p.operands.len) {
+                let op = p.operands[term.operand]
+                if op.ty != types.TY_BOOL { errors.push("branch condition type mismatch") }
+            }
+        }
+        if term.kind == mir.TerminatorKind.Return {
+            let body = p.bodies[block.body]
+            if term.operand == mir.NO_ID {
+                if body.ret_ty != types.TY_UNIT { errors.push("return type mismatch") }
+            } else {
+                operand_valid(p, block.body, term.operand, errors)
+                if valid(term.operand, p.operands.len) {
+                    let op = p.operands[term.operand]
+                    if op.ty != body.ret_ty { errors.push("return type mismatch") }
+                }
+            }
+        }
+        if term.kind == mir.TerminatorKind.Trap {
+            if term.trap_code.is_empty() { errors.push("trap code missing") }
+            if term.target0 != mir.NO_ID or term.target1 != mir.NO_ID or not term.cases.is_empty() { errors.push("trap terminator cannot have targets") }
+            if term.operand != mir.NO_ID {
+                operand_valid(p, block.body, term.operand, errors)
+                if valid(term.operand, p.operands.len) {
+                    let op = p.operands[term.operand]
+                    if op.ty != types.TY_STR { errors.push("trap message type mismatch") }
+                }
+            }
+        }
+        if term.kind == mir.TerminatorKind.Unreachable {
+            if term.operand != mir.NO_ID or term.target0 != mir.NO_ID or term.target1 != mir.NO_ID or not term.cases.is_empty() { errors.push("unreachable terminator cannot have operand or targets") }
+        }
+}
+
+fn structural(p: mir.MirProgram) -> [str] {
+    let mut errors: [str] = []
+    for fmt in p.formats {
+        if fmt.width_start < 0 or fmt.width_start > p.format_digits.len or fmt.width_len < 0 or fmt.width_len > p.format_digits.len - fmt.width_start { errors.push("format width range invalid") }
+        if fmt.precision_start < 0 or fmt.precision_start > p.format_digits.len or fmt.precision_len < 0 or fmt.precision_len > p.format_digits.len - fmt.precision_start { errors.push("format precision range invalid") }
+        if fmt.fill.chars().len > 1 or (not fmt.fill.is_empty() and fmt.align == mir.FormatAlign.Default) { errors.push("format fill invalid") }
+    }
+    for digit in p.format_digits { if digit < 0 or digit > 9 { errors.push("format digit invalid") } }
+    for def in p.definitions {
+        if not complete_type(p, def.ty) { errors.push("definition type invalid") }
+        if valid(def.ty, p.types.entries.len) {
+            let entry = p.types.entries[def.ty]
+            if def.kind == mir.AggregateKind.Struct and entry.tag != types.TypeTag.Struct { errors.push("struct definition type mismatch") }
+            if def.kind == mir.AggregateKind.Enum and entry.tag != types.TypeTag.Enum { errors.push("enum definition type mismatch") }
+        }
+        if not valid_range(def.fields_start, def.fields_len, p.field_types.len) { errors.push("definition fields invalid") }
+        if not valid_range(def.variants_start, def.variants_len, p.variants.len) { errors.push("definition variants invalid") }
+    }
+    for variant in p.variants {
+        if not valid_range(variant.fields_start, variant.fields_len, p.field_types.len) { errors.push("variant fields invalid") }
+    }
+    for ty in p.field_types {
+        if not complete_type(p, ty) { errors.push("field type invalid") }
+    }
+    if not errors.is_empty() { return errors }
+    let mut i: i64 = 0
+    for body in p.bodies {
+        if not valid_range(body.locals_start, body.locals_len, p.locals.len) { errors.push("body local range invalid") }
+        if not valid_range(body.blocks_start, body.blocks_len, p.blocks.len) { errors.push("body block range invalid") }
+        if body.param_count < 0 or body.param_count > body.locals_len { errors.push("body parameter count invalid") }
+        if body.capture_count < 0 or body.capture_count > body.param_count { errors.push("body capture count invalid") }
+        if valid_range(body.locals_start, body.locals_len, p.locals.len) and body.param_count >= 0 and body.param_count <= body.locals_len {
+            let mut j: i64 = 0
+            while j < body.locals_len {
+                let local = p.locals[body.locals_start + j]
+                if (j < body.param_count) != (local.origin == mir.LocalOrigin.Param) { errors.push("body parameter layout invalid") }
+                j += 1
+            }
+            if body.signature >= 0 and body.capture_count >= 0 and body.capture_count <= body.param_count {
+                let user_params = body.param_count - body.capture_count
+                if not valid(body.signature, p.signatures.len) { errors.push("body signature out of range") } else {
+                    let sig = p.signatures[body.signature]
+                    if not complete_type(p, sig.ty) { errors.push("body signature type invalid") } else {
+                        let ty = p.types.entries[sig.ty]
+                        if ty.tag != types.TypeTag.Fn or ty.args_len != user_params or sig.mut_params.len != user_params or ty.arg0 != body.ret_ty {
+                            errors.push("body signature mismatch")
+                        } else {
+                            j = 0
+                            while j < user_params {
+                                let param = p.locals[body.locals_start + j]
+                                if param.ty != p.types.type_args[ty.args_start + j] or param.is_mut != sig.mut_params[j] { errors.push("body parameter type or mode mismatch") }
+                                j += 1
+                            }
+                            while j < body.param_count {
+                                let cap = p.locals[body.locals_start + j]
+                                if cap.is_mut { errors.push("body capture parameter cannot be mutable") }
+                                j += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if not complete_type(p, body.ret_ty) { errors.push("body return type invalid") }
+        if not block_valid(p, i, body.entry) { errors.push("entry block invalid") }
+        i += 1
+    }
+    let mut li: i64 = 0
+    for local in p.locals {
+        if not valid(local.body, p.bodies.len) { errors.push("local body out of range") } else {
+            let b = p.bodies[local.body]
+            if not valid_range(b.locals_start, b.locals_len, p.locals.len) or li < b.locals_start or li - b.locals_start >= b.locals_len { errors.push("local outside body range") }
+        }
+        if not complete_type(p, local.ty) { errors.push("local type invalid") }
+        li += 1
+    }
+    let mut pi: i64 = 0
+    for place in p.places {
+        if not valid(place.local, p.locals.len) { errors.push("place local out of range") } else {
+            let local = p.locals[place.local]
+            place_valid(p, local.body, pi, errors)
+        }
+        pi += 1
+    }
+    let mut marker_valid_body: [i64] = []
+    for place in p.places { marker_valid_body.push(-1) }
+    let mut bi: i64 = 0
+    for block in p.blocks {
+        if valid(block.body, p.bodies.len) {
+            let b = p.bodies[block.body]
+            if not valid_range(b.blocks_start, b.blocks_len, p.blocks.len) or bi < b.blocks_start or bi - b.blocks_start >= b.blocks_len { errors.push("block outside body range") }
+        }
+        verify_block(p, block, marker_valid_body, errors)
+        bi += 1
+    }
+    return errors
+}
+
+// Definite initialization is tracked only for whole locals.
+// Summarize local events once; solve the M-04 fixed point in batches of 64 locals.
+struct InitScan {
+    body: mir.MirBody
+    cur_block: i64
+    local_stamp: [i64]
+    local_state: [i64]
+    touched_locals: [i64]
+    var_use_head: [i64]
+    var_use_last: [i64]
+    use_block: [i64]
+    use_next: [i64]
+    var_gen_head: [i64]
+    gen_block: [i64]
+    gen_next: [i64]
+    var_kill_head: [i64]
+    kill_block: [i64]
+    kill_next: [i64]
+}
+
+fn scan_record_read(s: mut InitScan, local_rel: i64, errors: mut [str]) {
+    if s.local_stamp[local_rel] != s.cur_block {
+        if s.var_use_last[local_rel] != s.cur_block {
+            s.var_use_last[local_rel] = s.cur_block
+            let idx = s.use_block.len
+            s.use_block.push(s.cur_block)
+            s.use_next.push(s.var_use_head[local_rel])
+            s.var_use_head[local_rel] = idx
+        }
+    } else if s.local_state[local_rel] == 0 {
+        errors.push("read of uninitialized place")
+    }
+}
+
+fn scan_record_whole(s: mut InitScan, local_rel: i64, state: i64) {
+    if s.local_stamp[local_rel] != s.cur_block {
+        s.local_stamp[local_rel] = s.cur_block
+        s.touched_locals.push(local_rel)
+    }
+    s.local_state[local_rel] = state
+}
+
+fn scan_read_place(p: mir.MirProgram, s: mut InitScan, id: i64, errors: mut [str], depth: i64) {
+    if depth > p.operands.len + p.projections.len {
+        errors.push("cyclic projection operand")
+        return
+    }
+    let place = p.places[id]
+    scan_record_read(s, place.local - s.body.locals_start, errors)
+    for pid in place.projections {
+        let proj = p.projections[pid]
+        if proj.kind == mir.ProjectionKind.ListIndex or proj.kind == mir.ProjectionKind.MapKey {
+            scan_use_operand(p, s, proj.index, errors, depth + 1)
+        }
+    }
+}
+
+fn scan_use_operand(p: mir.MirProgram, s: mut InitScan, id: i64, errors: mut [str], depth: i64) {
+    let op = p.operands[id]
+    if op.kind == mir.OperandKind.Constant { return }
+    scan_read_place(p, s, op.place, errors, depth)
+    if op.kind == mir.OperandKind.Move {
+        let place = p.places[op.place]
+        scan_record_whole(s, place.local - s.body.locals_start, 0)
+    }
+}
+
+fn scan_write_place(p: mir.MirProgram, s: mut InitScan, id: i64, errors: mut [str]) {
+    let place = p.places[id]
+    if place.projections.is_empty() {
+        scan_record_whole(s, place.local - s.body.locals_start, 1)
+    } else {
+        scan_read_place(p, s, id, errors, 0)
+    }
+}
+
+fn scan_block_init(p: mir.MirProgram, s: mut InitScan, block: mir.MirBlock, errors: mut [str]) {
+    for sid in block.statements {
+        let stmt = p.statements[sid]
+        if stmt.kind == mir.StatementKind.Call {
+            let call = p.calls[stmt.call]
+            if call.callee_kind == mir.CalleeKind.Indirect { scan_use_operand(p, s, call.callee, errors, 0) }
+            for argid in call.args {
+                let arg = p.call_arguments[argid]
+                if arg.kind == mir.CallArgumentKind.Value { scan_use_operand(p, s, arg.id, errors, 0) }
+                else { scan_read_place(p, s, arg.id, errors, 0) }
+            }
+            scan_write_place(p, s, stmt.place, errors)
+        } else if stmt.kind == mir.StatementKind.Assign {
+            let value = p.values[stmt.value]
+            for op in value.operands { scan_use_operand(p, s, op, errors, 0) }
+            scan_write_place(p, s, stmt.place, errors)
+        } else if stmt.kind == mir.StatementKind.StorageLive or stmt.kind == mir.StatementKind.StorageDead {
+            let place = p.places[stmt.place]
+            scan_record_whole(s, place.local - s.body.locals_start, 0)
+        } else if stmt.kind == mir.StatementKind.Dup and stmt.value >= 0 {
+            scan_read_place(p, s, stmt.value, errors, 0)
+            scan_write_place(p, s, stmt.place, errors)
+        } else {
+            scan_read_place(p, s, stmt.place, errors, 0)
+            if stmt.kind == mir.StatementKind.Drop {
+                let place = p.places[stmt.place]
+                scan_record_whole(s, place.local - s.body.locals_start, 0)
+            }
+        }
+    }
+    let term = p.terminators[block.terminator]
+    if (term.kind == mir.TerminatorKind.Return or term.kind == mir.TerminatorKind.Branch or term.kind == mir.TerminatorKind.Switch or term.kind == mir.TerminatorKind.Trap) and term.operand != mir.NO_ID {
+        scan_use_operand(p, s, term.operand, errors, 0)
+    }
+    for v in s.touched_locals {
+        if s.local_state[v] == 1 {
+            let idx = s.gen_block.len
+            s.gen_block.push(s.cur_block)
+            s.gen_next.push(s.var_gen_head[v])
+            s.var_gen_head[v] = idx
+        } else {
+            let idx = s.kill_block.len
+            s.kill_block.push(s.cur_block)
+            s.kill_next.push(s.var_kill_head[v])
+            s.var_kill_head[v] = idx
+        }
+    }
+    s.touched_locals = []
+}
+
+fn successors(p: mir.MirProgram, block: i64) -> [i64] {
+    let b = p.blocks[block]
+    let t = p.terminators[b.terminator]
+    let mut result: [i64] = []
+    if t.kind == mir.TerminatorKind.Goto or t.kind == mir.TerminatorKind.Branch or t.kind == mir.TerminatorKind.Switch { result.push(t.target0) }
+    if t.kind == mir.TerminatorKind.Branch { result.push(t.target1) }
+    if t.kind == mir.TerminatorKind.Switch {
+        for cid in t.cases { let c = p.switch_cases[cid] result.push(c.target) }
+    }
+    return result
+}
+
+fn dataflow_body(p: mir.MirProgram, body_id: i64, errors: mut [str]) {
+    let body = p.bodies[body_id]
+    let width = body.locals_len
+    let bcount = body.blocks_len
+    if bcount == 0 or width == 0 { return }
+    let cfg = build_mir_cfg(p, body_id)
+    let entry_rel = cfg.entry_rel
+    let mut scan = InitScan {
+        body: body,
+        cur_block: 0,
+        local_stamp: [],
+        local_state: [],
+        touched_locals: [],
+        var_use_head: [],
+        var_use_last: [],
+        use_block: [],
+        use_next: [],
+        var_gen_head: [],
+        gen_block: [],
+        gen_next: [],
+        var_kill_head: [],
+        kill_block: [],
+        kill_next: [],
+    }
+    let mut i: i64 = 0
+    while i < width {
+        scan.local_stamp.push(-1)
+        scan.local_state.push(0)
+        scan.var_use_head.push(-1)
+        scan.var_use_last.push(-1)
+        scan.var_gen_head.push(-1)
+        scan.var_kill_head.push(-1)
+        i += 1
+    }
+    i = 0
+    while i < bcount {
+        if cfg.reachable[i] {
+            scan.cur_block = i
+            scan_block_init(p, scan, p.blocks[body.blocks_start + i], errors)
+        }
+        i += 1
+    }
+    // Search backwards from upward-exposed reads in batches of up to 256 locals (4 x 64-bit words).
+    // A whole-local initialization stops a path; a move/drop or the original
+    // uninitialized entry witnesses an error. Event lists come from the scan.
+    let mut candidates: [i64] = []
+    let mut v: i64 = 0
+    while v < width {
+        if scan.var_use_head[v] >= 0 {
+            let is_param = p.locals[body.locals_start + v].origin == mir.LocalOrigin.Param
+            if not (is_param and scan.var_kill_head[v] < 0) {
+                candidates.push(v)
+            }
+        }
+        v += 1
+    }
+    let mut need: [u64] = []
+    let mut gen_bits: [u64] = []
+    let mut kill_bits: [u64] = []
+    let mut active_stamp: [i64] = []
+    let wshift = if candidates.len > 256 { 3 } else if candidates.len > 128 { 2 } else if candidates.len > 64 { 1 } else { 0 }
+    let max_batch = 64 << wshift
+    if not candidates.is_empty() {
+        let total_words = bcount << wshift
+        i = 0
+        while i < total_words {
+            need.push(0) gen_bits.push(0) kill_bits.push(0)
+            i += 1
+        }
+        i = 0
+        while i < bcount {
+            active_stamp.push(0)
+            i += 1
+        }
+    }
+    let mut wl = rpo_work_new(cfg.rpo.len)
+    let all: u64 = 18446744073709551615
+    let one: u64 = 1
+    let mut base: i64 = 0
+    let mut batch: i64 = 0
+    let mut entry_uninit: [u64] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let mut failed: [u64] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let mut rem: [u64] = [0, 0, 0, 0, 0, 0, 0, 0]
+    while base < candidates.len {
+        batch += 1
+        let mut batch_count = candidates.len - base
+        if batch_count > max_batch { batch_count = max_batch }
+        let words = (batch_count + 63) >> 6
+        let mut active: [i64] = []
+        let mut k: i64 = 0
+        while k < words { entry_uninit[k] = 0 failed[k] = 0 k += 1 }
+        let mut n: i64 = 0
+        while n < batch_count {
+            v = candidates[base + n]
+            let w = n >> 6
+            let bit = one << (n & 63)
+            if p.locals[body.locals_start + v].origin != mir.LocalOrigin.Param {
+                entry_uninit[w] = entry_uninit[w] | bit
+            }
+            let mut e = scan.var_gen_head[v]
+            while e >= 0 {
+                let block = scan.gen_block[e]
+                if active_stamp[block] != batch { active_stamp[block] = batch active.push(block) }
+                let idx = (block << wshift) + w
+                gen_bits[idx] = gen_bits[idx] | bit
+                e = scan.gen_next[e]
+            }
+            e = scan.var_kill_head[v]
+            while e >= 0 {
+                let block = scan.kill_block[e]
+                if active_stamp[block] != batch { active_stamp[block] = batch active.push(block) }
+                let idx = (block << wshift) + w
+                kill_bits[idx] = kill_bits[idx] | bit
+                e = scan.kill_next[e]
+            }
+            e = scan.var_use_head[v]
+            while e >= 0 {
+                let block = scan.use_block[e]
+                if active_stamp[block] != batch { active_stamp[block] = batch active.push(block) }
+                let idx = (block << wshift) + w
+                need[idx] = need[idx] | bit
+                rpo_work_push(wl, cfg.rpo_index[block])
+                e = scan.use_next[e]
+            }
+            n += 1
+        }
+        while wl.count > 0 {
+            let cur = cfg.rpo[rpo_work_pop_rev(wl)]
+            let coff = cur << wshift
+            let mut any_rem: u64 = 0
+            k = 0
+            while k < words {
+                let fk = failed[k]
+                let demand = need[coff + k] & (fk ^ all)
+                let fk2 = if cur == entry_rel { fk | (demand & entry_uninit[k]) } else { fk }
+                failed[k] = fk2
+                let rk = demand & (fk2 ^ all)
+                rem[k] = rk
+                any_rem = any_rem | rk
+                k += 1
+            }
+            if any_rem != 0 {
+                let mut edge = cfg.pred_head[cur]
+                while edge >= 0 {
+                    let pred = cfg.pred_from[edge]
+                    if cfg.reachable[pred] {
+                        let poff = pred << wshift
+                        let mut changed = false
+                        k = 0
+                        while k < words {
+                            let rk = rem[k]
+                            if rk != 0 {
+                                let pk = poff + k
+                                let kk = kill_bits[pk]
+                                let fk = failed[k] | (rk & kk)
+                                failed[k] = fk
+                                let propagate = rk & ((gen_bits[pk] | kk | fk) ^ all)
+                                if propagate != 0 {
+                                    let prev = need[pk]
+                                    let next = prev | propagate
+                                    if prev != next {
+                                        need[pk] = next
+                                        changed = true
+                                    }
+                                }
+                            }
+                            k += 1
+                        }
+                        if changed {
+                            if active_stamp[pred] != batch { active_stamp[pred] = batch active.push(pred) }
+                            rpo_work_push(wl, cfg.rpo_index[pred])
+                        }
+                    }
+                    edge = cfg.pred_next[edge]
+                }
+            }
+        }
+        n = 0
+        while n < batch_count {
+            if (failed[n >> 6] & (one << (n & 63))) != 0 { errors.push("read of uninitialized place") }
+            n += 1
+        }
+        for block in active {
+            let boff = block << wshift
+            k = 0
+            while k < words {
+                need[boff + k] = 0 gen_bits[boff + k] = 0 kill_bits[boff + k] = 0
+                k += 1
+            }
+        }
+        base += batch_count
+    }
+    verify_storage_scopes(p, cfg, errors)
+}
+
+// --- Storage scope (StorageLive / StorageDead) linear-time verifier ---
+
+struct ScopeTouch {
+    locals_start: i64
+    cur_block: i64
+    has_marker: [bool]
+    first_block: [i64]
+    multi_block: [bool]
+    touch_stamp: [i64]
+    touch_id: [i64]
+    touch_head: [i64]
+    block_touch_head: [i64]
+    touch_var: [i64]
+    touch_block: [i64]
+    touch_next: [i64]
+    touch_next_block: [i64]
+    touch_exit_mark: [i64]
+    touch_in_l: [bool]
+    touch_in_d: [bool]
+}
+
+fn scope_touch_local(st: mut ScopeTouch, v: i64) -> i64 {
+    if st.touch_stamp[v] != st.cur_block {
+        st.touch_stamp[v] = st.cur_block
+        let id = st.touch_block.len
+        st.touch_id[v] = id
+        st.touch_var.push(v)
+        st.touch_block.push(st.cur_block)
+        st.touch_next.push(st.touch_head[v])
+        st.touch_head[v] = id
+        st.touch_next_block.push(st.block_touch_head[st.cur_block])
+        st.block_touch_head[st.cur_block] = id
+        st.touch_exit_mark.push(0)
+        st.touch_in_l.push(false)
+        st.touch_in_d.push(true)
+    }
+    let fb = st.first_block[v]
+    if fb == -1 { st.first_block[v] = st.cur_block }
+    else if fb != st.cur_block { st.multi_block[v] = true }
+    return st.touch_id[v]
+}
+
+fn scope_touch_place(p: mir.MirProgram, st: mut ScopeTouch, pid: i64, depth: i64) {
+    if depth > p.operands.len + p.projections.len { return }
+    let place = p.places[pid]
+    let _ = scope_touch_local(st, place.local - st.locals_start)
+    for prid in place.projections {
+        let proj = p.projections[prid]
+        if proj.kind == mir.ProjectionKind.ListIndex or proj.kind == mir.ProjectionKind.MapKey {
+            scope_touch_operand(p, st, proj.index, depth + 1)
+        }
+    }
+}
+
+fn scope_touch_operand(p: mir.MirProgram, st: mut ScopeTouch, oid: i64, depth: i64) {
+    if oid < 0 { return }
+    let op = p.operands[oid]
+    if op.kind == mir.OperandKind.Constant { return }
+    scope_touch_place(p, st, op.place, depth)
+}
+
+fn scope_check_access(v: i64, filter_stamp: [i64], cur_filter: i64, d_state: [bool], errors: mut [str]) {
+    if filter_stamp[v] == cur_filter and d_state[v] {
+        errors.push("use of local outside its live storage scope")
+    }
+}
+
+fn scope_check_place(p: mir.MirProgram, locals_start: i64, pid: i64, filter_stamp: [i64], cur_filter: i64, d_state: [bool], errors: mut [str], depth: i64) {
+    if depth > p.operands.len + p.projections.len { return }
+    let place = p.places[pid]
+    scope_check_access(place.local - locals_start, filter_stamp, cur_filter, d_state, errors)
+    for prid in place.projections {
+        let proj = p.projections[prid]
+        if proj.kind == mir.ProjectionKind.ListIndex or proj.kind == mir.ProjectionKind.MapKey {
+            scope_check_operand(p, locals_start, proj.index, filter_stamp, cur_filter, d_state, errors, depth + 1)
+        }
+    }
+}
+
+fn scope_check_operand(p: mir.MirProgram, locals_start: i64, oid: i64, filter_stamp: [i64], cur_filter: i64, d_state: [bool], errors: mut [str], depth: i64) {
+    if oid < 0 { return }
+    let op = p.operands[oid]
+    if op.kind == mir.OperandKind.Constant { return }
+    scope_check_place(p, locals_start, op.place, filter_stamp, cur_filter, d_state, errors, depth)
+}
+
+fn scope_sim_block(
+    p: mir.MirProgram,
+    locals_start: i64,
+    block: mir.MirBlock,
+    filter_stamp: [i64],
+    cur_filter: i64,
+    d_state: mut [bool],
+    l_state: mut [bool],
+    errors: mut [str],
+) {
+    for sid in block.statements {
+        let stmt = p.statements[sid]
+        if stmt.kind == mir.StatementKind.StorageLive {
+            let v = p.places[stmt.place].local - locals_start
+            if filter_stamp[v] == cur_filter {
+                if l_state[v] { errors.push("storage live on already live local") }
+                d_state[v] = false
+                l_state[v] = true
+            }
+        } else if stmt.kind == mir.StatementKind.StorageDead {
+            let v = p.places[stmt.place].local - locals_start
+            if filter_stamp[v] == cur_filter {
+                if d_state[v] { errors.push("storage dead on inactive local") }
+                d_state[v] = true
+                l_state[v] = false
+            }
+        } else if stmt.kind == mir.StatementKind.Assign {
+            let rv = p.values[stmt.value]
+            for oid in rv.operands {
+                scope_check_operand(p, locals_start, oid, filter_stamp, cur_filter, d_state, errors, 0)
+            }
+            scope_check_place(p, locals_start, stmt.place, filter_stamp, cur_filter, d_state, errors, 0)
+        } else if stmt.kind == mir.StatementKind.Call {
+            let call = p.calls[stmt.call]
+            if call.callee_kind == mir.CalleeKind.Indirect {
+                scope_check_operand(p, locals_start, call.callee, filter_stamp, cur_filter, d_state, errors, 0)
+            }
+            for aid in call.args {
+                let arg = p.call_arguments[aid]
+                if arg.kind == mir.CallArgumentKind.Value {
+                    scope_check_operand(p, locals_start, arg.id, filter_stamp, cur_filter, d_state, errors, 0)
+                } else {
+                    scope_check_place(p, locals_start, arg.id, filter_stamp, cur_filter, d_state, errors, 0)
+                }
+            }
+            scope_check_place(p, locals_start, stmt.place, filter_stamp, cur_filter, d_state, errors, 0)
+        } else if stmt.kind == mir.StatementKind.Dup and stmt.value >= 0 {
+            scope_check_place(p, locals_start, stmt.value, filter_stamp, cur_filter, d_state, errors, 0)
+            scope_check_place(p, locals_start, stmt.place, filter_stamp, cur_filter, d_state, errors, 0)
+        } else {
+            scope_check_place(p, locals_start, stmt.place, filter_stamp, cur_filter, d_state, errors, 0)
+        }
+    }
+    let term = p.terminators[block.terminator]
+    if term.operand != mir.NO_ID {
+        scope_check_operand(p, locals_start, term.operand, filter_stamp, cur_filter, d_state, errors, 0)
+    }
+}
+
+// --- Shared 2-level bitset RPO worklist (O(1) push/pop, zero heap sifting) ---
+
+pub fn ctz64(x_in: u64) -> i64 {
+    let mut x = x_in
+    let mut n: i64 = 0
+    if (x & 4294967295) == 0 { n += 32 x = x >> 32 }
+    if (x & 65535) == 0 { n += 16 x = x >> 16 }
+    if (x & 255) == 0 { n += 8 x = x >> 8 }
+    if (x & 15) == 0 { n += 4 x = x >> 4 }
+    if (x & 3) == 0 { n += 2 x = x >> 2 }
+    if (x & 1) == 0 { n += 1 }
+    return n
+}
+
+pub fn msb64(x_in: u64) -> i64 {
+    let mut x = x_in
+    let mut n: i64 = 0
+    if (x >> 32) != 0 { n += 32 x = x >> 32 }
+    if (x >> 16) != 0 { n += 16 x = x >> 16 }
+    if (x >> 8) != 0 { n += 8 x = x >> 8 }
+    if (x >> 4) != 0 { n += 4 x = x >> 4 }
+    if (x >> 2) != 0 { n += 2 x = x >> 2 }
+    if (x >> 1) != 0 { n += 1 }
+    return n
+}
+
+pub struct RpoWorklist {
+    pub lvl0: [u64]
+    pub lvl1: [u64]
+    pub count: i64
+    pub fwd_w1: i64
+    pub rev_w1: i64
+}
+
+pub fn rpo_work_new(rpo_len: i64) -> RpoWorklist {
+    let w0_len = if rpo_len <= 0 { 1 } else { (rpo_len + 63) / 64 }
+    let w1_len = (w0_len + 63) / 64
+    let mut lvl0: [u64] = []
+    let mut lvl1: [u64] = []
+    let mut i: i64 = 0
+    while i < w0_len { lvl0.push(0) i += 1 }
+    i = 0
+    while i < w1_len { lvl1.push(0) i += 1 }
+    return RpoWorklist { lvl0: lvl0, lvl1: lvl1, count: 0, fwd_w1: w1_len, rev_w1: -1 }
+}
+
+pub fn rpo_work_push(wl: mut RpoWorklist, ri: i64) {
+    if ri < 0 { return }
+    let w0 = ri >> 6
+    let one: u64 = 1
+    let b0 = one << (ri & 63)
+    let prev = wl.lvl0[w0]
+    if (prev & b0) == 0 {
+        wl.lvl0[w0] = prev | b0
+        wl.count += 1
+        if prev == 0 {
+            let w1 = w0 >> 6
+            wl.lvl1[w1] = wl.lvl1[w1] | (one << (w0 & 63))
+            if w1 < wl.fwd_w1 { wl.fwd_w1 = w1 }
+            if w1 > wl.rev_w1 { wl.rev_w1 = w1 }
+        }
+    }
+}
+
+pub fn rpo_work_pop_fwd(wl: mut RpoWorklist) -> i64 {
+    if wl.count == 0 { return -1 }
+    let mut w1 = wl.fwd_w1
+    while wl.lvl1[w1] == 0 { w1 += 1 }
+    wl.fwd_w1 = w1
+    let v1 = wl.lvl1[w1]
+    let pos1 = ctz64(v1)
+    let w0 = (w1 << 6) + pos1
+    let v0 = wl.lvl0[w0]
+    let pos0 = ctz64(v0)
+    let next0 = v0 & (v0 - 1)
+    wl.lvl0[w0] = next0
+    wl.count -= 1
+    if next0 == 0 {
+        wl.lvl1[w1] = v1 & (v1 - 1)
+    }
+    if wl.count == 0 {
+        wl.fwd_w1 = wl.lvl1.len
+        wl.rev_w1 = -1
+    }
+    return (w0 << 6) + pos0
+}
+
+pub fn rpo_work_pop_rev(wl: mut RpoWorklist) -> i64 {
+    if wl.count == 0 { return -1 }
+    let mut w1 = wl.rev_w1
+    while wl.lvl1[w1] == 0 { w1 -= 1 }
+    wl.rev_w1 = w1
+    let v1 = wl.lvl1[w1]
+    let pos1 = msb64(v1)
+    let w0 = (w1 << 6) + pos1
+    let v0 = wl.lvl0[w0]
+    let pos0 = msb64(v0)
+    let one: u64 = 1
+    let next0 = v0 ^ (one << pos0)
+    wl.lvl0[w0] = next0
+    wl.count -= 1
+    if next0 == 0 {
+        wl.lvl1[w1] = v1 ^ (one << pos1)
+    }
+    if wl.count == 0 {
+        wl.fwd_w1 = wl.lvl1.len
+        wl.rev_w1 = -1
+    }
+    return (w0 << 6) + pos0
+}
+
+fn compute_rpo(
+    n: i64,
+    root: i64,
+    succ_head: [i64],
+    succ_to: [i64],
+    succ_next: [i64],
+) -> ([i64], [i64]) {
+    let mut rpo: [i64] = []
+    let mut rpo_index: [i64] = []
+    let mut seen: [bool] = []
+    let mut i: i64 = 0
+    while i < n {
+        rpo_index.push(-1)
+        seen.push(false)
+        i += 1
+    }
+    if n <= 0 or root < 0 or root >= n { return (rpo, rpo_index) }
+    let mut stk: [i64] = [root]
+    let mut edg: [i64] = [succ_head[root]]
+    let mut post: [i64] = []
+    seen[root] = true
+    while not stk.is_empty() {
+        let top = stk.len - 1
+        let e = edg[top]
+        if e < 0 {
+            post.push(stk[top])
+            let _ = stk.pop()
+            let _ = edg.pop()
+        } else {
+            edg[top] = succ_next[e]
+            let d = succ_to[e]
+            if not seen[d] {
+                seen[d] = true
+                stk.push(d)
+                edg.push(succ_head[d])
+            }
+        }
+    }
+    let mut j = post.len - 1
+    while j >= 0 {
+        let b = post[j]
+        rpo_index[b] = rpo.len
+        rpo.push(b)
+        j -= 1
+    }
+    return (rpo, rpo_index)
+}
+
+// --- Shared CFG and RPO builder (reused by verify, own, own_alias, own_borrow) ---
+
+pub struct MirCfg {
+    pub body_id: i64
+    pub bcount: i64
+    pub blocks_start: i64
+    pub locals_start: i64
+    pub w: i64
+    pub entry_rel: i64
+    pub succ_head: [i64]
+    pub succ_to: [i64]
+    pub succ_next: [i64]
+    pub pred_head: [i64]
+    pub pred_from: [i64]
+    pub pred_next: [i64]
+    pub pred_count_reach: [i64]
+    pub reachable: [bool]
+    pub rpo: [i64]
+    pub rpo_index: [i64]
+    pub return_blocks: [i64]
+}
+
+fn mir_cfg_add_edge(cfg: mut MirCfg, from: i64, to: i64) {
+    let se = cfg.succ_to.len
+    cfg.succ_to.push(to)
+    cfg.succ_next.push(cfg.succ_head[from])
+    cfg.succ_head[from] = se
+
+    let pe = cfg.pred_from.len
+    cfg.pred_from.push(from)
+    cfg.pred_next.push(cfg.pred_head[to])
+    cfg.pred_head[to] = pe
+}
+
+pub fn build_mir_cfg(p: mir.MirProgram, body_id: i64) -> MirCfg {
+    let body = p.bodies[body_id]
+    let bcount = body.blocks_len
+    let entry_rel = body.entry - body.blocks_start
+    let mut cfg = MirCfg {
+        body_id: body_id,
+        bcount: bcount,
+        blocks_start: body.blocks_start,
+        locals_start: body.locals_start,
+        w: body.locals_len,
+        entry_rel: entry_rel,
+        succ_head: [],
+        succ_to: [],
+        succ_next: [],
+        pred_head: [],
+        pred_from: [],
+        pred_next: [],
+        pred_count_reach: [],
+        reachable: [],
+        rpo: [],
+        rpo_index: [],
+        return_blocks: [],
+    }
+    let mut i: i64 = 0
+    while i < bcount {
+        cfg.succ_head.push(-1)
+        cfg.pred_head.push(-1)
+        cfg.pred_count_reach.push(0)
+        cfg.reachable.push(false)
+        cfg.rpo_index.push(-1)
+        i += 1
+    }
+    if bcount == 0 or entry_rel < 0 or entry_rel >= bcount {
+        return cfg
+    }
+    i = 0
+    while i < bcount {
+        let block = p.blocks[body.blocks_start + i]
+        let term = p.terminators[block.terminator]
+        if term.kind == mir.TerminatorKind.Goto {
+            mir_cfg_add_edge(cfg, i, term.target0 - body.blocks_start)
+        } else if term.kind == mir.TerminatorKind.Branch {
+            mir_cfg_add_edge(cfg, i, term.target1 - body.blocks_start)
+            mir_cfg_add_edge(cfg, i, term.target0 - body.blocks_start)
+        } else if term.kind == mir.TerminatorKind.Switch {
+            let mut ci = term.cases.len - 1
+            while ci >= 0 {
+                let sc = p.switch_cases[term.cases[ci]]
+                mir_cfg_add_edge(cfg, i, sc.target - body.blocks_start)
+                ci -= 1
+            }
+            mir_cfg_add_edge(cfg, i, term.target0 - body.blocks_start)
+        }
+        i += 1
+    }
+    let (rpo, rpo_index) = compute_rpo(bcount, entry_rel, cfg.succ_head, cfg.succ_to, cfg.succ_next)
+    cfg.rpo = rpo
+    cfg.rpo_index = rpo_index
+    for b in cfg.rpo {
+        cfg.reachable[b] = true
+        if p.terminators[p.blocks[body.blocks_start + b].terminator].kind == mir.TerminatorKind.Return {
+            cfg.return_blocks.push(b)
+        }
+    }
+    for b in cfg.rpo {
+        let mut se = cfg.succ_head[b]
+        while se >= 0 {
+            let dst = cfg.succ_to[se]
+            cfg.pred_count_reach[dst] += 1
+            se = cfg.succ_next[se]
+        }
+    }
+    return cfg
+}
+
+fn verify_storage_scopes(
+    p: mir.MirProgram,
+    cfg: MirCfg,
+    errors: mut [str],
+) {
+    let body = p.bodies[cfg.body_id]
+    let width = cfg.w
+    let bcount = cfg.bcount
+    let entry_rel = cfg.entry_rel
+    if width == 0 or bcount == 0 { return }
+
+    // Quick scan to detect whether any storage markers exist in reachable blocks.
+    let mut has_any = false
+    let mut b: i64 = 0
+    while b < bcount and not has_any {
+        if cfg.reachable[b] {
+            let block = p.blocks[body.blocks_start + b]
+            let mut si: i64 = 0
+            while si < block.statements.len and not has_any {
+                let k = p.statements[block.statements[si]].kind
+                if k == mir.StatementKind.StorageLive or k == mir.StatementKind.StorageDead {
+                    has_any = true
+                }
+                si += 1
+            }
+        }
+        b += 1
+    }
+    if not has_any { return }
+
+    let mut st = ScopeTouch {
+        locals_start: body.locals_start,
+        cur_block: 0,
+        has_marker: [],
+        first_block: [],
+        multi_block: [],
+        touch_stamp: [],
+        touch_id: [],
+        touch_head: [],
+        block_touch_head: [],
+        touch_var: [],
+        touch_block: [],
+        touch_next: [],
+        touch_next_block: [],
+        touch_exit_mark: [],
+        touch_in_l: [],
+        touch_in_d: [],
+    }
+    let mut v: i64 = 0
+    while v < width {
+        st.has_marker.push(false)
+        st.first_block.push(-1)
+        st.multi_block.push(false)
+        st.touch_stamp.push(-1)
+        st.touch_id.push(-1)
+        st.touch_head.push(-1)
+        v += 1
+    }
+    b = 0
+    while b < bcount { st.block_touch_head.push(-1) b += 1 }
+    b = 0
+    while b < bcount {
+        if cfg.reachable[b] {
+            st.cur_block = b
+            let block = p.blocks[body.blocks_start + b]
+            for sid in block.statements {
+                let stmt = p.statements[sid]
+                if stmt.kind == mir.StatementKind.StorageLive {
+                    let lv = p.places[stmt.place].local - body.locals_start
+                    st.has_marker[lv] = true
+                    let tid = scope_touch_local(st, lv)
+                    st.touch_exit_mark[tid] = 1
+                } else if stmt.kind == mir.StatementKind.StorageDead {
+                    let lv = p.places[stmt.place].local - body.locals_start
+                    st.has_marker[lv] = true
+                    let tid = scope_touch_local(st, lv)
+                    st.touch_exit_mark[tid] = 2
+                } else if stmt.kind == mir.StatementKind.Assign {
+                    let rv = p.values[stmt.value]
+                    for oid in rv.operands { scope_touch_operand(p, st, oid, 0) }
+                    scope_touch_place(p, st, stmt.place, 0)
+                } else if stmt.kind == mir.StatementKind.Call {
+                    let call = p.calls[stmt.call]
+                    if call.callee_kind == mir.CalleeKind.Indirect { scope_touch_operand(p, st, call.callee, 0) }
+                    for aid in call.args {
+                        let arg = p.call_arguments[aid]
+                        if arg.kind == mir.CallArgumentKind.Value { scope_touch_operand(p, st, arg.id, 0) }
+                        else { scope_touch_place(p, st, arg.id, 0) }
+                    }
+                    scope_touch_place(p, st, stmt.place, 0)
+                } else if stmt.kind == mir.StatementKind.Dup and stmt.value >= 0 {
+                    scope_touch_place(p, st, stmt.value, 0)
+                    scope_touch_place(p, st, stmt.place, 0)
+                } else {
+                    scope_touch_place(p, st, stmt.place, 0)
+                }
+            }
+            let term = p.terminators[block.terminator]
+            if term.operand != mir.NO_ID { scope_touch_operand(p, st, term.operand, 0) }
+        }
+        b += 1
+    }
+
+    // Partition marked locals into single-block and cross-block candidates.
+    let mut block_single_head: [i64] = []
+    b = 0
+    while b < bcount { block_single_head.push(-1) b += 1 }
+    let mut single_var: [i64] = []
+    let mut single_next: [i64] = []
+    let mut cross: [i64] = []
+    v = 0
+    while v < width {
+        if st.has_marker[v] {
+            if not st.multi_block[v] and st.first_block[v] >= 0 {
+                let fb = st.first_block[v]
+                let id = single_var.len
+                single_var.push(v)
+                single_next.push(block_single_head[fb])
+                block_single_head[fb] = id
+            } else {
+                cross.push(v)
+            }
+        }
+        v += 1
+    }
+
+    let mut filter_stamp: [i64] = []
+    let mut d_state: [bool] = []
+    let mut l_state: [bool] = []
+    v = 0
+    while v < width {
+        filter_stamp.push(0)
+        d_state.push(true)
+        l_state.push(false)
+        v += 1
+    }
+    let mut cur_filter: i64 = 0
+
+    // Simulate single-block marked locals in O(statements).
+    b = 0
+    while b < bcount {
+        if block_single_head[b] >= 0 {
+            cur_filter += 1
+            let mut cur = block_single_head[b]
+            while cur >= 0 {
+                let sv = single_var[cur]
+                filter_stamp[sv] = cur_filter
+                d_state[sv] = true
+                l_state[sv] = false
+                cur = single_next[cur]
+            }
+            let block = p.blocks[body.blocks_start + b]
+            let prev_errs = errors.len
+            scope_sim_block(p, body.locals_start, block, filter_stamp, cur_filter, d_state, l_state, errors)
+            let term_is_ret = p.terminators[block.terminator].kind == mir.TerminatorKind.Return
+            cur = block_single_head[b]
+            while cur >= 0 {
+                let sv = single_var[cur]
+                if l_state[sv] {
+                    if term_is_ret {
+                        errors.push("local storage still live at return")
+                    } else if errors.len == prev_errs {
+                        cross.push(sv)
+                    }
+                }
+                cur = single_next[cur]
+            }
+        }
+        b += 1
+    }
+    if cross.is_empty() { return }
+
+    // Cross-block sparse RPO-worklist bit-parallel forward dataflow (up to 512 locals = 8 x 64-bit words per batch).
+    let mut is_return: [bool] = []
+    let mut active_stamp: [i64] = []
+    b = 0
+    while b < bcount {
+        is_return.push(false)
+        active_stamp.push(0)
+        b += 1
+    }
+    for rb in cfg.return_blocks { is_return[rb] = true }
+    let wshift = if cross.len > 256 { 3 } else if cross.len > 128 { 2 } else if cross.len > 64 { 1 } else { 0 }
+    let max_batch = 64 << wshift
+    let total_words = bcount << wshift
+    let mut in_d: [u64] = []
+    let mut in_l: [u64] = []
+    let mut out_d: [u64] = []
+    let mut out_l: [u64] = []
+    let mut gen_l: [u64] = []
+    let mut gen_d: [u64] = []
+    let mut wi: i64 = 0
+    while wi < total_words {
+        in_d.push(0) in_l.push(0) out_d.push(0) out_l.push(0)
+        gen_l.push(0) gen_d.push(0)
+        wi += 1
+    }
+    let mut is_cross: [bool] = []
+    v = 0
+    while v < width { is_cross.push(false) v += 1 }
+    for cv in cross { is_cross[cv] = true }
+
+    let mut wl = rpo_work_new(cfg.rpo.len)
+    let all: u64 = 18446744073709551615
+    let one: u64 = 1
+    let mut batch_id: i64 = 0
+    let mut base: i64 = 0
+    let mut yl_buf: [u64] = [0, 0, 0, 0, 0, 0, 0, 0]
+    while base < cross.len {
+        batch_id += 1
+        let mut batch_count = cross.len - base
+        if batch_count > max_batch { batch_count = max_batch }
+        let words = (batch_count + 63) >> 6
+        let mut active: [i64] = []
+        let mut n: i64 = 0
+        while n < batch_count {
+            let cv = cross[base + n]
+            let w = n >> 6
+            let bit = one << (n & 63)
+            let mut te = st.touch_head[cv]
+            while te >= 0 {
+                let tb = st.touch_block[te]
+                if active_stamp[tb] != batch_id { active_stamp[tb] = batch_id active.push(tb) }
+                let em = st.touch_exit_mark[te]
+                let idx = (tb << wshift) + w
+                if em == 1 { gen_l[idx] = gen_l[idx] | bit }
+                else if em == 2 { gen_d[idx] = gen_d[idx] | bit }
+                te = st.touch_next[te]
+            }
+            n += 1
+        }
+        // Pass A: sparse RPO-ordered forward LIVE propagation.
+        for tb in active {
+            let toff = tb << wshift
+            let mut any_g: u64 = 0
+            let mut k: i64 = 0
+            while k < words { any_g = any_g | gen_l[toff + k] k += 1 }
+            if any_g != 0 { rpo_work_push(wl, cfg.rpo_index[tb]) }
+        }
+        while wl.count > 0 {
+            let cur = cfg.rpo[rpo_work_pop_fwd(wl)]
+            let coff = cur << wshift
+            let mut out_changed = false
+            let mut k: i64 = 0
+            while k < words {
+                let ck = coff + k
+                let yl = (in_l[ck] & (gen_d[ck] ^ all)) | gen_l[ck]
+                yl_buf[k] = yl
+                if yl != out_l[ck] {
+                    out_l[ck] = yl
+                    out_changed = true
+                }
+                k += 1
+            }
+            if out_changed {
+                let mut se = cfg.succ_head[cur]
+                while se >= 0 {
+                    let succ = cfg.succ_to[se]
+                    let soff = succ << wshift
+                    let mut pushed = false
+                    k = 0
+                    while k < words {
+                        let sk = soff + k
+                        let add = yl_buf[k] & (in_l[sk] ^ all)
+                        if add != 0 {
+                            in_l[sk] = in_l[sk] | add
+                            pushed = true
+                        }
+                        k += 1
+                    }
+                    if pushed {
+                        if active_stamp[succ] != batch_id { active_stamp[succ] = batch_id active.push(succ) }
+                        rpo_work_push(wl, cfg.rpo_index[succ])
+                    }
+                    se = cfg.succ_next[se]
+                }
+            }
+        }
+        for cur in active {
+            if is_return[cur] {
+                let coff = cur << wshift
+                let mut any_o: u64 = 0
+                let mut k: i64 = 0
+                while k < words { any_o = any_o | out_l[coff + k] k += 1 }
+                if any_o != 0 {
+                    n = 0
+                    while n < batch_count {
+                        if (out_l[coff + (n >> 6)] & (one << (n & 63))) != 0 {
+                            errors.push("local storage still live at return")
+                        }
+                        n += 1
+                    }
+                }
+            }
+        }
+        // Pass B: sparse RPO-ordered forward DEAD propagation strictly inside LIVE blocks.
+        let mut any_d_seeded = false
+        for cur in active {
+            if cur == entry_rel or cfg.pred_count_reach[cur] >= 2 {
+                let coff = cur << wshift
+                let mut any_in: u64 = 0
+                let mut k: i64 = 0
+                while k < words { any_in = any_in | in_l[coff + k] k += 1 }
+                if any_in != 0 {
+                    let mut seeded = false
+                    k = 0
+                    while k < words {
+                        let ck = coff + k
+                        let cur_il = in_l[ck]
+                        if cur_il != 0 {
+                            let mut seed_d: u64 = if cur == entry_rel { cur_il } else { 0 }
+                            let mut pe = cfg.pred_head[cur]
+                            while pe >= 0 {
+                                let pred = cfg.pred_from[pe]
+                                if cfg.reachable[pred] {
+                                    seed_d = seed_d | (cur_il & (out_l[(pred << wshift) + k] ^ all))
+                                }
+                                pe = cfg.pred_next[pe]
+                            }
+                            if seed_d != 0 {
+                                in_d[ck] = seed_d
+                                seeded = true
+                            }
+                        }
+                        k += 1
+                    }
+                    if seeded { any_d_seeded = true rpo_work_push(wl, cfg.rpo_index[cur]) }
+                }
+            }
+        }
+        while wl.count > 0 {
+            let cur = cfg.rpo[rpo_work_pop_fwd(wl)]
+            let coff = cur << wshift
+            let mut out_changed = false
+            let mut k: i64 = 0
+            while k < words {
+                let ck = coff + k
+                let yd = (in_d[ck] & (gen_l[ck] ^ all)) & out_l[ck]
+                yl_buf[k] = yd
+                if yd != out_d[ck] {
+                    out_d[ck] = yd
+                    out_changed = true
+                }
+                k += 1
+            }
+            if out_changed {
+                let mut se = cfg.succ_head[cur]
+                while se >= 0 {
+                    let succ = cfg.succ_to[se]
+                    let soff = succ << wshift
+                    let mut pushed = false
+                    k = 0
+                    while k < words {
+                        let sk = soff + k
+                        let add = yl_buf[k] & in_l[sk] & (in_d[sk] ^ all)
+                        if add != 0 {
+                            in_d[sk] = in_d[sk] | add
+                            pushed = true
+                        }
+                        k += 1
+                    }
+                    if pushed { rpo_work_push(wl, cfg.rpo_index[succ]) }
+                    se = cfg.succ_next[se]
+                }
+            }
+        }
+        // Store entry states on touch nodes so each block is simulated once across all batches.
+        n = 0
+        while n < batch_count {
+            let cv = cross[base + n]
+            let w = n >> 6
+            let bit = one << (n & 63)
+            let mut te = st.touch_head[cv]
+            while te >= 0 {
+                let tb = st.touch_block[te]
+                let idx = (tb << wshift) + w
+                let is_live = (in_l[idx] & bit) != 0
+                st.touch_in_l[te] = is_live
+                st.touch_in_d[te] = (not is_live) or ((in_d[idx] & bit) != 0)
+                te = st.touch_next[te]
+            }
+            n += 1
+        }
+        for cur in active {
+            let coff = cur << wshift
+            let mut k: i64 = 0
+            while k < words {
+                in_l[coff + k] = 0 out_l[coff + k] = 0
+                gen_l[coff + k] = 0 gen_d[coff + k] = 0
+                if any_d_seeded { in_d[coff + k] = 0 out_d[coff + k] = 0 }
+                k += 1
+            }
+        }
+        base += batch_count
+    }
+
+    // Single intra-block simulation pass over reachable blocks touched by cross-block locals.
+    b = 0
+    while b < bcount {
+        if cfg.reachable[b] and st.block_touch_head[b] >= 0 {
+            cur_filter += 1
+            let mut any_in_block = false
+            let mut tid = st.block_touch_head[b]
+            while tid >= 0 {
+                let tv = st.touch_var[tid]
+                if is_cross[tv] {
+                    filter_stamp[tv] = cur_filter
+                    l_state[tv] = st.touch_in_l[tid]
+                    d_state[tv] = st.touch_in_d[tid]
+                    any_in_block = true
+                }
+                tid = st.touch_next_block[tid]
+            }
+            if any_in_block {
+                scope_sim_block(p, body.locals_start, p.blocks[body.blocks_start + b], filter_stamp, cur_filter, d_state, l_state, errors)
+            }
+        }
+        b += 1
+    }
+}
+
+pub fn verify_structural(p: mir.MirProgram) -> [str] {
+    return structural(p)
+}
+
+// Post-own verification: `own.check_body` has already verified 4-bit initialization and move
+// soundness (strictly stronger than M-04), so verify all operand entries and M-06 storage scopes.
+pub fn verify_storage_scopes_program(p: mir.MirProgram) -> [str] {
+    let mut errors: [str] = []
+    let mut i: i64 = 0
+    while i < p.bodies.len {
+        let cfg = build_mir_cfg(p, i)
+        verify_storage_scopes(p, cfg, errors)
+        i += 1
+    }
+    return errors
+}
+
+pub fn verify_post_own(p: mir.MirProgram) -> [str] {
+    let mut errors: [str] = []
+    let op_len = p.operands.len
+    let pl_len = p.places.len
+    let mut oid: i64 = 0
+    while oid < op_len {
+        let op = p.operands[oid]
+        if op.kind != mir.OperandKind.Constant {
+            if not valid(op.place, pl_len) {
+                errors.push("operand place out of range")
+            } else if op.kind == mir.OperandKind.Move and not p.places[op.place].projections.is_empty() {
+                errors.push("move out of projected place")
+            }
+        }
+        oid += 1
+    }
+    if not errors.is_empty() { return errors }
+    let mut i: i64 = 0
+    while i < p.bodies.len {
+        let body = p.bodies[i]
+        if body.blocks_len > 0 and body.locals_len > 0 {
+            let cfg = build_mir_cfg(p, i)
+            verify_storage_scopes(p, cfg, errors)
+        }
+        i += 1
+    }
+    return errors
+}
+
+pub fn verify(p: mir.MirProgram) -> [str] {
+    let mut errors = structural(p)
+    if not errors.is_empty() { return errors }
+    let mut i: i64 = 0
+    while i < p.bodies.len { dataflow_body(p, i, errors) i += 1 }
+    return errors
+}
+
+fn test_program() -> mir.MirProgram {
+    let s = source.span_point(0, 0)
+    let mut p = mir.mir_new(types.type_table_new())
+    mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "test", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    mir.add_local(p, mir.MirLocal { body: 0, name: "x", ty: types.TY_I64, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
+    mir.add_place(p, mir.MirPlace { local: 0, projections: [], ty: types.TY_I64, span: s })
+    mir.add_operand(p, mir.MirOperand { constant_kind: mir.ConstantKind.Int, reference_id: -1, bool_value: false, kind: mir.OperandKind.Constant, ty: types.TY_I64, place: -1, text: "1", span: s })
+    mir.add_operand(p, mir.MirOperand { constant_kind: mir.ConstantKind.Int, reference_id: -1, bool_value: false, kind: mir.OperandKind.Copy, ty: types.TY_I64, place: 0, text: "", span: s })
+    mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: types.TY_I64, operands: [0], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: types.TY_I64, operands: [1], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    mir.add_statement(p, mir.MirStatement { call: -1, kind: mir.StatementKind.Assign, place: 0, value: 0, span: s })
+    mir.add_statement(p, mir.MirStatement { call: -1, kind: mir.StatementKind.Assign, place: 0, value: 1, span: s })
+    mir.add_terminator(p, mir.MirTerminator { trap_code: "", cases: [], kind: mir.TerminatorKind.Return, operand: -1, target0: -1, target1: -1, text: "", span: s })
+    mir.add_block(p, mir.MirBlock { body: 0, statements: [0, 1], terminator: 0, span: s })
+    return p
+}
+
+test "MIR verifier rejects uninitialized and moved reads" {
+    let mut p = test_program()
+    assert verify(p).is_empty()
+    let mut block = p.blocks[0]
+    block.statements = [1]
+    p.blocks[0] = block
+    assert verify(p).contains("read of uninitialized place")
+    block.statements = [0, 1, 1]
+    p.blocks[0] = block
+    let mut op = p.operands[1]
+    op.kind = mir.OperandKind.Move
+    p.operands[1] = op
+    // The assignment reinitializes x after moving it, so both reads are valid.
+    assert verify(p).is_empty()
+    let mut term = p.terminators[0]
+    term.kind = mir.TerminatorKind.Return
+    term.operand = 1
+    p.terminators[0] = term
+    let mut body = p.bodies[0]
+    body.ret_ty = types.TY_I64
+    p.bodies[0] = body
+    assert verify(p).is_empty()
+}
+
+test "M-01 ranges and terminators" {
+    let mut p = test_program()
+    assert verify(p).is_empty()
+    let mut b = p.blocks[0]
+    b.terminator = -1
+    p.blocks[0] = b
+    assert verify(p).contains("missing terminator")
+    b.terminator = 0
+    b.statements = [100]
+    p.blocks[0] = b
+    assert verify(p).contains("statement out of range")
+    b.statements = [0]
+    p.blocks[0] = b
+    let mut place = p.places[0]
+    place.ty = types.TY_BOOL
+    p.places[0] = place
+    assert verify(p).contains("assignment type mismatch")
+}
+
+test "M-04 branch intersections and loop entry" {
+    let s = source.span_point(0, 0)
+    let mut p = test_program()
+    mir.add_operand(p, mir.MirOperand { constant_kind: mir.ConstantKind.Bool, reference_id: -1, bool_value: true, kind: mir.OperandKind.Constant, ty: types.TY_BOOL, place: -1, text: "true", span: s })
+    mir.add_terminator(p, mir.MirTerminator { trap_code: "", cases: [], kind: mir.TerminatorKind.Branch, operand: 2, target0: 1, target1: 2, text: "", span: s })
+    mir.add_terminator(p, mir.MirTerminator { trap_code: "", cases: [], kind: mir.TerminatorKind.Goto, operand: -1, target0: 3, target1: -1, text: "", span: s })
+    mir.add_block(p, mir.MirBlock { body: 0, statements: [0], terminator: 2, span: s })
+    mir.add_block(p, mir.MirBlock { body: 0, statements: [], terminator: 2, span: s })
+    mir.add_block(p, mir.MirBlock { body: 0, statements: [1], terminator: 0, span: s })
+    let mut entry = p.blocks[0]
+    entry.statements = []
+    entry.terminator = 1
+    p.blocks[0] = entry
+    assert verify(p).contains("read of uninitialized place")
+    let mut second = p.blocks[2]
+    second.statements = [0]
+    p.blocks[2] = second
+    assert verify(p).is_empty()
+    // A back edge that initializes x cannot initialize it on first entry.
+    let mut branch = p.terminators[1]
+    branch.target0 = 1
+    branch.target1 = 3
+    p.terminators[1] = branch
+    let mut back = p.terminators[2]
+    back.target0 = 0
+    p.terminators[2] = back
+    assert verify(p).contains("read of uninitialized place")
+    entry.statements = [0]
+    p.blocks[0] = entry
+    assert verify(p).is_empty()
+}
+
+test "M-04 checks initialization across word boundaries" {
+    let s = source.span_point(0, 0)
+    let mut p = test_program()
+    let mut initializers: [i64] = [0]
+    let mut reads: [i64] = [1]
+    let mut i: i64 = 1
+    while i < 130 {
+        let local = mir.add_local(p, mir.MirLocal { body: 0, name: "x", ty: types.TY_I64, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
+        let place = mir.add_place(p, mir.MirPlace { local: local, projections: [], ty: types.TY_I64, span: s })
+        let op = mir.add_operand(p, mir.MirOperand { constant_kind: mir.ConstantKind.Int, reference_id: -1, bool_value: false, kind: mir.OperandKind.Copy, ty: types.TY_I64, place: place, text: "", span: s })
+        let rv = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: types.TY_I64, operands: [op], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+        initializers.push(mir.add_statement(p, mir.MirStatement { call: -1, kind: mir.StatementKind.Assign, place: place, value: 0, span: s }))
+        reads.push(mir.add_statement(p, mir.MirStatement { call: -1, kind: mir.StatementKind.Assign, place: place, value: rv, span: s }))
+        i += 1
+    }
+    let go = mir.add_terminator(p, mir.MirTerminator { trap_code: "", cases: [], kind: mir.TerminatorKind.Goto, operand: -1, target0: 1, target1: -1, text: "", span: s })
+    p.blocks[0].statements = initializers
+    p.blocks[0].terminator = go
+    mir.add_block(p, mir.MirBlock { body: 0, statements: reads, terminator: 0, span: s })
+    assert verify(p).is_empty()
+    let mut missing: [i64] = []
+    i = 0
+    while i < initializers.len {
+        if i != 63 and i != 64 and i != 129 { missing.push(initializers[i]) }
+        i += 1
+    }
+    p.blocks[0].statements = missing
+    let errors = verify(p)
+    assert errors.len == 3
+    assert errors[0] == "read of uninitialized place"
+    assert errors[1] == "read of uninitialized place"
+    assert errors[2] == "read of uninitialized place"
+}
+
+test "MIR verifier detects use after move" {
+    let s = source.span_point(0, 0)
+    let mut p = test_program()
+    mir.add_local(p, mir.MirLocal { body: 0, name: "y", ty: types.TY_I64, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
+    mir.add_place(p, mir.MirPlace { local: 1, projections: [], ty: types.TY_I64, span: s })
+    let mut op = p.operands[1]
+    op.kind = mir.OperandKind.Move
+    p.operands[1] = op
+    mir.add_statement(p, mir.MirStatement { call: -1, kind: mir.StatementKind.Assign, place: 1, value: 1, span: s })
+    let mut block = p.blocks[0]
+    block.statements = [0, 2, 1]
+    p.blocks[0] = block
+    assert verify(p).contains("read of uninitialized place")
+    op.kind = mir.OperandKind.Copy
+    p.operands[1] = op
+    assert verify(p).is_empty()
+}
+
+test "M-02 aggregate construction arity and type" {
+    let s = source.span_point(0, 0)
+    let mut p = test_program()
+    let ty = types.type_tuple(p.types, [types.TY_I64, types.TY_BOOL])
+    let local = mir.add_local(p, mir.MirLocal { body: 0, name: "pair", ty: ty, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
+    let place = mir.add_place(p, mir.MirPlace { local: local, projections: [], ty: ty, span: s })
+    let bool_op = mir.add_operand(p, mir.MirOperand { constant_kind: mir.ConstantKind.Bool, reference_id: -1, bool_value: true, kind: mir.OperandKind.Constant, ty: types.TY_BOOL, place: -1, text: "true", span: s })
+    let val = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Tuple, ty: ty, operands: [0, bool_op], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let stmt = mir.add_statement(p, mir.MirStatement { call: -1, kind: mir.StatementKind.Assign, place: place, value: val, span: s })
+    let mut block = p.blocks[0]
+    block.statements = [stmt]
+    p.blocks[0] = block
+    assert verify(p).is_empty()
+    let mut value = p.values[val]
+    value.operands = [0]
+    p.values[val] = value
+    assert verify(p).contains("tuple arity mismatch")
+    value.operands = [bool_op, 0]
+    p.values[val] = value
+    assert verify(p).contains("tuple element type mismatch")
+}
+
+test "MIR verifier rejects reading a partially initialized tuple" {
+    let s = source.span_point(0, 0)
+    let mut p = test_program()
+    let ty = types.type_tuple(p.types, [types.TY_I64, types.TY_I64])
+    let local = mir.add_local(p, mir.MirLocal { body: 0, name: "pair", ty: ty, origin: mir.LocalOrigin.Binding, is_mut: true, span: s })
+    let root = mir.add_place(p, mir.MirPlace { local: local, projections: [], ty: ty, span: s })
+    let proj = mir.add_projection(p, mir.MirProjection { definition: -1, variant: -1, kind: mir.ProjectionKind.TupleIndex, index: 0, ty: types.TY_I64, span: s })
+    let field = mir.add_place(p, mir.MirPlace { local: local, projections: [proj], ty: types.TY_I64, span: s })
+    let field_stmt = mir.add_statement(p, mir.MirStatement { call: -1, kind: mir.StatementKind.Assign, place: field, value: 0, span: s })
+    let root_op = mir.add_operand(p, mir.MirOperand { constant_kind: mir.ConstantKind.Int, reference_id: -1, bool_value: false, kind: mir.OperandKind.Copy, ty: ty, place: root, text: "", span: s })
+    let root_value = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: ty, operands: [root_op], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let root_stmt = mir.add_statement(p, mir.MirStatement { call: -1, kind: mir.StatementKind.Assign, place: root, value: root_value, span: s })
+    let mut block = p.blocks[0]
+    block.statements = [field_stmt, root_stmt]
+    p.blocks[0] = block
+    assert verify(p).contains("read of uninitialized place")
+    let tuple = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Tuple, ty: ty, operands: [0, 0], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let init = mir.add_statement(p, mir.MirStatement { call: -1, kind: mir.StatementKind.Assign, place: root, value: tuple, span: s })
+    block.statements = [init, root_stmt]
+    p.blocks[0] = block
+    assert verify(p).is_empty()
+}
+
+test "MIR verifier checks struct construction and field projection" {
+    let s = source.span_point(0, 0)
+    let mut p = test_program()
+    let ty = types.type_struct(p.types, "Pair", [])
+    p.field_types.push(types.TY_I64)
+    p.field_types.push(types.TY_BOOL)
+    let def = mir.add_definition(p, mir.MirAggregateDef { kind: mir.AggregateKind.Struct, ty: ty, fields_start: 0, fields_len: 2, variants_start: 0, variants_len: 0 })
+    let local = mir.add_local(p, mir.MirLocal { body: 0, name: "pair", ty: ty, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
+    let root = mir.add_place(p, mir.MirPlace { local: local, projections: [], ty: ty, span: s })
+    let bool_op = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.Bool, reference_id: -1, bool_value: true, ty: types.TY_BOOL, place: -1, text: "", span: s })
+    let val = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Struct, ty: ty, operands: [bool_op, 0], indices: [1, 0], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: def, variant: -1, span: s })
+    let stmt = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: root, value: val, call: -1, span: s })
+    let proj = mir.add_projection(p, mir.MirProjection { kind: mir.ProjectionKind.Field, index: 0, definition: def, variant: -1, ty: types.TY_I64, span: s })
+    let field = mir.add_place(p, mir.MirPlace { local: local, projections: [proj], ty: types.TY_I64, span: s })
+    let read = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Copy, constant_kind: mir.ConstantKind.Int, reference_id: -1, bool_value: false, ty: types.TY_I64, place: field, text: "", span: s })
+    let readval = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: types.TY_I64, operands: [read], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let readstmt = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: 0, value: readval, call: -1, span: s })
+    let mut block = p.blocks[0]
+    block.statements = [stmt, readstmt]
+    p.blocks[0] = block
+    assert verify(p).is_empty()
+    let mut value = p.values[val]
+    value.indices = [0, 1]
+    p.values[val] = value
+    assert verify(p).contains("aggregate field type mismatch")
+    value.indices = [1, 1]
+    p.values[val] = value
+    assert verify(p).contains("duplicate aggregate field")
+    value.indices = [1]
+    p.values[val] = value
+    assert verify(p).contains("aggregate arity mismatch")
+}
+
+test "MIR verifier uses each body's own ranges" {
+    let s = source.span_point(0, 0)
+    let mut p = test_program()
+    let body = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: 1, module_id: 0, file_id: 0, param_count: 0, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "other", ret_ty: types.TY_UNIT, entry: 1, span: s })
+    let local = mir.add_local(p, mir.MirLocal { body: body, name: "y", ty: types.TY_I64, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
+    let place = mir.add_place(p, mir.MirPlace { local: local, projections: [], ty: types.TY_I64, span: s })
+    let stmt = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: place, value: 0, call: -1, span: s })
+    mir.add_block(p, mir.MirBlock { body: body, statements: [stmt], terminator: 0, span: s })
+    assert verify(p).is_empty()
+    let mut b = p.bodies[body]
+    b.blocks_start = 0
+    p.bodies[body] = b
+    assert verify(p).contains("block outside body range")
+}
+
+test "MIR verifier checks switch targets and case types" {
+    let s = source.span_point(0, 0)
+    let mut p = test_program()
+    let case = mir.add_switch_case(p, mir.MirSwitchCase { constant: 0, target: 1 })
+    let term = mir.add_terminator(p, mir.MirTerminator { kind: mir.TerminatorKind.Switch, operand: 0, target0: 1, target1: -1, text: "", trap_code: "", cases: [case], span: s })
+    mir.add_block(p, mir.MirBlock { body: 0, statements: [], terminator: 0, span: s })
+    let mut entry = p.blocks[0]
+    entry.terminator = term
+    p.blocks[0] = entry
+    assert verify(p).is_empty()
+    let mut c = p.switch_cases[case]
+    c.target = 99
+    p.switch_cases[case] = c
+    assert verify(p).contains("switch target out of range")
+    c.target = 1
+    c.constant = 1
+    p.switch_cases[case] = c
+    assert verify(p).contains("switch case is not constant")
+}
+
+test "MIR verifier checks call signature and mut argument initialization" {
+    let s = source.span_point(0, 0)
+    let mut p = test_program()
+    let ty = types.type_fn(p.types, [types.TY_I64], types.TY_I64)
+    let sig = mir.add_signature(p, mir.MirSignature { ty: ty, mut_params: [true] })
+    let mut x = p.locals[0]
+    x.is_mut = true
+    p.locals[0] = x
+    let arg = mir.add_call_argument(p, mir.MirCallArgument { kind: mir.CallArgumentKind.MutPlace, id: 0, span: s })
+    let call = mir.add_call(p, mir.MirCall { signature: sig, callee_kind: mir.CalleeKind.DirectBody, callee: 1, args: [arg], span: s })
+    let stmt = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Call, place: 0, value: -1, call: call, span: s })
+    let mut entry = p.blocks[0]
+    entry.statements = [0, stmt]
+    p.blocks[0] = entry
+    let body = mir.add_body(p, mir.MirBody { signature: sig, kind: mir.BodyKind.Function, instance_id: 1, module_id: 0, file_id: 0, param_count: 1, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "callee", ret_ty: types.TY_I64, entry: 1, span: s })
+    let param = mir.add_local(p, mir.MirLocal { body: body, name: "p", ty: types.TY_I64, origin: mir.LocalOrigin.Param, is_mut: true, span: s })
+    let param_place = mir.add_place(p, mir.MirPlace { local: param, projections: [], ty: types.TY_I64, span: s })
+    let op = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Copy, constant_kind: mir.ConstantKind.Int, reference_id: -1, bool_value: false, ty: types.TY_I64, place: param_place, text: "", span: s })
+    let term = mir.add_terminator(p, mir.MirTerminator { kind: mir.TerminatorKind.Return, operand: op, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    mir.add_block(p, mir.MirBlock { body: body, statements: [], terminator: term, span: s })
+    assert verify(p).is_empty()
+    entry.statements = [stmt]
+    p.blocks[0] = entry
+    assert verify(p).contains("read of uninitialized place")
+    entry.statements = [0, stmt]
+    p.blocks[0] = entry
+    x.is_mut = false
+    p.locals[0] = x
+    assert verify(p).contains("mut argument is immutable")
+}
+
+test "MIR verifier checks arithmetic and conversion types" {
+    let s = source.span_point(0, 0)
+    let mut p = test_program()
+    let value = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Binary, ty: types.TY_I64, operands: [0, 0], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: true, definition: -1, variant: -1, span: s })
+    let stmt = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: 0, value: value, call: -1, span: s })
+    let mut block = p.blocks[0]
+    block.statements = [stmt]
+    p.blocks[0] = block
+    assert verify(p).is_empty()
+    let mut v = p.values[value]
+    v.operands = [0]
+    p.values[value] = v
+    assert verify(p).contains("binary arity mismatch")
+    v.kind = mir.RvalueKind.Cast
+    p.values[value] = v
+    assert verify(p).is_empty()
+    let mut op = p.operands[0]
+    op.ty = types.TY_BOOL
+    op.constant_kind = mir.ConstantKind.Bool
+    p.operands[0] = op
+    assert verify(p).contains("cast type mismatch")
+}
+
+test "MIR verifier checks enum payload construction and projection" {
+    let s = source.span_point(0, 0)
+    let mut p = test_program()
+    let ty = types.type_enum(p.types, "E", [])
+    p.field_types.push(types.TY_I64)
+    mir.add_variant(p, mir.MirVariantDef { fields_start: 0, fields_len: 1 })
+    let def = mir.add_definition(p, mir.MirAggregateDef { kind: mir.AggregateKind.Enum, ty: ty, fields_start: 0, fields_len: 0, variants_start: 0, variants_len: 1 })
+    let local = mir.add_local(p, mir.MirLocal { body: 0, name: "e", ty: ty, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
+    let root = mir.add_place(p, mir.MirPlace { local: local, projections: [], ty: ty, span: s })
+    let val = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Enum, ty: ty, operands: [0], indices: [0], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: def, variant: 0, span: s })
+    let stmt = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: root, value: val, call: -1, span: s })
+    let proj = mir.add_projection(p, mir.MirProjection { kind: mir.ProjectionKind.EnumPayload, index: 0, definition: def, variant: 0, ty: types.TY_I64, span: s })
+    let place = mir.add_place(p, mir.MirPlace { local: local, projections: [proj], ty: types.TY_I64, span: s })
+    let op = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Copy, constant_kind: mir.ConstantKind.Int, reference_id: -1, bool_value: false, ty: types.TY_I64, place: place, text: "", span: s })
+    let v = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: types.TY_I64, operands: [op], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let read = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: 0, value: v, call: -1, span: s })
+    let mut block = p.blocks[0]
+    block.statements = [stmt, read]
+    p.blocks[0] = block
+    assert verify(p).is_empty()
+    let mut projection = p.projections[proj]
+    projection.variant = 1
+    p.projections[proj] = projection
+    assert verify(p).contains("enum variant out of range")
+}
+
+test "M-03 projected stores require an initialized root and projected moves fail" {
+    let s = source.span_point(0, 0)
+    let mut p = test_program()
+    let ty = types.type_tuple(p.types, [types.TY_I64])
+    let local = mir.add_local(p, mir.MirLocal { body: 0, name: "tuple", ty: ty, origin: mir.LocalOrigin.Binding, is_mut: true, span: s })
+    let root = mir.add_place(p, mir.MirPlace { local: local, projections: [], ty: ty, span: s })
+    let projection = mir.add_projection(p, mir.MirProjection { kind: mir.ProjectionKind.TupleIndex, index: 0, variant: -1, definition: -1, ty: types.TY_I64, span: s })
+    let field = mir.add_place(p, mir.MirPlace { local: local, projections: [projection], ty: types.TY_I64, span: s })
+    let tuple = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Tuple, ty: ty, operands: [0], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let init = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: root, value: tuple, call: -1, span: s })
+    let set = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: field, value: 0, call: -1, span: s })
+    let read = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Copy, constant_kind: mir.ConstantKind.Int, reference_id: -1, bool_value: false, ty: types.TY_I64, place: field, text: "", span: s })
+    let val = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: types.TY_I64, operands: [read], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let stmt = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: 0, value: val, call: -1, span: s })
+    let mut block = p.blocks[0]
+    block.statements = [set]
+    p.blocks[0] = block
+    assert verify(p).contains("read of uninitialized place")
+    block.statements = [init, set, stmt]
+    p.blocks[0] = block
+    assert verify(p).is_empty()
+    let mut operand = p.operands[read]
+    operand.kind = mir.OperandKind.Move
+    p.operands[read] = operand
+    assert verify(p).contains("move of projected place")
+}
+
+test "M-02 and M-03 dynamic indices are typed and initialized" {
+    let s = source.span_point(0, 0)
+    let mut p = test_program()
+    let list_ty = types.type_list(p.types, types.TY_I64)
+    let list = mir.add_local(p, mir.MirLocal { body: 0, name: "xs", ty: list_ty, origin: mir.LocalOrigin.Binding, is_mut: true, span: s })
+    let index = mir.add_local(p, mir.MirLocal { body: 0, name: "i", ty: types.TY_I64, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
+    let list_place = mir.add_place(p, mir.MirPlace { local: list, projections: [], ty: list_ty, span: s })
+    let index_place = mir.add_place(p, mir.MirPlace { local: index, projections: [], ty: types.TY_I64, span: s })
+    let idx = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Copy, constant_kind: mir.ConstantKind.Int, reference_id: -1, bool_value: false, ty: types.TY_I64, place: index_place, text: "", span: s })
+    let proj = mir.add_projection(p, mir.MirProjection { kind: mir.ProjectionKind.ListIndex, index: idx, variant: -1, definition: -1, ty: types.TY_I64, span: s })
+    let element = mir.add_place(p, mir.MirPlace { local: list, projections: [proj], ty: types.TY_I64, span: s })
+    let list_val = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.List, ty: list_ty, operands: [0], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let init_list = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: list_place, value: list_val, call: -1, span: s })
+    let init_index = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: index_place, value: 0, call: -1, span: s })
+    let store = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: element, value: 0, call: -1, span: s })
+    let mut block = p.blocks[0]
+    block.statements = [init_list, store]
+    p.blocks[0] = block
+    assert verify(p).contains("read of uninitialized place")
+    block.statements = [init_list, init_index, store]
+    p.blocks[0] = block
+    assert verify(p).is_empty()
+    let mut operand = p.operands[idx]
+    operand.ty = types.TY_BOOL
+    p.operands[idx] = operand
+    assert verify(p).contains("list index type mismatch")
+}
+
+test "M-05 interpolation checks operand and format types" {
+    let s = source.span_point(0, 0)
+    let mut p = test_program()
+    let local = mir.add_local(p, mir.MirLocal { body: 0, name: "text", ty: types.TY_STR, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
+    let place = mir.add_place(p, mir.MirPlace { local: local, projections: [], ty: types.TY_STR, span: s })
+    let fmt = mir.add_format(p, mir.MirFormat { fill: "", align: mir.FormatAlign.Default, sign: false, zero: false, width_start: 0, width_len: 0, precision_start: 0, precision_len: 0, kind: mir.FormatKind.LowerHex })
+    let v = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Interpolate, ty: types.TY_STR, operands: [0], indices: [fmt], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let stmt = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: place, value: v, call: -1, span: s })
+    let mut block = p.blocks[0]
+    block.statements = [stmt]
+    p.blocks[0] = block
+    assert verify(p).is_empty()
+    let mut op = p.operands[0]
+    op.ty = types.TY_BOOL
+    op.constant_kind = mir.ConstantKind.Bool
+    p.operands[0] = op
+    assert verify(p).contains("interpolation integer format mismatch")
+    let mut format = p.formats[fmt]
+    format.kind = mir.FormatKind.Default
+    p.formats[fmt] = format
+    assert verify(p).is_empty()
+    let opt = types.type_option(p.types, types.TY_I64)
+    op.ty = opt
+    op.constant_kind = mir.ConstantKind.None
+    p.operands[0] = op
+    assert verify(p).contains("interpolation operand is not formattable")
+}
+
+test "M-02 map option and result projections have correct types" {
+    let s = source.span_point(0, 0)
+    let mut p = test_program()
+    let map_ty = types.type_map(p.types, types.TY_STR, types.TY_I64)
+    let opt_ty = types.type_option(p.types, types.TY_I64)
+    let result_ty = types.type_result(p.types, types.TY_I64, types.TY_STR)
+    let map_local = mir.add_local(p, mir.MirLocal { body: 0, name: "map", ty: map_ty, origin: mir.LocalOrigin.Binding, is_mut: true, span: s })
+    let opt_local = mir.add_local(p, mir.MirLocal { body: 0, name: "opt", ty: opt_ty, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
+    let res_local = mir.add_local(p, mir.MirLocal { body: 0, name: "res", ty: result_ty, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
+    let map_root = mir.add_place(p, mir.MirPlace { local: map_local, projections: [], ty: map_ty, span: s })
+    let opt_root = mir.add_place(p, mir.MirPlace { local: opt_local, projections: [], ty: opt_ty, span: s })
+    let res_root = mir.add_place(p, mir.MirPlace { local: res_local, projections: [], ty: result_ty, span: s })
+    let key = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.String, reference_id: -1, bool_value: false, ty: types.TY_STR, place: -1, text: "k", span: s })
+    let map_proj = mir.add_projection(p, mir.MirProjection { kind: mir.ProjectionKind.MapKey, index: key, variant: -1, definition: -1, ty: types.TY_I64, span: s })
+    let opt_proj = mir.add_projection(p, mir.MirProjection { kind: mir.ProjectionKind.OptionalPayload, index: 0, variant: -1, definition: -1, ty: types.TY_I64, span: s })
+    let ok_proj = mir.add_projection(p, mir.MirProjection { kind: mir.ProjectionKind.ResultOkPayload, index: 0, variant: -1, definition: -1, ty: types.TY_I64, span: s })
+    let err_proj = mir.add_projection(p, mir.MirProjection { kind: mir.ProjectionKind.ResultErrPayload, index: 0, variant: -1, definition: -1, ty: types.TY_STR, span: s })
+    mir.add_place(p, mir.MirPlace { local: map_local, projections: [map_proj], ty: types.TY_I64, span: s })
+    mir.add_place(p, mir.MirPlace { local: opt_local, projections: [opt_proj], ty: types.TY_I64, span: s })
+    mir.add_place(p, mir.MirPlace { local: res_local, projections: [ok_proj], ty: types.TY_I64, span: s })
+    mir.add_place(p, mir.MirPlace { local: res_local, projections: [err_proj], ty: types.TY_STR, span: s })
+    let mv = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Map, ty: map_ty, operands: [], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let ov = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Some, ty: opt_ty, operands: [0], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let rv = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Ok, ty: result_ty, operands: [0], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let sm = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: map_root, value: mv, call: -1, span: s })
+    let so = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: opt_root, value: ov, call: -1, span: s })
+    let sr = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: res_root, value: rv, call: -1, span: s })
+    let mut block = p.blocks[0]
+    block.statements = [sm, so, sr]
+    p.blocks[0] = block
+    assert verify(p).is_empty()
+    let mut bad = p.projections[map_proj]
+    bad.index = 0
+    p.projections[map_proj] = bad
+    assert verify(p).contains("map key type mismatch")
+    bad.index = key
+    p.projections[map_proj] = bad
+    let mut bad_result = p.projections[err_proj]
+    bad_result.ty = types.TY_I64
+    p.projections[err_proj] = bad_result
+    assert verify(p).contains("result projection type mismatch")
+}
+
+test "M-01 malformed ranges do not overflow" {
+    let mut p = test_program()
+    assert verify(p).is_empty()
+    let mut body = p.bodies[0]
+    body.locals_start = 9223372036854775807
+    body.locals_len = 1
+    p.bodies[0] = body
+    assert verify(p).contains("body local range invalid")
+}
+
+test "M-01 and M-02 trap unreachable and mutability checks" {
+    let s = source.span_point(0, 0)
+    let mut p = test_program()
+    let msg_op = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.String, reference_id: -1, bool_value: false, ty: types.TY_STR, place: -1, text: "boom", span: s })
+    let trap_term = mir.add_terminator(p, mir.MirTerminator { kind: mir.TerminatorKind.Trap, operand: msg_op, target0: -1, target1: -1, text: "assertion failed", trap_code: "E3099", cases: [], span: s })
+    let mut b0 = p.blocks[0]
+    b0.terminator = trap_term
+    p.blocks[0] = b0
+    assert verify(p).is_empty()
+    let mut t = p.terminators[trap_term]
+    t.trap_code = ""
+    p.terminators[trap_term] = t
+    assert verify(p).contains("trap code missing")
+    t.trap_code = "E3099"
+    t.operand = 0
+    p.terminators[trap_term] = t
+    assert verify(p).contains("trap message type mismatch")
+    t.operand = -1
+    t.target0 = 0
+    p.terminators[trap_term] = t
+    assert verify(p).contains("trap terminator cannot have targets")
+    t.kind = mir.TerminatorKind.Unreachable
+    t.target0 = -1
+    p.terminators[trap_term] = t
+    assert verify(p).is_empty()
+
+    // Reject projected assignment on immutable root and on non-mutable payload projection.
+    let mut p2 = test_program()
+    let tuple_ty = types.type_tuple(p2.types, [types.TY_I64])
+    let loc = mir.add_local(p2, mir.MirLocal { body: 0, name: "t", ty: tuple_ty, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
+    let t_root = mir.add_place(p2, mir.MirPlace { local: loc, projections: [], ty: tuple_ty, span: s })
+    let t_proj = mir.add_projection(p2, mir.MirProjection { kind: mir.ProjectionKind.TupleIndex, index: 0, variant: -1, definition: -1, ty: types.TY_I64, span: s })
+    let t_elem = mir.add_place(p2, mir.MirPlace { local: loc, projections: [t_proj], ty: types.TY_I64, span: s })
+    let t_val = mir.add_value(p2, mir.MirRvalue { kind: mir.RvalueKind.Tuple, ty: tuple_ty, operands: [0], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let init_t = mir.add_statement(p2, mir.MirStatement { kind: mir.StatementKind.Assign, place: t_root, value: t_val, call: -1, span: s })
+    let write_t = mir.add_statement(p2, mir.MirStatement { kind: mir.StatementKind.Assign, place: t_elem, value: 0, call: -1, span: s })
+    let mut b2 = p2.blocks[0]
+    b2.statements = [init_t, write_t]
+    p2.blocks[0] = b2
+    assert verify(p2).contains("assign to immutable projected place")
+
+    let opt_ty = types.type_option(p2.types, types.TY_I64)
+    let oloc = mir.add_local(p2, mir.MirLocal { body: 0, name: "o", ty: opt_ty, origin: mir.LocalOrigin.Binding, is_mut: true, span: s })
+    let o_root = mir.add_place(p2, mir.MirPlace { local: oloc, projections: [], ty: opt_ty, span: s })
+    let o_proj = mir.add_projection(p2, mir.MirProjection { kind: mir.ProjectionKind.OptionalPayload, index: 0, variant: -1, definition: -1, ty: types.TY_I64, span: s })
+    let o_pay = mir.add_place(p2, mir.MirPlace { local: oloc, projections: [o_proj], ty: types.TY_I64, span: s })
+    let o_val = mir.add_value(p2, mir.MirRvalue { kind: mir.RvalueKind.Some, ty: opt_ty, operands: [0], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let init_o = mir.add_statement(p2, mir.MirStatement { kind: mir.StatementKind.Assign, place: o_root, value: o_val, call: -1, span: s })
+    let write_o = mir.add_statement(p2, mir.MirStatement { kind: mir.StatementKind.Assign, place: o_pay, value: 0, call: -1, span: s })
+    b2.statements = [init_o, write_o]
+    p2.blocks[0] = b2
+    assert verify(p2).contains("assign to non-mutable projection")
+}
+
+test "M-04 sparse verifier catches param killed on loop back-edge" {
+    let s = source.span_point(0, 0)
+    let mut p = mir.mir_new(types.type_table_new())
+    mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 1, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "loop_kill", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    let param = mir.add_local(p, mir.MirLocal { body: 0, name: "a", ty: types.TY_I64, origin: mir.LocalOrigin.Param, is_mut: true, span: s })
+    let tmp = mir.add_local(p, mir.MirLocal { body: 0, name: "t", ty: types.TY_I64, origin: mir.LocalOrigin.Temp, is_mut: false, span: s })
+    let p_place = mir.add_place(p, mir.MirPlace { local: param, projections: [], ty: types.TY_I64, span: s })
+    let t_place = mir.add_place(p, mir.MirPlace { local: tmp, projections: [], ty: types.TY_I64, span: s })
+    let copy_a = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Copy, constant_kind: mir.ConstantKind.Int, reference_id: -1, bool_value: false, ty: types.TY_I64, place: p_place, text: "", span: s })
+    let cond = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.Bool, reference_id: -1, bool_value: true, ty: types.TY_BOOL, place: -1, text: "", span: s })
+    let use_a = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: types.TY_I64, operands: [copy_a], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let read_a = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: t_place, value: use_a, call: -1, span: s })
+    let drop_a = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Drop, place: p_place, value: -1, call: -1, span: s })
+    let br = mir.add_terminator(p, mir.MirTerminator { kind: mir.TerminatorKind.Branch, operand: cond, target0: 1, target1: 2, text: "", trap_code: "", cases: [], span: s })
+    let back = mir.add_terminator(p, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: 0, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    let ret = mir.add_terminator(p, mir.MirTerminator { kind: mir.TerminatorKind.Return, operand: -1, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    mir.add_block(p, mir.MirBlock { body: 0, statements: [read_a], terminator: br, span: s })
+    mir.add_block(p, mir.MirBlock { body: 0, statements: [drop_a], terminator: back, span: s })
+    mir.add_block(p, mir.MirBlock { body: 0, statements: [], terminator: ret, span: s })
+    assert verify(p).contains("read of uninitialized place")
+}
+
+test "M-06 verifier rejects out-of-scope use before live, after dead, across branches, and live at return" {
+    let s = source.span_point(0, 0)
+    // 1. Valid StorageLive -> assign -> read -> StorageDead -> Return
+    let mut p = test_program()
+    let sl = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.StorageLive, place: 0, value: -1, call: -1, span: s })
+    let sd = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: 0, value: -1, call: -1, span: s })
+    p.blocks[0].statements = [sl, 0, 1, sd]
+    assert verify(p).is_empty()
+
+    // 2. Write before StorageLive -> out-of-scope error
+    p.blocks[0].statements = [0, sl, sd]
+    assert verify(p).contains("use of local outside its live storage scope")
+
+    // 3. Read/write after StorageDead -> out-of-scope error
+    p.blocks[0].statements = [sl, 0, sd, 0]
+    assert verify(p).contains("use of local outside its live storage scope")
+
+    // 4. Double StorageLive and double StorageDead
+    p.blocks[0].statements = [sl, sl, 0, sd]
+    assert verify(p).contains("storage live on already live local")
+    p.blocks[0].statements = [sl, 0, sd, sd]
+    assert verify(p).contains("storage dead on inactive local")
+
+    // 5. Missing StorageDead before Return -> live at return
+    p.blocks[0].statements = [sl, 0]
+    assert verify(p).contains("local storage still live at return")
+
+    // 6. Cross-block: killed on one branch then read after join, plus loop back-edge missing StorageDead
+    let mut p2 = test_program()
+    let sl2 = mir.add_statement(p2, mir.MirStatement { kind: mir.StatementKind.StorageLive, place: 0, value: -1, call: -1, span: s })
+    let sd2 = mir.add_statement(p2, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: 0, value: -1, call: -1, span: s })
+    let cond = mir.add_operand(p2, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.Bool, reference_id: -1, bool_value: true, ty: types.TY_BOOL, place: -1, text: "true", span: s })
+    let br = mir.add_terminator(p2, mir.MirTerminator { kind: mir.TerminatorKind.Branch, operand: cond, target0: 1, target1: 2, text: "", trap_code: "", cases: [], span: s })
+    let go3 = mir.add_terminator(p2, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: 3, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    p2.blocks[0].statements = [sl2, 0]
+    p2.blocks[0].terminator = br
+    mir.add_block(p2, mir.MirBlock { body: 0, statements: [sd2], terminator: go3, span: s })
+    mir.add_block(p2, mir.MirBlock { body: 0, statements: [], terminator: go3, span: s })
+    mir.add_block(p2, mir.MirBlock { body: 0, statements: [1, sd2], terminator: 0, span: s })
+    let errs2 = verify(p2)
+    assert errs2.contains("use of local outside its live storage scope")
+
+    // 7. Loop back-edge without closing StorageDead -> storage live on already live local
+    let mut p3 = test_program()
+    let sl3 = mir.add_statement(p3, mir.MirStatement { kind: mir.StatementKind.StorageLive, place: 0, value: -1, call: -1, span: s })
+    let sd3 = mir.add_statement(p3, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: 0, value: -1, call: -1, span: s })
+    let cond3 = mir.add_operand(p3, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.Bool, reference_id: -1, bool_value: true, ty: types.TY_BOOL, place: -1, text: "true", span: s })
+    let br3 = mir.add_terminator(p3, mir.MirTerminator { kind: mir.TerminatorKind.Branch, operand: cond3, target0: 1, target1: 2, text: "", trap_code: "", cases: [], span: s })
+    let back3 = mir.add_terminator(p3, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: 0, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    p3.blocks[0].statements = []
+    p3.blocks[0].terminator = br3
+    mir.add_block(p3, mir.MirBlock { body: 0, statements: [sl3, 0], terminator: back3, span: s })
+    mir.add_block(p3, mir.MirBlock { body: 0, statements: [], terminator: 0, span: s })
+    let errs3 = verify(p3)
+    assert errs3.contains("storage live on already live local")
+    assert errs3.contains("local storage still live at return")
+    // Closing storage before back-edge makes the loop valid.
+    p3.blocks[1].statements = [sl3, 0, sd3]
+    assert verify(p3).is_empty()
+
+    // 8. Storage marker on parameter or projected place is structurally invalid.
+    let mut p4 = test_program()
+    let param = mir.add_local(p4, mir.MirLocal { body: 0, name: "p", ty: types.TY_I64, origin: mir.LocalOrigin.Param, is_mut: false, span: s })
+    // Move parameter before binding in layout for structural validity of body itself.
+    p4.locals[0] = mir.MirLocal { body: 0, name: "p", ty: types.TY_I64, origin: mir.LocalOrigin.Param, is_mut: false, span: s }
+    p4.locals[1] = mir.MirLocal { body: 0, name: "x", ty: types.TY_I64, origin: mir.LocalOrigin.Binding, is_mut: false, span: s }
+    p4.bodies[0].param_count = 1
+    let bad_sl = mir.add_statement(p4, mir.MirStatement { kind: mir.StatementKind.StorageLive, place: 0, value: -1, call: -1, span: s })
+    p4.blocks[0].statements = [bad_sl]
+    assert verify(p4).contains("storage marker on parameter")
+}
+
+test "M-06 loop-nesting single-range fast path accepts valid loop scopes and rejects loop hazards" {
+    let s = source.span_point(0, 0)
+    // 1. Valid multi-block scope inside a loop: bb0(H) -> bb1(live+init) -> bb2(use+dead) -> bb0, bb0 -> bb3(ret)
+    let mut p1 = test_program()
+    let sl1 = mir.add_statement(p1, mir.MirStatement { kind: mir.StatementKind.StorageLive, place: 0, value: -1, call: -1, span: s })
+    let sd1 = mir.add_statement(p1, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: 0, value: -1, call: -1, span: s })
+    let c1 = mir.add_operand(p1, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.Bool, reference_id: -1, bool_value: true, ty: types.TY_BOOL, place: -1, text: "true", span: s })
+    let br1 = mir.add_terminator(p1, mir.MirTerminator { kind: mir.TerminatorKind.Branch, operand: c1, target0: 1, target1: 3, text: "", trap_code: "", cases: [], span: s })
+    let go2 = mir.add_terminator(p1, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: 2, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    let go0 = mir.add_terminator(p1, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: 0, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    let ret1 = mir.add_terminator(p1, mir.MirTerminator { kind: mir.TerminatorKind.Return, operand: -1, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    p1.blocks[0].statements = []
+    p1.blocks[0].terminator = br1
+    mir.add_block(p1, mir.MirBlock { body: 0, statements: [sl1, 0], terminator: go2, span: s })
+    mir.add_block(p1, mir.MirBlock { body: 0, statements: [1, sd1], terminator: go0, span: s })
+    mir.add_block(p1, mir.MirBlock { body: 0, statements: [], terminator: ret1, span: s })
+    assert verify(p1).is_empty()
+
+    // 2. Self-loop on live block (bb1 -> bb1 | bb2 -> ret): db post-dominates lb, must catch double StorageLive.
+    let mut p2 = test_program()
+    let sl2 = mir.add_statement(p2, mir.MirStatement { kind: mir.StatementKind.StorageLive, place: 0, value: -1, call: -1, span: s })
+    let sd2 = mir.add_statement(p2, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: 0, value: -1, call: -1, span: s })
+    let c2 = mir.add_operand(p2, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.Bool, reference_id: -1, bool_value: true, ty: types.TY_BOOL, place: -1, text: "true", span: s })
+    let go1_2 = mir.add_terminator(p2, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: 1, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    let br_self = mir.add_terminator(p2, mir.MirTerminator { kind: mir.TerminatorKind.Branch, operand: c2, target0: 1, target1: 2, text: "", trap_code: "", cases: [], span: s })
+    p2.blocks[0].statements = []
+    p2.blocks[0].terminator = go1_2
+    mir.add_block(p2, mir.MirBlock { body: 0, statements: [sl2, 0], terminator: br_self, span: s })
+    mir.add_block(p2, mir.MirBlock { body: 0, statements: [1, sd2], terminator: 0, span: s })
+    assert verify(p2).contains("storage live on already live local")
+
+    // 3. Double StorageDead inside an inner loop (bb0 live -> bb1 inner loop dead -> bb1 | bb2 ret).
+    let mut p3 = test_program()
+    let sl3 = mir.add_statement(p3, mir.MirStatement { kind: mir.StatementKind.StorageLive, place: 0, value: -1, call: -1, span: s })
+    let sd3 = mir.add_statement(p3, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: 0, value: -1, call: -1, span: s })
+    let c3 = mir.add_operand(p3, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.Bool, reference_id: -1, bool_value: true, ty: types.TY_BOOL, place: -1, text: "true", span: s })
+    let go1_3 = mir.add_terminator(p3, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: 1, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    let br_dead = mir.add_terminator(p3, mir.MirTerminator { kind: mir.TerminatorKind.Branch, operand: c3, target0: 1, target1: 2, text: "", trap_code: "", cases: [], span: s })
+    p3.blocks[0].statements = [sl3, 0]
+    p3.blocks[0].terminator = go1_3
+    mir.add_block(p3, mir.MirBlock { body: 0, statements: [sd3], terminator: br_dead, span: s })
+    mir.add_block(p3, mir.MirBlock { body: 0, statements: [], terminator: 0, span: s })
+    assert verify(p3).contains("storage dead on inactive local")
+
+    // 4. Use after StorageDead before loop back-edge (bb0(H) -> bb1(live) -> bb2(dead) -> bb3(use) -> bb0, bb0 -> bb4(ret)).
+    let mut p4 = test_program()
+    let sl4 = mir.add_statement(p4, mir.MirStatement { kind: mir.StatementKind.StorageLive, place: 0, value: -1, call: -1, span: s })
+    let sd4 = mir.add_statement(p4, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: 0, value: -1, call: -1, span: s })
+    let c4 = mir.add_operand(p4, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.Bool, reference_id: -1, bool_value: true, ty: types.TY_BOOL, place: -1, text: "true", span: s })
+    let br4 = mir.add_terminator(p4, mir.MirTerminator { kind: mir.TerminatorKind.Branch, operand: c4, target0: 1, target1: 4, text: "", trap_code: "", cases: [], span: s })
+    let g2_4 = mir.add_terminator(p4, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: 2, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    let g3_4 = mir.add_terminator(p4, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: 3, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    let g0_4 = mir.add_terminator(p4, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: 0, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    let ret4 = mir.add_terminator(p4, mir.MirTerminator { kind: mir.TerminatorKind.Return, operand: -1, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    p4.blocks[0].statements = []
+    p4.blocks[0].terminator = br4
+    mir.add_block(p4, mir.MirBlock { body: 0, statements: [sl4, 0], terminator: g2_4, span: s })
+    mir.add_block(p4, mir.MirBlock { body: 0, statements: [sd4], terminator: g3_4, span: s })
+    mir.add_block(p4, mir.MirBlock { body: 0, statements: [1], terminator: g0_4, span: s })
+    mir.add_block(p4, mir.MirBlock { body: 0, statements: [], terminator: ret4, span: s })
+    let e4 = verify(p4)
+    assert e4.contains("use of local outside its live storage scope")
+    assert e4.contains("read of uninitialized place")
+
+    // 5. Valid outer-loop local spanning across an inner loop:
+    // bb0(H1) -> bb1(live+init) -> bb2(H2) -> bb3(use) -> bb2, bb2 -> bb4(dead) -> bb0, bb0 -> bb5(ret)
+    let mut p5 = test_program()
+    let sl5 = mir.add_statement(p5, mir.MirStatement { kind: mir.StatementKind.StorageLive, place: 0, value: -1, call: -1, span: s })
+    let sd5 = mir.add_statement(p5, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: 0, value: -1, call: -1, span: s })
+    let c5 = mir.add_operand(p5, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.Bool, reference_id: -1, bool_value: true, ty: types.TY_BOOL, place: -1, text: "true", span: s })
+    let br_h1 = mir.add_terminator(p5, mir.MirTerminator { kind: mir.TerminatorKind.Branch, operand: c5, target0: 1, target1: 5, text: "", trap_code: "", cases: [], span: s })
+    let g_h2 = mir.add_terminator(p5, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: 2, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    let br_h2 = mir.add_terminator(p5, mir.MirTerminator { kind: mir.TerminatorKind.Branch, operand: c5, target0: 3, target1: 4, text: "", trap_code: "", cases: [], span: s })
+    let g_h1 = mir.add_terminator(p5, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: 0, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    let ret5 = mir.add_terminator(p5, mir.MirTerminator { kind: mir.TerminatorKind.Return, operand: -1, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    p5.blocks[0].statements = []
+    p5.blocks[0].terminator = br_h1
+    mir.add_block(p5, mir.MirBlock { body: 0, statements: [sl5, 0], terminator: g_h2, span: s })
+    mir.add_block(p5, mir.MirBlock { body: 0, statements: [], terminator: br_h2, span: s })
+    mir.add_block(p5, mir.MirBlock { body: 0, statements: [1], terminator: g_h2, span: s })
+    mir.add_block(p5, mir.MirBlock { body: 0, statements: [sd5], terminator: g_h1, span: s })
+    mir.add_block(p5, mir.MirBlock { body: 0, statements: [], terminator: ret5, span: s })
+    assert verify(p5).is_empty()
+}
+
+
+test "structural marker cache preserves repeated invalid diagnostics" {
+    let s = source.span_point(0, 0)
+    let mut p = test_program()
+    p.locals[0].origin = mir.LocalOrigin.Param
+    p.bodies[0].param_count = 1
+    let live = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.StorageLive, place: 0, value: -1, call: -1, span: s })
+    let dead = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: 0, value: -1, call: -1, span: s })
+    p.blocks[0].statements = [live, dead]
+    let errors = verify_structural(p)
+    assert errors.len == 2
+    assert errors[0] == "storage marker on parameter"
+    assert errors[1] == "storage marker on parameter"
+}

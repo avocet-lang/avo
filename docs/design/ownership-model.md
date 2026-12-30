@@ -3,7 +3,7 @@
 - **상태**: 채택 (L6 소유권 분류·이동 표시·상태 검증 계약; [빌림과 생명주기](borrow-and-lifetime.md)·[별칭과 공유](aliasing-and-sharing.md)로 확장 완료, `Dup`/`Drop`/`MakeUnique` 삽입은 미구현)
 - **작성일**: 2026-12-29
 - **관련 문서**: [RFC-0001](../rfcs/0001-compiler-architecture.md), [언어 명세 §3·§5](../spec.md), [타입 모델](type-model.md), [값 의미론 설계](value-semantics.md), [MIR 설계](mir.md), [Week 11 계획](../weekplan/weekplan-11.md)
-- **구현 모듈**: `src/types.avo`, `src/mir.avo`, `src/own.avo`, `src/own_test.avo`, `src/interp.avo`, `src/main.avo`
+- **구현 모듈**: `src/sema/types.avo`, `src/ir/mir.avo`, `src/ownership/own.avo`, `src/ownership/own_test.avo`, `src/interpreter/interp.avo`, `src/main.avo`
 
 ---
 
@@ -13,18 +13,18 @@
 
 Week 11 범위에서 구현하고 검증하는 항목은 다음과 같다.
 
-1. `src/types.avo`의 저장 분류(`StorageClass`)와 스코프 제한 판정(`type_scope_bound_kind`)에서 도출되는 타입·지역 소유권 분류.
-2. MIR CFG 위의 희소 생존(liveness)·마지막 사용(last-use) 분석과 피연산자의 `Copy` / `Move` / `Borrow` 표시(`src/own.avo`).
+1. `src/sema/types.avo`의 저장 분류(`StorageClass`)와 스코프 제한 판정(`type_scope_bound_kind`)에서 도출되는 타입·지역 소유권 분류.
+2. MIR CFG 위의 희소 생존(liveness)·마지막 사용(last-use) 분석과 피연산자의 `Copy` / `Move` / `Borrow` 표시(`src/ownership/own.avo`).
 3. 4비트 부분집합 상태 격자 기반의 정방향·역방향 소유권 불변식 검사기(이동 후 사용, 이중 이동, 이중 해제, 합류 상태 불일치, 빌린 매개변수 이동/해제, `mut` 매개변수 반환 미초기화 등).
-4. 표시 전후 MIR의 독립 인터프리터 실행 결과 보존 검증(`avo interp` 대 `avo interp --own`, `src/own_test.avo`).
+4. 표시 전후 MIR의 독립 인터프리터 실행 결과 보존 검증(`avo interp` 대 `avo interp --own`, `src/ownership/own_test.avo`).
 
 ### 제어 흐름의 범위
 
-소유권 분석은 `src/lower.avo`가 만드는 모든 제어 흐름을 다룬다. 변환 규칙은 [실행 순서](execution-order.md)에 있다.
+소유권 분석은 `src/ir/lower.avo`가 만드는 모든 제어 흐름을 다룬다. 변환 규칙은 [실행 순서](execution-order.md)에 있다.
 
 - `if`, `while`, `for`, `match`, `return`, `?`, `and`/`or`, `??`/`unwrap_or`는 다중 기본 블록 CFG(`Goto`, `Branch`, `Switch`, `Trap`, `Return`, `Unreachable`)로 변환된다.
-- Avocet 언어 명세([spec.md](../spec.md), `src/token.avo`)에는 `break`와 `continue` 문이 존재하지 않는다.
-- `src/own.avo`는 `TerminatorKind.Switch`와 `RvalueKind.Discriminant`를 포함한 모든 MIR 종결자를 지원한다.
+- Avocet 언어 명세([spec.md](../spec.md), `src/syntax/token.avo`)에는 `break`와 `continue` 문이 존재하지 않는다.
+- `src/ownership/own.avo`는 `TerminatorKind.Switch`와 `RvalueKind.Discriminant`를 포함한 모든 MIR 종결자를 지원한다.
 
 ---
 
@@ -57,8 +57,8 @@ MIR 계층의 `OperandKind.Move`는 언어 표면 규칙을 바꾸는 기능이 
 
 | 범주 | 항목 | 성격 | 진단 코드 / 처리 |
 | --- | --- | --- | --- |
-| 불변 위치 변경 | `let` 바인딩·불변 매개변수·상수·임시값·`Id<T>` 읽기 전용 필드 변경 | **사용자 가시적 오류** | `E2042` (`src/check_safety.avo` 구현 완료) |
-| 배타적 가변 별칭 위반 | 단일 호출에서 겹치는 경로를 두 `mut` 매개변수에 전달 (`f(p, p.x)`, `swap(xs[i], xs[j])`) | **사용자 가시적 오류** | `E2041` (`src/check_safety.avo`·`src/own_alias.avo` 구현 완료; [별칭과 공유](aliasing-and-sharing.md)) |
+| 불변 위치 변경 | `let` 바인딩·불변 매개변수·상수·임시값·`Id<T>` 읽기 전용 필드 변경 | **사용자 가시적 오류** | `E2042` (`src/sema/check_safety.avo` 구현 완료) |
+| 배타적 가변 별칭 위반 | 단일 호출에서 겹치는 경로를 두 `mut` 매개변수에 전달 (`f(p, p.x)`, `swap(xs[i], xs[j])`) | **사용자 가시적 오류** | `E2041` (`src/sema/check_safety.avo`·`src/ownership/own_alias.avo` 구현 완료; [별칭과 공유](aliasing-and-sharing.md)) |
 | 빌림 탈출 | 빌린 참조가 호출·뷰 수명 밖으로 나감 | **사용자 가시적 오류** | `E2043` (Phase 6·8 예정) |
 | 스코프 제한 타입 위반 | `TaskHandle`/`TaskScope`(`E2044`), `ffi.View`/`ffi.PinGuard`(`E6010`)의 컨테이너 저장·스코프 탈출. 예외적으로 `ffi.PinGuard<T>` 단독 반환은 호출자로 소유권 이전(명세 §3 규칙 8) | **사용자 가시적 오류** | `E2044` / `E6010` (저장 제한 구현 완료; FFI 뷰/태스크 런타임 수명은 Phase 6·8 예정) |
 | 일반 값의 이동 후 사용 | MIR `Move` 이후 동일 지역을 `Copy`/`Borrow`/투영 쓰기/`mut` 인자/`Dup`/`MakeUnique`로 접근 | **컴파일러 내부 불변식 위반(ICE)** | `own.OwnErrorKind.UseAfterMove` |
@@ -76,7 +76,7 @@ MIR 계층의 `OperandKind.Move`는 언어 표면 규칙을 바꾸는 기능이 
 
 ## 3. 소유권 분류 (Ownership Classes)
 
-분류는 `src/types.avo`의 단일 진실 원천(`type_storage_class`, `type_scope_bound_kind`)과 `src/mir.avo`의 `MirLocal`(`origin`, `is_mut`)에서 결정한다.
+분류는 `src/sema/types.avo`의 단일 진실 원천(`type_storage_class`, `type_scope_bound_kind`)과 `src/ir/mir.avo`의 `MirLocal`(`origin`, `is_mut`)에서 결정한다.
 
 ### 3.1 타입 수준 소유권 분류 (`TypeOwnClass`)
 
@@ -100,7 +100,7 @@ MIR 계층의 `OperandKind.Move`는 언어 표면 규칙을 바꾸는 기능이 
 
 ## 4. 피연산자 전달 모드 (`Copy` · `Move` · `Borrow`)
 
-`src/mir.avo`의 `OperandKind`는 `Constant`, `Copy`, `Move`, `Borrow` 네 가지를 가진다. `lower.avo`는 모든 위치 피연산자를 `Copy`로 생성하며(L5), L6 `own.mark_program`이 각 사용 지점의 문맥과 생존 분석 결과에 따라 `Copy` / `Move` / `Borrow`로 분류한다.
+`src/ir/mir.avo`의 `OperandKind`는 `Constant`, `Copy`, `Move`, `Borrow` 네 가지를 가진다. `lower.avo`는 모든 위치 피연산자를 `Copy`로 생성하며(L5), L6 `own.mark_program`이 각 사용 지점의 문맥과 생존 분석 결과에 따라 `Copy` / `Move` / `Borrow`로 분류한다.
 
 ### 4.1 사용 지점별 소비 vs 빌림 문맥
 
@@ -132,7 +132,7 @@ MIR 계층의 `OperandKind.Move`는 언어 표면 규칙을 바꾸는 기능이 
 
 ### 4.3 MIR 실행 순서와 역방향 생존 갱신
 
-`src/verify.avo`와 `src/interp.avo`의 실제 MIR 문장 실행 순서를 정확히 역순으로 따라가야 같은 문장 내 다중 사용(`tuple(x, x)`, `struct(x, x.a)`, `m[k] = k`, `call f(mut x, x)`)에서 이동 후 사용이 생기지 않는다.
+`src/ir/verify.avo`와 `src/interpreter/interp.avo`의 실제 MIR 문장 실행 순서를 정확히 역순으로 따라가야 같은 문장 내 다중 사용(`tuple(x, x)`, `struct(x, x.a)`, `m[k] = k`, `call f(mut x, x)`)에서 이동 후 사용이 생기지 않는다.
 
 - **`Assign(place, value)` 역순:** (1) `place` 쓰기 효과(전체 대입이면 `place.local` kill, 투영 대입이면 `place.local` live)와 `place.projections` 피연산자 역순 처리 → (2) `value.operands` 역순 처리.
   - 따라서 `a = Some(a)`에서는 `a`가 전체 덮어쓰기로 kill된 뒤 RHS `a`를 보므로 `Move(a)`가 되고, `a.next = Some(a)`에서는 투영 쓰기가 `a`를 live로 유지하므로 `Copy(a)`가 되어 명세 §3 규칙 5의 비순환 COW 계약을 보존한다.
@@ -228,9 +228,9 @@ Week 14에서 `Drop` 삽입이 추가되면 `else` 분기 끝에 `Drop(x)`가 �
 
 | 주차 | 책임 | Week 11과의 연결 |
 | --- | --- | --- |
-| **Week 11 (본 문서)** | 소유권 분류, `Copy`/`Move`/`Borrow` 표시, 4비트 합류 상태 격자 및 이동 불변식 검사 | `src/own.avo`의 `classify_type`, `classify_local`, `mark_program`, `check_program` |
+| **Week 11 (본 문서)** | 소유권 분류, `Copy`/`Move`/`Borrow` 표시, 4비트 합류 상태 격자 및 이동 불변식 검사 | `src/ownership/own.avo`의 `classify_type`, `classify_local`, `mark_program`, `check_program` |
 | **Week 12 (구현 완료)** | `StorageLive`/`StorageDead` 스코프 마커(M-06), 빌림 영역(`BorrowRegion`), 종료 간선별 해제 계획(`ReleasePlan`) ([빌림과 생명주기](borrow-and-lifetime.md)) | `LocalOwnClass.BorrowedParam`, `TypeOwnClass.ScopeBound`, `OperandKind.Borrow` 활용 |
-| **Week 13 (구현 완료)** | HIR·MIR 배타적 가변 접근 분석(`E2041`), 공유·유일성 분석(`ShareState`) 및 변경 지점 COW 분류(`MutationSite`) ([별칭과 공유](aliasing-and-sharing.md)) | `LocalOwnClass.MutPlace`·`MirPlace` 경로 겹침 및 `src/own_alias.avo` 연결 |
+| **Week 13 (구현 완료)** | HIR·MIR 배타적 가변 접근 분석(`E2041`), 공유·유일성 분석(`ShareState`) 및 변경 지점 COW 분류(`MutationSite`) ([별칭과 공유](aliasing-and-sharing.md)) | `LocalOwnClass.MutPlace`·`MirPlace` 경로 겹침 및 `src/ownership/own_alias.avo` 연결 |
 | **Week 14 (미완료)** | `Dup`·`Drop`·`MakeUnique` 삽입, 비대칭 분기 `Drop` 보충, RC/COW 변환 전후 불변식 검증 | 명령 타입 검사는 `own_rc_verify.avo`에 있으나 변환, 전체 균형 검증과 CLI 연결은 미구현 |
 
 조기 반환 정리의 출력 크기와 Week 14 공유 정리 블록 과제는 [빌림과 생명주기](borrow-and-lifetime.md)의 해제 계획에 기록한다. 소유권 표시·검사 내부에서는 CFG를 공유하지만 검증 및 빌림 분석과는 아직 별도 CFG를 생성한다.

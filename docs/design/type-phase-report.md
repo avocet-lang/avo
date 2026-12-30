@@ -10,13 +10,13 @@ Week 04–07에 걸쳐 평탄한 배열 기반의 L1–L4 프런트엔드와 SC-
 
 | 영역 | 구현 모듈 | 완료된 범위 |
 | --- | --- | --- |
-| **L1 어휘** | `src/source.avo`, `src/diag.avo`, `src/token.avo`, `src/lexer.avo` | 전체 토큰, UTF-8/CRLF 위치 계산, 중첩 블록 주석, 문서 주석, 1행 셰뱅, 삼중 따옴표 문자열·중첩 보간·이스케이프(`E1001`–`E1005`) |
-| **L2 구문** | `src/ast.avo`, `src/ast_dump.avo`, `src/parser_core.avo`, `src/parser_expr.avo`, `src/parser.avo` | 전체 Avocet 문법, RFC-0001 연산자 우선순위, 중첩 제네릭 `>>` 분할, 개행 민감성, 구문 진단 `E1010`–`E1030` 및 오류 복구 |
-| **SC-01 타입 표** | `src/types.avo` | 평탄 배열 구조적 인터닝(`TypeTable`), `TypeId` 동일성, 8종 정수 범위(`i64` 최솟값·`u64` 최댓값 포함), 호환성·`T -> T?` 주입·수치 변환 생성자, `TypeParam` 치환·패턴 매칭·구조적 통일, 스코프 제한 분류 |
-| **L3 의미 분석** | `src/loader.avo`, `src/check_env.avo`, `src/check_attr.avo`, `src/check_std.avo`, `src/check_gen.avo`, `src/check_safety.avo`, `src/check_pat.avo`, `src/check_expr.avo`, `src/check.avo` | 다중 모듈 적재·`pub` 가시성(`E4011`/`E4028`), 제네릭 함수·구조체·열거형·`impl`·메서드 자체 타입 매개변수, 인자→기대 타입 추론(`E4001`), 트레이트·바운드(`E4014`)·누락(`E4010`)·`Display`, 제네릭 동등성 의무 검증, `mut`/`mut self` 가변성(`E2042`), 스코프 제한 저장 금지(`E2044`/`E6010`), 선언 속성(`E4020`–`E4024`, `W4025`–`W4026`), 중첩 패턴 완전성(`E4012`/`W4013`), `const` 정적 평가(`E4007`/`E3020`/`E3021`/`E3024`) |
-| **L4 HIR** | `src/hir.avo` | 평탄 배열 `HirProgram`, `CoerceSome`/`Cast`/호출 대상·필드/기본값 구체화, 사용 지점 구체 타입 인자(`targs_start`/`targs_len`), `HirTrait`/`HirImpl`, 단형화 인스턴스 테이블(`HirMonoInstance`)과 재귀 깊이 제한(`MAX_MONO_DEPTH = 64`), 불변식 검증기(`hir_verify` H-01–H-11), 결정적 텍스트 덤프(`avo hir`) |
+| **L1 어휘** | `src/base/source.avo`, `src/base/diag.avo`, `src/syntax/token.avo`, `src/syntax/lexer.avo` | 전체 토큰, UTF-8/CRLF 위치 계산, 중첩 블록 주석, 문서 주석, 1행 셰뱅, 삼중 따옴표 문자열·중첩 보간·이스케이프(`E1001`–`E1005`) |
+| **L2 구문** | `src/syntax/ast.avo`, `src/syntax/ast_dump.avo`, `src/syntax/parser_core.avo`, `src/syntax/parser_expr.avo`, `src/syntax/parser.avo` | 전체 Avocet 문법, RFC-0001 연산자 우선순위, 중첩 제네릭 `>>` 분할, 개행 민감성, 구문 진단 `E1010`–`E1030` 및 오류 복구 |
+| **SC-01 타입 표** | `src/sema/types.avo` | 평탄 배열 구조적 인터닝(`TypeTable`), `TypeId` 동일성, 8종 정수 범위(`i64` 최솟값·`u64` 최댓값 포함), 호환성·`T -> T?` 주입·수치 변환 생성자, `TypeParam` 치환·패턴 매칭·구조적 통일, 스코프 제한 분류 |
+| **L3 의미 분석** | `src/syntax/loader.avo`, `src/sema/check_env.avo`, `src/sema/check_attr.avo`, `src/sema/check_std.avo`, `src/sema/check_gen.avo`, `src/sema/check_safety.avo`, `src/sema/check_pat.avo`, `src/sema/check_expr.avo`, `src/sema/check.avo` | 다중 모듈 적재·`pub` 가시성(`E4011`/`E4028`), 제네릭 함수·구조체·열거형·`impl`·메서드 자체 타입 매개변수, 인자→기대 타입 추론(`E4001`), 트레이트·바운드(`E4014`)·누락(`E4010`)·`Display`, 제네릭 동등성 의무 검증, `mut`/`mut self` 가변성(`E2042`), 스코프 제한 저장 금지(`E2044`/`E6010`), 선언 속성(`E4020`–`E4024`, `W4025`–`W4026`), 중첩 패턴 완전성(`E4012`/`W4013`), `const` 정적 평가(`E4007`/`E3020`/`E3021`/`E3024`) |
+| **L4 HIR** | `src/sema/hir.avo` | 평탄 배열 `HirProgram`, `CoerceSome`/`Cast`/호출 대상·필드/기본값 구체화, 사용 지점 구체 타입 인자(`targs_start`/`targs_len`), `HirTrait`/`HirImpl`, 단형화 인스턴스 테이블(`HirMonoInstance`)과 재귀 깊이 제한(`MAX_MONO_DEPTH = 64`), 불변식 검증기(`hir_verify` H-01–H-11), 결정적 텍스트 덤프(`avo hir`) |
 
-모든 모듈은 RFC-0001의 5,000줄 제한을 준수한다(현재 최대 모듈 `src/check_expr.avo` 3,799줄; 전체 37개 모듈).
+모든 모듈은 RFC-0001의 5,000줄 제한을 준수한다(현재 최대 모듈 `src/sema/check_expr.avo` 3,799줄; 전체 37개 모듈).
 
 ---
 

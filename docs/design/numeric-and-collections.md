@@ -3,7 +3,7 @@
 - **상태**: 채택 (Week 10 구현 계약; L3–L4 타입·상수 평가, L5 MIR lowering/검증, 독립 MIR 인터프리터에 반영)
 - **작성일**: 2026-12-29
 - **관련 문서**: [RFC-0001](../rfcs/0001-compiler-architecture.md), [언어 명세 §2·§3·§5](../spec.md), [타입 모델](type-model.md), [타입 호환성과 변환](type-compatibility.md), [값 의미론](value-semantics.md), [MIR 설계](mir.md), [Week 10 계획](../weekplan/weekplan-10.md)
-- **구현 모듈**: `src/ieee754.avo`, `src/check_const.avo`, `src/check_std.avo`, `src/check_env.avo`, `src/check_expr.avo`, `src/mir.avo`, `src/lower.avo`, `src/verify.avo`, `src/interp_val.avo`, `src/interp_ops.avo`, `src/interp_builtins.avo`, `src/interp.avo`
+- **구현 모듈**: `src/base/ieee754.avo`, `src/sema/check_const.avo`, `src/sema/check_std.avo`, `src/sema/check_env.avo`, `src/sema/check_expr.avo`, `src/ir/mir.avo`, `src/ir/lower.avo`, `src/ir/verify.avo`, `src/interpreter/interp_val.avo`, `src/interpreter/interp_ops.avo`, `src/interpreter/interp_builtins.avo`, `src/interpreter/interp.avo`
 
 ---
 
@@ -11,11 +11,11 @@
 
 이 문서는 Phase 2(SC-02 값 모델)의 **수치 연산·변환·경계 트랩**, **부동소수점 IEEE 754 의미론과 최단 형식화**, **리스트·맵·튜플·문자열·Optional/Result 내장 메서드**, **구조적 동등성**, **정적 컴파일 오류 대 런타임 트랩 경계**를 확정한다.
 
-### 핵심 설계 결정: 순수 정수 기반 소프트웨어 IEEE 754 (`src/ieee754.avo`)
+### 핵심 설계 결정: 순수 정수 기반 소프트웨어 IEEE 754 (`src/base/ieee754.avo`)
 
 RFC-0001의 자기 빌드 부분집합은 `src/` 안의 Avo 소스에서 부동소수점 연산 사용을 금지한다. 반면 Week 10은 상수 평가(`check_const.avo`)와 MIR 인터프리터(`interp*.avo`)가 `f32`·`f64` 산술, `sqrt`, IEEE 비교, `min`/`max`/`abs`/`clamp`, `float <-> int` 변환, `to_fixed`, 최단 십진 형식화 및 과학 표기(`{x:e}`)를 모두 실행하도록 요구한다.
 
-이 둘을 충돌 없이 만족하기 위해 Avo 컴파일러는 **호스트 부동소수점 연산을 전혀 쓰지 않는 순수 정수(`u64`/`i64`) 소프트웨어 IEEE 754 엔진(`src/ieee754.avo`)** 을 채택한다.
+이 둘을 충돌 없이 만족하기 위해 Avo 컴파일러는 **호스트 부동소수점 연산을 전혀 쓰지 않는 순수 정수(`u64`/`i64`) 소프트웨어 IEEE 754 엔진(`src/base/ieee754.avo`)** 을 채택한다.
 
 - `f64` 값은 IEEE 754 binary64 원시 64비트(`u64`)로, `f32` 값은 하위 32비트(`u64`의 `0..32`비트)에 binary32 원시 비트로 표현한다. 힙 할당이나 문자열 저장이 없다.
 - 128비트 부호 없는 정수(`U128`)와 가변 정밀도 큰 정수(`BigUInt`)로 사칙연산·제곱근·정수↔부동소수 변환·`f32`↔`f64` 변환·십진수 파싱·Dragon4 최단 왕복 형식화·고정/과학 표기 반올림을 정확히 round-to-nearest ties-to-even으로 계산한다.
@@ -147,7 +147,7 @@ RFC-0001의 자기 빌드 부분집합은 `src/` 안의 Avo 소스에서 부동�
 
 ## 5. 구조적 동등성 (`==`, `!=`)
 
-- `src/interp_val.avo`의 `val_eq`는 명시적 작업 스택(반복형)으로 모든 복합 값(구조체·튜플·열거형·Optional·Result·리스트·맵·자기 재귀 레코드)을 비교한다.
+- `src/interpreter/interp_val.avo`의 `val_eq`는 명시적 작업 스택(반복형)으로 모든 복합 값(구조체·튜플·열거형·Optional·Result·리스트·맵·자기 재귀 레코드)을 비교한다.
 - 부동소수는 `ieee754.f64_eq` / `f32_eq`를 호출한다. 따라서 `NaN`을 포함한 리스트·맵·튜플·구조체·열거형·Optional·Result는 **같은 COW 슬롯을 공유하더라도 `x == x`가 `false`** 이며, `+0.0`과 `-0.0`을 담은 복합 값은 동등하다.
 - 맵 동등성은 크기가 같고 한쪽의 모든 키가 다른 쪽에 존재하며(부재 키와 저장된 `none` 구별) 대응 값이 재귀적으로 같을 때 참이며 삽입 순서에 무관하다.
 - `!=`는 항상 `not (a == b)`다.
@@ -175,4 +175,4 @@ RFC-0001의 자기 빌드 부분집합은 `src/` 안의 Avo 소스에서 부동�
 
 ## 7. 인터프리터 호출 깊이 한도
 
-독립 MIR 인터프리터(`src/interp.avo`)는 명시적 힙 프레임 스택(`frames`, `stack`)을 사용하므로 네이티브 C 스택에 의존하지 않는다. 기본 호출 깊이 한도(`DEFAULT_CALL_DEPTH_LIMIT`)를 `1,024`에서 **`100,000`** 으로 상향하여 수천 단계 이상의 일반 재귀(예: 기준 컴파일러가 처리하는 3,000단계 재귀)를 안전하게 실행하면서 무한 재귀는 명확한 오류로 중단한다.
+독립 MIR 인터프리터(`src/interpreter/interp.avo`)는 명시적 힙 프레임 스택(`frames`, `stack`)을 사용하므로 네이티브 C 스택에 의존하지 않는다. 기본 호출 깊이 한도(`DEFAULT_CALL_DEPTH_LIMIT`)를 `1,024`에서 **`100,000`** 으로 상향하여 수천 단계 이상의 일반 재귀(예: 기준 컴파일러가 처리하는 3,000단계 재귀)를 안전하게 실행하면서 무한 재귀는 명확한 오류로 중단한다.

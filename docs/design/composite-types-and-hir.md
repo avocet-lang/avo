@@ -3,7 +3,7 @@
 - **상태**: 채택 (Week 06 구현 계약; 제네릭 단형화·트레이트·FFI·비동기 전체는 후속 주차에서 확장)
 - **작성일**: 2026-12-29
 - **관련 문서**: [RFC-0001](../rfcs/0001-compiler-architecture.md), [타입 모델](type-model.md), [타입 호환성과 변환](type-compatibility.md), [언어 명세](../spec.md), [Week 06 계획](../weekplan/weekplan-06.md)
-- **구현 모듈**: `src/types.avo`, `src/hir.avo`, `src/loader.avo`, `src/check_env.avo`, `src/check_props.avo`, `src/check_std.avo`, `src/check_pat.avo`, `src/check_const.avo`, `src/check_resolve.avo`, `src/check_expr.avo`, `src/check.avo`
+- **구현 모듈**: `src/sema/types.avo`, `src/sema/hir.avo`, `src/syntax/loader.avo`, `src/sema/check_env.avo`, `src/sema/check_props.avo`, `src/sema/check_std.avo`, `src/sema/check_pat.avo`, `src/sema/check_const.avo`, `src/sema/check_resolve.avo`, `src/sema/check_expr.avo`, `src/sema/check.avo`
 
 ## 1. 목적과 범위
 
@@ -73,7 +73,7 @@
 
 ---
 
-## 4. L4 HIR 표현과 탈설탕화 계약 (`src/hir.avo`)
+## 4. L4 HIR 표현과 탈설탕화 계약 (`src/sema/hir.avo`)
 
 ### 4.1 평탄한 배열 구조
 

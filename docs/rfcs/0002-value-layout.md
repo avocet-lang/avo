@@ -4,7 +4,7 @@
 - **작성일**: 2026-12-30
 - **작성자**: Codex, Claude
 - **관련 문서**: [RFC-0001](0001-compiler-architecture.md), [값 의미론](../design/value-semantics.md)
-- **구현 상태**: 배치 계산과 검증은 구현했다(`src/layout.avo`, `avo layout`, `scripts/check-layout.mjs`). 런타임과 C 백엔드가 이 배치를 쓴다.
+- **구현 상태**: 배치 계산과 검증은 구현했다(`src/codegen/layout.avo`, `avo layout`, `scripts/check-layout.mjs`). 런타임과 C 백엔드가 이 배치를 쓴다.
 
 ## 문제와 배경
 

@@ -22,8 +22,8 @@ const CHECKS = ["test-abi", "check-layout", "check-runtime-abi", "test-windows-t
 const hash = (data) => createHash("sha256").update(data).digest("hex");
 
 // One hash for a set of text files, independent of line endings.
-function hashOf(dir, pattern) {
-  const files = readdirSync(dir).filter((f) => pattern.test(f)).sort();
+function hashOf(dir, pattern, recursive = false) {
+  const files = readdirSync(dir, { recursive }).map((f) => f.replace(/\\/g, "/")).filter((f) => pattern.test(f)).sort();
   return `${hash(files.map((f) => `${f} ${hash(readFileSync(path.join(dir, f), "utf8").replace(/\r\n/g, "\n"))}\n`).join(""))} (파일 ${files.length}개)`;
 }
 
@@ -40,7 +40,7 @@ async function main() {
     ["기준 컴파일러의 SHA-256", hash(readFileSync(ctx.avocetHost))],
     ["런타임 ABI", `버전 ${version}, 지문 ${print}`],
     ["`runtime/`의 SHA-256", hashOf(path.join(repoRoot, "runtime"), /\.[ch]$/)],
-    ["`src/`의 SHA-256", hashOf(path.join(repoRoot, "src"), /\.avo$/)],
+    ["`src/`의 SHA-256", hashOf(path.join(repoRoot, "src"), /\.avo$/, true)],
   ];
   const system = ctx.targetLinux ? "linux" : "windows";
   const text = [

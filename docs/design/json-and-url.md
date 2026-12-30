@@ -2,7 +2,7 @@
 
 - **상태**: 구현됨 (Week 27)
 - **기준**: [언어 명세의 표준 라이브러리](../spec.md)의 `std.json`, `std.url`, `std.mime`
-- **구현**: `runtime/avo_json.c`, `runtime/avo_url.c`, `src/check_props.avo`(JSON으로 옮길 수 있는 타입)
+- **구현**: `runtime/avo_json.c`, `runtime/avo_url.c`, `src/sema/check_props.avo`(JSON으로 옮길 수 있는 타입)
 
 ## 방식
 

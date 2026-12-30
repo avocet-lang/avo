@@ -4,7 +4,7 @@
 - **작성일**: 2026-12-30
 - **작성자**: Claude
 - **관련 문서**: [RFC-0002](0002-value-layout.md), [RFC-0003](0003-runtime-memory.md), [RC와 COW](../design/rc-cow.md)
-- **구현 상태**: 구현됨 (`src/release.avo`, `runtime/avo_value.c`). 복제와 비교도 같은 표를 쓴다. 계약은 [RC와 COW](../design/rc-cow.md)에 있다.
+- **구현 상태**: 구현됨 (`src/codegen/release.avo`, `runtime/avo_value.c`). 복제와 비교도 같은 표를 쓴다. 계약은 [RC와 COW](../design/rc-cow.md)에 있다.
 
 ## 문제와 배경
 

@@ -3,7 +3,7 @@
 - **상태**: 채택 (Week 07 구현 계약 · Phase 1 마무리)
 - **작성일**: 2026-12-29
 - **관련 문서**: [RFC-0001](../rfcs/0001-compiler-architecture.md), [타입 모델](type-model.md), [타입 호환성과 변환](type-compatibility.md), [복합 타입과 HIR](composite-types-and-hir.md), [언어 명세](../spec.md), [Week 07 계획](../weekplan/weekplan-07.md)
-- **구현 모듈**: `src/types.avo`, `src/hir.avo`, `src/check_env.avo`, `src/check_attr.avo`, `src/check_gen.avo`, `src/check_safety.avo`, `src/check_pat.avo`, `src/check_expr.avo`, `src/check.avo`
+- **구현 모듈**: `src/sema/types.avo`, `src/sema/hir.avo`, `src/sema/check_env.avo`, `src/sema/check_attr.avo`, `src/sema/check_gen.avo`, `src/sema/check_safety.avo`, `src/sema/check_pat.avo`, `src/sema/check_expr.avo`, `src/sema/check.avo`
 
 ## 1. 목적과 범위
 
@@ -105,7 +105,7 @@
 
 ## 4. HIR 타입 인자 보존과 단형화 인스턴스 수집
 
-### 4.1 HIR 표현 확장 (`src/hir.avo`)
+### 4.1 HIR 표현 확장 (`src/sema/hir.avo`)
 
 후속 Phase(MIR lowering, C11 코드 생성)가 타입 추론을 다시 수행하지 않도록 HIR은 다음을 보존한다.
 

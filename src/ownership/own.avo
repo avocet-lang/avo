@@ -1,0 +1,3047 @@
+// L6 Ownership classification, sparse CFG liveness & Move/Copy/Borrow operand marking,
+// and 4-bit powerset lattice ownership checker (SC-03 / Week 11).
+
+use base.source
+use sema.types
+use syntax.ast
+use ir.mir
+use ir.verify
+
+// --- Ownership classification (derived from types.avo and MirLocal) ---
+
+pub enum TypeOwnClass {
+    ScalarCopy
+    OwnedHeap
+    ScopeBound
+    Unresolved
+}
+
+pub enum LocalOwnClass {
+    ScalarCopy
+    OwnedHeap
+    BorrowedParam
+    MutPlace
+}
+
+pub fn classify_type(tt: types.TypeTable, ty: i64) -> TypeOwnClass {
+    if ty < 0 or ty >= tt.entries.len {
+        return TypeOwnClass.Unresolved
+    }
+    let sc = types.type_storage_class(tt, ty)
+    if sc == types.StorageClass.Unresolved {
+        return TypeOwnClass.Unresolved
+    }
+    if sc == types.StorageClass.Scalar {
+        return TypeOwnClass.ScalarCopy
+    }
+    if types.type_scope_bound_kind(tt, ty) != 0 {
+        return TypeOwnClass.ScopeBound
+    }
+    return TypeOwnClass.OwnedHeap
+}
+
+pub fn classify_local(p: mir.MirProgram, local_id: i64) -> LocalOwnClass {
+    let loc = p.locals[local_id]
+    if loc.origin == mir.LocalOrigin.Param {
+        if loc.is_mut {
+            return LocalOwnClass.MutPlace
+        }
+        if classify_type(p.types, loc.ty) == TypeOwnClass.ScalarCopy {
+            return LocalOwnClass.ScalarCopy
+        }
+        return LocalOwnClass.BorrowedParam
+    }
+    if classify_type(p.types, loc.ty) == TypeOwnClass.ScalarCopy {
+        return LocalOwnClass.ScalarCopy
+    }
+    return LocalOwnClass.OwnedHeap
+}
+
+pub fn type_class_name(c: TypeOwnClass) -> str {
+    return match c {
+        TypeOwnClass.ScalarCopy => "scalar_copy"
+        TypeOwnClass.OwnedHeap => "owned_heap"
+        TypeOwnClass.ScopeBound => "scope_bound"
+        TypeOwnClass.Unresolved => "unresolved"
+    }
+}
+
+pub fn local_class_name(c: LocalOwnClass) -> str {
+    return match c {
+        LocalOwnClass.ScalarCopy => "scalar_copy"
+        LocalOwnClass.OwnedHeap => "owned_heap"
+        LocalOwnClass.BorrowedParam => "borrowed_param"
+        LocalOwnClass.MutPlace => "mut_place"
+    }
+}
+
+// --- 4-bit powerset ownership state lattice ---
+
+pub const STATE_BOTTOM: i64 = 0
+pub const STATE_UNINIT: i64 = 1
+pub const STATE_OWNED: i64 = 2
+pub const STATE_BORROWED: i64 = 4
+pub const STATE_MOVED: i64 = 8
+
+pub fn state_join(a: i64, b: i64) -> i64 {
+    return a | b
+}
+
+pub fn state_has(s: i64, bit: i64) -> bool {
+    return (s & bit) != 0
+}
+
+pub fn state_is_inconsistent_join(s: i64) -> bool {
+    return (state_has(s, STATE_OWNED) or state_has(s, STATE_BORROWED)) and state_has(s, STATE_MOVED)
+}
+
+pub fn state_is_definitely_live(s: i64) -> bool {
+    return s == STATE_OWNED or s == STATE_BORROWED
+}
+
+pub fn state_name(s: i64) -> str {
+    if s == STATE_BOTTOM { return "bottom" }
+    let mut parts: [str] = []
+    if state_has(s, STATE_UNINIT) { parts.push("uninit") }
+    if state_has(s, STATE_OWNED) { parts.push("owned") }
+    if state_has(s, STATE_BORROWED) { parts.push("borrowed") }
+    if state_has(s, STATE_MOVED) { parts.push("moved") }
+    return parts.join("|")
+}
+
+// --- Ownership checker error model (internal compiler invariants) ---
+
+pub enum OwnErrorKind {
+    UseAfterMove
+    DoubleMove
+    DoubleDrop
+    InconsistentJoin
+    MoveOfBorrowedParam
+    DropOfBorrowedParam
+    AssignToBorrowedParam
+    MakeUniqueOfBorrowedParam
+    OverwriteOwnedWithoutDrop
+    StorageEndOwnedWithoutDrop
+    UninitMutParamAtReturn
+    UseOfUninitialized
+    MoveOfProjectedPlace
+    DropOfProjectedPlace
+    MoveWhileBorrowed
+}
+
+pub struct OwnError {
+    pub kind: OwnErrorKind
+    pub body_id: i64
+    pub block_id: i64
+    pub local_id: i64
+    pub span: source.Span
+    pub message: str
+}
+
+pub struct OwnStats {
+    pub marked_copy: i64
+    pub marked_move: i64
+    pub marked_borrow: i64
+    pub split_operands: i64
+    pub reverted_branch_moves: i64
+}
+
+pub fn error_kind_name(k: OwnErrorKind) -> str {
+    return match k {
+        OwnErrorKind.UseAfterMove => "use_after_move"
+        OwnErrorKind.DoubleMove => "double_move"
+        OwnErrorKind.DoubleDrop => "double_drop"
+        OwnErrorKind.InconsistentJoin => "inconsistent_join"
+        OwnErrorKind.MoveOfBorrowedParam => "move_of_borrowed_param"
+        OwnErrorKind.DropOfBorrowedParam => "drop_of_borrowed_param"
+        OwnErrorKind.AssignToBorrowedParam => "assign_to_borrowed_param"
+        OwnErrorKind.MakeUniqueOfBorrowedParam => "make_unique_of_borrowed_param"
+        OwnErrorKind.OverwriteOwnedWithoutDrop => "overwrite_owned_without_drop"
+        OwnErrorKind.StorageEndOwnedWithoutDrop => "storage_end_owned_without_drop"
+        OwnErrorKind.UninitMutParamAtReturn => "uninit_mut_param_at_return"
+        OwnErrorKind.UseOfUninitialized => "use_of_uninitialized"
+        OwnErrorKind.MoveOfProjectedPlace => "move_of_projected_place"
+        OwnErrorKind.DropOfProjectedPlace => "drop_of_projected_place"
+        OwnErrorKind.MoveWhileBorrowed => "move_while_borrowed"
+    }
+}
+
+pub fn format_error(e: OwnError) -> str {
+    return "body #{e.body_id} bb{e.block_id} _{e.local_id} [{error_kind_name(e.kind)}]: {e.message}"
+}
+
+// --- Consumption vs borrowing site classification ---
+
+fn rvalue_is_consuming(k: mir.RvalueKind) -> bool {
+    return k == mir.RvalueKind.Use
+        or k == mir.RvalueKind.Tuple
+        or k == mir.RvalueKind.List
+        or k == mir.RvalueKind.Map
+        or k == mir.RvalueKind.Struct
+        or k == mir.RvalueKind.Enum
+        or k == mir.RvalueKind.Some
+        or k == mir.RvalueKind.Ok
+        or k == mir.RvalueKind.Err
+        or k == mir.RvalueKind.Closure
+}
+
+fn call_arg_is_consuming(p: mir.MirProgram, call: mir.MirCall, arg_idx: i64) -> bool {
+    // Avocet spec §3 Rule 2: normal function calls pass non-mut params as read-only borrows.
+    // Built-in mutating list element insertions consume the inserted element value.
+    if call.callee_kind == mir.CalleeKind.Builtin {
+        let def = p.callable_defs[call.callee]
+        if def.id == mir.BUILTIN_LIST_PUSH and arg_idx == 1 { return true }
+        if def.id == mir.BUILTIN_LIST_INSERT and arg_idx == 2 { return true }
+        if def.id == mir.BUILTIN_POOL_INSERT and arg_idx == 1 { return true }
+        if def.id == mir.BUILTIN_POOL_SET and arg_idx == 2 { return true }
+    }
+    return false
+}
+
+// --- Per-block local event summary for ownership dataflow ---
+
+struct TouchSummary {
+    // Touch entries: one per (reachable block, local) pair that mentions the local.
+    touch_var: [i64]
+    touch_block: [i64]
+    touch_needs_in: [bool]
+    touch_has_mod: [bool]
+    touch_exit_state: [i64]
+    touch_in_state: [i64]
+    touch_next_var: [i64]
+    touch_next_block: [i64]
+
+    var_touch_head: [i64]
+    block_touch_head: [i64]
+
+    var_block_count: [i64]
+    var_only_touch: [i64]
+    var_has_move_or_drop: [bool]
+
+    // Scratch stamp arrays for O(1)-reset per-block tracking during scanning.
+    cur_block: i64
+    local_stamp: [i64]
+    local_touch_id: [i64]
+    local_class: [LocalOwnClass]
+}
+
+fn touch_get_or_add(ts: mut TouchSummary, v: i64) -> i64 {
+    if ts.local_stamp[v] == ts.cur_block {
+        return ts.local_touch_id[v]
+    }
+    let tid = ts.touch_var.len
+    ts.touch_var.push(v)
+    ts.touch_block.push(ts.cur_block)
+    ts.touch_needs_in.push(false)
+    ts.touch_has_mod.push(false)
+    ts.touch_exit_state.push(STATE_BOTTOM)
+    ts.touch_in_state.push(STATE_BOTTOM)
+    ts.touch_next_var.push(ts.var_touch_head[v])
+    ts.var_touch_head[v] = tid
+    ts.touch_next_block.push(ts.block_touch_head[ts.cur_block])
+    ts.block_touch_head[ts.cur_block] = tid
+
+    ts.var_block_count[v] += 1
+    ts.var_only_touch[v] = tid
+
+    ts.local_stamp[v] = ts.cur_block
+    ts.local_touch_id[v] = tid
+    return tid
+}
+
+fn touch_record_read(ts: mut TouchSummary, v: i64) {
+    let tid = touch_get_or_add(ts, v)
+    if not ts.touch_has_mod[tid] {
+        ts.touch_needs_in[tid] = true
+    }
+}
+
+fn touch_record_move_or_drop(ts: mut TouchSummary, v: i64, projected: bool) {
+    let tid = touch_get_or_add(ts, v)
+    ts.var_has_move_or_drop[v] = true
+    if projected {
+        if not ts.touch_has_mod[tid] {
+            ts.touch_needs_in[tid] = true
+        }
+        return
+    }
+    if not ts.touch_has_mod[tid] {
+        ts.touch_needs_in[tid] = true
+    }
+    // BorrowedParam stays Borrowed so a MoveOfBorrowedParam error does not cascade as InconsistentJoin.
+    if ts.local_class[v] != LocalOwnClass.BorrowedParam {
+        ts.touch_has_mod[tid] = true
+        ts.touch_exit_state[tid] = STATE_MOVED
+    }
+}
+
+fn touch_record_whole_write(ts: mut TouchSummary, v: i64) {
+    let tid = touch_get_or_add(ts, v)
+    if ts.local_class[v] != LocalOwnClass.BorrowedParam {
+        ts.touch_has_mod[tid] = true
+        ts.touch_exit_state[tid] = STATE_OWNED
+    }
+}
+
+fn touch_record_storage_reset(ts: mut TouchSummary, v: i64) {
+    let tid = touch_get_or_add(ts, v)
+    if ts.local_class[v] != LocalOwnClass.BorrowedParam {
+        ts.touch_has_mod[tid] = true
+        ts.touch_exit_state[tid] = STATE_UNINIT
+    }
+}
+
+fn touch_scan_place_read(p: mir.MirProgram, cfg: verify.MirCfg, ts: mut TouchSummary, pid: i64) {
+    let place = p.places[pid]
+    touch_record_read(ts, place.local - cfg.locals_start)
+    for prid in place.projections {
+        let proj = p.projections[prid]
+        if proj.kind == mir.ProjectionKind.ListIndex or proj.kind == mir.ProjectionKind.MapKey {
+            touch_scan_operand(p, cfg, ts, proj.index)
+        }
+    }
+}
+
+fn touch_scan_operand(p: mir.MirProgram, cfg: verify.MirCfg, ts: mut TouchSummary, oid: i64) {
+    if oid < 0 { return }
+    let op = p.operands[oid]
+    if op.kind == mir.OperandKind.Constant { return }
+    let place = p.places[op.place]
+    let v = place.local - cfg.locals_start
+    if op.kind == mir.OperandKind.Move {
+        let proj_non_empty = not place.projections.is_empty()
+        if proj_non_empty {
+            touch_scan_place_read(p, cfg, ts, op.place)
+        }
+        touch_record_move_or_drop(ts, v, proj_non_empty)
+    } else {
+        touch_scan_place_read(p, cfg, ts, op.place)
+    }
+}
+
+fn touch_scan_place_write(p: mir.MirProgram, cfg: verify.MirCfg, ts: mut TouchSummary, pid: i64) {
+    let place = p.places[pid]
+    let v = place.local - cfg.locals_start
+    if place.projections.is_empty() {
+        touch_record_whole_write(ts, v)
+    } else {
+            touch_scan_place_read(p, cfg, ts, pid)
+    }
+}
+
+fn build_touch_summary(p: mir.MirProgram, cfg: verify.MirCfg, local_class: [LocalOwnClass]) -> TouchSummary {
+    let mut ts = TouchSummary {
+        touch_var: [],
+        touch_block: [],
+        touch_needs_in: [],
+        touch_has_mod: [],
+        touch_exit_state: [],
+        touch_in_state: [],
+        touch_next_var: [],
+        touch_next_block: [],
+        var_touch_head: [],
+        block_touch_head: [],
+        var_block_count: [],
+        var_only_touch: [],
+        var_has_move_or_drop: [],
+        cur_block: 0,
+        local_stamp: [],
+        local_touch_id: [],
+        local_class: local_class,
+    }
+    let mut i: i64 = 0
+    while i < cfg.w {
+        ts.var_touch_head.push(-1)
+        ts.var_block_count.push(0)
+        ts.var_only_touch.push(-1)
+        ts.var_has_move_or_drop.push(false)
+        ts.local_stamp.push(-1)
+        ts.local_touch_id.push(-1)
+        i += 1
+    }
+    i = 0
+    while i < cfg.bcount {
+        ts.block_touch_head.push(-1)
+        i += 1
+    }
+    let mut b: i64 = 0
+    while b < cfg.bcount {
+        if cfg.reachable[b] {
+            ts.cur_block = b
+            let block = p.blocks[cfg.blocks_start + b]
+            for sid in block.statements {
+                let st = p.statements[sid]
+                if st.kind == mir.StatementKind.Assign {
+                    let rv = p.values[st.value]
+                    for oid in rv.operands {
+                        touch_scan_operand(p, cfg, ts, oid)
+                    }
+                    touch_scan_place_write(p, cfg, ts, st.place)
+                } else if st.kind == mir.StatementKind.Call {
+                    let call = p.calls[st.call]
+                    if call.callee_kind == mir.CalleeKind.Indirect {
+                        touch_scan_operand(p, cfg, ts, call.callee)
+                    }
+                    for aid in call.args {
+                        let arg = p.call_arguments[aid]
+                        if arg.kind == mir.CallArgumentKind.Value {
+                            touch_scan_operand(p, cfg, ts, arg.id)
+                        } else {
+                            touch_scan_place_read(p, cfg, ts, arg.id)
+                        }
+                    }
+                    touch_scan_place_write(p, cfg, ts, st.place)
+                } else if st.kind == mir.StatementKind.Drop {
+                    let place = p.places[st.place]
+                    let v = place.local - cfg.locals_start
+                    let proj_non_empty = not place.projections.is_empty()
+                    if proj_non_empty {
+                        touch_scan_place_read(p, cfg, ts, st.place)
+                    }
+                    touch_record_move_or_drop(ts, v, proj_non_empty)
+                } else if st.kind == mir.StatementKind.StorageLive or st.kind == mir.StatementKind.StorageDead {
+                    let place = p.places[st.place]
+                    touch_record_storage_reset(ts, place.local - cfg.locals_start)
+                } else if st.kind == mir.StatementKind.Dup and st.value >= 0 {
+                    touch_scan_place_read(p, cfg, ts, st.value)
+                    touch_scan_place_write(p, cfg, ts, st.place)
+                } else {
+                    // Legacy unary Dup or MakeUnique
+                    touch_scan_place_read(p, cfg, ts, st.place)
+                }
+            }
+            let term = p.terminators[block.terminator]
+            if term.operand != mir.NO_ID {
+                touch_scan_operand(p, cfg, ts, term.operand)
+            }
+        }
+        b += 1
+    }
+    return ts
+}
+
+// Forward ownership states for all cross-block locals, 64 locals per batch.
+struct StateFlow {
+    joins: [i64]
+    ret_head: [i64]
+    ret_next: [i64]
+    ret_block: [i64]
+    ret_state: [i64]
+}
+
+// Marking only needs to know whether Owned and Moved can meet. First find
+// Owned states, then restrict Moved propagation to paths that can reach an
+// Owned join before another whole-local definition.
+fn find_ownership_joins(p: mir.MirProgram, cfg: verify.MirCfg, ts: TouchSummary, heads: [i64]) -> [i64] {
+    let mut joins: [i64] = []
+    let mut candidates: [i64] = []
+    let mut v: i64 = 0
+    while v < cfg.w {
+        joins.push(-1)
+        if heads[v] >= 0 {
+            let mut has_exit_moved = false
+            let mut t = ts.var_touch_head[v]
+            while t >= 0 and not has_exit_moved {
+                if ts.touch_has_mod[t] and ts.touch_exit_state[t] == STATE_MOVED {
+                    has_exit_moved = true
+                }
+                t = ts.touch_next_var[t]
+            }
+            if has_exit_moved { candidates.push(v) }
+        }
+        v += 1
+    }
+    if candidates.is_empty() { return joins }
+    let mut oi: [u64] = []
+    let mut oo: [u64] = []
+    let mut mi: [u64] = []
+    let mut mo: [u64] = []
+    let mut need: [u64] = []
+    let mut go: [u64] = []
+    let mut gm: [u64] = []
+    let mut gu: [u64] = []
+    let mut touched: [u64] = []
+    let mut stamp: [i64] = []
+    let mut b: i64 = 0
+    while b < cfg.bcount {
+        oi.push(0) oo.push(0) mi.push(0) mo.push(0) need.push(0)
+        go.push(0) gm.push(0) gu.push(0) touched.push(0) stamp.push(0)
+        b += 1
+    }
+    let mut wl = verify.rpo_work_new(cfg.rpo.len)
+    let all: u64 = 18446744073709551615
+    let mut batch: i64 = 0
+    let mut base: i64 = 0
+    while base < candidates.len {
+        batch += 1
+        let mut active: [i64] = []
+        let mut events: [i64] = []
+        let mut entry_owned: u64 = 0
+        let mut param_mask: u64 = 0
+        let mut n: i64 = 0
+        while n < 64 and base + n < candidates.len {
+            v = candidates[base + n]
+            let one: u64 = 1
+            let bit = one << n
+            if p.locals[cfg.locals_start + v].origin == mir.LocalOrigin.Param {
+                entry_owned = entry_owned | bit
+                param_mask = param_mask | bit
+            }
+            let mut t = ts.var_touch_head[v]
+            while t >= 0 {
+                let tb = ts.touch_block[t]
+                if stamp[tb] != batch { stamp[tb] = batch active.push(tb) }
+                if touched[tb] == 0 { events.push(tb) }
+                touched[tb] = touched[tb] | bit
+                if ts.touch_has_mod[t] {
+                    if ts.touch_exit_state[t] == STATE_OWNED { go[tb] = go[tb] | bit }
+                    else if ts.touch_exit_state[t] == STATE_MOVED { gm[tb] = gm[tb] | bit }
+                    else { gu[tb] = gu[tb] | bit }
+                }
+                t = ts.touch_next_var[t]
+            }
+            n += 1
+        }
+        if entry_owned != 0 {
+            if stamp[cfg.entry_rel] != batch { stamp[cfg.entry_rel] = batch active.push(cfg.entry_rel) }
+            oi[cfg.entry_rel] = entry_owned
+            verify.rpo_work_push(wl, cfg.rpo_index[cfg.entry_rel])
+        }
+        for tb in events {
+            if go[tb] != 0 { verify.rpo_work_push(wl, cfg.rpo_index[tb]) }
+        }
+        while wl.count > 0 {
+            let cur = cfg.rpo[verify.rpo_work_pop_fwd(wl)]
+            let outgoing = (oi[cur] & ((gm[cur] | gu[cur]) ^ all)) | go[cur]
+            if oo[cur] != outgoing {
+                oo[cur] = outgoing
+                let mut se = cfg.succ_head[cur]
+                while se >= 0 {
+                    let succ = cfg.succ_to[se]
+                    let add = outgoing & (oi[succ] ^ all)
+                    if add != 0 {
+                        if stamp[succ] != batch { stamp[succ] = batch active.push(succ) }
+                        oi[succ] = oi[succ] | add
+                        verify.rpo_work_push(wl, cfg.rpo_index[succ])
+                    }
+                    se = cfg.succ_next[se]
+                }
+            }
+        }
+        // Backwards slice from joins that Owned can reach.
+        for cur in active {
+            let mut seed = oi[cur]
+            if cfg.pred_count_reach[cur] < 2 {
+                if cur == cfg.entry_rel and cfg.pred_count_reach[cur] > 0 { seed = seed & param_mask }
+                else { seed = 0 }
+            }
+            if seed != 0 { need[cur] = seed verify.rpo_work_push(wl, cfg.rpo_index[cur]) }
+        }
+        while wl.count > 0 {
+            let cur = cfg.rpo[verify.rpo_work_pop_rev(wl)]
+            let propagate = need[cur]
+            if propagate != 0 {
+                let mut pe = cfg.pred_head[cur]
+                while pe >= 0 {
+                    let pred = cfg.pred_from[pe]
+                    if cfg.reachable[pred] {
+                        let previous = need[pred]
+                        let next = previous | (propagate & ((go[pred] | gm[pred] | gu[pred]) ^ all))
+                        if next != previous {
+                            if stamp[pred] != batch { stamp[pred] = batch active.push(pred) }
+                            need[pred] = next
+                            verify.rpo_work_push(wl, cfg.rpo_index[pred])
+                        }
+                    }
+                    pe = cfg.pred_next[pe]
+                }
+            }
+        }
+        for tb in events {
+            if gm[tb] != 0 { verify.rpo_work_push(wl, cfg.rpo_index[tb]) }
+        }
+        while wl.count > 0 {
+            let cur = cfg.rpo[verify.rpo_work_pop_fwd(wl)]
+            let incoming = mi[cur] & need[cur]
+            let mut hit = incoming & oi[cur]
+            if cfg.pred_count_reach[cur] < 2 {
+                if cur == cfg.entry_rel and cfg.pred_count_reach[cur] > 0 { hit = hit & param_mask }
+                else { hit = 0 }
+            }
+            if hit != 0 {
+                n = 0
+                while n < 64 and base + n < candidates.len {
+                    let one: u64 = 1
+                    let bit = one << n
+                    v = candidates[base + n]
+                    if (hit & bit) != 0 and joins[v] < 0 { joins[v] = cur }
+                    n += 1
+                }
+            }
+            let outgoing = (incoming & ((go[cur] | gu[cur]) ^ all)) | gm[cur]
+            if outgoing != mo[cur] {
+                mo[cur] = outgoing
+                let mut se = cfg.succ_head[cur]
+                while se >= 0 {
+                    let succ = cfg.succ_to[se]
+                    let add = (outgoing & need[succ]) & (mi[succ] ^ all)
+                    if add != 0 {
+                        if stamp[succ] != batch { stamp[succ] = batch active.push(succ) }
+                        mi[succ] = mi[succ] | add
+                        verify.rpo_work_push(wl, cfg.rpo_index[succ])
+                    }
+                    se = cfg.succ_next[se]
+                }
+            }
+        }
+        for cur in active {
+            oi[cur] = 0 oo[cur] = 0 mi[cur] = 0 mo[cur] = 0 need[cur] = 0
+            go[cur] = 0 gm[cur] = 0 gu[cur] = 0 touched[cur] = 0
+        }
+        base += 64
+    }
+    return joins
+}
+
+fn flow_state_at(iu: u64, io: u64, ib: u64, im: u64, bit: u64) -> i64 {
+    let mut state: i64 = 0
+    if (iu & bit) != 0 { state = state | STATE_UNINIT }
+    if (io & bit) != 0 { state = state | STATE_OWNED }
+    if (ib & bit) != 0 { state = state | STATE_BORROWED }
+    if (im & bit) != 0 { state = state | STATE_MOVED }
+    return state
+}
+
+fn solve_ownership_states(p: mir.MirProgram, cfg: verify.MirCfg, ts: mut TouchSummary, local_class: [LocalOwnClass]) -> StateFlow {
+    let mut result = StateFlow { joins: [], ret_head: [], ret_next: [], ret_block: [], ret_state: [] }
+    let mut ordinary: [i64] = []
+    let mut moving: [i64] = []
+    let mut v: i64 = 0
+    while v < cfg.w {
+        result.joins.push(-1)
+        result.ret_head.push(-1)
+        let is_param = p.locals[cfg.locals_start + v].origin == mir.LocalOrigin.Param
+        if not is_param and ts.var_block_count[v] == 1 and not ts.touch_needs_in[ts.var_only_touch[v]] {
+            ts.touch_in_state[ts.var_only_touch[v]] = STATE_UNINIT
+        } else if ts.var_block_count[v] > 0 or local_class[v] == LocalOwnClass.MutPlace {
+            if local_class[v] == LocalOwnClass.BorrowedParam {
+                moving.push(v)
+            } else if ts.var_has_move_or_drop[v] {
+                let mut needs_moving = local_class[v] == LocalOwnClass.MutPlace
+                let mut t = ts.var_touch_head[v]
+                while t >= 0 and not needs_moving {
+                    if ts.touch_has_mod[t] and ts.touch_exit_state[t] == STATE_MOVED {
+                        needs_moving = true
+                    }
+                    t = ts.touch_next_var[t]
+                }
+                if needs_moving { moving.push(v) }
+                else { ordinary.push(v) }
+            } else {
+                ordinary.push(v)
+            }
+        }
+        v += 1
+    }
+    if ordinary.is_empty() and moving.is_empty() { return result }
+
+    let mut wl = verify.rpo_work_new(cfg.rpo.len)
+    let all: u64 = 18446744073709551615
+    let one: u64 = 1
+
+    // 2-state bit-parallel RPO solver (up to 512 locals = 8 x 64-bit words per batch) for locals
+    // without cross-block moves or borrowed-param state: propagate may-OWNED (`io`/`oo`), then
+    // seed may-UNINIT (`iu`/`ou`) strictly inside `io` at entry_rel and join blocks.
+    if not ordinary.is_empty() {
+        let wshift = if ordinary.len > 256 { 3 } else if ordinary.len > 128 { 2 } else if ordinary.len > 64 { 1 } else { 0 }
+        let max_batch = 64 << wshift
+        let total_words = cfg.bcount << wshift
+        let mut iu2: [u64] = []
+        let mut io2: [u64] = []
+        let mut ou2: [u64] = []
+        let mut oo2: [u64] = []
+        let mut go2: [u64] = []
+        let mut gu2: [u64] = []
+        let mut use2: [u64] = []
+        let mut need2: [u64] = []
+        let mut need_out2: [u64] = []
+        let mut active_stamp: [i64] = []
+        let mut wi: i64 = 0
+        while wi < total_words {
+            iu2.push(0) io2.push(0) ou2.push(0) oo2.push(0) go2.push(0) gu2.push(0)
+            use2.push(0) need2.push(0) need_out2.push(0)
+            wi += 1
+        }
+        let mut b: i64 = 0
+        while b < cfg.bcount { active_stamp.push(0) b += 1 }
+        let mut batch_id: i64 = 0
+        let mut base: i64 = 0
+        let mut entry_u: [u64] = [0, 0, 0, 0, 0, 0, 0, 0]
+        let mut entry_o: [u64] = [0, 0, 0, 0, 0, 0, 0, 0]
+        let mut ybuf: [u64] = [0, 0, 0, 0, 0, 0, 0, 0]
+        while base < ordinary.len {
+            batch_id += 1
+            let mut batch_count = ordinary.len - base
+            if batch_count > max_batch { batch_count = max_batch }
+            let words = (batch_count + 63) >> 6
+            let mut active: [i64] = []
+            let mut k: i64 = 0
+            while k < words { entry_u[k] = 0 entry_o[k] = 0 k += 1 }
+            let mut n: i64 = 0
+            while n < batch_count {
+                v = ordinary[base + n]
+                let w = n >> 6
+                let bit = one << (n & 63)
+                if p.locals[cfg.locals_start + v].origin == mir.LocalOrigin.Param {
+                    entry_o[w] = entry_o[w] | bit
+                } else {
+                    entry_u[w] = entry_u[w] | bit
+                }
+                let mut t = ts.var_touch_head[v]
+                while t >= 0 {
+                    let tb = ts.touch_block[t]
+                    if active_stamp[tb] != batch_id { active_stamp[tb] = batch_id active.push(tb) }
+                    let idx = (tb << wshift) + w
+                    if ts.touch_needs_in[t] { use2[idx] = use2[idx] | bit }
+                    if ts.touch_has_mod[t] {
+                        if ts.touch_exit_state[t] == STATE_OWNED { go2[idx] = go2[idx] | bit }
+                        else { gu2[idx] = gu2[idx] | bit }
+                    }
+                    t = ts.touch_next_var[t]
+                }
+                n += 1
+            }
+            // Propagate demand backwards only to definitions that can reach a read.
+            for cur in active {
+                let coff = cur << wshift
+                let mut any_use: u64 = 0
+                k = 0
+                while k < words { any_use = any_use | use2[coff + k] k += 1 }
+                if any_use != 0 { verify.rpo_work_push(wl, cfg.rpo_index[cur]) }
+            }
+            while wl.count > 0 {
+                let cur = cfg.rpo[verify.rpo_work_pop_rev(wl)]
+                let coff = cur << wshift
+                let mut changed = false
+                k = 0
+                while k < words {
+                    let ck = coff + k
+                    let next = use2[ck] | (need_out2[ck] & ((go2[ck] | gu2[ck]) ^ all))
+                    ybuf[k] = next
+                    if next != need2[ck] { need2[ck] = next changed = true }
+                    k += 1
+                }
+                if changed {
+                    let mut pe = cfg.pred_head[cur]
+                    while pe >= 0 {
+                        let pred = cfg.pred_from[pe]
+                        if cfg.reachable[pred] {
+                            let poff = pred << wshift
+                            let mut pushed = false
+                            k = 0
+                            while k < words {
+                                let pk = poff + k
+                                let add = ybuf[k] & (need_out2[pk] ^ all)
+                                if add != 0 { need_out2[pk] = need_out2[pk] | add pushed = true }
+                                k += 1
+                            }
+                            if pushed {
+                                if active_stamp[pred] != batch_id { active_stamp[pred] = batch_id active.push(pred) }
+                                verify.rpo_work_push(wl, cfg.rpo_index[pred])
+                            }
+                        }
+                        pe = cfg.pred_next[pe]
+                    }
+                }
+            }
+            let mut any_eo: u64 = 0
+            k = 0
+            while k < words { any_eo = any_eo | (entry_o[k] & need2[(cfg.entry_rel << wshift) + k]) k += 1 }
+            if any_eo != 0 {
+                if active_stamp[cfg.entry_rel] != batch_id { active_stamp[cfg.entry_rel] = batch_id active.push(cfg.entry_rel) }
+                let eoff = cfg.entry_rel << wshift
+                k = 0
+                while k < words { io2[eoff + k] = entry_o[k] & need2[eoff + k] k += 1 }
+                verify.rpo_work_push(wl, cfg.rpo_index[cfg.entry_rel])
+            }
+            for cur in active {
+                let coff = cur << wshift
+                let mut any_g: u64 = 0
+                k = 0
+                while k < words { any_g = any_g | (go2[coff + k] & need_out2[coff + k]) k += 1 }
+                if any_g != 0 { verify.rpo_work_push(wl, cfg.rpo_index[cur]) }
+            }
+            while wl.count > 0 {
+                let cur = cfg.rpo[verify.rpo_work_pop_fwd(wl)]
+                let coff = cur << wshift
+                let mut out_changed = false
+                k = 0
+                while k < words {
+                    let ck = coff + k
+                    let yo = ((io2[ck] & (gu2[ck] ^ all)) | go2[ck]) & need_out2[ck]
+                    ybuf[k] = yo
+                    if yo != oo2[ck] {
+                        oo2[ck] = yo
+                        out_changed = true
+                    }
+                    k += 1
+                }
+                if out_changed {
+                    let mut se = cfg.succ_head[cur]
+                    while se >= 0 {
+                        let succ = cfg.succ_to[se]
+                        let soff = succ << wshift
+                        let mut pushed = false
+                        k = 0
+                        while k < words {
+                            let sk = soff + k
+                            let do_ = ybuf[k] & need2[sk] & (io2[sk] ^ all)
+                            if do_ != 0 {
+                                io2[sk] = io2[sk] | do_
+                                pushed = true
+                            }
+                            k += 1
+                        }
+                        if pushed {
+                            if active_stamp[succ] != batch_id { active_stamp[succ] = batch_id active.push(succ) }
+                            verify.rpo_work_push(wl, cfg.rpo_index[succ])
+                        }
+                        se = cfg.succ_next[se]
+                    }
+                }
+            }
+            let mut any_u_seeded = false
+            for cur in active {
+                if cur == cfg.entry_rel or cfg.pred_count_reach[cur] >= 2 {
+                    let coff = cur << wshift
+                    let mut seeded = false
+                    k = 0
+                    while k < words {
+                        let ck = coff + k
+                        let cur_io = io2[ck]
+                        if cur_io != 0 {
+                            let mut seed_u: u64 = if cur == cfg.entry_rel { cur_io & entry_u[k] } else { 0 }
+                            let mut pe = cfg.pred_head[cur]
+                            while pe >= 0 {
+                                let pred = cfg.pred_from[pe]
+                                if cfg.reachable[pred] {
+                                    seed_u = seed_u | (cur_io & (oo2[(pred << wshift) + k] ^ all))
+                                }
+                                pe = cfg.pred_next[pe]
+                            }
+                            if seed_u != 0 {
+                                iu2[ck] = seed_u
+                                seeded = true
+                            }
+                        }
+                        k += 1
+                    }
+                    if seeded { any_u_seeded = true verify.rpo_work_push(wl, cfg.rpo_index[cur]) }
+                }
+            }
+            while wl.count > 0 {
+                let cur = cfg.rpo[verify.rpo_work_pop_fwd(wl)]
+                let coff = cur << wshift
+                let mut out_changed = false
+                k = 0
+                while k < words {
+                    let ck = coff + k
+                    let yu = (iu2[ck] & (go2[ck] ^ all)) & oo2[ck]
+                    ybuf[k] = yu
+                    if yu != ou2[ck] {
+                        ou2[ck] = yu
+                        out_changed = true
+                    }
+                    k += 1
+                }
+                if out_changed {
+                    let mut se = cfg.succ_head[cur]
+                    while se >= 0 {
+                        let succ = cfg.succ_to[se]
+                        let soff = succ << wshift
+                        let mut pushed = false
+                        k = 0
+                        while k < words {
+                            let sk = soff + k
+                            let du = ybuf[k] & io2[sk] & (iu2[sk] ^ all)
+                            if du != 0 {
+                                iu2[sk] = iu2[sk] | du
+                                pushed = true
+                            }
+                            k += 1
+                        }
+                        if pushed { verify.rpo_work_push(wl, cfg.rpo_index[succ]) }
+                        se = cfg.succ_next[se]
+                    }
+                }
+            }
+            n = 0
+            while n < batch_count {
+                v = ordinary[base + n]
+                let w = n >> 6
+                let bit = one << (n & 63)
+                let mut t = ts.var_touch_head[v]
+                while t >= 0 {
+                    let idx = (ts.touch_block[t] << wshift) + w
+                    let is_o = (io2[idx] & bit) != 0
+                    let is_u = (not is_o) or ((iu2[idx] & bit) != 0)
+                    let mut st_val: i64 = 0
+                    if is_u { st_val = st_val | STATE_UNINIT }
+                    if is_o { st_val = st_val | STATE_OWNED }
+                    ts.touch_in_state[t] = st_val
+                    t = ts.touch_next_var[t]
+                }
+                n += 1
+            }
+            for cur in active {
+                let coff = cur << wshift
+                k = 0
+                while k < words {
+                    io2[coff + k] = 0 oo2[coff + k] = 0
+                    go2[coff + k] = 0 gu2[coff + k] = 0
+                    use2[coff + k] = 0 need2[coff + k] = 0 need_out2[coff + k] = 0
+                    if any_u_seeded { iu2[coff + k] = 0 ou2[coff + k] = 0 }
+                    k += 1
+                }
+            }
+            base += batch_count
+        }
+    }
+
+    if moving.is_empty() { return result }
+    let candidates = moving
+    let mut iu: [u64] = []
+    let mut io: [u64] = []
+    let mut ib: [u64] = []
+    let mut im: [u64] = []
+    let mut ou: [u64] = []
+    let mut oo: [u64] = []
+    let mut ob: [u64] = []
+    let mut om: [u64] = []
+    let mut go: [u64] = []
+    let mut gm: [u64] = []
+    let mut gu: [u64] = []
+    let mut touched: [u64] = []
+    let mut uses: [u64] = []
+    let mut need_in: [u64] = []
+    let mut need_out: [u64] = []
+    let mut active_stamp: [i64] = []
+    let mut b: i64 = 0
+    while b < cfg.bcount {
+        iu.push(0) io.push(0) ib.push(0) im.push(0)
+        ou.push(0) oo.push(0) ob.push(0) om.push(0)
+        go.push(0) gm.push(0) gu.push(0) touched.push(0)
+        uses.push(0) need_in.push(0) need_out.push(0)
+        active_stamp.push(0)
+        b += 1
+    }
+    let mut base: i64 = 0
+    let mut batch_id: i64 = 0
+    while base < candidates.len {
+        batch_id += 1
+        let mut active_blocks: [i64] = []
+        let mut batch_count = candidates.len - base
+        if batch_count > 64 { batch_count = 64 }
+        let mut entry_u: u64 = 0
+        let mut entry_o: u64 = 0
+        let mut entry_b: u64 = 0
+        let mut mut_mask: u64 = 0
+        let mut param_mask: u64 = 0
+        let mut full_mask: u64 = 0
+        let mut event_blocks: [i64] = []
+        let mut n: i64 = 0
+        while n < batch_count {
+            v = candidates[base + n]
+            let bit = one << n
+            let is_param = p.locals[cfg.locals_start + v].origin == mir.LocalOrigin.Param
+            if is_param { param_mask = param_mask | bit }
+            if local_class[v] == LocalOwnClass.BorrowedParam { entry_b = entry_b | bit }
+            else if is_param { entry_o = entry_o | bit }
+            else { entry_u = entry_u | bit }
+            if local_class[v] == LocalOwnClass.MutPlace { mut_mask = mut_mask | bit }
+            if local_class[v] != LocalOwnClass.BorrowedParam { full_mask = full_mask | bit }
+            let mut t = ts.var_touch_head[v]
+            while t >= 0 {
+                let tb = ts.touch_block[t]
+                if active_stamp[tb] != batch_id { active_stamp[tb] = batch_id active_blocks.push(tb) }
+                if touched[tb] == 0 { event_blocks.push(tb) }
+                touched[tb] = touched[tb] | bit
+                if ts.touch_needs_in[t] { uses[tb] = uses[tb] | bit }
+                if ts.touch_has_mod[t] {
+                    if ts.touch_exit_state[t] == STATE_OWNED { go[tb] = go[tb] | bit }
+                    else if ts.touch_exit_state[t] == STATE_MOVED { gm[tb] = gm[tb] | bit }
+                    else { gu[tb] = gu[tb] | bit }
+                }
+                t = ts.touch_next_var[t]
+            }
+            n += 1
+        }
+        // General 4-bit solver for batches with moves/drops or borrowed params.
+        if full_mask == 0 {
+            for cur in event_blocks {
+                if uses[cur] != 0 { verify.rpo_work_push(wl, cfg.rpo_index[cur]) }
+            }
+            while wl.count > 0 {
+                let cur = cfg.rpo[verify.rpo_work_pop_rev(wl)]
+                let incoming = uses[cur] | (need_out[cur] & ((go[cur] | gm[cur] | gu[cur]) ^ all))
+                if incoming != need_in[cur] {
+                    need_in[cur] = incoming
+                    let mut pe = cfg.pred_head[cur]
+                    while pe >= 0 {
+                        let pred = cfg.pred_from[pe]
+                        if cfg.reachable[pred] {
+                            let add = incoming & (need_out[pred] ^ all)
+                            if add != 0 {
+                                if active_stamp[pred] != batch_id { active_stamp[pred] = batch_id active_blocks.push(pred) }
+                                need_out[pred] = need_out[pred] | add
+                                verify.rpo_work_push(wl, cfg.rpo_index[pred])
+                            }
+                        }
+                        pe = cfg.pred_next[pe]
+                    }
+                }
+            }
+        }
+        let emask = if full_mask == 0 { need_in[cfg.entry_rel] } else { all }
+        let eu = entry_u & emask
+        let eo = entry_o & emask
+        let eb = entry_b & emask
+        if (eu | eo | eb) != 0 {
+            if active_stamp[cfg.entry_rel] != batch_id { active_stamp[cfg.entry_rel] = batch_id active_blocks.push(cfg.entry_rel) }
+            iu[cfg.entry_rel] = eu
+            io[cfg.entry_rel] = eo
+            ib[cfg.entry_rel] = eb
+            verify.rpo_work_push(wl, cfg.rpo_index[cfg.entry_rel])
+        }
+        for cur in event_blocks {
+            if (go[cur] | gm[cur] | gu[cur]) != 0 { verify.rpo_work_push(wl, cfg.rpo_index[cur]) }
+        }
+        while wl.count > 0 {
+            let cur = cfg.rpo[verify.rpo_work_pop_fwd(wl)]
+            let keep = (go[cur] | gm[cur] | gu[cur]) ^ all
+            let yu = (iu[cur] & keep) | gu[cur]
+            let yo = (io[cur] & keep) | go[cur]
+            let yb = ib[cur] & keep
+            let ym = (im[cur] & keep) | gm[cur]
+            if yu != ou[cur] or yo != oo[cur] or yb != ob[cur] or ym != om[cur] {
+                ou[cur] = yu oo[cur] = yo ob[cur] = yb om[cur] = ym
+                let mut se = cfg.succ_head[cur]
+                while se >= 0 {
+                    let succ = cfg.succ_to[se]
+                    let mask = if full_mask == 0 { need_in[succ] } else { all }
+                    let du = (yu & mask) & (iu[succ] ^ all)
+                    let do_ = (yo & mask) & (io[succ] ^ all)
+                    let db = (yb & mask) & (ib[succ] ^ all)
+                    let dm = (ym & mask) & (im[succ] ^ all)
+                    if (du | do_ | db | dm) != 0 {
+                        if active_stamp[succ] != batch_id { active_stamp[succ] = batch_id active_blocks.push(succ) }
+                        iu[succ] = iu[succ] | du
+                        io[succ] = io[succ] | do_
+                        ib[succ] = ib[succ] | db
+                        im[succ] = im[succ] | dm
+                        verify.rpo_work_push(wl, cfg.rpo_index[succ])
+                    }
+                    se = cfg.succ_next[se]
+                }
+            }
+        }
+        // Record the first inconsistent join for each local without scanning the CFG per local.
+        if full_mask != 0 { for cur in cfg.rpo {
+            let mut join_bits = (io[cur] | ib[cur]) & im[cur]
+            if cfg.pred_count_reach[cur] < 2 {
+                if cur == cfg.entry_rel and cfg.pred_count_reach[cur] > 0 { join_bits = join_bits & param_mask }
+                else { join_bits = 0 }
+            }
+            if join_bits != 0 {
+                n = 0
+                while n < batch_count {
+                    let bit = one << n
+                    v = candidates[base + n]
+                    if (join_bits & bit) != 0 and result.joins[v] < 0 { result.joins[v] = cur }
+                    n += 1
+                }
+            }
+        } }
+        n = 0
+        while n < batch_count {
+            v = candidates[base + n]
+            let bit = one << n
+            let mut t = ts.var_touch_head[v]
+            while t >= 0 {
+                let tb = ts.touch_block[t]
+                ts.touch_in_state[t] = flow_state_at(iu[tb], io[tb], ib[tb], im[tb], bit)
+                t = ts.touch_next_var[t]
+            }
+            n += 1
+        }
+        // Return errors for mut parameters not otherwise touched in that block.
+        let mut ri = if full_mask == 0 { -1 } else { cfg.return_blocks.len - 1 }
+        while ri >= 0 {
+            let rb = cfg.return_blocks[ri]
+            let bad = (iu[rb] | ib[rb] | im[rb]) & mut_mask & (touched[rb] ^ all)
+            if bad != 0 {
+                n = 0
+                while n < batch_count {
+                    let bit = one << n
+                    if (bad & bit) != 0 {
+                        v = candidates[base + n]
+                        let id = result.ret_block.len
+                        result.ret_block.push(rb)
+                        result.ret_state.push(flow_state_at(iu[rb], io[rb], ib[rb], im[rb], bit))
+                        result.ret_next.push(result.ret_head[v])
+                        result.ret_head[v] = id
+                    }
+                    n += 1
+                }
+            }
+            ri -= 1
+        }
+        for cur in active_blocks {
+            iu[cur] = 0 io[cur] = 0 ib[cur] = 0 im[cur] = 0
+            ou[cur] = 0 oo[cur] = 0 ob[cur] = 0 om[cur] = 0
+            go[cur] = 0 gm[cur] = 0 gu[cur] = 0 touched[cur] = 0
+            uses[cur] = 0 need_in[cur] = 0 need_out[cur] = 0
+        }
+        base += batch_count
+    }
+    return result
+}
+
+// --- Phase 1: Sparse Liveness & Operand Marking (Copy / Move / Borrow) ---
+
+struct LiveScan {
+    cur_block: i64
+    // Per-local tracking for liveness summaries
+    first_block: [i64]
+    multi_block: [bool]
+    has_consuming: [bool]
+    touch_stamp: [i64]
+    touch_head: [i64]
+    touch_block: [i64]
+    touch_next: [i64]
+    def_stamp: [i64]
+    use_stamp: [i64]
+    // Linked lists of blocks per variable
+    ue_head: [i64]
+    ue_block: [i64]
+    ue_next: [i64]
+    def_head: [i64]
+    def_block: [i64]
+    def_next: [i64]
+}
+
+fn live_note_block(ls: mut LiveScan, v: i64) {
+    if ls.touch_stamp[v] != ls.cur_block {
+        ls.touch_stamp[v] = ls.cur_block
+        let tid = ls.touch_block.len
+        ls.touch_block.push(ls.cur_block)
+        ls.touch_next.push(ls.touch_head[v])
+        ls.touch_head[v] = tid
+    }
+    let fb = ls.first_block[v]
+    if fb == -1 {
+        ls.first_block[v] = ls.cur_block
+    } else if fb != ls.cur_block {
+        ls.multi_block[v] = true
+    }
+}
+
+fn live_record_use(ls: mut LiveScan, v: i64) {
+    live_note_block(ls, v)
+    if ls.def_stamp[v] != ls.cur_block and ls.use_stamp[v] != ls.cur_block {
+        ls.use_stamp[v] = ls.cur_block
+        let idx = ls.ue_block.len
+        ls.ue_block.push(ls.cur_block)
+        ls.ue_next.push(ls.ue_head[v])
+        ls.ue_head[v] = idx
+    }
+}
+
+fn live_record_def(ls: mut LiveScan, v: i64) {
+    live_note_block(ls, v)
+    if ls.def_stamp[v] != ls.cur_block {
+        ls.def_stamp[v] = ls.cur_block
+        let idx = ls.def_block.len
+        ls.def_block.push(ls.cur_block)
+        ls.def_next.push(ls.def_head[v])
+        ls.def_head[v] = idx
+    }
+}
+
+fn live_scan_place(p: mir.MirProgram, cfg: verify.MirCfg, ls: mut LiveScan, pid: i64) {
+    let place = p.places[pid]
+    live_record_use(ls, place.local - cfg.locals_start)
+    for prid in place.projections {
+        let proj = p.projections[prid]
+        if proj.kind == mir.ProjectionKind.ListIndex or proj.kind == mir.ProjectionKind.MapKey {
+            live_scan_operand(p, cfg, ls, proj.index, false)
+        }
+    }
+}
+
+fn live_scan_operand(p: mir.MirProgram, cfg: verify.MirCfg, ls: mut LiveScan, oid: i64, consuming: bool) {
+    if oid < 0 { return }
+    let op = p.operands[oid]
+    if op.kind == mir.OperandKind.Constant { return }
+    let place = p.places[op.place]
+    let v = place.local - cfg.locals_start
+    if consuming and place.projections.is_empty() {
+        ls.has_consuming[v] = true
+    }
+    live_scan_place(p, cfg, ls, op.place)
+}
+
+fn live_scan_write(p: mir.MirProgram, cfg: verify.MirCfg, ls: mut LiveScan, pid: i64) {
+    let place = p.places[pid]
+    let v = place.local - cfg.locals_start
+    if place.projections.is_empty() {
+        live_record_def(ls, v)
+    } else {
+        live_scan_place(p, cfg, ls, pid)
+    }
+}
+
+struct MarkCtx {
+    op_assigned: [bool]
+    stats: OwnStats
+    // Per-variable tentative cross-block move records (for Week 11 join-consistency safeguard)
+    var_tent_head: [i64]
+    tent_op: [i64]
+    tent_block: [i64]
+    tent_next: [i64]
+}
+
+fn apply_operand_kind(
+    p: mut mir.MirProgram,
+    mc: mut MarkCtx,
+    oid: i64,
+    target: mir.OperandKind,
+) -> i64 {
+    if target == mir.OperandKind.Copy { mc.stats.marked_copy += 1 }
+    else if target == mir.OperandKind.Move { mc.stats.marked_move += 1 }
+    else if target == mir.OperandKind.Borrow { mc.stats.marked_borrow += 1 }
+
+    if not mc.op_assigned[oid] {
+        mc.op_assigned[oid] = true
+        let mut op = p.operands[oid]
+        op.kind = target
+        p.operands[oid] = op
+        return oid
+    }
+    // Never share an OperandId across two Move sites so reverting one site never affects another.
+    if target != mir.OperandKind.Move and p.operands[oid].kind == target {
+        return oid
+    }
+    let mut op = p.operands[oid]
+    op.kind = target
+    let new_id = mir.add_operand(p, op)
+    mc.op_assigned.push(true)
+    mc.stats.split_operands += 1
+    return new_id
+}
+
+fn mark_place_projections(
+    p: mut mir.MirProgram,
+    cfg: verify.MirCfg,
+    mc: mut MarkCtx,
+    pid: i64,
+    b: i64,
+    can_move: [bool],
+    multi_block: [bool],
+    live_stamp: mut [i64],
+    def_after_stamp: [i64],
+    cur_stamp: i64,
+) {
+    let projs = p.places[pid].projections
+    let mut k = projs.len - 1
+    while k >= 0 {
+        let prid = projs[k]
+        let proj = p.projections[prid]
+        if proj.kind == mir.ProjectionKind.ListIndex or proj.kind == mir.ProjectionKind.MapKey {
+            let new_idx = mark_operand(p, cfg, mc, proj.index, false, b, can_move, multi_block, live_stamp, def_after_stamp, cur_stamp)
+            if new_idx != proj.index {
+                let mut pr = p.projections[prid]
+                pr.index = new_idx
+                p.projections[prid] = pr
+            }
+        }
+        k -= 1
+    }
+}
+
+fn mark_operand(
+    p: mut mir.MirProgram,
+    cfg: verify.MirCfg,
+    mc: mut MarkCtx,
+    oid: i64,
+    consuming: bool,
+    b: i64,
+    can_move: [bool],
+    multi_block: [bool],
+    live_stamp: mut [i64],
+    def_after_stamp: [i64],
+    cur_stamp: i64,
+) -> i64 {
+    if oid < 0 { return oid }
+    let op = p.operands[oid]
+    if op.kind == mir.OperandKind.Constant { return oid }
+    let place = p.places[op.place]
+    let v = place.local - cfg.locals_start
+    let op_ty_class = classify_type(p.types, op.ty)
+
+    let mut target = mir.OperandKind.Copy
+    if op_ty_class == TypeOwnClass.ScalarCopy {
+        target = mir.OperandKind.Copy
+    } else if not consuming {
+        target = mir.OperandKind.Borrow
+    } else if place.projections.is_empty() and can_move[v] and live_stamp[v] != cur_stamp {
+        target = mir.OperandKind.Move
+    } else {
+        target = mir.OperandKind.Copy
+    }
+
+    let final_oid = apply_operand_kind(p, mc, oid, target)
+    if target == mir.OperandKind.Move and multi_block[v] and def_after_stamp[v] != cur_stamp {
+        let tid = mc.tent_op.len
+        mc.tent_op.push(final_oid)
+        mc.tent_block.push(b)
+        mc.tent_next.push(mc.var_tent_head[v])
+        mc.var_tent_head[v] = tid
+    }
+
+    // Walking backward: mark root local and any projection operands live for earlier instructions.
+    live_stamp[v] = cur_stamp
+    if not place.projections.is_empty() {
+        mark_place_projections(p, cfg, mc, op.place, b, can_move, multi_block, live_stamp, def_after_stamp, cur_stamp)
+    }
+    return final_oid
+}
+
+fn mark_body(p: mut mir.MirProgram, cfg: verify.MirCfg, mc: mut MarkCtx) {
+    if cfg.bcount == 0 or cfg.w == 0 {
+        return
+    }
+    let mut local_class: [LocalOwnClass] = []
+    let mut can_move: [bool] = []
+    let mut ls = LiveScan {
+        cur_block: 0,
+        first_block: [],
+        multi_block: [],
+        has_consuming: [],
+        touch_stamp: [],
+        touch_head: [],
+        touch_block: [],
+        touch_next: [],
+        def_stamp: [],
+        use_stamp: [],
+        ue_head: [],
+        ue_block: [],
+        ue_next: [],
+        def_head: [],
+        def_block: [],
+        def_next: [],
+    }
+    mc.var_tent_head = []
+    mc.tent_op = []
+    mc.tent_block = []
+    mc.tent_next = []
+
+    let mut v: i64 = 0
+    while v < cfg.w {
+        let loc_id = cfg.locals_start + v
+        let lc = classify_local(p, loc_id)
+        let tc = classify_type(p.types, p.locals[loc_id].ty)
+        local_class.push(lc)
+        let cm = lc == LocalOwnClass.OwnedHeap or (lc == LocalOwnClass.MutPlace and tc != TypeOwnClass.ScalarCopy)
+        can_move.push(cm)
+        ls.first_block.push(-1)
+        ls.multi_block.push(false)
+        ls.has_consuming.push(false)
+        ls.touch_stamp.push(-1)
+        ls.touch_head.push(-1)
+        ls.def_stamp.push(-1)
+        ls.use_stamp.push(-1)
+        ls.ue_head.push(-1)
+        ls.def_head.push(-1)
+        mc.var_tent_head.push(-1)
+        v += 1
+    }
+
+    // Step 1: Forward scan of reachable blocks to collect ue_use and def blocks.
+    let mut b: i64 = 0
+    while b < cfg.bcount {
+        if cfg.reachable[b] {
+            ls.cur_block = b
+            let block = p.blocks[cfg.blocks_start + b]
+            for sid in block.statements {
+                let st = p.statements[sid]
+                if st.kind == mir.StatementKind.Assign {
+                    let rv = p.values[st.value]
+                    let cons = rvalue_is_consuming(rv.kind)
+                    for oid in rv.operands {
+                        live_scan_operand(p, cfg, ls, oid, cons)
+                    }
+                    live_scan_write(p, cfg, ls, st.place)
+                } else if st.kind == mir.StatementKind.Call {
+                    let call = p.calls[st.call]
+                    if call.callee_kind == mir.CalleeKind.Indirect {
+                        live_scan_operand(p, cfg, ls, call.callee, false)
+                    }
+                    let mut ai: i64 = 0
+                    while ai < call.args.len {
+                        let arg = p.call_arguments[call.args[ai]]
+                        if arg.kind == mir.CallArgumentKind.Value {
+                            live_scan_operand(p, cfg, ls, arg.id, call_arg_is_consuming(p, call, ai))
+                        } else {
+                            live_scan_place(p, cfg, ls, arg.id)
+                        }
+                        ai += 1
+                    }
+                    live_scan_write(p, cfg, ls, st.place)
+                } else if st.kind == mir.StatementKind.StorageLive {
+                    // Opening storage does not read or define the local.
+                } else if st.kind == mir.StatementKind.StorageDead {
+                    live_record_def(ls, p.places[st.place].local - cfg.locals_start)
+                } else if st.kind == mir.StatementKind.Dup and st.value >= 0 {
+                    live_scan_place(p, cfg, ls, st.value)
+                    live_scan_write(p, cfg, ls, st.place)
+                } else {
+                    // Drop, unary Dup, MakeUnique all read the local.
+                    live_scan_place(p, cfg, ls, st.place)
+                }
+            }
+            let term = p.terminators[block.terminator]
+            if term.operand != mir.NO_ID {
+                let cons = term.kind == mir.TerminatorKind.Return
+                live_scan_operand(p, cfg, ls, term.operand, cons)
+            }
+        }
+        b += 1
+    }
+
+    // MutPlace parameters enter initialized from entry_rel and are live-out at every Return block,
+    // so always run multi-block liveness and join-consistency checks when they have consuming uses.
+    v = 0
+    while v < cfg.w {
+        if local_class[v] == LocalOwnClass.MutPlace and can_move[v] and ls.has_consuming[v] {
+            ls.multi_block[v] = true
+        }
+        v += 1
+    }
+
+    // Solve liveness up to 256 cross-block locals (4 x 64-bit words) at a time. Only materialize
+    // live-out facts at blocks that actually touch a local; the other facts are
+    // needed by the fixed point but not by the subsequent statement scan.
+    let mut block_lo_head: [i64] = []
+    let mut lo_var: [i64] = []
+    let mut lo_next: [i64] = []
+    let mut active_stamp: [i64] = []
+    b = 0
+    while b < cfg.bcount {
+        block_lo_head.push(-1)
+        active_stamp.push(0)
+        b += 1
+    }
+    let mut candidates: [i64] = []
+    v = 0
+    while v < cfg.w {
+        if can_move[v] and ls.has_consuming[v] and (ls.multi_block[v] or ls.ue_head[v] >= 0 or local_class[v] == LocalOwnClass.MutPlace) {
+            candidates.push(v)
+        }
+        v += 1
+    }
+    let mut live_in: [u64] = []
+    let mut live_out: [u64] = []
+    let mut gen: [u64] = []
+    let mut kill: [u64] = []
+    let wshift = if candidates.len > 256 { 3 } else if candidates.len > 128 { 2 } else if candidates.len > 64 { 1 } else { 0 }
+    let max_batch = 64 << wshift
+    if not candidates.is_empty() {
+        let total_words = cfg.bcount << wshift
+        let mut wi: i64 = 0
+        while wi < total_words {
+            live_in.push(0) live_out.push(0) gen.push(0) kill.push(0)
+            wi += 1
+        }
+    }
+    let mut wl = verify.rpo_work_new(cfg.rpo.len)
+    let all: u64 = 18446744073709551615
+    let one: u64 = 1
+    let mut batch_id: i64 = 0
+    let mut base: i64 = 0
+    let mut in_buf: [u64] = [0, 0, 0, 0, 0, 0, 0, 0]
+    while base < candidates.len {
+        batch_id += 1
+        let mut batch_count = candidates.len - base
+        if batch_count > max_batch { batch_count = max_batch }
+        let words = (batch_count + 63) >> 6
+        let mut active: [i64] = []
+        let mut bit_index: i64 = 0
+        while bit_index < batch_count {
+            v = candidates[base + bit_index]
+            let w = bit_index >> 6
+            let bit = one << (bit_index & 63)
+            let mut e = ls.ue_head[v]
+            while e >= 0 {
+                let ub = ls.ue_block[e]
+                if active_stamp[ub] != batch_id { active_stamp[ub] = batch_id active.push(ub) }
+                let idx = (ub << wshift) + w
+                gen[idx] = gen[idx] | bit
+                e = ls.ue_next[e]
+            }
+            e = ls.def_head[v]
+            while e >= 0 {
+                let db = ls.def_block[e]
+                if active_stamp[db] != batch_id { active_stamp[db] = batch_id active.push(db) }
+                let idx = (db << wshift) + w
+                kill[idx] = kill[idx] | bit
+                e = ls.def_next[e]
+            }
+            if local_class[v] == LocalOwnClass.MutPlace {
+                for rb in cfg.return_blocks {
+                    if active_stamp[rb] != batch_id { active_stamp[rb] = batch_id active.push(rb) }
+                    let idx = (rb << wshift) + w
+                    live_out[idx] = live_out[idx] | bit
+                }
+            }
+            bit_index += 1
+        }
+        for ab in active {
+            let aoff = ab << wshift
+            let mut any_s: u64 = 0
+            let mut k: i64 = 0
+            while k < words { any_s = any_s | gen[aoff + k] | live_out[aoff + k] k += 1 }
+            if any_s != 0 { verify.rpo_work_push(wl, cfg.rpo_index[ab]) }
+        }
+        while wl.count > 0 {
+            let cur = cfg.rpo[verify.rpo_work_pop_rev(wl)]
+            let coff = cur << wshift
+            let mut in_changed = false
+            let mut k: i64 = 0
+            while k < words {
+                let ck = coff + k
+                let inc = gen[ck] | (live_out[ck] & (kill[ck] ^ all))
+                in_buf[k] = inc
+                if inc != live_in[ck] {
+                    live_in[ck] = inc
+                    in_changed = true
+                }
+                k += 1
+            }
+            if in_changed {
+                let mut pe = cfg.pred_head[cur]
+                while pe >= 0 {
+                    let pred = cfg.pred_from[pe]
+                    if cfg.reachable[pred] {
+                        let poff = pred << wshift
+                        let mut pushed = false
+                        k = 0
+                        while k < words {
+                            let pk = poff + k
+                            let add = in_buf[k] & (live_out[pk] ^ all)
+                            if add != 0 {
+                                live_out[pk] = live_out[pk] | add
+                                pushed = true
+                            }
+                            k += 1
+                        }
+                        if pushed {
+                            if active_stamp[pred] != batch_id { active_stamp[pred] = batch_id active.push(pred) }
+                            verify.rpo_work_push(wl, cfg.rpo_index[pred])
+                        }
+                    }
+                    pe = cfg.pred_next[pe]
+                }
+            }
+        }
+        bit_index = 0
+        while bit_index < batch_count {
+            v = candidates[base + bit_index]
+            let w = bit_index >> 6
+            let bit = one << (bit_index & 63)
+            let mut t = ls.touch_head[v]
+            while t >= 0 {
+                let tb = ls.touch_block[t]
+                if (live_out[(tb << wshift) + w] & bit) != 0 {
+                    let nid = lo_var.len
+                    lo_var.push(v)
+                    lo_next.push(block_lo_head[tb])
+                    block_lo_head[tb] = nid
+                }
+                t = ls.touch_next[t]
+            }
+            bit_index += 1
+        }
+        for ab in active {
+            let aoff = ab << wshift
+            let mut k: i64 = 0
+            while k < words {
+                live_in[aoff + k] = 0 live_out[aoff + k] = 0 gen[aoff + k] = 0 kill[aoff + k] = 0
+                k += 1
+            }
+        }
+        base += batch_count
+    }
+
+    // Step 3: Backward pass per reachable block to mark operands.
+    let mut live_stamp: [i64] = []
+    let mut def_after_stamp: [i64] = []
+    v = 0
+    while v < cfg.w { live_stamp.push(0) def_after_stamp.push(0) v += 1 }
+    let mut cur_live_stamp: i64 = 0
+
+    b = 0
+    while b < cfg.bcount {
+        if cfg.reachable[b] {
+            cur_live_stamp += 1
+            let mut le = block_lo_head[b]
+            while le >= 0 {
+                live_stamp[lo_var[le]] = cur_live_stamp
+                le = lo_next[le]
+            }
+            let block = p.blocks[cfg.blocks_start + b]
+            let tid = block.terminator
+            let term = p.terminators[tid]
+            if term.operand != mir.NO_ID {
+                let cons = term.kind == mir.TerminatorKind.Return
+                let new_op = mark_operand(p, cfg, mc, term.operand, cons, b, can_move, ls.multi_block, live_stamp, def_after_stamp, cur_live_stamp)
+                if new_op != term.operand {
+                    let mut t = p.terminators[tid]
+                    t.operand = new_op
+                    p.terminators[tid] = t
+                }
+            }
+            let stmts = block.statements
+            let mut si = stmts.len - 1
+            while si >= 0 {
+                let sid = stmts[si]
+                let st = p.statements[sid]
+                if st.kind == mir.StatementKind.Assign {
+                    // Reverse MIR execution order: (1) dest place write & projections, (2) rvalue operands.
+                    let dst = p.places[st.place]
+                    let dv = dst.local - cfg.locals_start
+                    if dst.projections.is_empty() {
+                        live_stamp[dv] = 0
+                        def_after_stamp[dv] = cur_live_stamp
+                    } else {
+                        live_stamp[dv] = cur_live_stamp
+                        mark_place_projections(p, cfg, mc, st.place, b, can_move, ls.multi_block, live_stamp, def_after_stamp, cur_live_stamp)
+                    }
+                    let rv = p.values[st.value]
+                    let cons = rvalue_is_consuming(rv.kind)
+                    let mut oi = rv.operands.len - 1
+                    while oi >= 0 {
+                        let old_op = rv.operands[oi]
+                        let new_op = mark_operand(p, cfg, mc, old_op, cons, b, can_move, ls.multi_block, live_stamp, def_after_stamp, cur_live_stamp)
+                        if new_op != old_op {
+                            p.values[st.value].operands[oi] = new_op
+                        }
+                        oi -= 1
+                    }
+                } else if st.kind == mir.StatementKind.Call {
+                    // Reverse MIR execution order: (1) dest place, (2) mut arg roots live, (3) call args, (4) indirect callee.
+                    let dst = p.places[st.place]
+                    let dv = dst.local - cfg.locals_start
+                    if dst.projections.is_empty() {
+                        live_stamp[dv] = 0
+                        def_after_stamp[dv] = cur_live_stamp
+                    } else {
+                        live_stamp[dv] = cur_live_stamp
+                        mark_place_projections(p, cfg, mc, st.place, b, can_move, ls.multi_block, live_stamp, def_after_stamp, cur_live_stamp)
+                    }
+                    let call = p.calls[st.call]
+                    for aid in call.args {
+                        let arg = p.call_arguments[aid]
+                        if arg.kind == mir.CallArgumentKind.MutPlace {
+                            let apl = p.places[arg.id]
+                            live_stamp[apl.local - cfg.locals_start] = cur_live_stamp
+                        }
+                    }
+                    let mut ai = call.args.len - 1
+                    while ai >= 0 {
+                        let aid = call.args[ai]
+                        let arg = p.call_arguments[aid]
+                        if arg.kind == mir.CallArgumentKind.Value {
+                            let cons = call_arg_is_consuming(p, call, ai)
+                            let new_op = mark_operand(p, cfg, mc, arg.id, cons, b, can_move, ls.multi_block, live_stamp, def_after_stamp, cur_live_stamp)
+                            if new_op != arg.id {
+                                let mut a = p.call_arguments[aid]
+                                a.id = new_op
+                                p.call_arguments[aid] = a
+                            }
+                        } else {
+                            let apl = p.places[arg.id]
+                            if not apl.projections.is_empty() {
+                                mark_place_projections(p, cfg, mc, arg.id, b, can_move, ls.multi_block, live_stamp, def_after_stamp, cur_live_stamp)
+                            }
+                        }
+                        ai -= 1
+                    }
+                    if call.callee_kind == mir.CalleeKind.Indirect {
+                        let new_callee = mark_operand(p, cfg, mc, call.callee, false, b, can_move, ls.multi_block, live_stamp, def_after_stamp, cur_live_stamp)
+                        if new_callee != call.callee {
+                            let mut c = p.calls[st.call]
+                            c.callee = new_callee
+                            p.calls[st.call] = c
+                        }
+                    }
+                } else if st.kind == mir.StatementKind.StorageLive {
+                    // Opening storage does not affect backward liveness.
+                } else if st.kind == mir.StatementKind.StorageDead {
+                    let pl = p.places[st.place]
+                    let dv = pl.local - cfg.locals_start
+                    live_stamp[dv] = 0
+                    def_after_stamp[dv] = cur_live_stamp
+                } else if st.kind == mir.StatementKind.Dup and st.value >= 0 {
+                    let dst = p.places[st.place]
+                    let dv = dst.local - cfg.locals_start
+                    if dst.projections.is_empty() {
+                        live_stamp[dv] = 0
+                        def_after_stamp[dv] = cur_live_stamp
+                    }
+                    let src = p.places[st.value]
+                    live_stamp[src.local - cfg.locals_start] = cur_live_stamp
+                    if not src.projections.is_empty() {
+                        mark_place_projections(p, cfg, mc, st.value, b, can_move, ls.multi_block, live_stamp, def_after_stamp, cur_live_stamp)
+                    }
+                } else {
+                    // Drop, unary Dup, MakeUnique all require the local to be live before this statement.
+                    let pl = p.places[st.place]
+                    live_stamp[pl.local - cfg.locals_start] = cur_live_stamp
+                    if not pl.projections.is_empty() {
+                        mark_place_projections(p, cfg, mc, st.place, b, can_move, ls.multi_block, live_stamp, def_after_stamp, cur_live_stamp)
+                    }
+                }
+                si -= 1
+            }
+        }
+        b += 1
+    }
+
+    // Until drops are inserted, cancel a move that leaves an inconsistent join.
+    if not mc.tent_op.is_empty() {
+        let mut ts = build_touch_summary(p, cfg, local_class)
+        let joins = find_ownership_joins(p, cfg, ts, mc.var_tent_head)
+        let mut moved_stamp: [i64] = []
+        b = 0
+        while b < cfg.bcount { moved_stamp.push(-1) b += 1 }
+        v = 0
+        while v < cfg.w {
+            if mc.var_tent_head[v] >= 0 and joins[v] >= 0 {
+                let mut t = ts.var_touch_head[v]
+                while t >= 0 {
+                    if ts.touch_has_mod[t] and ts.touch_exit_state[t] == STATE_MOVED {
+                        moved_stamp[ts.touch_block[t]] = v
+                    }
+                    t = ts.touch_next_var[t]
+                }
+                let mut te = mc.var_tent_head[v]
+                while te >= 0 {
+                    let tb = mc.tent_block[te]
+                    if cfg.succ_head[tb] >= 0 and moved_stamp[tb] == v {
+                        let oid = mc.tent_op[te]
+                        let mut op = p.operands[oid]
+                        if op.kind == mir.OperandKind.Move {
+                            op.kind = mir.OperandKind.Copy
+                            p.operands[oid] = op
+                            mc.stats.marked_move -= 1
+                            mc.stats.marked_copy += 1
+                            mc.stats.reverted_branch_moves += 1
+                        }
+                    }
+                    te = mc.tent_next[te]
+                }
+            }
+            v += 1
+        }
+    }
+
+}
+
+fn mark_context(p: mir.MirProgram) -> MarkCtx {
+    let mut mc = MarkCtx {
+        op_assigned: [],
+        stats: OwnStats {
+            marked_copy: 0,
+            marked_move: 0,
+            marked_borrow: 0,
+            split_operands: 0,
+            reverted_branch_moves: 0,
+        },
+        var_tent_head: [],
+        tent_op: [],
+        tent_block: [],
+        tent_next: [],
+    }
+    let mut i: i64 = 0
+    while i < p.operands.len {
+        mc.op_assigned.push(false)
+        i += 1
+    }
+    return mc
+}
+
+pub fn mark_program(p: mut mir.MirProgram) -> OwnStats {
+    let mut mc = mark_context(p)
+    let mut bid: i64 = 0
+    while bid < p.bodies.len {
+        let cfg = verify.build_mir_cfg(p, bid)
+        mark_body(p, cfg, mc)
+        bid += 1
+    }
+    return mc.stats
+}
+
+// --- Phase 2: 4-bit Lattice Ownership Checker ---
+
+fn emit_err(errors: mut [OwnError], kind: OwnErrorKind, body_id: i64, block_id: i64, local_id: i64, span: source.Span, msg: str) {
+    errors.push(OwnError {
+        kind: kind,
+        body_id: body_id,
+        block_id: block_id,
+        local_id: local_id,
+        span: span,
+        message: msg,
+    })
+}
+
+fn check_sim_read(
+    p: mir.MirProgram,
+    cfg: verify.MirCfg,
+    b: i64,
+    v: i64,
+    span: source.Span,
+    cur_state: [i64],
+    errors: mut [OwnError],
+) {
+    let s = cur_state[v]
+    if state_is_definitely_live(s) { return }
+    let loc_id = cfg.locals_start + v
+    let name = p.locals[loc_id].name
+    if state_has(s, STATE_MOVED) {
+        emit_err(errors, OwnErrorKind.UseAfterMove, cfg.body_id, cfg.blocks_start + b, loc_id, span, "use of moved local '{name}' (state={state_name(s)})")
+    } else {
+        emit_err(errors, OwnErrorKind.UseOfUninitialized, cfg.body_id, cfg.blocks_start + b, loc_id, span, "use of uninitialized local '{name}' (state={state_name(s)})")
+    }
+}
+
+fn check_sim_place_read(
+    p: mir.MirProgram,
+    cfg: verify.MirCfg,
+    b: i64,
+    pid: i64,
+    local_class: [LocalOwnClass],
+    cur_state: mut [i64],
+    errors: mut [OwnError],
+) {
+    let place = p.places[pid]
+    check_sim_read(p, cfg, b, place.local - cfg.locals_start, place.span, cur_state, errors)
+    for prid in place.projections {
+        let proj = p.projections[prid]
+        if proj.kind == mir.ProjectionKind.ListIndex or proj.kind == mir.ProjectionKind.MapKey {
+            check_sim_operand(p, cfg, b, proj.index, local_class, cur_state, errors)
+        }
+    }
+}
+
+fn check_sim_operand(
+    p: mir.MirProgram,
+    cfg: verify.MirCfg,
+    b: i64,
+    oid: i64,
+    local_class: [LocalOwnClass],
+    cur_state: mut [i64],
+    errors: mut [OwnError],
+) {
+    if oid < 0 { return }
+    let op = p.operands[oid]
+    if op.kind == mir.OperandKind.Constant { return }
+    let place = p.places[op.place]
+    let v = place.local - cfg.locals_start
+    let loc_id = cfg.locals_start + v
+    let name = p.locals[loc_id].name
+
+    if op.kind == mir.OperandKind.Move {
+        if not place.projections.is_empty() {
+            emit_err(errors, OwnErrorKind.MoveOfProjectedPlace, cfg.body_id, cfg.blocks_start + b, loc_id, op.span, "cannot move out of projected place on '{name}'")
+            check_sim_place_read(p, cfg, b, op.place, local_class, cur_state, errors)
+            return
+        }
+        if local_class[v] == LocalOwnClass.BorrowedParam {
+            emit_err(errors, OwnErrorKind.MoveOfBorrowedParam, cfg.body_id, cfg.blocks_start + b, loc_id, op.span, "cannot move borrowed parameter '{name}'")
+            return
+        }
+        let s = cur_state[v]
+        if s == STATE_OWNED {
+            cur_state[v] = STATE_MOVED
+            return
+        }
+        if state_has(s, STATE_MOVED) {
+            emit_err(errors, OwnErrorKind.DoubleMove, cfg.body_id, cfg.blocks_start + b, loc_id, op.span, "double move of local '{name}' (state={state_name(s)})")
+            cur_state[v] = STATE_MOVED
+            return
+        }
+        emit_err(errors, OwnErrorKind.UseOfUninitialized, cfg.body_id, cfg.blocks_start + b, loc_id, op.span, "move of uninitialized local '{name}' (state={state_name(s)})")
+        cur_state[v] = STATE_MOVED
+        return
+    }
+    check_sim_place_read(p, cfg, b, op.place, local_class, cur_state, errors)
+}
+
+fn check_sim_write(
+    p: mir.MirProgram,
+    cfg: verify.MirCfg,
+    b: i64,
+    sid: i64,
+    pid: i64,
+    local_class: [LocalOwnClass],
+    cur_state: mut [i64],
+    errors: mut [OwnError],
+    explicit_rc: bool,
+) {
+    let place = p.places[pid]
+    let v = place.local - cfg.locals_start
+    let loc_id = cfg.locals_start + v
+    let name = p.locals[loc_id].name
+    if local_class[v] == LocalOwnClass.BorrowedParam {
+        emit_err(errors, OwnErrorKind.AssignToBorrowedParam, cfg.body_id, cfg.blocks_start + b, loc_id, place.span, "cannot assign to borrowed parameter '{name}'")
+        return
+    }
+    if place.projections.is_empty() {
+        if explicit_rc and types.type_is_heap(p.types, place.ty) and state_has(cur_state[v], STATE_OWNED) {
+            emit_err(errors, OwnErrorKind.OverwriteOwnedWithoutDrop, cfg.body_id, cfg.blocks_start + b, loc_id, place.span, "RC-OVERWRITE-01: statement {sid} overwrites owned local '{name}' without Drop")
+        }
+        cur_state[v] = STATE_OWNED
+    } else {
+        check_sim_place_read(p, cfg, b, pid, local_class, cur_state, errors)
+    }
+}
+
+fn check_body(p: mir.MirProgram, cfg: verify.MirCfg, errors: mut [OwnError], explicit_rc: bool) {
+    if cfg.bcount == 0 or cfg.w == 0 {
+        return
+    }
+    let mut local_class: [LocalOwnClass] = []
+    let mut mut_params: [i64] = []
+    let mut v: i64 = 0
+    while v < cfg.w {
+        let lc = classify_local(p, cfg.locals_start + v)
+        local_class.push(lc)
+        if lc == LocalOwnClass.MutPlace {
+            mut_params.push(v)
+        }
+        v += 1
+    }
+
+    let mut ts = build_touch_summary(p, cfg, local_class)
+    let flow = solve_ownership_states(p, cfg, ts, local_class)
+    let mut block_needs_sim: [bool] = []
+    let mut b: i64 = 0
+    while b < cfg.bcount {
+        block_needs_sim.push(cfg.reachable[b])
+        b += 1
+    }
+    v = 0
+    while v < cfg.w {
+        let bad_join = flow.joins[v]
+        if bad_join >= 0 {
+            let loc_id = cfg.locals_start + v
+            let loc = p.locals[loc_id]
+            let jb = p.blocks[cfg.blocks_start + bad_join]
+            emit_err(errors, OwnErrorKind.InconsistentJoin, cfg.body_id, cfg.blocks_start + bad_join, loc_id, jb.span,
+                "inconsistent ownership state for local '{loc.name}' at join bb{cfg.blocks_start + bad_join} (owned and moved paths meet)")
+        }
+        v += 1
+    }
+    v = 0
+    while v < cfg.w {
+        let mut id = flow.ret_head[v]
+        while id >= 0 {
+            let rb = flow.ret_block[id]
+            let ms = flow.ret_state[id]
+            let loc_id = cfg.locals_start + v
+            let term = p.terminators[p.blocks[cfg.blocks_start + rb].terminator]
+            emit_err(errors, OwnErrorKind.UninitMutParamAtReturn, cfg.body_id, cfg.blocks_start + rb, loc_id, term.span,
+                "mut parameter '{p.locals[loc_id].name}' is not initialized at return (state={state_name(ms)})")
+            id = flow.ret_next[id]
+        }
+        v += 1
+    }
+
+    // Step C: Single forward simulation pass over blocks that have non-trivial locals.
+    let mut cur_state: [i64] = []
+    let mut sim_touch_stamp: [i64] = []
+    let mut call_borrow_stamp: [i64] = []
+    let mut call_stamp: i64 = 0
+    v = 0
+    while v < cfg.w {
+        cur_state.push(STATE_UNINIT)
+        sim_touch_stamp.push(-1)
+        call_borrow_stamp.push(0)
+        v += 1
+    }
+
+    b = 0
+    while b < cfg.bcount {
+        if cfg.reachable[b] and block_needs_sim[b] {
+            // Load exact entry state for every local touched in block b.
+            let mut tid = ts.block_touch_head[b]
+            while tid >= 0 {
+                let tv = ts.touch_var[tid]
+                cur_state[tv] = ts.touch_in_state[tid]
+                sim_touch_stamp[tv] = b
+                tid = ts.touch_next_block[tid]
+            }
+            let block = p.blocks[cfg.blocks_start + b]
+            for sid in block.statements {
+                let st = p.statements[sid]
+                if st.kind == mir.StatementKind.Assign {
+                    let rv = p.values[st.value]
+                    for oid in rv.operands {
+                        check_sim_operand(p, cfg, b, oid, local_class, cur_state, errors)
+                    }
+                    check_sim_write(p, cfg, b, sid, st.place, local_class, cur_state, errors, explicit_rc)
+                } else if st.kind == mir.StatementKind.Call {
+                    let call = p.calls[st.call]
+                    call_stamp += 1
+                    if call.callee_kind == mir.CalleeKind.Indirect {
+                        let cop = p.operands[call.callee]
+                        if cop.kind == mir.OperandKind.Borrow {
+                            call_borrow_stamp[p.places[cop.place].local - cfg.locals_start] = call_stamp
+                        }
+                    }
+                    for aid in call.args {
+                        let arg = p.call_arguments[aid]
+                        if arg.kind == mir.CallArgumentKind.Value {
+                            let aop = p.operands[arg.id]
+                            if aop.kind == mir.OperandKind.Borrow {
+                                call_borrow_stamp[p.places[aop.place].local - cfg.locals_start] = call_stamp
+                            }
+                        }
+                    }
+                    if call.callee_kind == mir.CalleeKind.Indirect {
+                        let callee = p.operands[call.callee]
+                        if callee.kind == mir.OperandKind.Move {
+                            let place = p.places[callee.place]
+                            let local_id = place.local
+                            if call_borrow_stamp[local_id - cfg.locals_start] == call_stamp {
+                                emit_err(errors, OwnErrorKind.MoveWhileBorrowed, cfg.body_id, cfg.blocks_start + b, local_id, callee.span, "cannot move local '{p.locals[local_id].name}' while it is borrowed by the call")
+                            }
+                        }
+                        check_sim_operand(p, cfg, b, call.callee, local_class, cur_state, errors)
+                    }
+                    for aid in call.args {
+                        let arg = p.call_arguments[aid]
+                        if arg.kind == mir.CallArgumentKind.Value {
+                            let op = p.operands[arg.id]
+                            if op.kind == mir.OperandKind.Move {
+                                let place = p.places[op.place]
+                                let local_id = place.local
+                                if call_borrow_stamp[local_id - cfg.locals_start] == call_stamp {
+                                    emit_err(errors, OwnErrorKind.MoveWhileBorrowed, cfg.body_id, cfg.blocks_start + b, local_id, arg.span, "cannot move local '{p.locals[local_id].name}' while it is borrowed by the call")
+                                }
+                            }
+                            check_sim_operand(p, cfg, b, arg.id, local_class, cur_state, errors)
+                        } else {
+                            check_sim_place_read(p, cfg, b, arg.id, local_class, cur_state, errors)
+                        }
+                    }
+                    // After all arguments are evaluated, mut place roots must still be live (not moved by a value arg).
+                    for aid in call.args {
+                        let arg = p.call_arguments[aid]
+                        if arg.kind == mir.CallArgumentKind.MutPlace {
+                            let apl = p.places[arg.id]
+                            let av = apl.local - cfg.locals_start
+                            let s = cur_state[av]
+                            if not state_is_definitely_live(s) and state_has(s, STATE_MOVED) {
+                                let loc_id = cfg.locals_start + av
+                                emit_err(errors, OwnErrorKind.UseAfterMove, cfg.body_id, cfg.blocks_start + b, loc_id, arg.span, "mut argument '{p.locals[loc_id].name}' was moved by another argument")
+                            }
+                        }
+                    }
+                    check_sim_write(p, cfg, b, sid, st.place, local_class, cur_state, errors, explicit_rc)
+                } else if st.kind == mir.StatementKind.Drop {
+                    let place = p.places[st.place]
+                    let pv = place.local - cfg.locals_start
+                    let loc_id = cfg.locals_start + pv
+                    let name = p.locals[loc_id].name
+                    if not place.projections.is_empty() {
+                        emit_err(errors, OwnErrorKind.DropOfProjectedPlace, cfg.body_id, cfg.blocks_start + b, loc_id, st.span, "cannot drop projected place on '{name}'")
+                    } else if local_class[pv] == LocalOwnClass.BorrowedParam {
+                        emit_err(errors, OwnErrorKind.DropOfBorrowedParam, cfg.body_id, cfg.blocks_start + b, loc_id, st.span, "cannot drop borrowed parameter '{name}'")
+                    } else {
+                        let s = cur_state[pv]
+                        if s == STATE_OWNED {
+                            cur_state[pv] = STATE_MOVED
+                        } else if state_has(s, STATE_MOVED) {
+                            emit_err(errors, OwnErrorKind.DoubleDrop, cfg.body_id, cfg.blocks_start + b, loc_id, st.span, "double drop of local '{name}' (state={state_name(s)})")
+                            cur_state[pv] = STATE_MOVED
+                        } else {
+                            emit_err(errors, OwnErrorKind.UseOfUninitialized, cfg.body_id, cfg.blocks_start + b, loc_id, st.span, "drop of uninitialized local '{name}' (state={state_name(s)})")
+                            cur_state[pv] = STATE_MOVED
+                        }
+                    }
+                } else if st.kind == mir.StatementKind.StorageLive or st.kind == mir.StatementKind.StorageDead {
+                    let loc_id = p.places[st.place].local
+                    let pv = loc_id - cfg.locals_start
+                    if explicit_rc and types.type_is_heap(p.types, p.locals[loc_id].ty) and state_has(cur_state[pv], STATE_OWNED) {
+                        let name = p.locals[loc_id].name
+                        emit_err(errors, OwnErrorKind.StorageEndOwnedWithoutDrop, cfg.body_id, cfg.blocks_start + b, loc_id, st.span, "RC-STORAGE-01: statement {sid} resets storage of owned local '{name}' without Drop")
+                    }
+                    cur_state[pv] = STATE_UNINIT
+                } else if st.kind == mir.StatementKind.MakeUnique {
+                    let place = p.places[st.place]
+                    let pv = place.local - cfg.locals_start
+                    if local_class[pv] == LocalOwnClass.BorrowedParam {
+                        let name = p.locals[place.local].name
+                        emit_err(errors, OwnErrorKind.MakeUniqueOfBorrowedParam, cfg.body_id, cfg.blocks_start + b, place.local, st.span, "cannot make borrowed parameter '{name}' unique")
+                    }
+                    check_sim_place_read(p, cfg, b, st.place, local_class, cur_state, errors)
+                } else if st.kind == mir.StatementKind.Dup and st.value >= 0 {
+                    check_sim_place_read(p, cfg, b, st.value, local_class, cur_state, errors)
+                    check_sim_write(p, cfg, b, sid, st.place, local_class, cur_state, errors, explicit_rc)
+                } else {
+                    // Unary Dup
+                    check_sim_place_read(p, cfg, b, st.place, local_class, cur_state, errors)
+                }
+            }
+            let term = p.terminators[block.terminator]
+            if term.operand != mir.NO_ID {
+                check_sim_operand(p, cfg, b, term.operand, local_class, cur_state, errors)
+            }
+            if term.kind == mir.TerminatorKind.Return {
+                for mp in mut_params {
+                    if sim_touch_stamp[mp] == b and cur_state[mp] != STATE_OWNED {
+                        let loc_id = cfg.locals_start + mp
+                        emit_err(
+                            errors,
+                            OwnErrorKind.UninitMutParamAtReturn,
+                            cfg.body_id,
+                            cfg.blocks_start + b,
+                            loc_id,
+                            term.span,
+                            "mut parameter '{p.locals[loc_id].name}' is not initialized at return (state={state_name(cur_state[mp])})",
+                        )
+                    }
+                }
+            }
+        }
+        b += 1
+    }
+}
+
+pub fn check_program(p: mir.MirProgram) -> [OwnError] {
+    let mut errors: [OwnError] = []
+    let mut bid: i64 = 0
+    while bid < p.bodies.len {
+        let cfg = verify.build_mir_cfg(p, bid)
+        check_body(p, cfg, errors, false)
+        bid += 1
+    }
+    return errors
+}
+
+// Checks explicit RC overwrites and storage markers in addition to ordinary ownership rules.
+// It does not yet establish balanced ownership at exits or validate Dup/uniqueness.
+pub fn check_explicit_lifetimes(p: mir.MirProgram) -> [OwnError] {
+    let mut errors: [OwnError] = []
+    let mut bid: i64 = 0
+    while bid < p.bodies.len {
+        let cfg = verify.build_mir_cfg(p, bid)
+        check_body(p, cfg, errors, true)
+        bid += 1
+    }
+    return errors
+}
+
+pub fn analyze_and_check(p: mut mir.MirProgram) -> (OwnStats, [OwnError]) {
+    let mut mc = mark_context(p)
+    let mut errors: [OwnError] = []
+    let mut bid: i64 = 0
+    while bid < p.bodies.len {
+        let cfg = verify.build_mir_cfg(p, bid)
+        mark_body(p, cfg, mc)
+        check_body(p, cfg, errors, false)
+        bid += 1
+    }
+    return (mc.stats, errors)
+}
+
+// --- Inline Tests (hand-built MIR & classification) ---
+
+fn test_span() -> source.Span {
+    return source.span_point(0, 0)
+}
+
+fn make_body_program(tt: types.TypeTable, name: str, ret_ty: i64, param_count: i64) -> mir.MirProgram {
+    let s = test_span()
+    let mut p = mir.mir_new(tt)
+    let _ = mir.add_body(p, mir.MirBody {
+        signature: -1,
+        kind: mir.BodyKind.Function,
+        instance_id: -1,
+        module_id: 0,
+        file_id: 0,
+        param_count: param_count,
+        capture_count: 0,
+        locals_start: 0,
+        locals_len: 0,
+        blocks_start: 0,
+        blocks_len: 0,
+        name: name,
+        ret_ty: ret_ty,
+        entry: 0,
+        span: s,
+    })
+    return p
+}
+
+fn mk_local(p: mut mir.MirProgram, body: i64, name: str, ty: i64, origin: mir.LocalOrigin, is_mut: bool) -> (i64, i64) {
+    let s = test_span()
+    let id = mir.add_local(p, mir.MirLocal { body: body, name: name, ty: ty, origin: origin, is_mut: is_mut, span: s })
+    let pl = mir.add_place(p, mir.MirPlace { local: id, projections: [], ty: ty, span: s })
+    return (id, pl)
+}
+
+fn mk_str_const(p: mut mir.MirProgram, text: str) -> i64 {
+    return mir.add_operand(p, mir.MirOperand {
+        kind: mir.OperandKind.Constant,
+        constant_kind: mir.ConstantKind.String,
+        reference_id: -1,
+        bool_value: false,
+        ty: types.TY_STR,
+        place: mir.NO_ID,
+        text: text,
+        span: test_span(),
+    })
+}
+
+fn mk_int_const(p: mut mir.MirProgram, text: str) -> i64 {
+    return mir.add_operand(p, mir.MirOperand {
+        kind: mir.OperandKind.Constant,
+        constant_kind: mir.ConstantKind.Int,
+        reference_id: -1,
+        bool_value: false,
+        ty: types.TY_I64,
+        place: mir.NO_ID,
+        text: text,
+        span: test_span(),
+    })
+}
+
+fn mk_bool_const(p: mut mir.MirProgram, val: bool) -> i64 {
+    return mir.add_operand(p, mir.MirOperand {
+        kind: mir.OperandKind.Constant,
+        constant_kind: mir.ConstantKind.Bool,
+        reference_id: -1,
+        bool_value: val,
+        ty: types.TY_BOOL,
+        place: mir.NO_ID,
+        text: "",
+        span: test_span(),
+    })
+}
+
+fn mk_op(p: mut mir.MirProgram, kind: mir.OperandKind, place: i64) -> i64 {
+    let ty = p.places[place].ty
+    return mir.add_operand(p, mir.MirOperand {
+        kind: kind,
+        constant_kind: mir.ConstantKind.Unit,
+        reference_id: -1,
+        bool_value: false,
+        ty: ty,
+        place: place,
+        text: "",
+        span: test_span(),
+    })
+}
+
+fn mk_assign_use(p: mut mir.MirProgram, dst_place: i64, src_op: i64) -> i64 {
+    let s = test_span()
+    let ty = p.places[dst_place].ty
+    let rv = mir.add_value(p, mir.MirRvalue {
+        kind: mir.RvalueKind.Use,
+        ty: ty,
+        operands: [src_op],
+        indices: [],
+        unary_op: ast.UnaryOp.Not,
+        binary_op: ast.BinaryOp.Add,
+        checked: false,
+        definition: -1,
+        variant: -1,
+        span: s,
+    })
+    return mir.add_statement(p, mir.MirStatement {
+        kind: mir.StatementKind.Assign,
+        place: dst_place,
+        value: rv,
+        call: -1,
+        span: s,
+    })
+}
+
+fn mk_assign_len(p: mut mir.MirProgram, dst_place: i64, src_op: i64) -> i64 {
+    let s = test_span()
+    let rv = mir.add_value(p, mir.MirRvalue {
+        kind: mir.RvalueKind.Len,
+        ty: types.TY_I64,
+        operands: [src_op],
+        indices: [],
+        unary_op: ast.UnaryOp.Not,
+        binary_op: ast.BinaryOp.Add,
+        checked: false,
+        definition: -1,
+        variant: -1,
+        span: s,
+    })
+    return mir.add_statement(p, mir.MirStatement {
+        kind: mir.StatementKind.Assign,
+        place: dst_place,
+        value: rv,
+        call: -1,
+        span: s,
+    })
+}
+
+fn mk_ret(p: mut mir.MirProgram, op: i64) -> i64 {
+    return mir.add_terminator(p, mir.MirTerminator {
+        kind: mir.TerminatorKind.Return,
+        operand: op,
+        target0: mir.NO_ID,
+        target1: mir.NO_ID,
+        text: "",
+        trap_code: "",
+        cases: [],
+        span: test_span(),
+    })
+}
+
+fn mk_goto(p: mut mir.MirProgram, target: i64) -> i64 {
+    return mir.add_terminator(p, mir.MirTerminator {
+        kind: mir.TerminatorKind.Goto,
+        operand: mir.NO_ID,
+        target0: target,
+        target1: mir.NO_ID,
+        text: "",
+        trap_code: "",
+        cases: [],
+        span: test_span(),
+    })
+}
+
+fn mk_branch(p: mut mir.MirProgram, cond: i64, t0: i64, t1: i64) -> i64 {
+    return mir.add_terminator(p, mir.MirTerminator {
+        kind: mir.TerminatorKind.Branch,
+        operand: cond,
+        target0: t0,
+        target1: t1,
+        text: "",
+        trap_code: "",
+        cases: [],
+        span: test_span(),
+    })
+}
+
+fn has_err_kind(errs: [OwnError], k: OwnErrorKind) -> bool {
+    for e in errs {
+        if e.kind == k { return true }
+    }
+    return false
+}
+
+test "ownership classification derives from types.avo and MirLocal" {
+    let mut tt = types.type_table_new()
+    let list_i64 = types.type_list(tt, types.TY_I64)
+    let tup = types.type_tuple(tt, [types.TY_I64, types.TY_BOOL])
+    let opt_i64 = types.type_option(tt, types.TY_I64)
+    let handle_ty = types.type_struct(tt, "TaskHandle", [types.TY_I64])
+    let pin_ty = types.type_struct(tt, "ffi.PinGuard", [types.TY_U8])
+    let tparam = types.type_param(tt, 0, "T")
+
+    assert classify_type(tt, types.TY_I64) == TypeOwnClass.ScalarCopy
+    assert classify_type(tt, types.TY_BOOL) == TypeOwnClass.ScalarCopy
+    assert classify_type(tt, types.TY_F64) == TypeOwnClass.ScalarCopy
+    assert classify_type(tt, types.TY_UNIT) == TypeOwnClass.ScalarCopy
+    assert classify_type(tt, types.TY_STR) == TypeOwnClass.OwnedHeap
+    assert classify_type(tt, list_i64) == TypeOwnClass.OwnedHeap
+    assert classify_type(tt, tup) == TypeOwnClass.OwnedHeap
+    assert classify_type(tt, opt_i64) == TypeOwnClass.OwnedHeap
+    assert classify_type(tt, handle_ty) == TypeOwnClass.ScopeBound
+    assert classify_type(tt, pin_ty) == TypeOwnClass.ScopeBound
+    assert classify_type(tt, tparam) == TypeOwnClass.Unresolved
+
+    let mut p = make_body_program(tt, "cls", types.TY_UNIT, 3)
+    let body: i64 = 0
+    let (p_scalar, _) = mk_local(p, body, "n", types.TY_I64, mir.LocalOrigin.Param, false)
+    let (p_borrow, _) = mk_local(p, body, "s", types.TY_STR, mir.LocalOrigin.Param, false)
+    let (p_mut, _) = mk_local(p, body, "xs", list_i64, mir.LocalOrigin.Param, true)
+    let (l_heap, _) = mk_local(p, body, "b", list_i64, mir.LocalOrigin.Binding, false)
+    let (l_scalar, _) = mk_local(p, body, "k", types.TY_I64, mir.LocalOrigin.Temp, false)
+
+    assert classify_local(p, p_scalar) == LocalOwnClass.ScalarCopy
+    assert classify_local(p, p_borrow) == LocalOwnClass.BorrowedParam
+    assert classify_local(p, p_mut) == LocalOwnClass.MutPlace
+    assert classify_local(p, l_heap) == LocalOwnClass.OwnedHeap
+    assert classify_local(p, l_scalar) == LocalOwnClass.ScalarCopy
+}
+
+test "lattice join laws and inconsistent join predicate" {
+    assert state_join(STATE_BOTTOM, STATE_OWNED) == STATE_OWNED
+    assert state_join(STATE_OWNED, STATE_OWNED) == STATE_OWNED
+    assert state_join(STATE_OWNED, STATE_MOVED) == state_join(STATE_MOVED, STATE_OWNED)
+    assert state_is_inconsistent_join(state_join(STATE_OWNED, STATE_MOVED))
+    assert state_is_inconsistent_join(state_join(STATE_BORROWED, STATE_MOVED))
+    assert not state_is_inconsistent_join(state_join(STATE_UNINIT, STATE_OWNED))
+    assert not state_is_inconsistent_join(state_join(STATE_UNINIT, STATE_MOVED))
+    assert not state_is_inconsistent_join(STATE_OWNED)
+    assert not state_is_inconsistent_join(STATE_MOVED)
+}
+
+test "hand-built MIR detects use-after-move and double move" {
+    let tt = types.type_table_new()
+    let mut p = make_body_program(tt, "uam", types.TY_STR, 0)
+    let body: i64 = 0
+    let (_, pl_x) = mk_local(p, body, "x", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let (_, pl_y) = mk_local(p, body, "y", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let (_, pl_z) = mk_local(p, body, "z", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let s1 = mk_assign_use(p, pl_x, mk_str_const(p, "hi"))
+    let s2 = mk_assign_use(p, pl_y, mk_op(p, mir.OperandKind.Move, pl_x))
+    // Use after move (Copy of moved x)
+    let s3 = mk_assign_use(p, pl_z, mk_op(p, mir.OperandKind.Copy, pl_x))
+    // Double move (Move of moved x)
+    let t = mk_ret(p, mk_op(p, mir.OperandKind.Move, pl_x))
+    let _ = mir.add_block(p, mir.MirBlock { body: body, statements: [s1, s2, s3], terminator: t, span: test_span() })
+
+    let errs = check_program(p)
+    assert errs.len == 2
+    assert has_err_kind(errs, OwnErrorKind.UseAfterMove)
+    assert has_err_kind(errs, OwnErrorKind.DoubleMove)
+}
+
+test "hand-built MIR allows reassignment after move" {
+    let tt = types.type_table_new()
+    let mut p = make_body_program(tt, "reinit", types.TY_STR, 0)
+    let body: i64 = 0
+    let (_, pl_x) = mk_local(p, body, "x", types.TY_STR, mir.LocalOrigin.Binding, true)
+    let (_, pl_y) = mk_local(p, body, "y", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let s1 = mk_assign_use(p, pl_x, mk_str_const(p, "first"))
+    let s2 = mk_assign_use(p, pl_y, mk_op(p, mir.OperandKind.Move, pl_x))
+    let s3 = mk_assign_use(p, pl_x, mk_str_const(p, "second"))
+    let t = mk_ret(p, mk_op(p, mir.OperandKind.Move, pl_x))
+    let _ = mir.add_block(p, mir.MirBlock { body: body, statements: [s1, s2, s3], terminator: t, span: test_span() })
+
+    let errs = check_program(p)
+    assert errs.is_empty()
+    let verrs = verify.verify(p)
+    assert verrs.is_empty()
+}
+
+test "hand-built MIR detects inconsistent branch join with and without post-join use" {
+    // Case A: moved on bb1, still owned on bb2, join at bb3 with no use after join -> InconsistentJoin.
+    let tt = types.type_table_new()
+    let mut p = make_body_program(tt, "bad_join", types.TY_UNIT, 1)
+    let body: i64 = 0
+    let (_, pl_c) = mk_local(p, body, "c", types.TY_BOOL, mir.LocalOrigin.Param, false)
+    let (_, pl_x) = mk_local(p, body, "x", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let (_, pl_y) = mk_local(p, body, "y", types.TY_STR, mir.LocalOrigin.Binding, false)
+
+    let s0 = mk_assign_use(p, pl_x, mk_str_const(p, "a"))
+    let t0 = mk_branch(p, mk_op(p, mir.OperandKind.Copy, pl_c), 1, 2)
+    let _ = mir.add_block(p, mir.MirBlock { body: body, statements: [s0], terminator: t0, span: test_span() })
+
+    let s1 = mk_assign_use(p, pl_y, mk_op(p, mir.OperandKind.Move, pl_x))
+    let _ = mir.add_block(p, mir.MirBlock { body: body, statements: [s1], terminator: mk_goto(p, 3), span: test_span() })
+
+    let _ = mir.add_block(p, mir.MirBlock { body: body, statements: [], terminator: mk_goto(p, 3), span: test_span() })
+
+    let _ = mir.add_block(p, mir.MirBlock { body: body, statements: [], terminator: mk_ret(p, mir.NO_ID), span: test_span() })
+
+    let errs_a = check_program(p)
+    assert errs_a.len == 1
+    let e0 = errs_a[0]
+    assert e0.kind == OwnErrorKind.InconsistentJoin
+    assert e0.block_id == 3
+
+    // Case B: add a read of x at bb3 -> both InconsistentJoin and UseAfterMove.
+    let (_, pl_z) = mk_local(p, body, "z", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let s3 = mk_assign_use(p, pl_z, mk_op(p, mir.OperandKind.Copy, pl_x))
+    p.blocks[3].statements = [s3]
+    let errs_b = check_program(p)
+    assert has_err_kind(errs_b, OwnErrorKind.InconsistentJoin)
+    assert has_err_kind(errs_b, OwnErrorKind.UseAfterMove)
+}
+
+test "hand-built MIR accepts symmetric branch move and move-then-reinit branch join" {
+    // Symmetric move: both bb1 and bb2 move x, join at bb3 (both Moved -> consistent).
+    let tt = types.type_table_new()
+    let mut p = make_body_program(tt, "sym_join", types.TY_STR, 1)
+    let body: i64 = 0
+    let (_, pl_c) = mk_local(p, body, "c", types.TY_BOOL, mir.LocalOrigin.Param, false)
+    let (_, pl_x) = mk_local(p, body, "x", types.TY_STR, mir.LocalOrigin.Binding, true)
+    let (_, pl_r) = mk_local(p, body, "r", types.TY_STR, mir.LocalOrigin.Binding, true)
+
+    let s0 = mk_assign_use(p, pl_x, mk_str_const(p, "a"))
+    let _ = mir.add_block(p, mir.MirBlock { body: body, statements: [s0], terminator: mk_branch(p, mk_op(p, mir.OperandKind.Copy, pl_c), 1, 2), span: test_span() })
+
+    let s1 = mk_assign_use(p, pl_r, mk_op(p, mir.OperandKind.Move, pl_x))
+    let _ = mir.add_block(p, mir.MirBlock { body: body, statements: [s1], terminator: mk_goto(p, 3), span: test_span() })
+
+    let s2 = mk_assign_use(p, pl_r, mk_op(p, mir.OperandKind.Move, pl_x))
+    let _ = mir.add_block(p, mir.MirBlock { body: body, statements: [s2], terminator: mk_goto(p, 3), span: test_span() })
+
+    let _ = mir.add_block(p, mir.MirBlock { body: body, statements: [], terminator: mk_ret(p, mk_op(p, mir.OperandKind.Move, pl_r)), span: test_span() })
+
+    assert check_program(p).is_empty()
+    assert verify.verify(p).is_empty()
+
+    // Now test move-then-reinit in bb1, untouched in bb2 -> both Owned at bb3, return move(x) OK.
+    let mut p2 = make_body_program(tt, "reinit_join", types.TY_STR, 1)
+    let b2: i64 = 0
+    let (_, c2) = mk_local(p2, b2, "c", types.TY_BOOL, mir.LocalOrigin.Param, false)
+    let (_, x2) = mk_local(p2, b2, "x", types.TY_STR, mir.LocalOrigin.Binding, true)
+    let (_, y2) = mk_local(p2, b2, "y", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let a0 = mk_assign_use(p2, x2, mk_str_const(p2, "a"))
+    let _ = mir.add_block(p2, mir.MirBlock { body: b2, statements: [a0], terminator: mk_branch(p2, mk_op(p2, mir.OperandKind.Copy, c2), 1, 2), span: test_span() })
+    let a1 = mk_assign_use(p2, y2, mk_op(p2, mir.OperandKind.Move, x2))
+    let a2 = mk_assign_use(p2, x2, mk_str_const(p2, "b"))
+    let _ = mir.add_block(p2, mir.MirBlock { body: b2, statements: [a1, a2], terminator: mk_goto(p2, 3), span: test_span() })
+    let _ = mir.add_block(p2, mir.MirBlock { body: b2, statements: [], terminator: mk_goto(p2, 3), span: test_span() })
+    let _ = mir.add_block(p2, mir.MirBlock { body: b2, statements: [], terminator: mk_ret(p2, mk_op(p2, mir.OperandKind.Move, x2)), span: test_span() })
+
+    assert check_program(p2).is_empty()
+    assert verify.verify(p2).is_empty()
+}
+
+test "hand-built MIR loop checks: invariant move fails, move+reinit passes, loop-local passes" {
+    let tt = types.type_table_new()
+    // 1. Moving outer variable in loop without reinit -> InconsistentJoin + DoubleMove.
+    let mut p1 = make_body_program(tt, "bad_loop", types.TY_UNIT, 1)
+    let b1: i64 = 0
+    let (_, c1) = mk_local(p1, b1, "c", types.TY_BOOL, mir.LocalOrigin.Param, false)
+    let (_, x1) = mk_local(p1, b1, "x", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let (_, y1) = mk_local(p1, b1, "y", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let _ = mir.add_block(p1, mir.MirBlock { body: b1, statements: [mk_assign_use(p1, x1, mk_str_const(p1, "a"))], terminator: mk_goto(p1, 1), span: test_span() })
+    let _ = mir.add_block(p1, mir.MirBlock { body: b1, statements: [], terminator: mk_branch(p1, mk_op(p1, mir.OperandKind.Copy, c1), 2, 3), span: test_span() })
+    let _ = mir.add_block(p1, mir.MirBlock { body: b1, statements: [mk_assign_use(p1, y1, mk_op(p1, mir.OperandKind.Move, x1))], terminator: mk_goto(p1, 1), span: test_span() })
+    let _ = mir.add_block(p1, mir.MirBlock { body: b1, statements: [], terminator: mk_ret(p1, mir.NO_ID), span: test_span() })
+    let errs1 = check_program(p1)
+    assert has_err_kind(errs1, OwnErrorKind.InconsistentJoin)
+    assert has_err_kind(errs1, OwnErrorKind.DoubleMove)
+
+    // 2. Moving and reassigning outer variable in loop -> valid!
+    let mut p2 = make_body_program(tt, "good_loop_reinit", types.TY_STR, 1)
+    let b2: i64 = 0
+    let (_, c2) = mk_local(p2, b2, "c", types.TY_BOOL, mir.LocalOrigin.Param, false)
+    let (_, x2) = mk_local(p2, b2, "x", types.TY_STR, mir.LocalOrigin.Binding, true)
+    let (_, y2) = mk_local(p2, b2, "y", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let _ = mir.add_block(p2, mir.MirBlock { body: b2, statements: [mk_assign_use(p2, x2, mk_str_const(p2, "a"))], terminator: mk_goto(p2, 1), span: test_span() })
+    let _ = mir.add_block(p2, mir.MirBlock { body: b2, statements: [], terminator: mk_branch(p2, mk_op(p2, mir.OperandKind.Copy, c2), 2, 3), span: test_span() })
+    let _ = mir.add_block(p2, mir.MirBlock { body: b2, statements: [mk_assign_use(p2, y2, mk_op(p2, mir.OperandKind.Move, x2)), mk_assign_use(p2, x2, mk_str_const(p2, "b"))], terminator: mk_goto(p2, 1), span: test_span() })
+    let _ = mir.add_block(p2, mir.MirBlock { body: b2, statements: [], terminator: mk_ret(p2, mk_op(p2, mir.OperandKind.Move, x2)), span: test_span() })
+    assert check_program(p2).is_empty()
+    assert verify.verify(p2).is_empty()
+
+    // 3. Loop-local initialized and moved on every iteration (Uninit|Moved at header) -> valid!
+    let mut p3 = make_body_program(tt, "good_loop_local", types.TY_UNIT, 1)
+    let b3: i64 = 0
+    let (_, c3) = mk_local(p3, b3, "c", types.TY_BOOL, mir.LocalOrigin.Param, false)
+    let (_, x3) = mk_local(p3, b3, "x", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let (_, y3) = mk_local(p3, b3, "y", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let _ = mir.add_block(p3, mir.MirBlock { body: b3, statements: [], terminator: mk_goto(p3, 1), span: test_span() })
+    let _ = mir.add_block(p3, mir.MirBlock { body: b3, statements: [], terminator: mk_branch(p3, mk_op(p3, mir.OperandKind.Copy, c3), 2, 3), span: test_span() })
+    let _ = mir.add_block(p3, mir.MirBlock { body: b3, statements: [mk_assign_use(p3, x3, mk_str_const(p3, "iter")), mk_assign_use(p3, y3, mk_op(p3, mir.OperandKind.Move, x3))], terminator: mk_goto(p3, 1), span: test_span() })
+    let _ = mir.add_block(p3, mir.MirBlock { body: b3, statements: [], terminator: mk_ret(p3, mir.NO_ID), span: test_span() })
+    assert check_program(p3).is_empty()
+    assert verify.verify(p3).is_empty()
+}
+
+test "hand-built MIR checks borrowed param, mut param return, and Switch terminator" {
+    let tt = types.type_table_new()
+    // 1. Moving or dropping a BorrowedParam is rejected.
+    let mut p1 = make_body_program(tt, "bad_borrow", types.TY_STR, 1)
+    let b1: i64 = 0
+    let (_, ps) = mk_local(p1, b1, "s", types.TY_STR, mir.LocalOrigin.Param, false)
+    let sdrop = mir.add_statement(p1, mir.MirStatement { kind: mir.StatementKind.Drop, place: ps, value: -1, call: -1, span: test_span() })
+    let _ = mir.add_block(p1, mir.MirBlock { body: b1, statements: [sdrop], terminator: mk_ret(p1, mk_op(p1, mir.OperandKind.Move, ps)), span: test_span() })
+    let errs1 = check_program(p1)
+    assert has_err_kind(errs1, OwnErrorKind.DropOfBorrowedParam)
+    assert has_err_kind(errs1, OwnErrorKind.MoveOfBorrowedParam)
+
+    // 2. Moving a MutPlace param without reinit before Return -> UninitMutParamAtReturn.
+    let mut p2 = make_body_program(tt, "bad_mut_ret", types.TY_STR, 1)
+    let b2: i64 = 0
+    let (_, pm) = mk_local(p2, b2, "m", types.TY_STR, mir.LocalOrigin.Param, true)
+    let _ = mir.add_block(p2, mir.MirBlock { body: b2, statements: [], terminator: mk_ret(p2, mk_op(p2, mir.OperandKind.Move, pm)), span: test_span() })
+    let errs2 = check_program(p2)
+    assert errs2.len == 1
+    let e2 = errs2[0]
+    assert e2.kind == OwnErrorKind.UninitMutParamAtReturn
+
+    // 3. Switch terminator: bb0 switches on tag to bb1 (moves x) or bb2 (default, keeps x) -> join bb3 detects InconsistentJoin.
+    let mut p3 = make_body_program(tt, "switch_join", types.TY_UNIT, 1)
+    let b3: i64 = 0
+    let (_, tag) = mk_local(p3, b3, "tag", types.TY_I64, mir.LocalOrigin.Param, false)
+    let (_, x3) = mk_local(p3, b3, "x", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let (_, y3) = mk_local(p3, b3, "y", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let c0 = mir.add_switch_case(p3, mir.MirSwitchCase { constant: mk_int_const(p3, "0"), target: 1 })
+    let sw = mir.add_terminator(p3, mir.MirTerminator {
+        kind: mir.TerminatorKind.Switch,
+        operand: mk_op(p3, mir.OperandKind.Copy, tag),
+        target0: 2,
+        target1: mir.NO_ID,
+        text: "",
+        trap_code: "",
+        cases: [c0],
+        span: test_span(),
+    })
+    let _ = mir.add_block(p3, mir.MirBlock { body: b3, statements: [mk_assign_use(p3, x3, mk_str_const(p3, "s"))], terminator: sw, span: test_span() })
+    let _ = mir.add_block(p3, mir.MirBlock { body: b3, statements: [mk_assign_use(p3, y3, mk_op(p3, mir.OperandKind.Move, x3))], terminator: mk_goto(p3, 3), span: test_span() })
+    let _ = mir.add_block(p3, mir.MirBlock { body: b3, statements: [], terminator: mk_goto(p3, 3), span: test_span() })
+    let _ = mir.add_block(p3, mir.MirBlock { body: b3, statements: [], terminator: mk_ret(p3, mir.NO_ID), span: test_span() })
+    let errs3 = check_program(p3)
+    assert errs3.len == 1
+    let e3 = errs3[0]
+    assert e3.kind == OwnErrorKind.InconsistentJoin
+    assert e3.block_id == 3
+}
+
+test "operand marking assigns Move, Copy, and Borrow accurately on CFG" {
+    let tt = types.type_table_new()
+    // fn f(borrowed: str, mut_p: mut str) -> str
+    //   let n = borrowed.len        -> borrow(borrowed)
+    //   let a = borrowed            -> copy(borrowed) (never move borrowed param!)
+    //   let b = a                   -> copy(a) (a is still live for c)
+    //   let c = a                   -> move(a) (last use of a!)
+    //   let old = mut_p             -> move(mut_p) (mut_p overwritten on next stmt!)
+    //   mut_p = b                   -> move(b) (last use of b!)
+    //   let k = old.len             -> borrow(old)
+    //   return c                    -> move(c)
+    let mut p = make_body_program(tt, "mark_demo", types.TY_STR, 2)
+    let body: i64 = 0
+    let (_, p_bor) = mk_local(p, body, "borrowed", types.TY_STR, mir.LocalOrigin.Param, false)
+    let (_, p_mut) = mk_local(p, body, "mut_p", types.TY_STR, mir.LocalOrigin.Param, true)
+    let (_, l_n) = mk_local(p, body, "n", types.TY_I64, mir.LocalOrigin.Binding, false)
+    let (_, l_a) = mk_local(p, body, "a", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let (_, l_b) = mk_local(p, body, "b", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let (_, l_c) = mk_local(p, body, "c", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let (_, l_old) = mk_local(p, body, "old", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let (_, l_k) = mk_local(p, body, "k", types.TY_I64, mir.LocalOrigin.Binding, false)
+
+    let op_bor_len = mk_op(p, mir.OperandKind.Copy, p_bor)
+    let s1 = mk_assign_len(p, l_n, op_bor_len)
+    let op_bor_copy = mk_op(p, mir.OperandKind.Copy, p_bor)
+    let s2 = mk_assign_use(p, l_a, op_bor_copy)
+    let op_a_first = mk_op(p, mir.OperandKind.Copy, l_a)
+    let s3 = mk_assign_use(p, l_b, op_a_first)
+    let op_a_last = mk_op(p, mir.OperandKind.Copy, l_a)
+    let s4 = mk_assign_use(p, l_c, op_a_last)
+    let op_mut_move = mk_op(p, mir.OperandKind.Copy, p_mut)
+    let s5 = mk_assign_use(p, l_old, op_mut_move)
+    let op_b_last = mk_op(p, mir.OperandKind.Copy, l_b)
+    let s6 = mk_assign_use(p, p_mut, op_b_last)
+    let op_old_len = mk_op(p, mir.OperandKind.Copy, l_old)
+    let s7 = mk_assign_len(p, l_k, op_old_len)
+    let op_c_ret = mk_op(p, mir.OperandKind.Copy, l_c)
+    let _ = mir.add_block(p, mir.MirBlock { body: body, statements: [s1, s2, s3, s4, s5, s6, s7], terminator: mk_ret(p, op_c_ret), span: test_span() })
+
+    let (stats, errs) = analyze_and_check(p)
+    assert errs.is_empty()
+    assert verify.verify(p).is_empty()
+    assert stats.marked_borrow == 2
+    assert stats.marked_copy == 2
+    assert stats.marked_move == 4
+    assert p.operands[op_bor_len].kind == mir.OperandKind.Borrow
+    assert p.operands[op_bor_copy].kind == mir.OperandKind.Copy
+    assert p.operands[op_a_first].kind == mir.OperandKind.Copy
+    assert p.operands[op_a_last].kind == mir.OperandKind.Move
+    assert p.operands[op_mut_move].kind == mir.OperandKind.Move
+    assert p.operands[op_b_last].kind == mir.OperandKind.Move
+    assert p.operands[op_old_len].kind == mir.OperandKind.Borrow
+    assert p.operands[op_c_ret].kind == mir.OperandKind.Move
+}
+
+test "operand marking preserves join consistency on asymmetric branch" {
+    let tt = types.type_table_new()
+    let mut p = make_body_program(tt, "asym", types.TY_STR, 1)
+    let body: i64 = 0
+    let (_, pl_c) = mk_local(p, body, "c", types.TY_BOOL, mir.LocalOrigin.Param, false)
+    let (_, pl_x) = mk_local(p, body, "x", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let (_, pl_r) = mk_local(p, body, "r", types.TY_STR, mir.LocalOrigin.Binding, true)
+
+    let s0 = mk_assign_use(p, pl_x, mk_str_const(p, "a"))
+    let _ = mir.add_block(p, mir.MirBlock { body: body, statements: [s0], terminator: mk_branch(p, mk_op(p, mir.OperandKind.Copy, pl_c), 1, 2), span: test_span() })
+    let op_x_then = mk_op(p, mir.OperandKind.Copy, pl_x)
+    let s1 = mk_assign_use(p, pl_r, op_x_then)
+    let _ = mir.add_block(p, mir.MirBlock { body: body, statements: [s1], terminator: mk_goto(p, 3), span: test_span() })
+    let s2 = mk_assign_use(p, pl_r, mk_str_const(p, "b"))
+    let _ = mir.add_block(p, mir.MirBlock { body: body, statements: [s2], terminator: mk_goto(p, 3), span: test_span() })
+    let op_r_ret = mk_op(p, mir.OperandKind.Copy, pl_r)
+    let _ = mir.add_block(p, mir.MirBlock { body: body, statements: [], terminator: mk_ret(p, op_r_ret), span: test_span() })
+
+    let (stats, errs) = analyze_and_check(p)
+    assert errs.is_empty()
+    assert verify.verify(p).is_empty()
+    assert stats.reverted_branch_moves == 1
+    assert p.operands[op_x_then].kind == mir.OperandKind.Copy
+    assert p.operands[op_r_ret].kind == mir.OperandKind.Move
+}
+
+test "hand-built MIR detects entry-block param loop, untouched return mut param, double drop, and projected move" {
+    let tt = types.type_table_new()
+    // 1. Entry-block loop moving a MutPlace param without reinit -> InconsistentJoin + DoubleMove + UninitMutParamAtReturn.
+    let mut p1 = make_body_program(tt, "entry_loop", types.TY_UNIT, 2)
+    let b1: i64 = 0
+    let (_, c1) = mk_local(p1, b1, "c", types.TY_BOOL, mir.LocalOrigin.Param, false)
+    let (_, m1) = mk_local(p1, b1, "m", types.TY_STR, mir.LocalOrigin.Param, true)
+    let (_, y1) = mk_local(p1, b1, "y", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let _ = mir.add_block(p1, mir.MirBlock { body: b1, statements: [mk_assign_use(p1, y1, mk_op(p1, mir.OperandKind.Move, m1))], terminator: mk_branch(p1, mk_op(p1, mir.OperandKind.Copy, c1), 0, 1), span: test_span() })
+    let _ = mir.add_block(p1, mir.MirBlock { body: b1, statements: [], terminator: mk_ret(p1, mir.NO_ID), span: test_span() })
+    let errs1 = check_program(p1)
+    assert has_err_kind(errs1, OwnErrorKind.InconsistentJoin)
+    assert has_err_kind(errs1, OwnErrorKind.DoubleMove)
+    assert has_err_kind(errs1, OwnErrorKind.UninitMutParamAtReturn)
+
+    // 2. Double drop and assign to borrowed param.
+    let mut p2 = make_body_program(tt, "double_drop", types.TY_UNIT, 1)
+    let b2: i64 = 0
+    let (_, bp) = mk_local(p2, b2, "bp", types.TY_STR, mir.LocalOrigin.Param, false)
+    let (_, x2) = mk_local(p2, b2, "x", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let st_init = mk_assign_use(p2, x2, mk_str_const(p2, "v"))
+    let st_d1 = mir.add_statement(p2, mir.MirStatement { kind: mir.StatementKind.Drop, place: x2, value: -1, call: -1, span: test_span() })
+    let st_d2 = mir.add_statement(p2, mir.MirStatement { kind: mir.StatementKind.Drop, place: x2, value: -1, call: -1, span: test_span() })
+    let st_bad_assign = mk_assign_use(p2, bp, mk_str_const(p2, "nope"))
+    let _ = mir.add_block(p2, mir.MirBlock { body: b2, statements: [st_init, st_d1, st_d2, st_bad_assign], terminator: mk_ret(p2, mir.NO_ID), span: test_span() })
+    let errs2 = check_program(p2)
+    assert has_err_kind(errs2, OwnErrorKind.DoubleDrop)
+    assert has_err_kind(errs2, OwnErrorKind.AssignToBorrowedParam)
+
+    // 3. Projected place Move and Drop rejected.
+    let mut tt3 = types.type_table_new()
+    let tup_ty = types.type_tuple(tt3, [types.TY_STR, types.TY_I64])
+    let mut p3 = make_body_program(tt3, "proj_move", types.TY_UNIT, 0)
+    let b3: i64 = 0
+    let (tup_loc, tup_pl) = mk_local(p3, b3, "t", tup_ty, mir.LocalOrigin.Binding, false)
+    let (_, dst_pl) = mk_local(p3, b3, "d", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let pr0 = mir.add_projection(p3, mir.MirProjection { kind: mir.ProjectionKind.TupleIndex, index: 0, variant: -1, definition: -1, ty: types.TY_STR, span: test_span() })
+    let proj_pl = mir.add_place(p3, mir.MirPlace { local: tup_loc, projections: [pr0], ty: types.TY_STR, span: test_span() })
+    let tup_rv = mir.add_value(p3, mir.MirRvalue { kind: mir.RvalueKind.Tuple, ty: tup_ty, operands: [mk_str_const(p3, "a"), mk_int_const(p3, "1")], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: test_span() })
+    let st_tup = mir.add_statement(p3, mir.MirStatement { kind: mir.StatementKind.Assign, place: tup_pl, value: tup_rv, call: -1, span: test_span() })
+    let st_pmove = mk_assign_use(p3, dst_pl, mk_op(p3, mir.OperandKind.Move, proj_pl))
+    let st_pdrop = mir.add_statement(p3, mir.MirStatement { kind: mir.StatementKind.Drop, place: proj_pl, value: -1, call: -1, span: test_span() })
+    let _ = mir.add_block(p3, mir.MirBlock { body: b3, statements: [st_tup, st_pmove, st_pdrop], terminator: mk_ret(p3, mir.NO_ID), span: test_span() })
+    let errs3 = check_program(p3)
+    assert has_err_kind(errs3, OwnErrorKind.MoveOfProjectedPlace)
+    assert has_err_kind(errs3, OwnErrorKind.DropOfProjectedPlace)
+}
+
+test "same-statement multi-use splits shared operand and distinguishes whole vs projected write" {
+    let mut tt = types.type_table_new()
+    let pair_ty = types.type_tuple(tt, [types.TY_STR, types.TY_STR])
+    let mut p = make_body_program(tt, "split_pair", pair_ty, 0)
+    let body: i64 = 0
+    let (_, pl_x) = mk_local(p, body, "x", types.TY_STR, mir.LocalOrigin.Binding, true)
+    let (_, pl_out) = mk_local(p, body, "out", pair_ty, mir.LocalOrigin.Binding, false)
+    let s1 = mk_assign_use(p, pl_x, mk_str_const(p, "shared"))
+    // Intentionally reuse the exact same OperandId twice in one Tuple rvalue!
+    let shared_op = mk_op(p, mir.OperandKind.Copy, pl_x)
+    let rv = mir.add_value(p, mir.MirRvalue {
+        kind: mir.RvalueKind.Tuple,
+        ty: pair_ty,
+        operands: [shared_op, shared_op],
+        indices: [],
+        unary_op: ast.UnaryOp.Not,
+        binary_op: ast.BinaryOp.Add,
+        checked: false,
+        definition: -1,
+        variant: -1,
+        span: test_span(),
+    })
+    let s2 = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: pl_out, value: rv, call: -1, span: test_span() })
+    let _ = mir.add_block(p, mir.MirBlock { body: body, statements: [s1, s2], terminator: mk_ret(p, mk_op(p, mir.OperandKind.Copy, pl_out)), span: test_span() })
+
+    let (stats, errs) = analyze_and_check(p)
+    assert errs.is_empty()
+    assert verify.verify(p).is_empty()
+    assert stats.split_operands == 1
+    let op0 = p.values[rv].operands[0]
+    let op1 = p.values[rv].operands[1]
+    assert op0 != op1
+    assert p.operands[op0].kind == mir.OperandKind.Copy
+    assert p.operands[op1].kind == mir.OperandKind.Move
+}
+
+test "branch-local Uninit|Owned join is allowed when dead and rejected when read" {
+    let tt = types.type_table_new()
+    let mut p = make_body_program(tt, "maybe_init", types.TY_UNIT, 1)
+    let body: i64 = 0
+    let (_, pl_c) = mk_local(p, body, "c", types.TY_BOOL, mir.LocalOrigin.Param, false)
+    let (_, pl_x) = mk_local(p, body, "x", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let _ = mir.add_block(p, mir.MirBlock { body: body, statements: [], terminator: mk_branch(p, mk_op(p, mir.OperandKind.Copy, pl_c), 1, 2), span: test_span() })
+    let _ = mir.add_block(p, mir.MirBlock { body: body, statements: [mk_assign_use(p, pl_x, mk_str_const(p, "only_then"))], terminator: mk_goto(p, 3), span: test_span() })
+    let _ = mir.add_block(p, mir.MirBlock { body: body, statements: [], terminator: mk_goto(p, 3), span: test_span() })
+    let _ = mir.add_block(p, mir.MirBlock { body: body, statements: [], terminator: mk_ret(p, mir.NO_ID), span: test_span() })
+
+    // Dead after join: valid (0 errors).
+    assert check_program(p).is_empty()
+
+    // Read after join: UseOfUninitialized (NOT InconsistentJoin).
+    let (_, pl_z) = mk_local(p, body, "z", types.TY_STR, mir.LocalOrigin.Binding, false)
+    p.blocks[3].statements = [mk_assign_use(p, pl_z, mk_op(p, mir.OperandKind.Copy, pl_x))]
+    let errs = check_program(p)
+    assert errs.len == 1
+    let e0 = errs[0]
+    assert e0.kind == OwnErrorKind.UseOfUninitialized
+}
+
+test "entry initialization and terminal moves preserve ownership errors" {
+    let tt = types.type_table_new()
+    let mut p = make_body_program(tt, "terminal", types.TY_UNIT, 0)
+    let (_, x) = mk_local(p, 0, "x", types.TY_STR, mir.LocalOrigin.Binding, true)
+    let (_, y) = mk_local(p, 0, "y", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let init = mk_assign_use(p, x, mk_str_const(p, "value"))
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [init], terminator: mk_goto(p, 1), span: test_span() })
+    let move_x = mk_op(p, mir.OperandKind.Move, x)
+    let read_x = mk_op(p, mir.OperandKind.Copy, x)
+    let use_move = mk_assign_use(p, y, move_x)
+    let use_after = mk_assign_use(p, y, read_x)
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [use_move, use_after], terminator: mk_ret(p, mir.NO_ID), span: test_span() })
+    let errors = check_program(p)
+    assert errors.len == 1
+    let e = errors[0]
+    assert e.kind == OwnErrorKind.UseAfterMove
+
+    // An entry read before the write must not be treated as initialized.
+    p.blocks[0].statements = [use_after, init]
+    p.blocks[1].statements = []
+    let errors2 = check_program(p)
+    assert errors2.len == 1
+    let e2 = errors2[0]
+    assert e2.kind == OwnErrorKind.UseOfUninitialized
+}
+
+test "forward CFG keeps an earlier use live until a later terminal use" {
+    let tt = types.type_table_new()
+    let mut p = make_body_program(tt, "forward_uses", types.TY_UNIT, 0)
+    let (_, x) = mk_local(p, 0, "x", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let (_, y) = mk_local(p, 0, "y", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let (_, z) = mk_local(p, 0, "z", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [mk_assign_use(p, x, mk_str_const(p, "x"))], terminator: mk_goto(p, 1), span: test_span() })
+    let first = mk_op(p, mir.OperandKind.Copy, x)
+    let last = mk_op(p, mir.OperandKind.Copy, x)
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [mk_assign_use(p, y, first)], terminator: mk_goto(p, 2), span: test_span() })
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [], terminator: mk_goto(p, 3), span: test_span() })
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [mk_assign_use(p, z, last)], terminator: mk_ret(p, mir.NO_ID), span: test_span() })
+    let (_, errors) = analyze_and_check(p)
+    assert errors.is_empty()
+    assert p.operands[first].kind == mir.OperandKind.Copy
+    assert p.operands[last].kind == mir.OperandKind.Move
+}
+
+test "entry and terminal uses retain their liveness across branches" {
+    let tt = types.type_table_new()
+    let mut p = make_body_program(tt, "entry_terminal", types.TY_STR, 1)
+    let (_, c) = mk_local(p, 0, "c", types.TY_BOOL, mir.LocalOrigin.Param, false)
+    let (_, x) = mk_local(p, 0, "x", types.TY_STR, mir.LocalOrigin.Binding, true)
+    let (_, y) = mk_local(p, 0, "y", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let first = mk_op(p, mir.OperandKind.Copy, x)
+    let last = mk_op(p, mir.OperandKind.Copy, x)
+    let init = mk_assign_use(p, x, mk_str_const(p, "x"))
+    let use_first = mk_assign_use(p, y, first)
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [init, use_first], terminator: mk_branch(p, mk_op(p, mir.OperandKind.Copy, c), 1, 2), span: test_span() })
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [], terminator: mk_goto(p, 3), span: test_span() })
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [], terminator: mk_goto(p, 3), span: test_span() })
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [], terminator: mk_ret(p, last), span: test_span() })
+    let (_, errors) = analyze_and_check(p)
+    assert errors.is_empty()
+    assert p.operands[first].kind == mir.OperandKind.Copy
+    assert p.operands[last].kind == mir.OperandKind.Move
+
+    // A redefinition in one branch changes the problem and must use CFG analysis.
+    p.blocks[1].statements = [mk_assign_use(p, x, mk_str_const(p, "new"))]
+    p.operands[first].kind = mir.OperandKind.Copy
+    p.operands[last].kind = mir.OperandKind.Copy
+    let (_, errors2) = analyze_and_check(p)
+    assert errors2.is_empty()
+    assert p.operands[first].kind == mir.OperandKind.Copy
+}
+
+test "asymmetric move is reverted before a join with a trapping successor" {
+    let tt = types.type_table_new()
+    let mut p = make_body_program(tt, "join_before_trap", types.TY_UNIT, 1)
+    let (_, c) = mk_local(p, 0, "c", types.TY_BOOL, mir.LocalOrigin.Param, false)
+    let (_, x) = mk_local(p, 0, "x", types.TY_STR, mir.LocalOrigin.Binding, true)
+    let (_, y) = mk_local(p, 0, "y", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let init = mk_assign_use(p, x, mk_str_const(p, "x"))
+    let op = mk_op(p, mir.OperandKind.Copy, x)
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [init], terminator: mk_branch(p, mk_op(p, mir.OperandKind.Copy, c), 1, 2), span: test_span() })
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [mk_assign_use(p, y, op)], terminator: mk_goto(p, 3), span: test_span() })
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [], terminator: mk_goto(p, 3), span: test_span() })
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [], terminator: mk_branch(p, mk_op(p, mir.OperandKind.Copy, c), 4, 5), span: test_span() })
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [mk_assign_use(p, x, mk_str_const(p, "new"))], terminator: mk_ret(p, mir.NO_ID), span: test_span() })
+    let trap = mir.add_terminator(p, mir.MirTerminator { kind: mir.TerminatorKind.Trap, operand: mir.NO_ID, target0: mir.NO_ID, target1: mir.NO_ID, text: "halt", trap_code: "E3099", cases: [], span: test_span() })
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [], terminator: trap, span: test_span() })
+    let (stats, errors) = analyze_and_check(p)
+    assert errors.is_empty()
+    assert stats.reverted_branch_moves > 0
+    assert p.operands[op].kind == mir.OperandKind.Copy
+    // Reinitializing at the join does not remove its incoming inconsistency.
+    p.blocks[3].statements = [mk_assign_use(p, x, mk_str_const(p, "join"))]
+    p.operands[op].kind = mir.OperandKind.Copy
+    let (stats2, errors2) = analyze_and_check(p)
+    assert errors2.is_empty()
+    assert stats2.reverted_branch_moves > 0
+    assert p.operands[op].kind == mir.OperandKind.Copy
+}
+
+test "two-block loop, trap-only mut param branch, call move+mut conflict, and unreachable block" {
+    let tt = types.type_table_new()
+    // 1. Two-block loop where x is read only in bb1 and bb2 loops back to bb1: mark_program MUST keep Copy(x).
+    let mut p1 = make_body_program(tt, "two_blk_loop", types.TY_UNIT, 1)
+    let b1: i64 = 0
+    let (_, c1) = mk_local(p1, b1, "c", types.TY_BOOL, mir.LocalOrigin.Param, false)
+    let (_, x1) = mk_local(p1, b1, "x", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let (_, y1) = mk_local(p1, b1, "y", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let _ = mir.add_block(p1, mir.MirBlock { body: b1, statements: [mk_assign_use(p1, x1, mk_str_const(p1, "loop"))], terminator: mk_goto(p1, 1), span: test_span() })
+    let op_loop_x = mk_op(p1, mir.OperandKind.Copy, x1)
+    let _ = mir.add_block(p1, mir.MirBlock { body: b1, statements: [mk_assign_use(p1, y1, op_loop_x)], terminator: mk_goto(p1, 2), span: test_span() })
+    let _ = mir.add_block(p1, mir.MirBlock { body: b1, statements: [], terminator: mk_branch(p1, mk_op(p1, mir.OperandKind.Copy, c1), 1, 3), span: test_span() })
+    let _ = mir.add_block(p1, mir.MirBlock { body: b1, statements: [], terminator: mk_ret(p1, mir.NO_ID), span: test_span() })
+    let (_, errs1) = analyze_and_check(p1)
+    assert errs1.is_empty()
+    assert verify.verify(p1).is_empty()
+    assert p1.operands[op_loop_x].kind == mir.OperandKind.Copy
+
+    // 2. MutPlace param consumed in one branch of a trap-ending function (no Return block): join remains consistent.
+    let mut p2 = make_body_program(tt, "trap_mut_branch", types.TY_UNIT, 2)
+    let b2: i64 = 0
+    let (_, c2) = mk_local(p2, b2, "c", types.TY_BOOL, mir.LocalOrigin.Param, false)
+    let (_, m2) = mk_local(p2, b2, "m", types.TY_STR, mir.LocalOrigin.Param, true)
+    let (_, y2) = mk_local(p2, b2, "y", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let _ = mir.add_block(p2, mir.MirBlock { body: b2, statements: [], terminator: mk_branch(p2, mk_op(p2, mir.OperandKind.Copy, c2), 1, 2), span: test_span() })
+    let op_m_then = mk_op(p2, mir.OperandKind.Copy, m2)
+    let _ = mir.add_block(p2, mir.MirBlock { body: b2, statements: [mk_assign_use(p2, y2, op_m_then)], terminator: mk_goto(p2, 3), span: test_span() })
+    let _ = mir.add_block(p2, mir.MirBlock { body: b2, statements: [], terminator: mk_goto(p2, 3), span: test_span() })
+    let trap_t = mir.add_terminator(p2, mir.MirTerminator { kind: mir.TerminatorKind.Trap, operand: mir.NO_ID, target0: mir.NO_ID, target1: mir.NO_ID, text: "halt", trap_code: "E3099", cases: [], span: test_span() })
+    let _ = mir.add_block(p2, mir.MirBlock { body: b2, statements: [], terminator: trap_t, span: test_span() })
+    let (_, errs2) = analyze_and_check(p2)
+    assert errs2.is_empty()
+    assert p2.operands[op_m_then].kind == mir.OperandKind.Copy
+
+    // 3. Call passing move(x) and mut x in the same call -> UseAfterMove detected.
+    let mut tt3 = types.type_table_new()
+    let fn_ty = types.type_fn(tt3, [types.TY_STR, types.TY_STR], types.TY_UNIT)
+    let mut p3 = make_body_program(tt3, "call_move_mut", types.TY_UNIT, 0)
+    let b3: i64 = 0
+    let sig3 = mir.add_signature(p3, mir.MirSignature { ty: fn_ty, mut_params: [true, false] })
+    let callee_b = mir.add_body(p3, mir.MirBody {
+        signature: sig3, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0,
+        param_count: 2, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0,
+        name: "callee", ret_ty: types.TY_UNIT, entry: 1, span: test_span(),
+    })
+    let (_, cp0) = mk_local(p3, callee_b, "a", types.TY_STR, mir.LocalOrigin.Param, true)
+    let (_, cp1) = mk_local(p3, callee_b, "b", types.TY_STR, mir.LocalOrigin.Param, false)
+    let _ = cp0
+    let _ = cp1
+    // Fix entry block indices: add block 0 for b3, block 1 for callee_b.
+    let (_, x3) = mk_local(p3, b3, "x", types.TY_STR, mir.LocalOrigin.Binding, true)
+    let (_, r3) = mk_local(p3, b3, "r", types.TY_UNIT, mir.LocalOrigin.Temp, false)
+    let a_mut = mir.add_call_argument(p3, mir.MirCallArgument { kind: mir.CallArgumentKind.MutPlace, id: x3, span: test_span() })
+    let a_mov = mir.add_call_argument(p3, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: mk_op(p3, mir.OperandKind.Move, x3), span: test_span() })
+    let call_id = mir.add_call(p3, mir.MirCall { signature: sig3, callee_kind: mir.CalleeKind.DirectBody, callee: callee_b, args: [a_mut, a_mov], span: test_span() })
+    let st_init3 = mk_assign_use(p3, x3, mk_str_const(p3, "v"))
+    let st_call3 = mir.add_statement(p3, mir.MirStatement { kind: mir.StatementKind.Call, place: r3, value: -1, call: call_id, span: test_span() })
+    let _ = mir.add_block(p3, mir.MirBlock { body: b3, statements: [st_init3, st_call3], terminator: mk_ret(p3, mir.NO_ID), span: test_span() })
+    let _ = mir.add_block(p3, mir.MirBlock { body: callee_b, statements: [], terminator: mk_ret(p3, mir.NO_ID), span: test_span() })
+    let errs3 = check_program(p3)
+    assert has_err_kind(errs3, OwnErrorKind.UseAfterMove)
+
+    // 4. Unreachable dead block with bad move does not poison reachable blocks.
+    let mut p4 = make_body_program(tt, "unreach", types.TY_STR, 0)
+    let b4: i64 = 0
+    let (_, x4) = mk_local(p4, b4, "x", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let (_, y4) = mk_local(p4, b4, "y", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let _ = mir.add_block(p4, mir.MirBlock { body: b4, statements: [mk_assign_use(p4, x4, mk_str_const(p4, "live"))], terminator: mk_goto(p4, 2), span: test_span() })
+    // bb1 is unreachable and jumps into bb2 after moving x4.
+    let _ = mir.add_block(p4, mir.MirBlock { body: b4, statements: [mk_assign_use(p4, y4, mk_op(p4, mir.OperandKind.Move, x4))], terminator: mk_goto(p4, 2), span: test_span() })
+    let _ = mir.add_block(p4, mir.MirBlock { body: b4, statements: [], terminator: mk_ret(p4, mk_op(p4, mir.OperandKind.Move, x4)), span: test_span() })
+    assert check_program(p4).is_empty()
+}
+
+
+
+test "call cannot move a local while a shared argument borrows it" {
+    let mut tt = types.type_table_new()
+    let fn_ty = types.type_fn(tt, [types.TY_STR, types.TY_STR], types.TY_UNIT)
+    let mut p = make_body_program(tt, "borrow_and_move", types.TY_UNIT, 0)
+    let (_, x) = mk_local(p, 0, "x", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let (_, y) = mk_local(p, 0, "y", types.TY_STR, mir.LocalOrigin.Binding, false)
+    let (_, result) = mk_local(p, 0, "result", types.TY_UNIT, mir.LocalOrigin.Temp, false)
+    let sig = mir.add_signature(p, mir.MirSignature { ty: fn_ty, mut_params: [false, false] })
+    let def = mir.add_callable_def(p, mir.MirCallableDef { kind: mir.CalleeKind.Builtin, id: mir.BUILTIN_PRINT, signature: sig })
+    let shared = mir.add_call_argument(p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: mk_op(p, mir.OperandKind.Borrow, x), span: test_span() })
+    let moving = mir.add_call_argument(p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: mk_op(p, mir.OperandKind.Move, x), span: test_span() })
+    let call = mir.add_call(p, mir.MirCall { signature: sig, callee_kind: mir.CalleeKind.Builtin, callee: def, args: [shared, moving], span: test_span() })
+    let init_x = mk_assign_use(p, x, mk_str_const(p, "x"))
+    let init_y = mk_assign_use(p, y, mk_str_const(p, "y"))
+    let stmt = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Call, place: result, value: -1, call: call, span: test_span() })
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [init_x, init_y, stmt], terminator: mk_ret(p, mir.NO_ID), span: test_span() })
+    assert verify.verify(p).is_empty()
+    assert has_err_kind(check_program(p), OwnErrorKind.MoveWhileBorrowed)
+    p.calls[call].args = [moving, shared]
+    assert has_err_kind(check_program(p), OwnErrorKind.MoveWhileBorrowed)
+    let move_y = mk_op(p, mir.OperandKind.Move, y)
+    p.call_arguments[moving].id = move_y
+    assert check_program(p).is_empty()
+}
+
+test "call cannot move a parent while borrowing its field" {
+    let mut tt = types.type_table_new()
+    let box_ty = types.type_struct(tt, "Box", [])
+    let fn_ty = types.type_fn(tt, [types.TY_STR, box_ty], types.TY_UNIT)
+    let mut p = make_body_program(tt, "borrow_field", types.TY_UNIT, 0)
+    p.field_types.push(types.TY_STR)
+    let def = mir.add_definition(p, mir.MirAggregateDef { kind: mir.AggregateKind.Struct, ty: box_ty, fields_start: 0, fields_len: 1, variants_start: 0, variants_len: 0 })
+    let (_, root) = mk_local(p, 0, "box", box_ty, mir.LocalOrigin.Binding, false)
+    let (_, result) = mk_local(p, 0, "result", types.TY_UNIT, mir.LocalOrigin.Temp, false)
+    let projection = mir.add_projection(p, mir.MirProjection { kind: mir.ProjectionKind.Field, index: 0, variant: -1, definition: def, ty: types.TY_STR, span: test_span() })
+    let root_place = p.places[root]
+    let field = mir.add_place(p, mir.MirPlace { local: root_place.local, projections: [projection], ty: types.TY_STR, span: test_span() })
+    let val = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Struct, ty: box_ty, operands: [mk_str_const(p, "v")], indices: [0], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: def, variant: -1, span: test_span() })
+    let init = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: root, value: val, call: -1, span: test_span() })
+    let sig = mir.add_signature(p, mir.MirSignature { ty: fn_ty, mut_params: [false, false] })
+    let target = mir.add_callable_def(p, mir.MirCallableDef { kind: mir.CalleeKind.Builtin, id: mir.BUILTIN_PRINT, signature: sig })
+    let shared = mir.add_call_argument(p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: mk_op(p, mir.OperandKind.Borrow, field), span: test_span() })
+    let moved = mir.add_call_argument(p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: mk_op(p, mir.OperandKind.Move, root), span: test_span() })
+    let call = mir.add_call(p, mir.MirCall { signature: sig, callee_kind: mir.CalleeKind.Builtin, callee: target, args: [shared, moved], span: test_span() })
+    let stmt = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Call, place: result, value: -1, call: call, span: test_span() })
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [init, stmt], terminator: mk_ret(p, mir.NO_ID), span: test_span() })
+    assert verify.verify(p).is_empty()
+    assert has_err_kind(check_program(p), OwnErrorKind.MoveWhileBorrowed)
+}
+
+test "make unique rejects shared borrowed parameters but permits mutable parameters" {
+    let tt = types.type_table_new()
+    let mut shared = make_body_program(tt, "shared", types.TY_UNIT, 1)
+    let (_, shared_place) = mk_local(shared, 0, "p", types.TY_STR, mir.LocalOrigin.Param, false)
+    let st_shared = mir.add_statement(shared, mir.MirStatement { kind: mir.StatementKind.MakeUnique, place: shared_place, value: -1, call: -1, span: test_span() })
+    let _ = mir.add_block(shared, mir.MirBlock { body: 0, statements: [st_shared], terminator: mk_ret(shared, mir.NO_ID), span: test_span() })
+    assert has_err_kind(check_program(shared), OwnErrorKind.MakeUniqueOfBorrowedParam)
+
+    let mut exclusive = make_body_program(tt, "exclusive", types.TY_UNIT, 1)
+    let (_, mutable_place) = mk_local(exclusive, 0, "p", types.TY_STR, mir.LocalOrigin.Param, true)
+    let st_mut = mir.add_statement(exclusive, mir.MirStatement { kind: mir.StatementKind.MakeUnique, place: mutable_place, value: -1, call: -1, span: test_span() })
+    let _ = mir.add_block(exclusive, mir.MirBlock { body: 0, statements: [st_mut], terminator: mk_ret(exclusive, mir.NO_ID), span: test_span() })
+    assert check_program(exclusive).is_empty()
+
+    let mut tt2 = types.type_table_new()
+    let box_ty = types.type_struct(tt2, "Box", [])
+    let mut projected = make_body_program(tt2, "projected", types.TY_UNIT, 1)
+    projected.field_types.push(types.TY_STR)
+    let def = mir.add_definition(projected, mir.MirAggregateDef { kind: mir.AggregateKind.Struct, ty: box_ty, fields_start: 0, fields_len: 1, variants_start: 0, variants_len: 0 })
+    let (root, _) = mk_local(projected, 0, "p", box_ty, mir.LocalOrigin.Param, false)
+    let projection = mir.add_projection(projected, mir.MirProjection { kind: mir.ProjectionKind.Field, index: 0, variant: -1, definition: def, ty: types.TY_STR, span: test_span() })
+    let field = mir.add_place(projected, mir.MirPlace { local: root, projections: [projection], ty: types.TY_STR, span: test_span() })
+    let st_field = mir.add_statement(projected, mir.MirStatement { kind: mir.StatementKind.MakeUnique, place: field, value: -1, call: -1, span: test_span() })
+    let _ = mir.add_block(projected, mir.MirBlock { body: 0, statements: [st_field], terminator: mk_ret(projected, mir.NO_ID), span: test_span() })
+    assert has_err_kind(check_program(projected), OwnErrorKind.MakeUniqueOfBorrowedParam)
+}

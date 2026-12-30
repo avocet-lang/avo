@@ -6,16 +6,16 @@ use std.io
 use std.path
 use std.process
 use std.time
-use diag
-use source
-use mir
-use types
-use layout
-use release
-use interp
+use base.diag
+use base.source
+use ir.mir
+use sema.types
+use codegen.layout
+use codegen.release
+use interpreter.interp
 use driver
-use emit_c
-use emit_c_core
+use codegen.emit_c
+use codegen.emit_c_core
 
 // Limits of the programs that Avo starts. The compiler also needs a bound for its messages.
 const COMPILE_MS: i64 = 1800000

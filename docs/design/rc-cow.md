@@ -7,10 +7,10 @@
 
 Week 14는 `own`·`own_borrow`·`own_alias`가 산출한 소유권·빌림·공유 분석을 실제 명시적 참조 계수(RC) 및 Copy-on-Write(COW) MIR로 낮추고, 변환 결과의 모든 제어 흐름 경로에서 소유권 균형과 변경 유일성을 정적·동적으로 검증한다.
 
-- `src/mir.avo`: 두 위치 형식의 `StatementKind.Dup` (`dup _dst = _src`; `place`는 투영 없는 소유 목적지 지역, `value`는 원본 `place` ID), `Drop`, `MakeUnique` 표현 및 결정적 덤프.
-- `src/own_rc.avo`: 입력 `MirProgram`을 변경하지 않고 새 `MirProgram`을 생성하는 `insert_rc(p, borrow)` 패스.
-- `src/own_rc_verify.avo`: 변환 후 MIR의 구조·명령 타입·피연산자 형태·모든 CFG 경로의 소유권 균형·`MakeUnique` 전제 조건·스토리지 스코프(M-06)를 검사하는 `verify_rc_program(p)`.
-- `src/interp_val.avo`, `src/interp.avo`: 세대 번호(`gen`)와 활성 객체 수(`live_objects`)를 추적하는 RC 검사 모드(`rc_checked_options()`, `avo interp --rc [--test]`).
+- `src/ir/mir.avo`: 두 위치 형식의 `StatementKind.Dup` (`dup _dst = _src`; `place`는 투영 없는 소유 목적지 지역, `value`는 원본 `place` ID), `Drop`, `MakeUnique` 표현 및 결정적 덤프.
+- `src/ownership/own_rc.avo`: 입력 `MirProgram`을 변경하지 않고 새 `MirProgram`을 생성하는 `insert_rc(p, borrow)` 패스.
+- `src/ownership/own_rc_verify.avo`: 변환 후 MIR의 구조·명령 타입·피연산자 형태·모든 CFG 경로의 소유권 균형·`MakeUnique` 전제 조건·스토리지 스코프(M-06)를 검사하는 `verify_rc_program(p)`.
+- `src/interpreter/interp_val.avo`, `src/interpreter/interp.avo`: 세대 번호(`gen`)와 활성 객체 수(`live_objects`)를 추적하는 RC 검사 모드(`rc_checked_options()`, `avo interp --rc [--test]`).
 - `src/main.avo`: `avo rc <file>` (변환 + `verify_rc_program` + MIR 덤프)와 `avo interp --rc [--test] <file>` CLI.
 
 ## 소유권 계약과 MIR 표현
@@ -25,7 +25,7 @@ Week 14는 `own`·`own_borrow`·`own_alias`가 산출한 소유권·빌림·공�
    - 소유 소비 위치(대입 `Use`, 집합체/컬렉션/래퍼 구성, `list.push`/`list.insert` 원소 인자, `Return`)의 힙 `Copy`는 `dup _tmp = <src>` + `move(_tmp)`로 변환한다.
    - 비소비 읽기 위치(비교, `.len`, 인덱스/키, 일반 호출 값 인자, 분기/스위치 조건 등)의 힙 `Copy`는 계수 증가 없는 `Borrow`로 낮춘다.
 
-## `src/own_rc.avo` 변환 규칙
+## `src/ownership/own_rc.avo` 변환 규칙
 
 1. **입력 불변성과 연속 ID 보존**: 본문별 `locals`와 `blocks`를 연속 구간으로 재구성하고, 새로 추가되는 임시 지역과 간선 분할 블록도 본문 범위에 맞춘다. 도달 불가 블록은 빈 `Unreachable` 블록으로 내보낸다.
 2. **선형 시간 CFG 분석**:
@@ -43,7 +43,7 @@ Week 14는 `own`·`own_borrow`·`own_alias`가 산출한 소유권·빌림·공�
      - `MutBuiltinMethod`: 대상 경로 `P`에 `MakeUnique`
      - `MutCallArg`: 투영된 `mut` 인자의 부모 경로 `parent(P)`에 `MakeUnique`
 
-## `src/own_rc_verify.avo` 변환 후 검증기
+## `src/ownership/own_rc_verify.avo` 변환 후 검증기
 
 `verify_rc_program(p)`는 다음 불변식을 모든 도달 가능 블록과 CFG 경로에서 검사한다.
 
@@ -59,8 +59,8 @@ Week 14는 `own`·`own_borrow`·`own_alias`가 산출한 소유권·빌림·공�
 
 `interp.rc_checked_options()` (`avo interp --rc [--test]`)는 일반 인터프리터의 암묵적 수명 정리와 암묵적 COW를 모두 비활성화하고 명시적 RC 명령만으로 프로그램을 실행한다.
 
-1. **세대 기반 아레나 추적 (`src/interp_val.avo`)**: 모든 힙 객체와 값 핸들에 단조 증가 세대 번호(`gen`)와 활성 객체 카운터(`live_objects`)를 유지해 슬롯 재사용 이후의 오래된 핸들 접근(해제 후 사용, UAF)과 이중 해제를 검출한다.
-2. **명시적 RC 강제 (`src/interp.avo`)**:
+1. **세대 기반 아레나 추적 (`src/interpreter/interp_val.avo`)**: 모든 힙 객체와 값 핸들에 단조 증가 세대 번호(`gen`)와 활성 객체 카운터(`live_objects`)를 유지해 슬롯 재사용 이후의 오래된 핸들 접근(해제 후 사용, UAF)과 이중 해제를 검출한다.
+2. **명시적 RC 강제 (`src/interpreter/interp.avo`)**:
    - `build_temp_kills` 및 `StorageDead` 암묵적 해제를 비활성화하고, 소유 힙 지역이 `Drop` 없이 덮어써지거나 `StorageLive`/`StorageDead` 또는 `Return`에 도달하면 즉시 누수(`RC leak`) 오류를 보고한다.
    - 미변환 힙 `Copy`와 소비 위치 `Borrow`를 거부하며, 비소비 `Borrow`는 계수를 올리지 않고 원본 생존 여부만 확인한다.
    - 투영 대입, 변경 내장 메서드, 투영 `MutPlace` 인자는 암묵적 COW 복사를 금지하고 경로 상 모든 객체가 `rc == 1`인지 단언한다(`shared heap object` 오류).

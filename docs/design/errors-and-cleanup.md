@@ -2,7 +2,7 @@
 
 - **상태**: 구현됨 (Week 24). Linux에서 검증했고 Windows에서는 실행하지 못했다.
 - **기준**: [명세 §4–5](../spec.md#4-error-handling--null-safety), [실행 순서](execution-order.md), [RFC-0003](../rfcs/0003-runtime-memory.md), [RFC-0005](../rfcs/0005-resources-and-pool-id.md)
-- **구현**: `src/lower.avo`, `src/check_contract.avo`(계약 절), `src/emit_c.avo`, `runtime/avo_mem.c`, `src/interp.avo`
+- **구현**: `src/ir/lower.avo`, `src/sema/check_contract.avo`(계약 절), `src/codegen/emit_c.avo`, `runtime/avo_mem.c`, `src/interpreter/interp.avo`
 
 실패를 두 가지로 나눈다. 프로그램이 다룰 수 있는 실패는 `T?`와 `Result<T, E>`의 값이고, 다룰 수 없는 실패는 프로그램을 끝낸다. 예외처럼 호출한 쪽에서 잡는 방법은 없다.
 

@@ -3,7 +3,7 @@
 - **상태**: 채택 (Week 13 설계 및 구현 계약; HIR·MIR 경로 충돌 `E2041`, 비트 병렬 공유·유일성 분석 및 변경 지점 COW 분류, RC/COW 책임 경계)
 - **작성일**: 2026-12-29
 - **기준**: [명세 §3](../spec.md#3-memory-model--aliasing-rules-mvs--perceus), [RFC-0001](../rfcs/0001-compiler-architecture.md), [소유권 모델](ownership-model.md), [빌림과 생명주기](borrow-and-lifetime.md), [값 의미론](value-semantics.md)
-- **구현 모듈**: `src/hir.avo`, `src/check.avo`, `src/check_expr.avo`, `src/check_safety.avo`, `src/own_alias.avo`, `src/own_borrow.avo`, `src/main.avo`
+- **구현 모듈**: `src/sema/hir.avo`, `src/sema/check.avo`, `src/sema/check_expr.avo`, `src/sema/check_safety.avo`, `src/ownership/own_alias.avo`, `src/ownership/own_borrow.avo`, `src/main.avo`
 
 ---
 
@@ -12,7 +12,7 @@
 Avocet의 메모리 모델(MVS + Perceus + COW)은 두 가지 상보적 메커니즘으로 별칭(aliasing) 문제를 해결한다.
 
 1. **컴파일 타임 배타적 가변 접근(`E2041`):** 단일 함수·메서드 호출에서 두 개 이상의 `mut` 위치(또는 `mut self` 수신자와 `mut` 인자)가 같은 메모리 경로를 겹쳐 가리키는 호출을 정적으로 거부한다.
-2. **값 공유와 변경 시 복사(COW) + 정적 유일성 분석:** 일반 대입·인자 전달·컨테이너 저장은 힙 객체를 참조 계수로 공유하며, 변경이 일어날 때 공유된 경로만 복사해 논리적 독립성을 보존한다. Week 13의 공유·유일성 분석(`src/own_alias.avo`)은 각 힙 변경 지점이 정적으로 유일 소유(`Unique`)인지 공유 가능(`MayShare`)인지 판별해 Week 14의 `MakeUnique` 삽입 계약을 제공한다.
+2. **값 공유와 변경 시 복사(COW) + 정적 유일성 분석:** 일반 대입·인자 전달·컨테이너 저장은 힙 객체를 참조 계수로 공유하며, 변경이 일어날 때 공유된 경로만 복사해 논리적 독립성을 보존한다. Week 13의 공유·유일성 분석(`src/ownership/own_alias.avo`)은 각 힙 변경 지점이 정적으로 유일 소유(`Unique`)인지 공유 가능(`MayShare`)인지 판별해 Week 14의 `MakeUnique` 삽입 계약을 제공한다.
 
 ---
 
@@ -78,13 +78,13 @@ Avocet의 메모리 모델(MVS + Perceus + COW)은 두 가지 상보적 메커�
 
 ### 2.3 HIR과 MIR의 이중 검사 역할 및 계산량
 
-- **HIR (`src/check_safety.avo`, `src/check_expr.avo`):** `avo check` 단계에서 모든 호출(`CallFn`, `CallMethod`, `CallTrait`, 교차 모듈 호출, 제네릭 함수/메서드 본문)에 대해 `E2041`을 검사한다. `src/check.avo`는 모든 모듈의 `const` 선언을 역순(의존 모듈 우선)으로 먼저 평가한 뒤 본문을 검사하므로 교차 모듈 상수(`lib.K0`)도 항상 해석된다.
-- **MIR (`src/own_alias.avo`, `src/own_borrow.avo`):** lowering과 소유권 표시를 마친 MIR에 대해 `MirPlace` 기준으로 `E2041`을 다시 검증한다. `avo own`과 `avo interp --own`이 이를 소비한다.
+- **HIR (`src/sema/check_safety.avo`, `src/sema/check_expr.avo`):** `avo check` 단계에서 모든 호출(`CallFn`, `CallMethod`, `CallTrait`, 교차 모듈 호출, 제네릭 함수/메서드 본문)에 대해 `E2041`을 검사한다. `src/sema/check.avo`는 모든 모듈의 `const` 선언을 역순(의존 모듈 우선)으로 먼저 평가한 뒤 본문을 검사하므로 교차 모듈 상수(`lib.K0`)도 항상 해석된다.
+- **MIR (`src/ownership/own_alias.avo`, `src/ownership/own_borrow.avo`):** lowering과 소유권 표시를 마친 MIR에 대해 `MirPlace` 기준으로 `E2041`을 다시 검증한다. `avo own`과 `avo interp --own`이 이를 소비한다.
 - **선형 시간 보장:** 두 계층 모두 호출 내 `mut` 인자들을 루트 지역 ID별 연결 리스트(HIR은 해시 맵 헤드, MIR은 스탬프 배열 헤드)로 묶어 서로 다른 변수를 가진 많은 `mut` 인자 사이에서 제곱 비교가 발생하지 않는다.
 
 ---
 
-## 3. 공유 소유권과 유일성 분석 (`src/own_alias.avo`)
+## 3. 공유 소유권과 유일성 분석 (`src/ownership/own_alias.avo`)
 
 ### 3.1 분석의 목표
 
@@ -140,7 +140,7 @@ Avocet의 메모리 모델(MVS + Perceus + COW)은 두 가지 상보적 메커�
 
 ### 3.4 선형 시간 알고리즘 (비트 병렬 + 희소 작업 목록)
 
-`src/own_alias.avo`는 `src/own_borrow.avo`가 본문마다 한 번 생성한 CFG(`BorrowCfg`: 도달 가능성, 인접 리스트, RPO 순서)를 그대로 공유한다.
+`src/ownership/own_alias.avo`는 `src/ownership/own_borrow.avo`가 본문마다 한 번 생성한 CFG(`BorrowCfg`: 도달 가능성, 인접 리스트, RPO 순서)를 그대로 공유한다.
 
 1. 블록별 1회 선형 순회로 각 블록의 기호적 전이 요약(`SYM_SHARE`, `SYM_UNIQUE`, `SYM_FROM(u)`), 교차 블록 `Move` 간선 `(b, u -> v)`, 및 생존성용 `ue_gen`/`def_kill`을 수집한다.
 2. 단일 블록에서만 쓰이는 지역은 CFG 고정점 계산에서 완전히 제외한다.
@@ -156,9 +156,9 @@ L6 소유권 파이프라인과 런타임 사이의 책임은 다음과 같이 �
 
 | 단계 / 계층 | 책임 | 입력 → 출력 | 하지 않는 일 |
 | --- | --- | --- | --- |
-| **Week 11 (`src/own.avo`)** | 소유권 분류(`ScalarCopy`/`OwnedHeap`/`BorrowedParam`/`MutPlace`), 마지막 사용 `Move` 승격, 읽기 전용 `Borrow` 표시, 4비트 합류 상태 불변식 검사 | 검증된 MIR → 표시된 MIR + 내부 불변식 검증 | 사용자 `E2041` 진단, 공유·유일성 분석, `Dup`/`Drop`/`MakeUnique` 삽입 |
-| **Week 12 (`src/own_borrow.avo`, `src/verify.avo` M-06)** | `StorageLive`/`StorageDead` 범위 검증, 빌림 영역(`BorrowRegion`) 수집, 종료 간선별 해제 계획(`ReleasePlan`) 생성 | 표시된 MIR → `BorrowRegion` + `ReleasePlan` | MIR 문장 변형(`Drop` 삽입) |
-| **Week 13 (`src/check_safety.avo`, `src/own_alias.avo`)** | ① HIR·MIR 배타적 가변 별칭 검사(`E2041`), ② CFG 기반 공유·유일성 분석(`ShareState`) 및 힙 변경 지점 COW 요구 분류(`MutationSite`: `SkipRootCow` / `CheckCowPath`) | HIR / 표시된 MIR + 공유 CFG → `E2041` 진단 + `AliasAnalysis` (`MutationSite` 목록) | **MIR을 변형하지 않음.** `Dup`/`Drop`/`MakeUnique` 삽입, 런타임 RC 증감·복사 수행 |
+| **Week 11 (`src/ownership/own.avo`)** | 소유권 분류(`ScalarCopy`/`OwnedHeap`/`BorrowedParam`/`MutPlace`), 마지막 사용 `Move` 승격, 읽기 전용 `Borrow` 표시, 4비트 합류 상태 불변식 검사 | 검증된 MIR → 표시된 MIR + 내부 불변식 검증 | 사용자 `E2041` 진단, 공유·유일성 분석, `Dup`/`Drop`/`MakeUnique` 삽입 |
+| **Week 12 (`src/ownership/own_borrow.avo`, `src/ir/verify.avo` M-06)** | `StorageLive`/`StorageDead` 범위 검증, 빌림 영역(`BorrowRegion`) 수집, 종료 간선별 해제 계획(`ReleasePlan`) 생성 | 표시된 MIR → `BorrowRegion` + `ReleasePlan` | MIR 문장 변형(`Drop` 삽입) |
+| **Week 13 (`src/sema/check_safety.avo`, `src/ownership/own_alias.avo`)** | ① HIR·MIR 배타적 가변 별칭 검사(`E2041`), ② CFG 기반 공유·유일성 분석(`ShareState`) 및 힙 변경 지점 COW 요구 분류(`MutationSite`: `SkipRootCow` / `CheckCowPath`) | HIR / 표시된 MIR + 공유 CFG → `E2041` 진단 + `AliasAnalysis` (`MutationSite` 목록) | **MIR을 변형하지 않음.** `Dup`/`Drop`/`MakeUnique` 삽입, 런타임 RC 증감·복사 수행 |
 | **Week 14 (RC/COW 삽입 패스, 예정)** | `ReleasePlan`, `Copy`/`Move`/`Borrow`, `MutationSite`를 소비해 실제 `Dup`, `Drop`, `MakeUnique` 문장을 MIR에 삽입하고 비대칭 분기 `Drop`을 보충 | 표시된 MIR + `ReleasePlan` + `AliasAnalysis` → RC/COW가 명시된 MIR | 정적 별칭 거부 규칙 재정의, 런타임 메모리 할당 구현 |
 | **Phase 4 / 6 런타임 (`avo_rt.c`, 예정)** | 힙 객체 헤더의 참조 계수 증감, `MakeUnique` 시 `rc > 1`이면 1단계 얕은 복사 + 자식 `rc++`, `rc == 1`이면 제자리 갱신(FBIP), `rc == 0` 시 재귀 해제 | C11 코드 생성 호출 → 실행 시 독립 값 의미론 보장 | 컴파일 타임 `E2041` 검사 |
 

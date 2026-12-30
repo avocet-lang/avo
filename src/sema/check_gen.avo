@@ -1,0 +1,614 @@
+// Generic type inference (explicit args -> value args -> expected type),
+// trait lookup & bound satisfaction (E4014), Display lookup, and impl/method dispatch.
+
+use base.source
+use sema.types
+use syntax.ast
+use sema.hir
+use sema.check_env
+use sema.check_props
+use sema.check_attr
+
+// --- Trait path resolution ---
+
+pub fn resolve_trait_path(c: mut check_env.Checker, path_id: i64) -> i64 {
+    if path_id < 0 {
+        return -1
+    }
+    let pnode = c.cur_ast.paths[path_id]
+    if pnode.segs_len == 1 {
+        let seg = c.cur_ast.ident_pool[pnode.segs_start]
+        let sym_id = check_env.lookup_module_global(c, c.cur_mod_id, seg.name)
+        if sym_id >= 0 {
+            let sym = c.symbols[sym_id]
+            if sym.kind == check_env.SymbolKind.Trait {
+                check_env.record_api_use_key(c, "trait:" + sym.def_idx.to_str(), seg.span)
+                return sym.def_idx
+            }
+        }
+        // Built-in std.json marker traits if referenced bare
+        if seg.name == "Serialize" {
+            match c.trait_by_name.get("std.json.Serialize") {
+                Some(tid) => return tid
+                none => {}
+            }
+        }
+        if seg.name == "Deserialize" {
+            match c.trait_by_name.get("std.json.Deserialize") {
+                Some(tid) => return tid
+                none => {}
+            }
+        }
+        check_env.emit_error(c, "E4002", "Undefined trait '{seg.name}'.", pnode.span, "unknown trait")
+        return -1
+    }
+
+    let full = ast.ast_path_string(c.cur_ast, path_id)
+    match c.trait_by_name.get(full) {
+        Some(tid) => {
+            check_env.record_api_use_key(c, "trait:" + tid.to_str(), pnode.span)
+            return tid
+        }
+        none => {}
+    }
+
+    if pnode.segs_len == 2 {
+        let s0 = c.cur_ast.ident_pool[pnode.segs_start]
+        let s1 = c.cur_ast.ident_pool[pnode.segs_start + 1]
+        match check_env.lookup_import(c, s0.name) {
+            Some(imp) => {
+                if imp.is_std {
+                    let std_full = imp.mod_path + "." + s1.name
+                    match c.trait_by_name.get(std_full) {
+                        Some(tid) => return tid
+                        none => {}
+                    }
+                    check_env.emit_error(c, "E4002", "Undefined trait '{s1.name}' in module '{imp.mod_path}'.", s1.span, "unknown trait")
+                    return -1
+                }
+                if imp.target_mod_id == -2 {
+                    return -1
+                }
+                let sym_id = check_env.lookup_module_global(c, imp.target_mod_id, s1.name)
+                if sym_id < 0 {
+                    check_env.emit_error(c, "E4002", "Undefined trait '{s1.name}' in module '{imp.mod_path}'.", s1.span, "unknown trait")
+                    return -1
+                }
+                let sym = c.symbols[sym_id]
+                if sym.kind != check_env.SymbolKind.Trait {
+                    check_env.emit_error(c, "E4002", "'{s1.name}' in module '{imp.mod_path}' is not a trait.", s1.span, "not a trait")
+                    return -1
+                }
+                if not sym.is_pub {
+                    check_env.emit_error(c, "E4011", "Trait '{s1.name}' from module '{imp.mod_path}' is private.", s1.span, "private trait")
+                }
+                check_env.record_api_use_key(c, "trait:" + sym.def_idx.to_str(), s1.span)
+                return sym.def_idx
+            }
+            none => {}
+        }
+    }
+
+    check_env.emit_error(c, "E4002", "Undefined trait '{full}'.", pnode.span, "unknown trait")
+    return -1
+}
+
+pub fn resolve_generic_bounds(
+    c: mut check_env.Checker,
+    bounds_start: i64,
+    bounds_len: i64,
+    gparam_map: {str: i64},
+) -> [check_env.GenericBoundSpec] {
+    let mut out: [check_env.GenericBoundSpec] = []
+    let mut i: i64 = 0
+    while i < bounds_len {
+        let gb = c.cur_ast.generic_bounds[bounds_start + i]
+        match gparam_map.get(gb.param.name) {
+            Some(pidx) => {
+                let mut ti: i64 = 0
+                while ti < gb.traits_len {
+                    let path_id = c.cur_ast.id_pool[gb.traits_start + ti]
+                    let tr_id = resolve_trait_path(c, path_id)
+                    if tr_id >= 0 {
+                        out.push(check_env.GenericBoundSpec {
+                            param_idx: pidx,
+                            trait_id: tr_id,
+                            span: gb.span,
+                        })
+                    }
+                    ti += 1
+                }
+            }
+            none => {
+                check_env.emit_error(c, "E4002", "Unknown generic type parameter '{gb.param.name}' in bound.", gb.param.span, "unknown type parameter")
+            }
+        }
+        i += 1
+    }
+    return out
+}
+
+// --- Impl index ---
+
+fn method_key(is_trait: bool, name: str, head: str) -> str {
+    return (if is_trait { "trait " } else { "own " }) + name + "@" + head
+}
+
+fn trait_key(trait_id: i64, head: str) -> str {
+    return trait_id.to_str() + "@" + head
+}
+
+fn assoc_key(target_canon: str, name: str) -> str {
+    return target_canon + " " + name
+}
+
+// Records a finished impl (the last one in `hir.impls`) for the lookups below.
+pub fn index_impl(c: mut check_env.Checker, impl_id: i64) {
+    let im = c.hir.impls[impl_id]
+    let is_trait = im.trait_id >= 0
+    let head = types.type_head_key(c.hir.types, im.target_ty)
+    if is_trait {
+        c.impl_index.trait_impl_seen[trait_key(im.trait_id, im.target_ty.to_str())] = true
+        let key = trait_key(im.trait_id, head)
+        let mut slot = c.impl_index.trait_slots.get(key) ?? -1
+        if slot < 0 {
+            slot = c.impl_index.trait_buckets.len
+            c.impl_index.trait_slots[key] = slot
+            c.impl_index.trait_buckets.push([])
+        }
+        c.impl_index.trait_buckets[slot].push(impl_id)
+    }
+    let canon = c.impl_gen_meta[impl_id].target_canon_name
+    let mut mi: i64 = 0
+    while mi < im.methods_len {
+        let fid = c.hir.id_pool[im.methods_start + mi]
+        let f = c.hir.fns[fid]
+        let entry = check_env.ImplMethodRef { impl_id: impl_id, fn_id: fid }
+        if f.has_self {
+            let key = method_key(is_trait, f.name, head)
+            let mut slot = c.impl_index.method_slots.get(key) ?? -1
+            if slot < 0 {
+                slot = c.impl_index.method_buckets.len
+                c.impl_index.method_slots[key] = slot
+                c.impl_index.method_buckets.push([])
+            }
+            c.impl_index.method_buckets[slot].push(entry)
+        } else if not is_trait {
+            let key = assoc_key(canon, f.name)
+            if not c.impl_index.assoc_fns.contains(key) {
+                c.impl_index.assoc_fns[key] = entry
+            }
+        }
+        mi += 1
+    }
+}
+
+pub fn has_trait_impl(c: check_env.Checker, trait_id: i64, target_ty: i64) -> bool {
+    return c.impl_index.trait_impl_seen.contains(trait_key(trait_id, target_ty.to_str()))
+}
+
+// Methods named `name` of impls that may apply to `ty`, in declaration order.
+fn method_candidates(c: check_env.Checker, is_trait: bool, name: str, ty: i64) -> [check_env.ImplMethodRef] {
+    let exact_slot = c.impl_index.method_slots.get(method_key(is_trait, name, types.type_head_key(c.hir.types, ty))) ?? -1
+    let any_slot = c.impl_index.method_slots.get(method_key(is_trait, name, "*")) ?? -1
+    let exact = if exact_slot >= 0 { c.impl_index.method_buckets[exact_slot] } else { [] }
+    if any_slot < 0 or any_slot == exact_slot {
+        return exact
+    }
+    let any = c.impl_index.method_buckets[any_slot]
+    let mut out: [check_env.ImplMethodRef] = []
+    let mut i: i64 = 0
+    let mut j: i64 = 0
+    while i < exact.len or j < any.len {
+        if j >= any.len or (i < exact.len and exact[i].impl_id < any[j].impl_id) {
+            out.push(exact[i])
+            i += 1
+        } else {
+            out.push(any[j])
+            j += 1
+        }
+    }
+    return out
+}
+
+// Type arguments that make the impl's target equal to `ty` with all bounds satisfied, or `none`.
+fn match_impl(c: mut check_env.Checker, impl_id: i64, ty: i64, bound_depth: i64) -> [i64]? {
+    let im = c.hir.impls[impl_id]
+    let mut bindings: [i64] = []
+    let mut k: i64 = 0
+    while k < im.gparams_count {
+        bindings.push(-1)
+        k += 1
+    }
+    if not types.type_match_pattern(c.hir.types, im.target_ty, ty, bindings, false) {
+        return none
+    }
+    for b in bindings {
+        if b < 0 {
+            return none
+        }
+    }
+    let meta = c.impl_gen_meta[impl_id]
+    let mut bi: i64 = 0
+    while bi < meta.bounds_len {
+        let gb = c.gbounds_pool[meta.bounds_start + bi]
+        if gb.param_idx >= 0 and gb.param_idx < bindings.len {
+            if not type_satisfies_trait(c, bindings[gb.param_idx], gb.trait_id, bound_depth) {
+                return none
+            }
+        }
+        bi += 1
+    }
+    return Some(bindings)
+}
+
+fn any_impl_matches(c: mut check_env.Checker, slot: i64, ty: i64, bound_depth: i64) -> bool {
+    if slot < 0 {
+        return false
+    }
+    let bucket = c.impl_index.trait_buckets[slot]
+    for impl_id in bucket {
+        match match_impl(c, impl_id, ty, bound_depth) {
+            Some(_) => return true
+            none => {}
+        }
+    }
+    return false
+}
+
+// --- Trait satisfaction & bound checking (E4014) ---
+
+pub fn type_satisfies_trait(c: mut check_env.Checker, ty: i64, trait_id: i64, depth: i64) -> bool {
+    if ty < 0 or ty == types.TY_ERROR or ty == types.TY_NEVER {
+        return true
+    }
+    if trait_id < 0 or trait_id >= c.hir.traits.len or depth > 16 {
+        return false
+    }
+    let e = c.hir.types.entries[ty]
+    if e.tag == types.TypeTag.TypeParam {
+        for b in c.active_gbounds {
+            if b.param_idx == e.arg0 and b.trait_id == trait_id {
+                return true
+            }
+        }
+        return false
+    }
+
+    let tr = c.hir.traits[trait_id]
+    if tr.canonical_name == "std.json.Serialize" or tr.canonical_name == "std.json.Deserialize" {
+        return check_props.is_json_type(c, ty, tr.canonical_name == "std.json.Deserialize")
+    }
+
+    let head_slot = c.impl_index.trait_slots.get(trait_key(trait_id, types.type_head_key(c.hir.types, ty))) ?? -1
+    let any_slot = c.impl_index.trait_slots.get(trait_key(trait_id, "*")) ?? -1
+    return any_impl_matches(c, head_slot, ty, depth + 1) or any_impl_matches(c, any_slot, ty, depth + 1)
+}
+
+pub fn check_bounds_satisfied(
+    c: mut check_env.Checker,
+    bounds_start: i64,
+    bounds_len: i64,
+    subst: [i64],
+    span: source.Span,
+) {
+    let mut bi: i64 = 0
+    while bi < bounds_len {
+        let gb = c.gbounds_pool[bounds_start + bi]
+        if gb.param_idx >= 0 and gb.param_idx < subst.len {
+            let arg_ty = subst[gb.param_idx]
+            if arg_ty >= 0 and arg_ty != types.TY_ERROR and not type_satisfies_trait(c, arg_ty, gb.trait_id, 0) {
+                let ts = types.type_display(c.hir.types, arg_ty)
+                let tr = c.hir.traits[gb.trait_id]
+                check_env.emit_error(
+                    c,
+                    "E4014",
+                    "Type '{ts}' does not satisfy trait bound '{tr.name}'.",
+                    span,
+                    "trait bound '{tr.name}' is not satisfied",
+                )
+            }
+        }
+        bi += 1
+    }
+}
+
+// --- Display trait lookup for print / println / string interpolation ---
+
+pub struct DisplayLookup {
+    pub found: bool
+    pub is_trait_param: bool
+    pub fn_id: i64
+    pub trait_id: i64
+    pub trait_method_idx: i64
+    pub is_mut_self: bool
+    pub targs: [i64]
+}
+
+fn trait_has_display_show(c: check_env.Checker, trait_id: i64) -> i64 {
+    let tr = c.hir.traits[trait_id]
+    if tr.name != "Display" {
+        return -1
+    }
+    let mut mi: i64 = 0
+    while mi < tr.methods_len {
+        let tm = c.hir.trait_methods[tr.methods_start + mi]
+        if tm.name == "show" and tm.has_self and tm.params_len == 0 and tm.ret_ty == types.TY_STR {
+            return mi
+        }
+        mi += 1
+    }
+    return -1
+}
+
+pub fn lookup_display_show(c: mut check_env.Checker, ty: i64) -> DisplayLookup {
+    let none_res = DisplayLookup {
+        found: false,
+        is_trait_param: false,
+        fn_id: -1,
+        trait_id: -1,
+        trait_method_idx: -1,
+        is_mut_self: false,
+        targs: [],
+    }
+    if ty < 0 or ty == types.TY_ERROR or ty == types.TY_NEVER {
+        return none_res
+    }
+    let e = c.hir.types.entries[ty]
+    if e.tag == types.TypeTag.TypeParam {
+        for b in c.active_gbounds {
+            if b.param_idx == e.arg0 {
+                let midx = trait_has_display_show(c, b.trait_id)
+                if midx >= 0 {
+                    let tm = c.hir.trait_methods[c.hir.traits[b.trait_id].methods_start + midx]
+                    return DisplayLookup {
+                        found: true,
+                        is_trait_param: true,
+                        fn_id: -1,
+                        trait_id: b.trait_id,
+                        trait_method_idx: midx,
+                        is_mut_self: tm.is_mut_self,
+                        targs: [],
+                    }
+                }
+            }
+        }
+        return none_res
+    }
+    if e.tag != types.TypeTag.Struct and e.tag != types.TypeTag.Enum {
+        return none_res
+    }
+
+    for cand in method_candidates(c, true, "show", ty) {
+        let trait_id = c.hir.impls[cand.impl_id].trait_id
+        let midx = trait_has_display_show(c, trait_id)
+        let f = c.hir.fns[cand.fn_id]
+        if midx >= 0 and f.params_len == 1 and f.ret_ty == types.TY_STR {
+            match match_impl(c, cand.impl_id, ty, 0) {
+                Some(bindings) => {
+                    return DisplayLookup {
+                        found: true,
+                        is_trait_param: false,
+                        fn_id: cand.fn_id,
+                        trait_id: trait_id,
+                        trait_method_idx: midx,
+                        is_mut_self: f.is_mut_self,
+                        targs: bindings,
+                    }
+                }
+                none => {}
+            }
+        }
+    }
+    return none_res
+}
+
+// --- Method lookup across inherent impls, trait impls, and generic type parameter bounds ---
+
+pub enum MethodLookupKind {
+    NotFound
+    ImplFn
+    TraitBoundMethod
+}
+
+pub struct MethodLookup {
+    pub kind: MethodLookupKind
+    pub fn_id: i64
+    pub impl_id: i64
+    pub trait_id: i64
+    pub trait_method_idx: i64
+    pub impl_subst: [i64]
+    pub is_trait_impl: bool
+}
+
+fn empty_method_lookup() -> MethodLookup {
+    return MethodLookup {
+        kind: MethodLookupKind.NotFound,
+        fn_id: -1,
+        impl_id: -1,
+        trait_id: -1,
+        trait_method_idx: -1,
+        impl_subst: [],
+        is_trait_impl: false,
+    }
+}
+
+pub fn lookup_user_method(c: mut check_env.Checker, recv_ty: i64, method_name: str) -> MethodLookup {
+    if recv_ty < 0 or recv_ty == types.TY_ERROR or recv_ty == types.TY_NEVER {
+        return empty_method_lookup()
+    }
+    let e = c.hir.types.entries[recv_ty]
+
+    // 1. Generic type parameter: search active trait bounds on this TypeParam.
+    if e.tag == types.TypeTag.TypeParam {
+        for b in c.active_gbounds {
+            if b.param_idx == e.arg0 and b.trait_id >= 0 and b.trait_id < c.hir.traits.len {
+                let tr = c.hir.traits[b.trait_id]
+                let mut mi: i64 = 0
+                while mi < tr.methods_len {
+                    let tm = c.hir.trait_methods[tr.methods_start + mi]
+                    if tm.name == method_name and tm.has_self {
+                        return MethodLookup {
+                            kind: MethodLookupKind.TraitBoundMethod,
+                            fn_id: -1,
+                            impl_id: -1,
+                            trait_id: b.trait_id,
+                            trait_method_idx: mi,
+                            impl_subst: [],
+                            is_trait_impl: true,
+                        }
+                    }
+                    mi += 1
+                }
+            }
+        }
+        return empty_method_lookup()
+    }
+
+    // 2. Inherent impl methods first (so inherent methods take priority over trait methods).
+    for want_trait in [false, true] {
+        for cand in method_candidates(c, want_trait, method_name, recv_ty) {
+            match match_impl(c, cand.impl_id, recv_ty, 0) {
+                Some(bindings) => {
+                    return MethodLookup {
+                        kind: MethodLookupKind.ImplFn,
+                        fn_id: cand.fn_id,
+                        impl_id: cand.impl_id,
+                        trait_id: c.hir.impls[cand.impl_id].trait_id,
+                        trait_method_idx: c.fn_gen_meta[cand.fn_id].trait_method_idx,
+                        impl_subst: bindings,
+                        is_trait_impl: want_trait,
+                    }
+                }
+                none => {}
+            }
+        }
+    }
+    return empty_method_lookup()
+}
+
+// Finds an associated function (no `self` param) on a named struct/enum type.
+pub fn lookup_assoc_fn(c: check_env.Checker, target_canon: str, method_name: str) -> (i64, i64) {
+    // Returns (fn_id, impl_id) or (-1, -1).
+    match c.impl_index.assoc_fns.get(assoc_key(target_canon, method_name)) {
+        Some(entry) => return (entry.fn_id, entry.impl_id)
+        none => return (-1, -1)
+    }
+}
+
+// Checks whether a struct already has a function-value field with `method_name` (spec §2: E4004).
+pub fn struct_has_fn_value_field(c: mut check_env.Checker, target_ty: i64, method_name: str) -> bool {
+    if target_ty < 0 or target_ty >= c.hir.types.entries.len {
+        return false
+    }
+    let e = c.hir.types.entries[target_ty]
+    if e.tag != types.TypeTag.Struct {
+        return false
+    }
+    match c.struct_by_name.get(e.name) {
+        Some(st_id) => {
+            let st = c.hir.structs[st_id]
+            let fi = check_env.struct_field_position(c, st_id, method_name)
+            return fi >= 0 and types.type_is_fn(c.hir.types, c.hir.struct_fields[st.fields_start + fi].ty)
+        }
+        none => return false
+    }
+}
+
+// --- Type parameter inference helpers ---
+
+pub fn emit_cannot_infer_gparam(
+    c: mut check_env.Checker,
+    names_start: i64,
+    names_len: i64,
+    bindings: [i64],
+    item_name: str,
+    span: source.Span,
+) {
+    let mut missing: [str] = []
+    let mut i: i64 = 0
+    while i < bindings.len {
+        if bindings[i] < 0 or bindings[i] == types.TY_ERROR {
+            let pname = if i < names_len { c.gparam_names_pool[names_start + i] } else { "T" + i.to_str() }
+            missing.push("'{pname}'")
+        }
+        i += 1
+    }
+    if missing.is_empty() {
+        return
+    }
+    let names_s = missing.join(", ")
+    check_env.emit_error(
+        c,
+        "E4001",
+        "Cannot infer type parameter {names_s} of '{item_name}' from the arguments or the expected type.",
+        span,
+        "cannot infer type parameter {names_s}",
+    )
+}
+
+pub fn build_tentative_hints(
+    c: mut check_env.Checker,
+    template_ret: i64,
+    expect_ty: i64,
+    fixed_bindings: [i64],
+) -> [i64] {
+    let mut hints: [i64] = []
+    for b in fixed_bindings {
+        hints.push(b)
+    }
+    if expect_ty >= 0 and expect_ty != types.TY_ERROR and template_ret >= 0 {
+        let _ = types.type_match_pattern(c.hir.types, template_ret, expect_ty, hints, true)
+    }
+    return hints
+}
+
+// Substitutes `param_ty` using firm `bindings` first, falling back to `hints` (replacing still-unbound TypeParams with TY_ERROR so downstream hints treat them as open).
+pub fn param_hint_from_bindings(
+    c: mut check_env.Checker,
+    param_ty: i64,
+    bindings: [i64],
+    hints: [i64],
+) -> i64 {
+    let mut combined: [i64] = []
+    let mut i: i64 = 0
+    while i < bindings.len {
+        if bindings[i] >= 0 and bindings[i] != types.TY_ERROR {
+            combined.push(bindings[i])
+        } else if i < hints.len and hints[i] >= 0 and hints[i] != types.TY_ERROR {
+            combined.push(hints[i])
+        } else {
+            combined.push(types.TY_ERROR)
+        }
+        i += 1
+    }
+    let sub = types.type_substitute(c.hir.types, param_ty, combined)
+    if sub == types.TY_ERROR {
+        return -1
+    }
+    return sub
+}
+
+// Fills parameters that the arguments left open from the expected type.
+pub fn fill_open_bindings(c: mut check_env.Checker, template_ty: i64, expect_ty: i64, bindings: mut [i64]) {
+    for b in bindings {
+        if b < 0 or b == types.TY_ERROR {
+            let _ = types.type_match_pattern(c.hir.types, template_ty, expect_ty, bindings, true)
+            return
+        }
+    }
+}
+
+// Marks parameters that are still open as errors and returns whether there were any.
+pub fn mark_unresolved_bindings(bindings: mut [i64]) -> bool {
+    let mut found = false
+    let mut i: i64 = 0
+    while i < bindings.len {
+        if bindings[i] < 0 or bindings[i] == types.TY_ERROR {
+            found = true
+            bindings[i] = types.TY_ERROR
+        }
+        i += 1
+    }
+    return found
+}

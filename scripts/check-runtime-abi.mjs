@@ -147,8 +147,8 @@ function document(version, print, functions, defined, header) {
 // Names of the runtime in the source of the compiler. A part in braces is computed and matches any name.
 function backendNames() {
   const names = new Map();
-  for (const file of readdirSync(path.join(repoRoot, "src")).filter((f) => /^(emit_c.*|release|build)\.avo$/.test(f))) {
-    const text = readFileSync(path.join(repoRoot, "src", file), "utf8").replace(/^\s*\/\/.*$/gm, "");
+  for (const file of collectAvoFiles(path.join(repoRoot, "src")).filter((f) => /^(emit_c.*|release|build)\.avo$/.test(path.basename(f)))) {
+    const text = readFileSync(file, "utf8").replace(/^\s*\/\/.*$/gm, "");
     for (const [name] of text.matchAll(/\bavo_(?:[a-z0-9_]|\{[^{}]*\})+/g)) names.set(name, file);
   }
   return names;
@@ -178,7 +178,7 @@ async function main() {
       writeFileSync(path.join(dir, "marked", f), read(f).replace(new RegExp(`^#define (${MARKS.join("|")})\\b.*$`, "gm"), ""));
     }
     const version = Number((/^#define AVO_ABI_VERSION (\d+)$/m.exec(header) || [])[1]);
-    const written = Number((/^pub const RUNTIME_ABI: i64 = (\d+)$/m.exec(readFileSync(path.join(repoRoot, "src", "emit_c_core.avo"), "utf8")) || [])[1]);
+    const written = Number((/^pub const RUNTIME_ABI: i64 = (\d+)$/m.exec(readFileSync(path.join(repoRoot, "src", "codegen", "emit_c_core.avo"), "utf8")) || [])[1]);
     if (!version || version !== written) failures.push(`avo_rt.h has version ${version}, the compiler writes ${written}`);
 
     writeFileSync(path.join(dir, "public.c"), '#include "avo_ops.h"\n');

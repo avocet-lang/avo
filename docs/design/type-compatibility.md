@@ -3,7 +3,7 @@
 - **상태**: 채택 (Week 05 구현 계약)
 - **작성일**: 2026-12-29
 - **관련 문서**: [타입 모델](type-model.md), [RFC-0001](../rfcs/0001-compiler-architecture.md), [언어 명세](../spec.md), [진단 참조](../../.avocet/week03-pinned-40cfdff/source/docs/reference/diagnostics.md), [Week 05 계획](../weekplan/weekplan-05.md)
-- **구현 모듈**: `src/types.avo`, `src/check.avo`, `src/check_expr.avo`
+- **구현 모듈**: `src/sema/types.avo`, `src/sema/check.avo`, `src/sema/check_expr.avo`
 
 ## 1. 목적과 범위
 
@@ -172,9 +172,9 @@ Avocet에는 `as` 캐스트 식이 없다. 모든 수치 변환은 **원시 수�
 
 ---
 
-## 7. `src/types.avo` API 계약
+## 7. `src/sema/types.avo` API 계약
 
-SC-01 단일 출처 원칙에 따라 다음 함수들을 `src/types.avo`에 추가하고 `src/check*.avo` 및 후속 레이어에서 공유한다.
+SC-01 단일 출처 원칙에 따라 다음 함수들을 `src/sema/types.avo`에 추가하고 `src/sema/check*.avo` 및 후속 레이어에서 공유한다.
 
 - `type_is_compatible(t: TypeTable, expected: i64, actual: i64) -> bool`: §2.2의 방향성 호환성 판정.
 - `type_needs_option_wrap(t: TypeTable, expected: i64, actual: i64) -> bool`: `expected`가 `Option(e_in)`이고 `actual`이 `Option`/`Error`/`Never`가 아니며 `type_is_compatible(t, e_in, actual)`일 때 참.

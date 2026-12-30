@@ -51,11 +51,11 @@ RFC-0001에 따라 프로그램, 본문, 지역, 기본 블록, 문장, 종결�
 
 ## 현재 구현과 후속 범위
 
-`src/mir.avo`의 자료구조와 덤프, `src/verify.avo`의 M-01–M-05 검사, `src/lower.avo`와 `avo mir`가 연결되어 있다. 인라인 테스트는 각 번호에 대해 유효한 MIR과 위반 사례를 검사한다. 진단 정렬은 안정 병합 정렬을 사용한다.
+`src/ir/mir.avo`의 자료구조와 덤프, `src/ir/verify.avo`의 M-01–M-05 검사, `src/ir/lower.avo`와 `avo mir`가 연결되어 있다. 인라인 테스트는 각 번호에 대해 유효한 MIR과 위반 사례를 검사한다. 진단 정렬은 안정 병합 정렬을 사용한다.
 
 리터럴·복합값·기본값·튜플 분해·블록·변수/중첩 place 대입·복합 대입(명세 §5 순서)·일반/가변(`mut`) 인자 직접 호출·반환(문장/식)·인덱스 읽기/쓰기·`.len`·`and`/`or` 단락 연산·`if`/`else`·`while`·`match`·`for`·`??`·`?`·메서드·트레이트·간접 호출·람다·`defer`·`assert`·출력·보간을 낮춘다. 제어 흐름의 변환은 [실행 순서](execution-order.md)에 있다. `std.url`·`std.mime`·`std.json`, 비동기 파일 함수, 태스크, FFI, 순환 상수 초기화는 현재 `E4017`이다. 일반 함수의 이름 붙인 인자는 기준 구현과 같이 `E4003`이다. 제네릭 빈 리스트 상수는 문법과 명세의 컴파일 타임 값 규칙이 금지하지 않는 것으로 해석하여 허용하고, 기준 구현의 `E4007` 차이는 비교 기준에 기록한다.
 
-MIR은 Week 09부터 독립 인터프리터(`src/interp_val.avo`, `src/interp_ops.avo`, `src/interp.avo`, `avo interp [--test]`)로 실행하여 복사·이동·변경·트랩과 활성 variant 검사를 직접 검증한다. 부분 생성 후 정리 경로, 소유권 명령의 삽입(`own*`)과 C11 백엔드는 후속 단계의 범위다. 일부 가변 길이 ID 목록을 전용 풀로 옮기는 작업도 남아 있다.
+MIR은 Week 09부터 독립 인터프리터(`src/interpreter/interp_val.avo`, `src/interpreter/interp_ops.avo`, `src/interpreter/interp.avo`, `avo interp [--test]`)로 실행하여 복사·이동·변경·트랩과 활성 variant 검사를 직접 검증한다. 부분 생성 후 정리 경로, 소유권 명령의 삽입(`own*`)과 C11 백엔드는 후속 단계의 범위다. 일부 가변 길이 ID 목록을 전용 풀로 옮기는 작업도 남아 있다.
 
 ## Week 08 검증 범위와 기준선 제약
 

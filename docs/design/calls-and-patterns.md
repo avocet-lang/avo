@@ -2,7 +2,7 @@
 
 - **상태**: 구현됨 (Week 22)
 - **기준**: [명세 §2, §4–5](../spec.md), [실행 순서](execution-order.md), [RFC-0001](../rfcs/0001-compiler-architecture.md), [RC와 COW](rc-cow.md)
-- **구현**: `src/emit_c_core.avo`(타입, 이름, 위치, 장소, 피연산자), `src/emit_c_ops.avo`(연산과 내장 함수), `src/emit_c.avo`(문장, 제어 흐름, 함수, 프로그램), `runtime/avo_ops.h`(생성된 코드가 쓰는 연산)
+- **구현**: `src/codegen/emit_c_core.avo`(타입, 이름, 위치, 장소, 피연산자), `src/codegen/emit_c_ops.avo`(연산과 내장 함수), `src/codegen/emit_c.avo`(문장, 제어 흐름, 함수, 프로그램), `runtime/avo_ops.h`(생성된 코드가 쓰는 연산)
 
 순서와 소유권은 MIR에서 이미 정해져 있다. 이 문서는 소유권 변환을 마친 MIR의 호출, 반환, 분기가 C11에서 무엇이 되는지 정한다. 명령과 링크는 [링크 노트](link-notes.md)가 다룬다.
 

@@ -2,7 +2,7 @@
 
 - **상태**: 채택 (Week 15 설계·구현; 보수적 탈출 분류 MIR 저장, 일급 클로저·간접 호출·어댑터 RC 검증, `task.scope`/`spawn` 정적 `E2044` 거부 완료; 비동기·스레드 실행은 Phase 8 대상)
 - **기준**: [RFC-0001](../rfcs/0001-compiler-architecture.md), [언어 명세 §2·§3·§6·§7](../spec.md), [소유권 모델](ownership-model.md), [빌림과 생명주기](borrow-and-lifetime.md), [별칭과 공유](aliasing-and-sharing.md), [RC·COW 변환 계약](rc-cow.md)
-- **구현 모듈**: `src/hir.avo`, `src/check_env.avo`, `src/check_expr.avo`, `src/check_resolve.avo`, `src/check_safety.avo`, `src/mir.avo`, `src/lower.avo`, `src/verify.avo`, `src/own.avo`, `src/own_alias.avo`, `src/own_borrow.avo`, `src/own_rc.avo`, `src/own_rc_verify.avo`, `src/own_escape.avo`, `src/interp_val.avo`, `src/interp.avo`, `src/main.avo`
+- **구현 모듈**: `src/sema/hir.avo`, `src/sema/check_env.avo`, `src/sema/check_expr.avo`, `src/sema/check_resolve.avo`, `src/sema/check_safety.avo`, `src/ir/mir.avo`, `src/ir/lower.avo`, `src/ir/verify.avo`, `src/ownership/own.avo`, `src/ownership/own_alias.avo`, `src/ownership/own_borrow.avo`, `src/ownership/own_rc.avo`, `src/ownership/own_rc_verify.avo`, `src/ownership/own_escape.avo`, `src/interpreter/interp_val.avo`, `src/interpreter/interp.avo`, `src/main.avo`
 
 ---
 
@@ -10,7 +10,7 @@
 
 Phase 3(SC-03 Ownership)의 마지막 단계인 Week 15는 함수·클로저·스레드 경계에서 값의 수명과 소유권이 어떻게 이전되는지 명시적 계약으로 고정하고, 다음을 구현·검증한다.
 
-1. **보수적 탈출 분석(`src/own_escape.avo`)**: 모든 MIR 지역 변수에 대해 선형 시간($O(V+E)$) 절차 간(interprocedural) 탈출 분류를 계산해 `MirProgram.local_escapes`에 저장한다.
+1. **보수적 탈출 분석(`src/ownership/own_escape.avo`)**: 모든 MIR 지역 변수에 대해 선형 시간($O(V+E)$) 절차 간(interprocedural) 탈출 분류를 계산해 `MirProgram.local_escapes`에 저장한다.
 2. **클로저 캡처 분석과 일급 함수 값**: 불변 바인딩 스냅샷 캡처, `mut`·스코프 능력 캡처 거부(`E4017` / `E2043`), 인라인 어댑터 람다의 지역 직접 접근 및 제어 흐름 탈출 거부(`E4015`), 소유 캡처를 보유하는 클로저 MIR(`RvalueKind.Closure`, `MirBody.capture_count`)과 간접 호출(`CalleeKind.Indirect`), 레코드·리스트·맵·튜플·Optional·Result·enum 저장과 모든 컬렉션·Optional/Result 어댑터를 RC 검사 인터프리터(`avo interp --rc`)까지 완전히 구현한다.
 3. **`task.scope` / `s.spawn` 경계 규칙**: `task.scope(|s| ...)`와 `s.spawn(|| ...)` 본문을 정적으로 검사해 스코프 탈출(`E2044`)을 검출하고, 실제 비동기·병렬 실행은 `E4017`로 명시 거부한다.
 
@@ -25,7 +25,7 @@ Phase 3(SC-03 Ownership)의 마지막 단계인 Week 15는 함수·클로저·�
 
 ---
 
-## 2. 보수적 탈출 분석 계약 (`src/own_escape.avo`)
+## 2. 보수적 탈출 분석 계약 (`src/ownership/own_escape.avo`)
 
 ### 2.1 탈출 분류 격자 (`mir.EscapeClass`)
 
@@ -74,7 +74,7 @@ Phase 3(SC-03 Ownership)의 마지막 단계인 Week 15는 함수·클로저·�
    - 감싸는 함수의 제어 흐름을 깨는 `return`과 `?`는 `E4015`로 거부한다.
 2. **일급 클로저 (`HirExpr.flag == false`)**:
    - 변수 바인딩, 함수 인자·반환, 레코드·제네릭 레코드 필드, 리스트·맵·튜플·Optional·Result·enum 페이로드, 어댑터의 변수 인자 등 어디든 저장·전달할 수 있다.
-   - **캡처 분석 (`src/check_safety.avo`)**: 본문과 중첩 클로저를 후위 순회해 자유 외부 지역 목록(`HirExpr.captures_start/len`)을 결정적 순서로 확정한다.
+   - **캡처 분석 (`src/sema/check_safety.avo`)**: 본문과 중첩 클로저를 후위 순회해 자유 외부 지역 목록(`HirExpr.captures_start/len`)을 결정적 순서로 확정한다.
      - 불변 `let` 바인딩과 불변 매개변수만 캡처할 수 있다.
      - `let mut` 지역, `mut` 매개변수, `TaskScope`/`TaskHandle<T>`/`ffi.View<T>`/`ffi.PinGuard<T>` 캡처는 거부한다(`E4017`, 탈출 `mut` 매개변수는 `E2043` 병행).
    - **MIR 표현 (`RvalueKind.Closure`, `BodyKind.Closure`, `MirBody.capture_count`)**:
@@ -95,7 +95,7 @@ Phase 3(SC-03 Ownership)의 마지막 단계인 Week 15는 함수·클로저·�
 
 `task.scope(|s| ...)`의 콜백도 독립된 캡처 경계로 검사하므로 바깥 `mut` 또는 스코프 제한 값 캡처는 `E4017`이다. 스코프 매개변수 자체는 콜백의 지역이다.
 
-`task.scope(|s| ...)`와 `s.spawn(|| ...)`는 Phase 3에서 실행하지 않지만, 정적 검사기(`src/check_expr.avo`, `src/check_safety.avo`)는 명세 §3 규칙 8과 §6.1에 따른 스코프 탈출 사례를 검사한다. 모든 전파 경로의 완전성은 추가 검증이 필요하다.
+`task.scope(|s| ...)`와 `s.spawn(|| ...)`는 Phase 3에서 실행하지 않지만, 정적 검사기(`src/sema/check_expr.avo`, `src/sema/check_safety.avo`)는 명세 §3 규칙 8과 §6.1에 따른 스코프 탈출 사례를 검사한다. 모든 전파 경로의 완전성은 추가 검증이 필요하다.
 
 | 거부 사례 | 진단 코드 | 검사 위치 |
 | --- | --- | --- |

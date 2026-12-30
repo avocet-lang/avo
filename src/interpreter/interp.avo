@@ -1,0 +1,2499 @@
+// Executable MIR reference interpreter (SC-02 value semantics, independent of the C backend).
+// Uses an explicit call stack, flat COW value arena, pre-parsed constants, and single-block
+// temp last-use release so loops and list updates run in linear time.
+
+use base.source
+use base.diag
+use sema.types
+use syntax.ast
+use ir.mir
+use sema.check
+use ir.lower
+use ir.verify
+use interpreter.interp_val
+use interpreter.interp_ops
+use interpreter.interp_builtins
+use interpreter.interp_std
+use ir.std_ops
+
+pub const DEFAULT_STEP_LIMIT: i64 = 50000000
+pub const DEFAULT_CALL_DEPTH_LIMIT: i64 = 100000
+
+pub enum InterpStatus {
+    Ok
+    Trap
+    StepLimit
+    CallDepthLimit
+    InternalError
+    Exit // `process.exit`
+}
+
+pub struct InterpOptions {
+    pub step_limit: i64
+    pub call_depth_limit: i64
+    pub rc_checked: bool
+    pub program: str // what `env.args` returns
+    pub live_output: bool // print before effects that others can see; without it, `stdout` holds all output
+}
+
+pub fn default_options() -> InterpOptions {
+    return InterpOptions {
+        step_limit: DEFAULT_STEP_LIMIT,
+        call_depth_limit: DEFAULT_CALL_DEPTH_LIMIT,
+        rc_checked: false,
+        program: "",
+        live_output: false,
+    }
+}
+
+pub fn rc_checked_options() -> InterpOptions {
+    return InterpOptions {
+        step_limit: DEFAULT_STEP_LIMIT,
+        call_depth_limit: DEFAULT_CALL_DEPTH_LIMIT,
+        rc_checked: true,
+        program: "",
+        live_output: false,
+    }
+}
+
+pub struct InterpResult {
+    pub status: InterpStatus
+    pub return_val: interp_val.Val
+    pub stdout: str
+    pub trap_code: str
+    pub trap_msg: str
+    pub trap_span: source.Span
+    pub steps: i64
+    pub list_cow_copies: i64
+    pub exit_code: i64
+}
+
+enum StepKind {
+    Field
+    TupleIndex
+    ListIndex
+    MapKey
+    EnumPayload
+    OptionalPayload
+    ResultOkPayload
+    ResultErrPayload
+}
+
+struct ResolvedStep {
+    kind: StepKind
+    index: i64
+    variant: i64
+    key: interp_val.Val
+    key_owned: bool
+    span: source.Span
+}
+
+struct MutWriteback {
+    param_idx: i64
+    caller_slot: i64
+    steps_start: i64
+    steps_len: i64
+    span: source.Span
+}
+
+struct Frame {
+    body: i64
+    locals_start: i64
+    base: i64
+    locals_len: i64
+    block: i64
+    stmt_idx: i64
+    ret_dest_place: i64
+    call_stmt_id: i64
+    wb_start: i64
+    wb_len: i64
+    owned_arg_start: i64
+}
+
+struct Interp {
+    p: mir.MirProgram
+    opts: InterpOptions
+    arena: interp_val.ValueArena
+    const_cache: [interp_val.Val]
+    const_ready: [bool]
+    place_slot_rel: [i64]
+    op_slot_rel: [i64]
+    const_body_vals: [interp_val.Val]
+    const_body_done: [bool]
+    stmt_kill_start: [i64]
+    stmt_kill_len: [i64]
+    kill_locals: [i64]
+    stack: [interp_val.Val]
+    frames: [Frame]
+    wb_list: [MutWriteback]
+    wb_steps: [ResolvedStep]
+    owned_borrow_args: [interp_val.Val]
+    stdout_parts: [str]
+    steps: i64
+    status: InterpStatus
+    trap_code: str
+    trap_msg: str
+    trap_span: source.Span
+    exit_code: i64
+}
+
+fn operand_is_owned_eval(rt: Interp, op_id: i64) -> bool {
+    if not rt.opts.rc_checked { return true }
+    if op_id < 0 { return false }
+    return rt.p.operands[op_id].kind != mir.OperandKind.Borrow
+}
+
+fn fail_trap(rt: mut Interp, code: str, msg: str, span: source.Span) {
+    rt.status = InterpStatus.Trap
+    rt.trap_code = code
+    rt.trap_msg = msg
+    rt.trap_span = span
+}
+
+fn fail_internal(rt: mut Interp, msg: str, span: source.Span) {
+    rt.status = InterpStatus.InternalError
+    rt.trap_code = ""
+    rt.trap_msg = msg
+    rt.trap_span = span
+}
+
+// --- Pre-analysis: constant cache and single-block non-scalar temp last-use kill table ---
+
+fn mark_temp_op_use(p: mir.MirProgram, body: mir.MirBody, bi: i64, sid: i64, oid: i64, blk_seen: mut [i64], last_stmt: mut [i64]) {
+    if oid < 0 { return }
+    let op = p.operands[oid]
+    if op.kind == mir.OperandKind.Constant { return }
+    mark_temp_place_use(p, body, bi, sid, op.place, blk_seen, last_stmt)
+}
+
+fn mark_temp_place_use(p: mir.MirProgram, body: mir.MirBody, bi: i64, sid: i64, pid: i64, blk_seen: mut [i64], last_stmt: mut [i64]) {
+    if pid < 0 { return }
+    let place = p.places[pid]
+    let rel = place.local - body.locals_start
+    if blk_seen[rel] == -1 { blk_seen[rel] = bi }
+    else if blk_seen[rel] != bi { blk_seen[rel] = -2 }
+    if sid == -2 {
+        last_stmt[rel] = -2
+    } else if last_stmt[rel] != -2 {
+        last_stmt[rel] = sid
+    }
+    for pri in place.projections {
+        let proj = p.projections[pri]
+        if proj.kind == mir.ProjectionKind.ListIndex or proj.kind == mir.ProjectionKind.MapKey {
+            mark_temp_op_use(p, body, bi, sid, proj.index, blk_seen, last_stmt)
+        }
+    }
+}
+
+fn build_temp_kills(rt: mut Interp) {
+    let scount = rt.p.statements.len
+    let mut i: i64 = 0
+    while i < scount {
+        rt.stmt_kill_start.push(0)
+        rt.stmt_kill_len.push(0)
+        i += 1
+    }
+    if scount == 0 { return }
+    let mut head: [i64] = []
+    i = 0
+    while i < scount { head.push(-1) i += 1 }
+    let mut node_local: [i64] = []
+    let mut node_next: [i64] = []
+
+    let mut bid: i64 = 0
+    while bid < rt.p.bodies.len {
+        let body = rt.p.bodies[bid]
+        let w = body.locals_len
+        if w > 0 {
+            let mut blk_seen: [i64] = []
+            let mut write_count: [i64] = []
+            let mut write_stmt: [i64] = []
+            let mut last_stmt: [i64] = []
+            let mut k: i64 = 0
+            while k < w {
+                blk_seen.push(-1)
+                write_count.push(0)
+                write_stmt.push(-1)
+                last_stmt.push(-1)
+                k += 1
+            }
+            let mut bi = body.blocks_start
+            let bend = body.blocks_start + body.blocks_len
+            while bi < bend {
+                let block = rt.p.blocks[bi]
+                for sid in block.statements {
+                    let st = rt.p.statements[sid]
+                    if st.kind == mir.StatementKind.Assign {
+                        let rv = rt.p.values[st.value]
+                        for oid in rv.operands {
+                            mark_temp_op_use(rt.p, body, bi, sid, oid, blk_seen, last_stmt)
+                        }
+                        let dst = rt.p.places[st.place]
+                        let drel = dst.local - body.locals_start
+                        if blk_seen[drel] == -1 { blk_seen[drel] = bi }
+                        else if blk_seen[drel] != bi { blk_seen[drel] = -2 }
+                        if dst.projections.is_empty() {
+                            write_count[drel] += 1
+                            write_stmt[drel] = sid
+                        } else {
+                            mark_temp_place_use(rt.p, body, bi, sid, st.place, blk_seen, last_stmt)
+                        }
+                    } else if st.kind == mir.StatementKind.Call {
+                        let call = rt.p.calls[st.call]
+                        if call.callee_kind == mir.CalleeKind.Indirect {
+                            mark_temp_op_use(rt.p, body, bi, sid, call.callee, blk_seen, last_stmt)
+                        }
+                        for ai in call.args {
+                            let arg = rt.p.call_arguments[ai]
+                            if arg.kind == mir.CallArgumentKind.Value {
+                                mark_temp_op_use(rt.p, body, bi, sid, arg.id, blk_seen, last_stmt)
+                            } else {
+                                mark_temp_place_use(rt.p, body, bi, sid, arg.id, blk_seen, last_stmt)
+                            }
+                        }
+                        let dst = rt.p.places[st.place]
+                        let drel = dst.local - body.locals_start
+                        if blk_seen[drel] == -1 { blk_seen[drel] = bi }
+                        else if blk_seen[drel] != bi { blk_seen[drel] = -2 }
+                        if dst.projections.is_empty() {
+                            write_count[drel] += 1
+                            write_stmt[drel] = sid
+                        } else {
+                            mark_temp_place_use(rt.p, body, bi, sid, st.place, blk_seen, last_stmt)
+                        }
+                    } else if st.kind == mir.StatementKind.StorageLive or st.kind == mir.StatementKind.StorageDead {
+                        // Storage markers do not count as temp uses.
+                    } else {
+                        mark_temp_place_use(rt.p, body, bi, sid, st.place, blk_seen, last_stmt)
+                    }
+                }
+                let term = rt.p.terminators[block.terminator]
+                if term.operand >= 0 {
+                    mark_temp_op_use(rt.p, body, bi, -2, term.operand, blk_seen, last_stmt)
+                }
+                bi += 1
+            }
+            k = 0
+            while k < w {
+                let loc = rt.p.locals[body.locals_start + k]
+                if loc.origin == mir.LocalOrigin.Temp
+                    and not loc.is_mut
+                    and not types.type_is_copy_scalar(rt.p.types, loc.ty)
+                    and blk_seen[k] >= 0
+                    and write_count[k] == 1
+                {
+                    let kill_at = if last_stmt[k] >= 0 { last_stmt[k] } else if last_stmt[k] == -1 { write_stmt[k] } else { -1 }
+                    if kill_at >= 0 {
+                        let nid = node_local.len
+                        node_local.push(k)
+                        node_next.push(head[kill_at])
+                        head[kill_at] = nid
+                    }
+                }
+                k += 1
+            }
+        }
+        bid += 1
+    }
+    i = 0
+    while i < scount {
+        rt.stmt_kill_start[i] = rt.kill_locals.len
+        let mut cur = head[i]
+        let mut cnt: i64 = 0
+        while cur >= 0 {
+            rt.kill_locals.push(node_local[cur])
+            cnt += 1
+            cur = node_next[cur]
+        }
+        rt.stmt_kill_len[i] = cnt
+        i += 1
+    }
+}
+
+fn init_const_cache(rt: mut Interp) {
+    let mut i: i64 = 0
+    while i < rt.p.bodies.len {
+        rt.const_body_vals.push(interp_val.val_uninit())
+        rt.const_body_done.push(false)
+        i += 1
+    }
+    i = 0
+    while i < rt.p.places.len {
+        let pl = rt.p.places[i]
+        if not rt.opts.rc_checked and pl.projections.is_empty() {
+            let loc = rt.p.locals[pl.local]
+            let b = rt.p.bodies[loc.body]
+            rt.place_slot_rel.push(pl.local - b.locals_start)
+        } else {
+            rt.place_slot_rel.push(-1)
+        }
+        i += 1
+    }
+    i = 0
+    while i < rt.p.operands.len {
+        let op = rt.p.operands[i]
+        if not rt.opts.rc_checked and (op.kind == mir.OperandKind.Copy or op.kind == mir.OperandKind.Borrow) and op.place >= 0 {
+            rt.op_slot_rel.push(rt.place_slot_rel[op.place])
+        } else {
+            rt.op_slot_rel.push(-1)
+        }
+        if op.kind != mir.OperandKind.Constant or op.constant_kind == mir.ConstantKind.ConstRef or op.constant_kind == mir.ConstantKind.Function {
+            rt.const_cache.push(interp_val.val_uninit())
+            rt.const_ready.push(false)
+        } else if op.constant_kind == mir.ConstantKind.Int {
+            let parsed = interp_ops.parse_int_constant(op.ty, op.text)
+            if parsed.ok {
+                rt.const_cache.push(parsed.val)
+                rt.const_ready.push(true)
+            } else {
+                rt.const_cache.push(interp_val.val_uninit())
+                rt.const_ready.push(false)
+            }
+        } else if op.constant_kind == mir.ConstantKind.Bool {
+            rt.const_cache.push(interp_val.val_bool(op.bool_value))
+            rt.const_ready.push(true)
+        } else if op.constant_kind == mir.ConstantKind.Unit {
+            rt.const_cache.push(interp_val.val_unit())
+            rt.const_ready.push(true)
+        } else if op.constant_kind == mir.ConstantKind.None {
+            rt.const_cache.push(interp_val.val_none(op.ty))
+            rt.const_ready.push(true)
+        } else if op.constant_kind == mir.ConstantKind.String {
+            rt.const_cache.push(interp_val.arena_new_str(rt.arena, op.text))
+            rt.const_ready.push(true)
+        } else if op.constant_kind == mir.ConstantKind.Float {
+            rt.const_cache.push(interp_val.arena_new_float(rt.arena, op.ty, op.text))
+            rt.const_ready.push(true)
+        } else {
+            rt.const_cache.push(interp_val.val_uninit())
+            rt.const_ready.push(false)
+        }
+        i += 1
+    }
+}
+
+fn interp_new(p: mir.MirProgram, opts: InterpOptions) -> Interp {
+    let mut rt = Interp {
+        p: p,
+        opts: opts,
+        arena: interp_val.arena_new(),
+        const_cache: [],
+        const_ready: [],
+        place_slot_rel: [],
+        op_slot_rel: [],
+        const_body_vals: [],
+        const_body_done: [],
+        stmt_kill_start: [],
+        stmt_kill_len: [],
+        kill_locals: [],
+        stack: [],
+        frames: [],
+        wb_list: [],
+        wb_steps: [],
+        owned_borrow_args: [],
+        stdout_parts: [],
+        steps: 0,
+        status: InterpStatus.Ok,
+        trap_code: "",
+        trap_msg: "",
+        trap_span: source.span_point(0, 0),
+        exit_code: 0,
+    }
+    init_const_cache(rt)
+    if opts.rc_checked {
+        let mut i: i64 = 0
+        while i < rt.p.statements.len {
+            rt.stmt_kill_start.push(0)
+            rt.stmt_kill_len.push(0)
+            i += 1
+        }
+    } else {
+        build_temp_kills(rt)
+    }
+    return rt
+}
+
+fn release_stmt_kills(rt: mut Interp, base: i64, sid: i64) {
+    let klen = rt.stmt_kill_len[sid]
+    if klen == 0 { return }
+    let kstart = rt.stmt_kill_start[sid]
+    let mut i: i64 = 0
+    while i < klen {
+        let slot = base + rt.kill_locals[kstart + i]
+        let prev = rt.stack[slot]
+        if prev.ref_id >= 0 {
+            rt.stack[slot] = interp_val.val_uninit()
+            interp_val.val_release(rt.arena, prev)
+        }
+        i += 1
+    }
+}
+
+// --- Place & Operand evaluation ---
+
+fn eval_index_i64(rt: mut Interp, v: interp_val.Val, list_len: i64, span: source.Span) -> i64 {
+    if v.kind == interp_val.ValKind.Int {
+        if v.i < 0 or v.i >= list_len {
+            fail_trap(rt, "E3023", "index_out_of_bounds index={v.i} len={list_len}", span)
+            return -1
+        }
+        return v.i
+    }
+    if v.kind == interp_val.ValKind.UInt {
+        if v.u >= u64(list_len) {
+            let s = interp_val.val_format_default(rt.arena, v)
+            fail_trap(rt, "E3023", "index_out_of_bounds index={s} len={list_len}", span)
+            return -1
+        }
+        return i64(v.u)
+    }
+    fail_internal(rt, "list index is not an integer", span)
+    return -1
+}
+
+fn resolve_place_steps(rt: mut Interp, base: i64, locals_start: i64, place_id: i64) -> [ResolvedStep] {
+    let place = rt.p.places[place_id]
+    let mut steps: [ResolvedStep] = []
+    for pri in place.projections {
+        let proj = rt.p.projections[pri]
+        if proj.kind == mir.ProjectionKind.Field {
+            steps.push(ResolvedStep { kind: StepKind.Field, index: proj.index, variant: -1, key: interp_val.val_uninit(), key_owned: false, span: proj.span })
+        } else if proj.kind == mir.ProjectionKind.TupleIndex {
+            steps.push(ResolvedStep { kind: StepKind.TupleIndex, index: proj.index, variant: -1, key: interp_val.val_uninit(), key_owned: false, span: proj.span })
+        } else if proj.kind == mir.ProjectionKind.ListIndex {
+            let idx_val = eval_operand(rt, base, locals_start, proj.index)
+            if rt.status != InterpStatus.Ok {
+                release_steps(rt, steps)
+                return []
+            }
+            steps.push(ResolvedStep { kind: StepKind.ListIndex, index: 0, variant: -1, key: idx_val, key_owned: operand_is_owned_eval(rt, proj.index), span: proj.span })
+        } else if proj.kind == mir.ProjectionKind.MapKey {
+            let key_val = eval_operand(rt, base, locals_start, proj.index)
+            if rt.status != InterpStatus.Ok {
+                release_steps(rt, steps)
+                return []
+            }
+            steps.push(ResolvedStep { kind: StepKind.MapKey, index: 0, variant: -1, key: key_val, key_owned: operand_is_owned_eval(rt, proj.index), span: proj.span })
+        } else if proj.kind == mir.ProjectionKind.EnumPayload {
+            steps.push(ResolvedStep { kind: StepKind.EnumPayload, index: proj.index, variant: proj.variant, key: interp_val.val_uninit(), key_owned: false, span: proj.span })
+        } else if proj.kind == mir.ProjectionKind.OptionalPayload {
+            steps.push(ResolvedStep { kind: StepKind.OptionalPayload, index: 0, variant: -1, key: interp_val.val_uninit(), key_owned: false, span: proj.span })
+        } else if proj.kind == mir.ProjectionKind.ResultOkPayload {
+            steps.push(ResolvedStep { kind: StepKind.ResultOkPayload, index: 0, variant: -1, key: interp_val.val_uninit(), key_owned: false, span: proj.span })
+        } else if proj.kind == mir.ProjectionKind.ResultErrPayload {
+            steps.push(ResolvedStep { kind: StepKind.ResultErrPayload, index: 0, variant: -1, key: interp_val.val_uninit(), key_owned: false, span: proj.span })
+        }
+    }
+    return steps
+}
+
+fn release_steps(rt: mut Interp, steps: [ResolvedStep]) {
+    for st in steps {
+        if st.key_owned and st.key.ref_id >= 0 { interp_val.val_release(rt.arena, st.key) }
+    }
+}
+
+fn check_val_alive(rt: mut Interp, v: interp_val.Val, msg: str, span: source.Span) -> bool {
+    if v.kind == interp_val.ValKind.Uninit {
+        fail_internal(rt, msg, span)
+        return false
+    }
+    if rt.opts.rc_checked and v.ref_id >= 0 and not interp_val.val_is_alive(rt.arena, v) {
+        fail_internal(rt, "use after free: {msg}", span)
+        return false
+    }
+    return true
+}
+
+fn read_resolved_path(rt: mut Interp, root_slot: i64, steps: [ResolvedStep], start: i64, len: i64, retain_result: bool, span: source.Span) -> interp_val.Val {
+    let mut cur = rt.stack[root_slot]
+    if not check_val_alive(rt, cur, "read of uninitialized local", span) {
+        return interp_val.val_uninit()
+    }
+    let mut i: i64 = 0
+    while i < len {
+        let st = steps[start + i]
+        if st.kind == StepKind.Field and cur.kind == interp_val.ValKind.Id {
+            cur = interp_val.id_field(cur, st.index)
+        } else if st.kind == StepKind.Field {
+            if cur.kind != interp_val.ValKind.Struct or st.index < 0 or st.index >= rt.arena.structs[cur.ref_id].len {
+                fail_internal(rt, "invalid struct field projection", st.span)
+                return interp_val.val_uninit()
+            }
+            cur = rt.arena.structs[cur.ref_id][st.index]
+        } else if st.kind == StepKind.TupleIndex {
+            if cur.kind != interp_val.ValKind.Tuple or st.index < 0 or st.index >= rt.arena.tuples[cur.ref_id].len {
+                fail_internal(rt, "invalid tuple projection", st.span)
+                return interp_val.val_uninit()
+            }
+            cur = rt.arena.tuples[cur.ref_id][st.index]
+        } else if st.kind == StepKind.ListIndex {
+            if cur.kind != interp_val.ValKind.List {
+                fail_internal(rt, "list index on non-list", st.span)
+                return interp_val.val_uninit()
+            }
+            let idx = eval_index_i64(rt, st.key, rt.arena.lists[cur.ref_id].len, st.span)
+            if rt.status != InterpStatus.Ok { return interp_val.val_uninit() }
+            cur = rt.arena.lists[cur.ref_id][idx]
+        } else if st.kind == StepKind.MapKey {
+            if cur.kind != interp_val.ValKind.Map {
+                fail_internal(rt, "map index on non-map", st.span)
+                return interp_val.val_uninit()
+            }
+            let slot = interp_val.map_get_slot(rt.arena, cur.ref_id, st.key)
+            if slot < 0 {
+                fail_trap(rt, "E3099", "map key not found", st.span)
+                return interp_val.val_uninit()
+            }
+            cur = rt.arena.map_vals[cur.ref_id][slot]
+        } else if st.kind == StepKind.EnumPayload {
+            if cur.kind != interp_val.ValKind.Enum or cur.i != st.variant {
+                fail_internal(rt, "active enum variant mismatch on payload read", st.span)
+                return interp_val.val_uninit()
+            }
+            if cur.ref_id < 0 or st.index < 0 or st.index >= rt.arena.enums[cur.ref_id].len {
+                fail_internal(rt, "enum payload field out of range", st.span)
+                return interp_val.val_uninit()
+            }
+            cur = rt.arena.enums[cur.ref_id][st.index]
+        } else if st.kind == StepKind.OptionalPayload {
+            if cur.kind != interp_val.ValKind.Option or cur.i != 1 or cur.ref_id < 0 {
+                fail_internal(rt, "active option variant mismatch on payload read (expected Some)", st.span)
+                return interp_val.val_uninit()
+            }
+            cur = rt.arena.boxes[cur.ref_id]
+        } else if st.kind == StepKind.ResultOkPayload {
+            if cur.kind != interp_val.ValKind.Result or cur.i != 0 or cur.ref_id < 0 {
+                fail_internal(rt, "active result variant mismatch on payload read (expected Ok)", st.span)
+                return interp_val.val_uninit()
+            }
+            cur = rt.arena.boxes[cur.ref_id]
+        } else if st.kind == StepKind.ResultErrPayload {
+            if cur.kind != interp_val.ValKind.Result or cur.i != 1 or cur.ref_id < 0 {
+                fail_internal(rt, "active result variant mismatch on payload read (expected Err)", st.span)
+                return interp_val.val_uninit()
+            }
+            cur = rt.arena.boxes[cur.ref_id]
+        }
+        if not check_val_alive(rt, cur, "read of uninitialized projected value", st.span) {
+            return interp_val.val_uninit()
+        }
+        i += 1
+    }
+    if retain_result {
+        if rt.opts.rc_checked {
+            if not interp_val.val_retain_checked(rt.arena, cur) {
+                fail_internal(rt, "use after free on retain", span)
+                return interp_val.val_uninit()
+            }
+        } else {
+            interp_val.val_retain(rt.arena, cur)
+        }
+    }
+    return cur
+}
+
+// RC-checked mode: move leaf out of a unique parent chain (asserting rc == 1 at every parent).
+fn take_resolved_path_unique(rt: mut Interp, root_slot: i64, steps: [ResolvedStep], start: i64, len: i64, span: source.Span) -> interp_val.Val {
+    if len == 0 {
+        let cur = rt.stack[root_slot]
+        if not check_val_alive(rt, cur, "take of uninitialized local", span) {
+            return interp_val.val_uninit()
+        }
+        rt.stack[root_slot] = interp_val.val_uninit()
+        return cur
+    }
+    // Validate bounds/keys and check uniqueness of every parent container BEFORE mutating any slot.
+    let mut cur = rt.stack[root_slot]
+    if not check_val_alive(rt, cur, "projected mut access on uninitialized local", span) {
+        return interp_val.val_uninit()
+    }
+    let mut slots: [i64] = []
+    let mut i: i64 = 0
+    while i < len {
+        let st = steps[start + i]
+        let rc = interp_val.val_rc(rt.arena, cur)
+        if rc <= 0 {
+            fail_internal(rt, "use after free on projected mutable access", st.span)
+            return interp_val.val_uninit()
+        }
+        if rc > 1 {
+            fail_internal(rt, "RC violation: in-place mutation of shared heap object (missing MakeUnique)", st.span)
+            return interp_val.val_uninit()
+        }
+        let mut slot = st.index
+        if st.kind == StepKind.Field {
+            if cur.kind != interp_val.ValKind.Struct or slot < 0 or slot >= rt.arena.structs[cur.ref_id].len {
+                fail_internal(rt, "invalid struct field projection", st.span)
+                return interp_val.val_uninit()
+            }
+            cur = rt.arena.structs[cur.ref_id][slot]
+        } else if st.kind == StepKind.TupleIndex {
+            if cur.kind != interp_val.ValKind.Tuple or slot < 0 or slot >= rt.arena.tuples[cur.ref_id].len {
+                fail_internal(rt, "invalid tuple projection", st.span)
+                return interp_val.val_uninit()
+            }
+            cur = rt.arena.tuples[cur.ref_id][slot]
+        } else if st.kind == StepKind.ListIndex {
+            if cur.kind != interp_val.ValKind.List {
+                fail_internal(rt, "list index on non-list", st.span)
+                return interp_val.val_uninit()
+            }
+            slot = eval_index_i64(rt, st.key, rt.arena.lists[cur.ref_id].len, st.span)
+            if rt.status != InterpStatus.Ok { return interp_val.val_uninit() }
+            cur = rt.arena.lists[cur.ref_id][slot]
+        } else if st.kind == StepKind.MapKey {
+            if cur.kind != interp_val.ValKind.Map {
+                fail_internal(rt, "map index on non-map", st.span)
+                return interp_val.val_uninit()
+            }
+            slot = interp_val.map_get_slot(rt.arena, cur.ref_id, st.key)
+            if slot < 0 {
+                fail_trap(rt, "E3099", "map key not found", st.span)
+                return interp_val.val_uninit()
+            }
+            cur = rt.arena.map_vals[cur.ref_id][slot]
+        } else {
+            fail_internal(rt, "cannot take non-mutable payload projection", st.span)
+            return interp_val.val_uninit()
+        }
+        if not check_val_alive(rt, cur, "projected mut access read uninitialized value", st.span) {
+            return interp_val.val_uninit()
+        }
+        slots.push(slot)
+        i += 1
+    }
+    // Walk down to the last parent and move the leaf out.
+    let mut parent = rt.stack[root_slot]
+    i = 0
+    while i < len - 1 {
+        let st = steps[start + i]
+        let slot = slots[i]
+        if st.kind == StepKind.Field { parent = rt.arena.structs[parent.ref_id][slot] }
+        else if st.kind == StepKind.TupleIndex { parent = rt.arena.tuples[parent.ref_id][slot] }
+        else if st.kind == StepKind.ListIndex { parent = rt.arena.lists[parent.ref_id][slot] }
+        else { parent = rt.arena.map_vals[parent.ref_id][slot] }
+        i += 1
+    }
+    let last_st = steps[start + len - 1]
+    let last_slot = slots[len - 1]
+    if last_st.kind == StepKind.Field { rt.arena.structs[parent.ref_id][last_slot] = interp_val.val_uninit() }
+    else if last_st.kind == StepKind.TupleIndex { rt.arena.tuples[parent.ref_id][last_slot] = interp_val.val_uninit() }
+    else if last_st.kind == StepKind.ListIndex { rt.arena.lists[parent.ref_id][last_slot] = interp_val.val_uninit() }
+    else { rt.arena.map_vals[parent.ref_id][last_slot] = interp_val.val_uninit() }
+    return cur
+}
+
+// RC-checked mode: place a value back into a slot previously vacated by take_resolved_path_unique.
+fn put_resolved_path_unique(rt: mut Interp, root_slot: i64, steps: [ResolvedStep], start: i64, len: i64, val: interp_val.Val) {
+    if len == 0 {
+        rt.stack[root_slot] = val
+        return
+    }
+    let mut parent = rt.stack[root_slot]
+    let mut i: i64 = 0
+    while i < len - 1 {
+        let st = steps[start + i]
+        if st.kind == StepKind.Field { parent = rt.arena.structs[parent.ref_id][st.index] }
+        else if st.kind == StepKind.TupleIndex { parent = rt.arena.tuples[parent.ref_id][st.index] }
+        else if st.kind == StepKind.ListIndex {
+            let lidx = if st.key.kind == interp_val.ValKind.Int { st.key.i } else { i64(st.key.u) }
+            parent = rt.arena.lists[parent.ref_id][lidx]
+        } else {
+            let mslot = interp_val.map_get_slot(rt.arena, parent.ref_id, st.key)
+            parent = rt.arena.map_vals[parent.ref_id][mslot]
+        }
+        i += 1
+    }
+    let last_st = steps[start + len - 1]
+    if last_st.kind == StepKind.Field { rt.arena.structs[parent.ref_id][last_st.index] = val }
+    else if last_st.kind == StepKind.TupleIndex { rt.arena.tuples[parent.ref_id][last_st.index] = val }
+    else if last_st.kind == StepKind.ListIndex {
+        let lidx = if last_st.key.kind == interp_val.ValKind.Int { last_st.key.i } else { i64(last_st.key.u) }
+        rt.arena.lists[parent.ref_id][lidx] = val
+    } else {
+        let mslot = interp_val.map_get_slot(rt.arena, parent.ref_id, last_st.key)
+        rt.arena.map_vals[parent.ref_id][mslot] = val
+    }
+}
+
+fn make_unique_val(rt: mut Interp, v: interp_val.Val) -> interp_val.Val {
+    if v.kind == interp_val.ValKind.List { return interp_val.list_make_unique(rt.arena, v) }
+    if v.kind == interp_val.ValKind.Map { return interp_val.map_make_unique(rt.arena, v) }
+    if v.kind == interp_val.ValKind.Tuple { return interp_val.tuple_make_unique(rt.arena, v) }
+    if v.kind == interp_val.ValKind.Struct { return interp_val.struct_make_unique(rt.arena, v) }
+    if v.kind == interp_val.ValKind.Pool { return interp_val.pool_make_unique(rt.arena, v) }
+    if v.kind == interp_val.ValKind.Enum { return interp_val.enum_make_unique(rt.arena, v) }
+    if v.kind == interp_val.ValKind.Option or v.kind == interp_val.ValKind.Result { return interp_val.box_make_unique(rt.arena, v) }
+    return v
+}
+
+fn make_unique_path(rt: mut Interp, root_slot: i64, steps: [ResolvedStep], span: source.Span) {
+    let selected = read_resolved_path(rt, root_slot, steps, 0, steps.len, false, span)
+    if rt.status != InterpStatus.Ok { return }
+    if selected.kind == interp_val.ValKind.Uninit {
+        fail_internal(rt, "make_unique of uninitialized local", span)
+        return
+    }
+
+    let mut parents: [interp_val.Val] = []
+    let mut slots: [i64] = []
+    let mut cur = rt.stack[root_slot]
+    rt.stack[root_slot] = interp_val.val_uninit()
+    for st in steps {
+        let parent = make_unique_val(rt, cur)
+        let mut slot = st.index
+        if st.kind == StepKind.ListIndex {
+            slot = if st.key.kind == interp_val.ValKind.Int { st.key.i } else { i64(st.key.u) }
+        } else if st.kind == StepKind.MapKey {
+            slot = interp_val.map_get_slot(rt.arena, parent.ref_id, st.key)
+        }
+        if st.kind == StepKind.Field {
+            cur = rt.arena.structs[parent.ref_id][slot]
+            rt.arena.structs[parent.ref_id][slot] = interp_val.val_uninit()
+        } else if st.kind == StepKind.TupleIndex {
+            cur = rt.arena.tuples[parent.ref_id][slot]
+            rt.arena.tuples[parent.ref_id][slot] = interp_val.val_uninit()
+        } else if st.kind == StepKind.ListIndex {
+            cur = rt.arena.lists[parent.ref_id][slot]
+            rt.arena.lists[parent.ref_id][slot] = interp_val.val_uninit()
+        } else if st.kind == StepKind.MapKey {
+            cur = rt.arena.map_vals[parent.ref_id][slot]
+            rt.arena.map_vals[parent.ref_id][slot] = interp_val.val_uninit()
+        } else if st.kind == StepKind.EnumPayload {
+            cur = rt.arena.enums[parent.ref_id][slot]
+            rt.arena.enums[parent.ref_id][slot] = interp_val.val_uninit()
+        } else {
+            cur = rt.arena.boxes[parent.ref_id]
+            rt.arena.boxes[parent.ref_id] = interp_val.val_uninit()
+        }
+        parents.push(parent)
+        slots.push(slot)
+    }
+    cur = make_unique_val(rt, cur)
+    let mut i = steps.len - 1
+    while i >= 0 {
+        let st = steps[i]
+        let parent = parents[i]
+        let slot = slots[i]
+        if st.kind == StepKind.Field { rt.arena.structs[parent.ref_id][slot] = cur }
+        else if st.kind == StepKind.TupleIndex { rt.arena.tuples[parent.ref_id][slot] = cur }
+        else if st.kind == StepKind.ListIndex { rt.arena.lists[parent.ref_id][slot] = cur }
+        else if st.kind == StepKind.MapKey { rt.arena.map_vals[parent.ref_id][slot] = cur }
+        else if st.kind == StepKind.EnumPayload { rt.arena.enums[parent.ref_id][slot] = cur }
+        else { rt.arena.boxes[parent.ref_id] = cur }
+        cur = parent
+        i -= 1
+    }
+    rt.stack[root_slot] = cur
+}
+
+// Validate a write path before mutating anything (atomic on trap).
+fn validate_write_path(rt: mut Interp, root_slot: i64, steps: [ResolvedStep], start: i64, len: i64, span: source.Span) -> bool {
+    let mut cur = rt.stack[root_slot]
+    if not check_val_alive(rt, cur, "projected write to uninitialized local", span) {
+        return false
+    }
+    let mut i: i64 = 0
+    while i < len {
+        let st = steps[start + i]
+        if rt.opts.rc_checked {
+            let rc = interp_val.val_rc(rt.arena, cur)
+            if rc <= 0 {
+                fail_internal(rt, "use after free on projected write", st.span)
+                return false
+            }
+            if rc > 1 {
+                fail_internal(rt, "RC violation: in-place mutation of shared heap object (missing MakeUnique)", st.span)
+                return false
+            }
+        }
+        let is_last = i == len - 1
+        if st.kind == StepKind.Field {
+            if cur.kind != interp_val.ValKind.Struct or st.index < 0 or st.index >= rt.arena.structs[cur.ref_id].len {
+                fail_internal(rt, "invalid struct field write", st.span)
+                return false
+            }
+            if not is_last { cur = rt.arena.structs[cur.ref_id][st.index] }
+        } else if st.kind == StepKind.TupleIndex {
+            if cur.kind != interp_val.ValKind.Tuple or st.index < 0 or st.index >= rt.arena.tuples[cur.ref_id].len {
+                fail_internal(rt, "invalid tuple element write", st.span)
+                return false
+            }
+            if not is_last { cur = rt.arena.tuples[cur.ref_id][st.index] }
+        } else if st.kind == StepKind.ListIndex {
+            if cur.kind != interp_val.ValKind.List {
+                fail_internal(rt, "list index write on non-list", st.span)
+                return false
+            }
+            let idx = eval_index_i64(rt, st.key, rt.arena.lists[cur.ref_id].len, st.span)
+            if rt.status != InterpStatus.Ok { return false }
+            if not is_last { cur = rt.arena.lists[cur.ref_id][idx] }
+        } else if st.kind == StepKind.MapKey {
+            if cur.kind != interp_val.ValKind.Map {
+                fail_internal(rt, "map key write on non-map", st.span)
+                return false
+            }
+            if not is_last {
+                let slot = interp_val.map_get_slot(rt.arena, cur.ref_id, st.key)
+                if slot < 0 {
+                    fail_trap(rt, "E3099", "map key not found", st.span)
+                    return false
+                }
+                cur = rt.arena.map_vals[cur.ref_id][slot]
+            }
+        } else {
+            fail_internal(rt, "cannot assign to non-mutable payload projection", st.span)
+            return false
+        }
+        if not is_last and not check_val_alive(rt, cur, "projected write read uninitialized intermediate", st.span) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// Strict RC-checked in-place write: every container along the path was already verified rc == 1.
+fn unique_write_in_place(rt: mut Interp, root_slot: i64, steps: [ResolvedStep], start: i64, len: i64, new_val: interp_val.Val) {
+    let mut parent = rt.stack[root_slot]
+    let mut i: i64 = 0
+    while i < len - 1 {
+        let st = steps[start + i]
+        if st.kind == StepKind.Field { parent = rt.arena.structs[parent.ref_id][st.index] }
+        else if st.kind == StepKind.TupleIndex { parent = rt.arena.tuples[parent.ref_id][st.index] }
+        else if st.kind == StepKind.ListIndex {
+            let lidx = if st.key.kind == interp_val.ValKind.Int { st.key.i } else { i64(st.key.u) }
+            parent = rt.arena.lists[parent.ref_id][lidx]
+        } else {
+            let mslot = interp_val.map_get_slot(rt.arena, parent.ref_id, st.key)
+            parent = rt.arena.map_vals[parent.ref_id][mslot]
+        }
+        i += 1
+    }
+    let last_st = steps[start + len - 1]
+    if last_st.kind == StepKind.Field {
+        let prev = rt.arena.structs[parent.ref_id][last_st.index]
+        rt.arena.structs[parent.ref_id][last_st.index] = new_val
+        if prev.ref_id >= 0 { interp_val.val_release(rt.arena, prev) }
+    } else if last_st.kind == StepKind.TupleIndex {
+        let prev = rt.arena.tuples[parent.ref_id][last_st.index]
+        rt.arena.tuples[parent.ref_id][last_st.index] = new_val
+        if prev.ref_id >= 0 { interp_val.val_release(rt.arena, prev) }
+    } else if last_st.kind == StepKind.ListIndex {
+        let lidx = if last_st.key.kind == interp_val.ValKind.Int { last_st.key.i } else { i64(last_st.key.u) }
+        let prev = rt.arena.lists[parent.ref_id][lidx]
+        rt.arena.lists[parent.ref_id][lidx] = new_val
+        if prev.ref_id >= 0 { interp_val.val_release(rt.arena, prev) }
+    } else {
+        if last_st.key.ref_id >= 0 { interp_val.val_retain(rt.arena, last_st.key) }
+        interp_val.map_set_unique(rt.arena, parent.ref_id, last_st.key, new_val)
+    }
+}
+
+// Recursive COW descent: moves ownership of intermediate container out of parent slot so unshared
+// nested containers stay rc == 1 and update strictly in place without copying.
+fn cow_write_step(rt: mut Interp, container: interp_val.Val, steps: [ResolvedStep], idx: i64, end: i64, new_val: interp_val.Val) -> interp_val.Val {
+    let st = steps[idx]
+    let is_last = idx + 1 == end
+    if st.kind == StepKind.Field {
+        let uniq = interp_val.struct_make_unique(rt.arena, container)
+        let fidx = st.index
+        if is_last {
+            let prev = rt.arena.structs[uniq.ref_id][fidx]
+            rt.arena.structs[uniq.ref_id][fidx] = new_val
+            interp_val.val_release(rt.arena, prev)
+        } else {
+            let child = rt.arena.structs[uniq.ref_id][fidx]
+            rt.arena.structs[uniq.ref_id][fidx] = interp_val.val_uninit()
+            let updated = cow_write_step(rt, child, steps, idx + 1, end, new_val)
+            rt.arena.structs[uniq.ref_id][fidx] = updated
+        }
+        return uniq
+    }
+    if st.kind == StepKind.TupleIndex {
+        let uniq = interp_val.tuple_make_unique(rt.arena, container)
+        let tidx = st.index
+        if is_last {
+            let prev = rt.arena.tuples[uniq.ref_id][tidx]
+            rt.arena.tuples[uniq.ref_id][tidx] = new_val
+            interp_val.val_release(rt.arena, prev)
+        } else {
+            let child = rt.arena.tuples[uniq.ref_id][tidx]
+            rt.arena.tuples[uniq.ref_id][tidx] = interp_val.val_uninit()
+            let updated = cow_write_step(rt, child, steps, idx + 1, end, new_val)
+            rt.arena.tuples[uniq.ref_id][tidx] = updated
+        }
+        return uniq
+    }
+    if st.kind == StepKind.ListIndex {
+        let uniq = interp_val.list_make_unique(rt.arena, container)
+        let lidx = if st.key.kind == interp_val.ValKind.Int { st.key.i } else { i64(st.key.u) }
+        if is_last {
+            let prev = rt.arena.lists[uniq.ref_id][lidx]
+            rt.arena.lists[uniq.ref_id][lidx] = new_val
+            interp_val.val_release(rt.arena, prev)
+        } else {
+            let child = rt.arena.lists[uniq.ref_id][lidx]
+            rt.arena.lists[uniq.ref_id][lidx] = interp_val.val_uninit()
+            let updated = cow_write_step(rt, child, steps, idx + 1, end, new_val)
+            rt.arena.lists[uniq.ref_id][lidx] = updated
+        }
+        return uniq
+    }
+    // MapKey
+    let uniq = interp_val.map_make_unique(rt.arena, container)
+    if is_last {
+        interp_val.val_retain(rt.arena, st.key)
+        interp_val.map_set_unique(rt.arena, uniq.ref_id, st.key, new_val)
+    } else {
+        let mslot = interp_val.map_get_slot(rt.arena, uniq.ref_id, st.key)
+        let child = rt.arena.map_vals[uniq.ref_id][mslot]
+        rt.arena.map_vals[uniq.ref_id][mslot] = interp_val.val_uninit()
+        let updated = cow_write_step(rt, child, steps, idx + 1, end, new_val)
+        rt.arena.map_vals[uniq.ref_id][mslot] = updated
+    }
+    return uniq
+}
+
+fn write_resolved_path(rt: mut Interp, root_slot: i64, steps: [ResolvedStep], start: i64, len: i64, new_val: interp_val.Val, span: source.Span) {
+    if len == 0 {
+        let prev = rt.stack[root_slot]
+        rt.stack[root_slot] = new_val
+        if prev.ref_id >= 0 { interp_val.val_release(rt.arena, prev) }
+        return
+    }
+    if not validate_write_path(rt, root_slot, steps, start, len, span) {
+        interp_val.val_release(rt.arena, new_val)
+        return
+    }
+    if rt.opts.rc_checked {
+        unique_write_in_place(rt, root_slot, steps, start, len, new_val)
+        return
+    }
+    let root_val = rt.stack[root_slot]
+    rt.stack[root_slot] = interp_val.val_uninit()
+    let updated = cow_write_step(rt, root_val, steps, start, start + len, new_val)
+    rt.stack[root_slot] = updated
+}
+
+fn eval_operand(rt: mut Interp, base: i64, locals_start: i64, op_id: i64) -> interp_val.Val {
+    let fast_rel = rt.op_slot_rel[op_id]
+    if fast_rel >= 0 {
+        let v = rt.stack[base + fast_rel]
+        if v.kind != interp_val.ValKind.Uninit {
+            if v.ref_id >= 0 { interp_val.val_retain(rt.arena, v) }
+            return v
+        }
+    }
+    if rt.const_ready[op_id] {
+        let v = rt.const_cache[op_id]
+        if v.ref_id >= 0 {
+            if rt.opts.rc_checked {
+                if not interp_val.val_retain_checked(rt.arena, v) {
+                    fail_internal(rt, "use after free on constant", rt.p.operands[op_id].span)
+                    return interp_val.val_uninit()
+                }
+            } else {
+                interp_val.val_retain(rt.arena, v)
+            }
+        }
+        return v
+    }
+    let op = rt.p.operands[op_id]
+    if op.kind == mir.OperandKind.Constant {
+        if op.constant_kind == mir.ConstantKind.ConstRef {
+            let cid = op.reference_id
+            if not rt.const_body_done[cid] {
+                let cv = eval_const_body(rt, cid)
+                if rt.status != InterpStatus.Ok { return interp_val.val_uninit() }
+                rt.const_body_vals[cid] = cv
+                rt.const_body_done[cid] = true
+            }
+            let cached = rt.const_body_vals[cid]
+            if cached.ref_id >= 0 {
+                if rt.opts.rc_checked {
+                    if not interp_val.val_retain_checked(rt.arena, cached) {
+                        fail_internal(rt, "use after free on const body value", op.span)
+                        return interp_val.val_uninit()
+                    }
+                } else {
+                    interp_val.val_retain(rt.arena, cached)
+                }
+            }
+            return cached
+        }
+        if op.constant_kind == mir.ConstantKind.Int {
+            let parsed = interp_ops.parse_int_constant(op.ty, op.text)
+            if not parsed.ok {
+                if parsed.internal_err { fail_internal(rt, parsed.trap_msg, op.span) }
+                else { fail_trap(rt, parsed.trap_code, parsed.trap_msg, op.span) }
+                return interp_val.val_uninit()
+            }
+            return parsed.val
+        }
+        fail_internal(rt, "unsupported constant operand", op.span)
+        return interp_val.val_uninit()
+    }
+    if rt.opts.rc_checked and op.kind == mir.OperandKind.Copy and types.type_is_heap(rt.p.types, op.ty) {
+        fail_internal(rt, "RC violation: unlowered heap Copy operand (expected Dup+Move or Borrow)", op.span)
+        return interp_val.val_uninit()
+    }
+    let place = rt.p.places[op.place]
+    let slot = base + (place.local - locals_start)
+    if place.projections.is_empty() {
+        let v = rt.stack[slot]
+        if not check_val_alive(rt, v, "read of uninitialized local", op.span) {
+            return interp_val.val_uninit()
+        }
+        if op.kind == mir.OperandKind.Move {
+            rt.stack[slot] = interp_val.val_uninit()
+            return v
+        }
+        if rt.opts.rc_checked and op.kind == mir.OperandKind.Borrow {
+            return v
+        }
+        if v.ref_id >= 0 { interp_val.val_retain(rt.arena, v) }
+        return v
+    }
+    if op.kind == mir.OperandKind.Move {
+        fail_internal(rt, "move of projected place", op.span)
+        return interp_val.val_uninit()
+    }
+    let steps = resolve_place_steps(rt, base, locals_start, op.place)
+    if rt.status != InterpStatus.Ok { return interp_val.val_uninit() }
+    let retain_res = not (rt.opts.rc_checked and op.kind == mir.OperandKind.Borrow)
+    let res = read_resolved_path(rt, slot, steps, 0, steps.len, retain_res, op.span)
+    release_steps(rt, steps)
+    return res
+}
+
+fn write_place(rt: mut Interp, base: i64, locals_start: i64, place_id: i64, new_val: interp_val.Val, span: source.Span) {
+    let fast_rel = rt.place_slot_rel[place_id]
+    if fast_rel >= 0 {
+        let slot = base + fast_rel
+        let prev = rt.stack[slot]
+        rt.stack[slot] = new_val
+        if prev.ref_id >= 0 { interp_val.val_release(rt.arena, prev) }
+        return
+    }
+    let place = rt.p.places[place_id]
+    let slot = base + (place.local - locals_start)
+    if place.projections.is_empty() {
+        let prev = rt.stack[slot]
+        if rt.opts.rc_checked {
+            if types.type_is_heap(rt.p.types, place.ty) and prev.kind != interp_val.ValKind.Uninit {
+                if new_val.ref_id >= 0 { interp_val.val_release(rt.arena, new_val) }
+                fail_internal(rt, "RC leak: overwrite of live owned heap local without Drop", span)
+                return
+            }
+            rt.stack[slot] = new_val
+            return
+        }
+        rt.stack[slot] = new_val
+        if prev.ref_id >= 0 { interp_val.val_release(rt.arena, prev) }
+        return
+    }
+    let steps = resolve_place_steps(rt, base, locals_start, place_id)
+    if rt.status != InterpStatus.Ok {
+        interp_val.val_release(rt.arena, new_val)
+        return
+    }
+    write_resolved_path(rt, slot, steps, 0, steps.len, new_val, span)
+    release_steps(rt, steps)
+}
+
+fn eval_consuming_operand(rt: mut Interp, base: i64, locals_start: i64, op_id: i64) -> interp_val.Val {
+    if rt.opts.rc_checked {
+        let op = rt.p.operands[op_id]
+        if op.kind == mir.OperandKind.Borrow and types.type_is_heap(rt.p.types, op.ty) {
+            fail_internal(rt, "RC violation: consuming rvalue received Borrow heap operand", op.span)
+            return interp_val.val_uninit()
+        }
+    }
+    return eval_operand(rt, base, locals_start, op_id)
+}
+
+// --- Rvalue evaluation ---
+
+fn eval_rvalue(rt: mut Interp, base: i64, locals_start: i64, rv_id: i64) -> interp_val.Val {
+    let rv = rt.p.values[rv_id]
+    if rv.kind == mir.RvalueKind.Use {
+        return eval_consuming_operand(rt, base, locals_start, rv.operands[0])
+    }
+    if rv.kind == mir.RvalueKind.Binary {
+        let oid0 = rv.operands[0]
+        let oid1 = rv.operands[1]
+        let lhs = eval_operand(rt, base, locals_start, oid0)
+        if rt.status != InterpStatus.Ok { return interp_val.val_uninit() }
+        let rhs = eval_operand(rt, base, locals_start, oid1)
+        if rt.status != InterpStatus.Ok {
+            if operand_is_owned_eval(rt, oid0) and lhs.ref_id >= 0 { interp_val.val_release(rt.arena, lhs) }
+            return interp_val.val_uninit()
+        }
+        let res = interp_ops.eval_binary(rt.arena, rv.binary_op, rv.ty, lhs, rhs)
+        if operand_is_owned_eval(rt, oid0) and lhs.ref_id >= 0 { interp_val.val_release(rt.arena, lhs) }
+        if operand_is_owned_eval(rt, oid1) and rhs.ref_id >= 0 { interp_val.val_release(rt.arena, rhs) }
+        if not res.ok {
+            if res.internal_err { fail_internal(rt, res.trap_msg, rv.span) }
+            else { fail_trap(rt, res.trap_code, res.trap_msg, rv.span) }
+            return interp_val.val_uninit()
+        }
+        return res.val
+    }
+    if rv.kind == mir.RvalueKind.Unary {
+        let oid0 = rv.operands[0]
+        let v = eval_operand(rt, base, locals_start, oid0)
+        if rt.status != InterpStatus.Ok { return interp_val.val_uninit() }
+        let res = interp_ops.eval_unary(rt.arena, rv.unary_op, rv.ty, v)
+        if operand_is_owned_eval(rt, oid0) and v.ref_id >= 0 { interp_val.val_release(rt.arena, v) }
+        if not res.ok {
+            if res.internal_err { fail_internal(rt, res.trap_msg, rv.span) }
+            else { fail_trap(rt, res.trap_code, res.trap_msg, rv.span) }
+            return interp_val.val_uninit()
+        }
+        return res.val
+    }
+    if rv.kind == mir.RvalueKind.Cast {
+        let oid0 = rv.operands[0]
+        let v = eval_operand(rt, base, locals_start, oid0)
+        if rt.status != InterpStatus.Ok { return interp_val.val_uninit() }
+        let res = interp_ops.eval_cast(rt.arena, rv.ty, v)
+        if operand_is_owned_eval(rt, oid0) and v.ref_id >= 0 { interp_val.val_release(rt.arena, v) }
+        if not res.ok {
+            if res.internal_err { fail_internal(rt, res.trap_msg, rv.span) }
+            else { fail_trap(rt, res.trap_code, res.trap_msg, rv.span) }
+            return interp_val.val_uninit()
+        }
+        return res.val
+    }
+    if rv.kind == mir.RvalueKind.Len {
+        let oid0 = rv.operands[0]
+        let v = eval_operand(rt, base, locals_start, oid0)
+        if rt.status != InterpStatus.Ok { return interp_val.val_uninit() }
+        let mut n: i64 = 0
+        if v.kind == interp_val.ValKind.List { n = rt.arena.lists[v.ref_id].len }
+        else if v.kind == interp_val.ValKind.Map { n = rt.arena.map_keys[v.ref_id].len }
+        else if v.kind == interp_val.ValKind.Str { n = rt.arena.strings[v.ref_id].len }
+        else if v.kind == interp_val.ValKind.Pool { n = interp_val.pool_len(rt.arena, v.ref_id) }
+        else {
+            if operand_is_owned_eval(rt, oid0) and v.ref_id >= 0 { interp_val.val_release(rt.arena, v) }
+            fail_internal(rt, "len on unsupported runtime value", rv.span)
+            return interp_val.val_uninit()
+        }
+        if operand_is_owned_eval(rt, oid0) and v.ref_id >= 0 { interp_val.val_release(rt.arena, v) }
+        return interp_val.val_int(types.TY_I64, n)
+    }
+    if rv.kind == mir.RvalueKind.None {
+        return interp_val.val_none(rv.ty)
+    }
+    if rv.kind == mir.RvalueKind.Some {
+        let inner = eval_consuming_operand(rt, base, locals_start, rv.operands[0])
+        if rt.status != InterpStatus.Ok { return interp_val.val_uninit() }
+        return interp_val.arena_new_some(rt.arena, rv.ty, inner)
+    }
+    if rv.kind == mir.RvalueKind.Ok {
+        let inner = eval_consuming_operand(rt, base, locals_start, rv.operands[0])
+        if rt.status != InterpStatus.Ok { return interp_val.val_uninit() }
+        return interp_val.arena_new_ok(rt.arena, rv.ty, inner)
+    }
+    if rv.kind == mir.RvalueKind.Err {
+        let inner = eval_consuming_operand(rt, base, locals_start, rv.operands[0])
+        if rt.status != InterpStatus.Ok { return interp_val.val_uninit() }
+        return interp_val.arena_new_err(rt.arena, rv.ty, inner)
+    }
+    if rv.kind == mir.RvalueKind.Discriminant {
+        let oid0 = rv.operands[0]
+        let v = eval_operand(rt, base, locals_start, oid0)
+        if rt.status != InterpStatus.Ok { return interp_val.val_uninit() }
+        let tag = v.i
+        let ok = v.kind == interp_val.ValKind.Enum or v.kind == interp_val.ValKind.Option or v.kind == interp_val.ValKind.Result
+        if operand_is_owned_eval(rt, oid0) and v.ref_id >= 0 { interp_val.val_release(rt.arena, v) }
+        if not ok {
+            fail_internal(rt, "discriminant on non-tagged value", rv.span)
+            return interp_val.val_uninit()
+        }
+        return interp_val.val_int(rv.ty, tag)
+    }
+    if rv.kind == mir.RvalueKind.List or rv.kind == mir.RvalueKind.Tuple {
+        let mut elems: [interp_val.Val] = []
+        for oid in rv.operands {
+            let v = eval_consuming_operand(rt, base, locals_start, oid)
+            if rt.status != InterpStatus.Ok {
+                for ev in elems { if ev.ref_id >= 0 { interp_val.val_release(rt.arena, ev) } }
+                return interp_val.val_uninit()
+            }
+            elems.push(v)
+        }
+        if rv.kind == mir.RvalueKind.List { return interp_val.arena_new_list(rt.arena, rv.ty, elems) }
+        return interp_val.arena_new_tuple(rt.arena, rv.ty, elems)
+    }
+    if rv.kind == mir.RvalueKind.Map {
+        let m = interp_val.arena_new_map(rt.arena, rv.ty)
+        let mut i: i64 = 0
+        while i < rv.operands.len {
+            let k = eval_consuming_operand(rt, base, locals_start, rv.operands[i])
+            if rt.status != InterpStatus.Ok {
+                interp_val.val_release(rt.arena, m)
+                return interp_val.val_uninit()
+            }
+            let v = eval_consuming_operand(rt, base, locals_start, rv.operands[i + 1])
+            if rt.status != InterpStatus.Ok {
+                if k.ref_id >= 0 { interp_val.val_release(rt.arena, k) }
+                interp_val.val_release(rt.arena, m)
+                return interp_val.val_uninit()
+            }
+            interp_val.map_set_unique(rt.arena, m.ref_id, k, v)
+            i += 2
+        }
+        return m
+    }
+    if rv.kind == mir.RvalueKind.Struct or rv.kind == mir.RvalueKind.Enum {
+        let count = rv.operands.len
+        let mut fields: [interp_val.Val] = []
+        let mut i: i64 = 0
+        while i < count { fields.push(interp_val.val_uninit()) i += 1 }
+        i = 0
+        while i < count {
+            let v = eval_consuming_operand(rt, base, locals_start, rv.operands[i])
+            if rt.status != InterpStatus.Ok {
+                for fv in fields { if fv.ref_id >= 0 { interp_val.val_release(rt.arena, fv) } }
+                return interp_val.val_uninit()
+            }
+            fields[rv.indices[i]] = v
+            i += 1
+        }
+        if rv.kind == mir.RvalueKind.Struct {
+            return interp_val.arena_new_struct(rt.arena, rv.ty, fields)
+        }
+        return interp_val.arena_new_enum(rt.arena, rv.ty, rv.variant, fields)
+    }
+    if rv.kind == mir.RvalueKind.Closure {
+        let mut caps: [interp_val.Val] = []
+        for oid in rv.operands {
+            let v = eval_consuming_operand(rt, base, locals_start, oid)
+            if rt.status != InterpStatus.Ok {
+                for cv in caps { if cv.ref_id >= 0 { interp_val.val_release(rt.arena, cv) } }
+                return interp_val.val_uninit()
+            }
+            caps.push(v)
+        }
+        return interp_val.arena_new_closure(rt.arena, rv.ty, rv.definition, caps)
+    }
+    if rv.kind == mir.RvalueKind.Interpolate {
+        let mut parts: [str] = []
+        let mut i: i64 = 0
+        while i < rv.operands.len {
+            let oid = rv.operands[i]
+            let v = eval_operand(rt, base, locals_start, oid)
+            if rt.status != InterpStatus.Ok { return interp_val.val_uninit() }
+            parts.push(interp_val.val_format_spec(rt.arena, v, rt.p, rv.indices[i]))
+            if operand_is_owned_eval(rt, oid) and v.ref_id >= 0 { interp_val.val_release(rt.arena, v) }
+            i += 1
+        }
+        return interp_val.arena_new_str(rt.arena, parts.join(""))
+    }
+    fail_internal(rt, "unsupported MIR rvalue kind", rv.span)
+    return interp_val.val_uninit()
+}
+
+// --- Frame execution loop ---
+
+fn push_frame(rt: mut Interp, body_id: i64, args: [interp_val.Val], ret_dest: i64, call_sid: i64, wb_start: i64, wb_len: i64, owned_arg_start: i64) {
+    let body = rt.p.bodies[body_id]
+    let base = rt.stack.len
+    let mut i: i64 = 0
+    while i < body.locals_len {
+        if i < args.len { rt.stack.push(args[i]) }
+        else { rt.stack.push(interp_val.val_uninit()) }
+        i += 1
+    }
+    rt.frames.push(Frame {
+        body: body_id,
+        locals_start: body.locals_start,
+        base: base,
+        locals_len: body.locals_len,
+        block: body.entry,
+        stmt_idx: 0,
+        ret_dest_place: ret_dest,
+        call_stmt_id: call_sid,
+        wb_start: wb_start,
+        wb_len: wb_len,
+        owned_arg_start: owned_arg_start,
+    })
+}
+
+fn pop_frame_cleanup(rt: mut Interp, is_normal_return: bool, ret_span: source.Span) {
+    let f = rt.frames[rt.frames.len - 1]
+    let _ = rt.frames.pop()
+    let mut i = f.locals_len
+    while i > 0 {
+        i -= 1
+        let v = rt.stack[f.base + i]
+        let _ = rt.stack.pop()
+        let loc = rt.p.locals[f.locals_start + i]
+        let is_borrowed_param = loc.origin == mir.LocalOrigin.Param and not loc.is_mut and types.type_is_heap(rt.p.types, loc.ty)
+        if rt.opts.rc_checked {
+            if is_borrowed_param {
+                // BorrowedParam is owned by caller; callee never releases it.
+            } else if is_normal_return {
+                if types.type_is_heap(rt.p.types, loc.ty) and v.kind != interp_val.ValKind.Uninit {
+                    if rt.status == InterpStatus.Ok {
+                        fail_internal(rt, "RC leak: owned heap local '{loc.name}' not dropped before return", ret_span)
+                    }
+                    if v.ref_id >= 0 { interp_val.val_release(rt.arena, v) }
+                }
+            } else {
+                // Trap / error unwinding: clean up remaining owned locals.
+                if v.ref_id >= 0 { interp_val.val_release(rt.arena, v) }
+            }
+        } else {
+            if v.ref_id >= 0 { interp_val.val_release(rt.arena, v) }
+        }
+    }
+    // Truncate writebacks owned by this frame.
+    while rt.wb_list.len > f.wb_start {
+        let wb = rt.wb_list[rt.wb_list.len - 1]
+        let _ = rt.wb_list.pop()
+        while rt.wb_steps.len > wb.steps_start {
+            let st = rt.wb_steps[rt.wb_steps.len - 1]
+            let _ = rt.wb_steps.pop()
+            if st.key_owned and st.key.ref_id >= 0 { interp_val.val_release(rt.arena, st.key) }
+        }
+    }
+    // Release any owned Constant/Move arguments passed by caller to BorrowedParams of this call.
+    while rt.owned_borrow_args.len > f.owned_arg_start {
+        let ov = rt.owned_borrow_args[rt.owned_borrow_args.len - 1]
+        let _ = rt.owned_borrow_args.pop()
+        if ov.ref_id >= 0 { interp_val.val_release(rt.arena, ov) }
+    }
+}
+
+fn cleanup_all_frames(rt: mut Interp) {
+    while not rt.frames.is_empty() {
+        pop_frame_cleanup(rt, false, source.span_point(0, 0))
+    }
+}
+
+fn release_const_caches(rt: mut Interp) {
+    let mut i: i64 = 0
+    while i < rt.const_cache.len {
+        if rt.const_ready[i] and rt.const_cache[i].ref_id >= 0 {
+            interp_val.val_release(rt.arena, rt.const_cache[i])
+            rt.const_cache[i] = interp_val.val_uninit()
+            rt.const_ready[i] = false
+        }
+        i += 1
+    }
+    i = 0
+    while i < rt.const_body_vals.len {
+        if rt.const_body_done[i] and rt.const_body_vals[i].ref_id >= 0 {
+            interp_val.val_release(rt.arena, rt.const_body_vals[i])
+            rt.const_body_vals[i] = interp_val.val_uninit()
+            rt.const_body_done[i] = false
+        }
+        i += 1
+    }
+}
+
+fn exec_builtin_call(rt: mut Interp, f_idx: i64, sid: i64, stmt: mir.MirStatement, call: mir.MirCall, builtin_id: i64) {
+    let base = rt.frames[f_idx].base
+    let locals_start = rt.frames[f_idx].locals_start
+    let ret_ty = rt.p.places[stmt.place].ty
+
+    let has_mut_recv = not call.args.is_empty() and rt.p.call_arguments[call.args[0]].kind == mir.CallArgumentKind.MutPlace
+    let mut recv_slot: i64 = -1
+    let mut recv_steps: [ResolvedStep] = []
+    let mut recv_span = call.span
+    let mut arg_vals: [interp_val.Val] = []
+    let mut arg_owned: [bool] = []
+
+    if has_mut_recv {
+        let a0 = rt.p.call_arguments[call.args[0]]
+        let rplace = rt.p.places[a0.id]
+        recv_slot = base + (rplace.local - locals_start)
+        recv_span = a0.span
+        if not rplace.projections.is_empty() {
+            recv_steps = resolve_place_steps(rt, base, locals_start, a0.id)
+            if rt.status != InterpStatus.Ok { return }
+        }
+        arg_vals.push(interp_val.val_uninit())
+        arg_owned.push(false)
+    }
+
+    let mut i: i64 = if has_mut_recv { 1 } else { 0 }
+    while i < call.args.len {
+        let arg = rt.p.call_arguments[call.args[i]]
+        let v = eval_operand(rt, base, locals_start, arg.id)
+        if rt.status != InterpStatus.Ok {
+            let mut j: i64 = 0
+            while j < arg_vals.len {
+                if arg_owned[j] and arg_vals[j].ref_id >= 0 { interp_val.val_release(rt.arena, arg_vals[j]) }
+                j += 1
+            }
+            release_steps(rt, recv_steps)
+            return
+        }
+        arg_vals.push(v)
+        arg_owned.push(operand_is_owned_eval(rt, arg.id))
+        i += 1
+    }
+
+    let mut direct_moved = false
+    let mut rc_proj_moved = false
+    if has_mut_recv {
+        if recv_steps.is_empty() {
+            let cur = rt.stack[recv_slot]
+            if not check_val_alive(rt, cur, "mut builtin on uninitialized local", recv_span) {
+                let mut j: i64 = 1
+                while j < arg_vals.len {
+                    if arg_owned[j] and arg_vals[j].ref_id >= 0 { interp_val.val_release(rt.arena, arg_vals[j]) }
+                    j += 1
+                }
+                return
+            }
+            if rt.opts.rc_checked and cur.ref_id >= 0 and interp_val.val_rc(rt.arena, cur) > 1 {
+                let mut j: i64 = 1
+                while j < arg_vals.len {
+                    if arg_owned[j] and arg_vals[j].ref_id >= 0 { interp_val.val_release(rt.arena, arg_vals[j]) }
+                    j += 1
+                }
+                fail_internal(rt, "RC violation: in-place mutation of shared heap object in mutating builtin (missing MakeUnique)", recv_span)
+                return
+            }
+            rt.stack[recv_slot] = interp_val.val_uninit()
+            arg_vals[0] = cur
+            direct_moved = true
+        } else if rt.opts.rc_checked {
+            let cur = take_resolved_path_unique(rt, recv_slot, recv_steps, 0, recv_steps.len, recv_span)
+            if rt.status != InterpStatus.Ok {
+                let mut j: i64 = 1
+                while j < arg_vals.len {
+                    if arg_owned[j] and arg_vals[j].ref_id >= 0 { interp_val.val_release(rt.arena, arg_vals[j]) }
+                    j += 1
+                }
+                release_steps(rt, recv_steps)
+                return
+            }
+            if cur.ref_id >= 0 and interp_val.val_rc(rt.arena, cur) > 1 {
+                put_resolved_path_unique(rt, recv_slot, recv_steps, 0, recv_steps.len, cur)
+                let mut j: i64 = 1
+                while j < arg_vals.len {
+                    if arg_owned[j] and arg_vals[j].ref_id >= 0 { interp_val.val_release(rt.arena, arg_vals[j]) }
+                    j += 1
+                }
+                release_steps(rt, recv_steps)
+                fail_internal(rt, "RC violation: in-place mutation of shared heap object in mutating builtin (missing MakeUnique)", recv_span)
+                return
+            }
+            arg_vals[0] = cur
+            rc_proj_moved = true
+        } else {
+            let cur = read_resolved_path(rt, recv_slot, recv_steps, 0, recv_steps.len, true, recv_span)
+            if rt.status != InterpStatus.Ok {
+                let mut j: i64 = 1
+                while j < arg_vals.len {
+                    if arg_owned[j] and arg_vals[j].ref_id >= 0 { interp_val.val_release(rt.arena, arg_vals[j]) }
+                    j += 1
+                }
+                release_steps(rt, recv_steps)
+                return
+            }
+            arg_vals[0] = cur
+        }
+    }
+
+    if rt.opts.live_output and interp_std.shows_output(builtin_id) {
+        print(rt.stdout_parts.join(""))
+        rt.stdout_parts = []
+    }
+    let res = if std_ops.is_std(builtin_id) {
+        interp_std.exec(rt.arena, rt.p.types, rt.opts.program, builtin_id, arg_vals, ret_ty)
+    } else {
+        interp_builtins.exec_builtin(rt.arena, rt.p, builtin_id, arg_vals, ret_ty)
+    }
+
+    // Release owned non-receiver args.
+    let mut ri: i64 = if has_mut_recv { 1 } else { 0 }
+    while ri < arg_vals.len {
+        if arg_owned[ri] and arg_vals[ri].ref_id >= 0 { interp_val.val_release(rt.arena, arg_vals[ri]) }
+        ri += 1
+    }
+
+    if not res.ok {
+        if has_mut_recv {
+            if direct_moved {
+                rt.stack[recv_slot] = arg_vals[0]
+            } else if rc_proj_moved {
+                put_resolved_path_unique(rt, recv_slot, recv_steps, 0, recv_steps.len, arg_vals[0])
+            } else if arg_vals[0].ref_id >= 0 {
+                interp_val.val_release(rt.arena, arg_vals[0])
+            }
+            release_steps(rt, recv_steps)
+        }
+        if res.internal_err { fail_internal(rt, res.trap_msg, call.span) }
+        else { fail_trap(rt, res.trap_code, res.trap_msg, call.span) }
+        return
+    }
+
+    if has_mut_recv {
+        if direct_moved {
+            rt.stack[recv_slot] = res.updated_recv
+        } else if rc_proj_moved {
+            put_resolved_path_unique(rt, recv_slot, recv_steps, 0, recv_steps.len, res.updated_recv)
+            release_steps(rt, recv_steps)
+        } else {
+            write_resolved_path(rt, recv_slot, recv_steps, 0, recv_steps.len, res.updated_recv, recv_span)
+            release_steps(rt, recv_steps)
+            if rt.status != InterpStatus.Ok {
+                if res.ret_val.ref_id >= 0 { interp_val.val_release(rt.arena, res.ret_val) }
+                return
+            }
+        }
+    }
+
+    write_place(rt, base, locals_start, stmt.place, res.ret_val, stmt.span)
+    if rt.status != InterpStatus.Ok { return }
+    rt.frames[f_idx].stmt_idx += 1
+    release_stmt_kills(rt, base, sid)
+}
+
+fn exec_call(rt: mut Interp, f_idx: i64, sid: i64, stmt: mir.MirStatement) {
+    let call = rt.p.calls[stmt.call]
+    let base = rt.frames[f_idx].base
+    let locals_start = rt.frames[f_idx].locals_start
+
+    if call.callee_kind == mir.CalleeKind.Builtin {
+        let def = rt.p.callable_defs[call.callee]
+        if def.id == 0 or def.id == 1 {
+            let arg = rt.p.call_arguments[call.args[0]]
+            let v = eval_operand(rt, base, locals_start, arg.id)
+            if rt.status != InterpStatus.Ok { return }
+            let formatted = interp_val.val_format_default(rt.arena, v)
+            if operand_is_owned_eval(rt, arg.id) and v.ref_id >= 0 { interp_val.val_release(rt.arena, v) }
+            rt.stdout_parts.push(formatted)
+            if def.id == 1 { rt.stdout_parts.push("\n") }
+            write_place(rt, base, locals_start, stmt.place, interp_val.val_unit(), stmt.span)
+            rt.frames[f_idx].stmt_idx += 1
+            release_stmt_kills(rt, base, sid)
+            return
+        }
+        if def.id == std_ops.PROCESS_EXIT {
+            let code = eval_operand(rt, base, locals_start, rt.p.call_arguments[call.args[0]].id)
+            if rt.status != InterpStatus.Ok { return }
+            rt.exit_code = code.i
+            rt.status = InterpStatus.Exit
+            return
+        }
+        exec_builtin_call(rt, f_idx, sid, stmt, call, def.id)
+        return
+    }
+
+    let owned_arg_start = rt.owned_borrow_args.len
+    let mut target_body: i64 = -1
+    let mut closure_ref_id: i64 = -1
+    if call.callee_kind == mir.CalleeKind.DirectBody {
+        target_body = call.callee
+    } else if call.callee_kind == mir.CalleeKind.DirectInstance {
+        target_body = rt.p.instance_bodies[call.callee]
+    } else if call.callee_kind == mir.CalleeKind.Indirect {
+        let callee_val = eval_operand(rt, base, locals_start, call.callee)
+        if rt.status != InterpStatus.Ok { return }
+        if callee_val.kind != interp_val.ValKind.Closure or callee_val.ref_id < 0 {
+            if operand_is_owned_eval(rt, call.callee) and callee_val.ref_id >= 0 {
+                interp_val.val_release(rt.arena, callee_val)
+            }
+            fail_internal(rt, "indirect call target is not a closure", call.span)
+            return
+        }
+        if operand_is_owned_eval(rt, call.callee) and callee_val.ref_id >= 0 {
+            rt.owned_borrow_args.push(callee_val)
+        }
+        closure_ref_id = callee_val.ref_id
+        target_body = rt.arena.closure_body[closure_ref_id]
+    } else {
+        fail_internal(rt, "unsupported call kind in interpreter", call.span)
+        return
+    }
+
+    if rt.frames.len >= rt.opts.call_depth_limit {
+        while rt.owned_borrow_args.len > owned_arg_start {
+            let ov = rt.owned_borrow_args[rt.owned_borrow_args.len - 1]
+            let _ = rt.owned_borrow_args.pop()
+            if ov.ref_id >= 0 { interp_val.val_release(rt.arena, ov) }
+        }
+        rt.status = InterpStatus.CallDepthLimit
+        rt.trap_msg = "Call depth limit ({rt.opts.call_depth_limit}) exceeded."
+        rt.trap_span = call.span
+        return
+    }
+
+    // Spec section 3 rule 2: evaluate all arguments (and mut place indexes/keys) in order first,
+    // then check bounds/keys on every mut place before entering the callee.
+    let mut arg_vals: [interp_val.Val] = []
+    let mut arg_owned: [bool] = []
+    let wb_start = rt.wb_list.len
+    let mut wb_len: i64 = 0
+    let mut i: i64 = 0
+    while i < call.args.len {
+        let arg = rt.p.call_arguments[call.args[i]]
+        if arg.kind == mir.CallArgumentKind.Value {
+            let v = eval_operand(rt, base, locals_start, arg.id)
+            if rt.status != InterpStatus.Ok {
+                let mut j: i64 = 0
+                while j < arg_vals.len {
+                    if arg_owned[j] and arg_vals[j].ref_id >= 0 { interp_val.val_release(rt.arena, arg_vals[j]) }
+                    j += 1
+                }
+                while rt.owned_borrow_args.len > owned_arg_start {
+                    let ov = rt.owned_borrow_args[rt.owned_borrow_args.len - 1]
+                    let _ = rt.owned_borrow_args.pop()
+                    if ov.ref_id >= 0 { interp_val.val_release(rt.arena, ov) }
+                }
+                while rt.wb_list.len > wb_start {
+                    let wb = rt.wb_list[rt.wb_list.len - 1]
+                    let _ = rt.wb_list.pop()
+                    while rt.wb_steps.len > wb.steps_start {
+                        let st = rt.wb_steps[rt.wb_steps.len - 1]
+                        let _ = rt.wb_steps.pop()
+                        if st.key_owned and st.key.ref_id >= 0 { interp_val.val_release(rt.arena, st.key) }
+                    }
+                }
+                return
+            }
+            let is_owned = operand_is_owned_eval(rt, arg.id)
+            if rt.opts.rc_checked and is_owned and v.ref_id >= 0 {
+                rt.owned_borrow_args.push(v)
+            }
+            arg_vals.push(v)
+            arg_owned.push(is_owned and not rt.opts.rc_checked)
+        } else {
+            let place = rt.p.places[arg.id]
+            let steps = resolve_place_steps(rt, base, locals_start, arg.id)
+            if rt.status != InterpStatus.Ok {
+                let mut j: i64 = 0
+                while j < arg_vals.len {
+                    if arg_owned[j] and arg_vals[j].ref_id >= 0 { interp_val.val_release(rt.arena, arg_vals[j]) }
+                    j += 1
+                }
+                while rt.owned_borrow_args.len > owned_arg_start {
+                    let ov = rt.owned_borrow_args[rt.owned_borrow_args.len - 1]
+                    let _ = rt.owned_borrow_args.pop()
+                    if ov.ref_id >= 0 { interp_val.val_release(rt.arena, ov) }
+                }
+                while rt.wb_list.len > wb_start {
+                    let wb = rt.wb_list[rt.wb_list.len - 1]
+                    let _ = rt.wb_list.pop()
+                    while rt.wb_steps.len > wb.steps_start {
+                        let st = rt.wb_steps[rt.wb_steps.len - 1]
+                        let _ = rt.wb_steps.pop()
+                        if st.key_owned and st.key.ref_id >= 0 { interp_val.val_release(rt.arena, st.key) }
+                    }
+                }
+                return
+            }
+            let s_start = rt.wb_steps.len
+            for st in steps { rt.wb_steps.push(st) }
+            rt.wb_list.push(MutWriteback {
+                param_idx: i,
+                caller_slot: base + (place.local - locals_start),
+                steps_start: s_start,
+                steps_len: steps.len,
+                span: arg.span,
+            })
+            wb_len += 1
+            arg_vals.push(interp_val.val_uninit())
+            arg_owned.push(false)
+        }
+        i += 1
+    }
+
+    // Check bounds/keys and read/move current values for every mut argument after all arguments evaluated.
+    i = 0
+    while i < wb_len {
+        let wb = rt.wb_list[wb_start + i]
+        let cur = if rt.opts.rc_checked {
+            take_resolved_path_unique(rt, wb.caller_slot, rt.wb_steps, wb.steps_start, wb.steps_len, wb.span)
+        } else {
+            read_resolved_path(rt, wb.caller_slot, rt.wb_steps, wb.steps_start, wb.steps_len, true, wb.span)
+        }
+        if rt.status != InterpStatus.Ok {
+            let mut j: i64 = 0
+            while j < arg_vals.len {
+                if arg_owned[j] and arg_vals[j].ref_id >= 0 { interp_val.val_release(rt.arena, arg_vals[j]) }
+                j += 1
+            }
+            while rt.owned_borrow_args.len > owned_arg_start {
+                let ov = rt.owned_borrow_args[rt.owned_borrow_args.len - 1]
+                let _ = rt.owned_borrow_args.pop()
+                if ov.ref_id >= 0 { interp_val.val_release(rt.arena, ov) }
+            }
+            while rt.wb_list.len > wb_start {
+                let w = rt.wb_list[rt.wb_list.len - 1]
+                let _ = rt.wb_list.pop()
+                while rt.wb_steps.len > w.steps_start {
+                    let st = rt.wb_steps[rt.wb_steps.len - 1]
+                    let _ = rt.wb_steps.pop()
+                    if st.key_owned and st.key.ref_id >= 0 { interp_val.val_release(rt.arena, st.key) }
+                }
+            }
+            return
+        }
+        arg_vals[wb.param_idx] = cur
+        arg_owned[wb.param_idx] = true
+        i += 1
+    }
+
+    if closure_ref_id >= 0 {
+        let ncaps = rt.arena.closures[closure_ref_id].len
+        let mut ci: i64 = 0
+        while ci < ncaps {
+            let cap_v = rt.arena.closures[closure_ref_id][ci]
+            if not rt.opts.rc_checked and cap_v.ref_id >= 0 {
+                interp_val.val_retain(rt.arena, cap_v)
+            }
+            arg_vals.push(cap_v)
+            ci += 1
+        }
+    }
+
+    rt.frames[f_idx].stmt_idx += 1
+    push_frame(rt, target_body, arg_vals, stmt.place, sid, wb_start, wb_len, owned_arg_start)
+}
+
+fn run_until_depth(rt: mut Interp, target_depth: i64) -> interp_val.Val {
+    while rt.frames.len > target_depth and rt.status == InterpStatus.Ok {
+        let f_idx = rt.frames.len - 1
+        let block_id = rt.frames[f_idx].block
+        let block = rt.p.blocks[block_id]
+        let base = rt.frames[f_idx].base
+        let locals_start = rt.frames[f_idx].locals_start
+        let mut s_idx = rt.frames[f_idx].stmt_idx
+        let slen = block.statements.len
+        let mut switched_frame = false
+        while s_idx < slen and not switched_frame and rt.status == InterpStatus.Ok {
+            rt.steps += 1
+            if rt.steps > rt.opts.step_limit {
+                rt.status = InterpStatus.StepLimit
+                rt.trap_msg = "Step limit ({rt.opts.step_limit}) exceeded."
+                rt.trap_span = rt.p.statements[block.statements[s_idx]].span
+                return interp_val.val_uninit()
+            }
+            let sid = block.statements[s_idx]
+            let stmt = rt.p.statements[sid]
+            if stmt.kind == mir.StatementKind.Assign {
+                let v = eval_rvalue(rt, base, locals_start, stmt.value)
+                if rt.status != InterpStatus.Ok { return interp_val.val_uninit() }
+                write_place(rt, base, locals_start, stmt.place, v, stmt.span)
+                if rt.status != InterpStatus.Ok { return interp_val.val_uninit() }
+                s_idx += 1
+                release_stmt_kills(rt, base, sid)
+            } else if stmt.kind == mir.StatementKind.Call {
+                rt.frames[f_idx].stmt_idx = s_idx
+                exec_call(rt, f_idx, sid, stmt)
+                if rt.frames.len - 1 != f_idx {
+                    switched_frame = true
+                } else {
+                    s_idx = rt.frames[f_idx].stmt_idx
+                }
+            } else if stmt.kind == mir.StatementKind.Drop {
+                let place = rt.p.places[stmt.place]
+                if not place.projections.is_empty() {
+                    fail_internal(rt, "drop of projected place", stmt.span)
+                    return interp_val.val_uninit()
+                }
+                let slot = base + (place.local - locals_start)
+                let prev = rt.stack[slot]
+                if prev.kind == interp_val.ValKind.Uninit {
+                    fail_internal(rt, "drop of uninitialized or already dropped local", stmt.span)
+                    return interp_val.val_uninit()
+                }
+                rt.stack[slot] = interp_val.val_uninit()
+                if prev.ref_id >= 0 {
+                    if rt.opts.rc_checked {
+                        if not interp_val.val_release_checked(rt.arena, prev) {
+                            fail_internal(rt, "double drop / use after free on Drop", stmt.span)
+                            return interp_val.val_uninit()
+                        }
+                    } else {
+                        interp_val.val_release(rt.arena, prev)
+                    }
+                }
+                s_idx += 1
+            } else if stmt.kind == mir.StatementKind.MakeUnique {
+                let place = rt.p.places[stmt.place]
+                let slot = base + (place.local - locals_start)
+                let steps = resolve_place_steps(rt, base, locals_start, stmt.place)
+                if rt.status != InterpStatus.Ok { return interp_val.val_uninit() }
+                make_unique_path(rt, slot, steps, stmt.span)
+                release_steps(rt, steps)
+                if rt.status != InterpStatus.Ok { return interp_val.val_uninit() }
+                s_idx += 1
+            } else if stmt.kind == mir.StatementKind.StorageLive or stmt.kind == mir.StatementKind.StorageDead {
+                let place = rt.p.places[stmt.place]
+                let slot = base + (place.local - locals_start)
+                let prev = rt.stack[slot]
+                if rt.opts.rc_checked {
+                    if types.type_is_heap(rt.p.types, rt.p.locals[place.local].ty) and prev.kind != interp_val.ValKind.Uninit {
+                        fail_internal(rt, "RC leak: storage boundary on live owned heap local without Drop", stmt.span)
+                        return interp_val.val_uninit()
+                    }
+                    rt.stack[slot] = interp_val.val_uninit()
+                } else {
+                    rt.stack[slot] = interp_val.val_uninit()
+                    if prev.ref_id >= 0 { interp_val.val_release(rt.arena, prev) }
+                }
+                s_idx += 1
+            } else if stmt.kind == mir.StatementKind.Dup {
+                if not rt.opts.rc_checked {
+                    fail_internal(rt, "explicit Dup is not supported by this interpreter", stmt.span)
+                    return interp_val.val_uninit()
+                }
+                if stmt.value < 0 or stmt.value >= rt.p.places.len {
+                    fail_internal(rt, "Dup missing valid source place", stmt.span)
+                    return interp_val.val_uninit()
+                }
+                let dst_place = rt.p.places[stmt.place]
+                if not dst_place.projections.is_empty() {
+                    fail_internal(rt, "Dup destination cannot be projected", stmt.span)
+                    return interp_val.val_uninit()
+                }
+                let src_place = rt.p.places[stmt.value]
+                let src_slot = base + (src_place.local - locals_start)
+                let mut dup_val = interp_val.val_uninit()
+                if src_place.projections.is_empty() {
+                    let sv = rt.stack[src_slot]
+                    if not check_val_alive(rt, sv, "Dup of uninitialized local", stmt.span) {
+                        return interp_val.val_uninit()
+                    }
+                    if not interp_val.val_retain_checked(rt.arena, sv) {
+                        fail_internal(rt, "use after free on Dup", stmt.span)
+                        return interp_val.val_uninit()
+                    }
+                    dup_val = sv
+                } else {
+                    let steps = resolve_place_steps(rt, base, locals_start, stmt.value)
+                    if rt.status != InterpStatus.Ok { return interp_val.val_uninit() }
+                    dup_val = read_resolved_path(rt, src_slot, steps, 0, steps.len, true, stmt.span)
+                    release_steps(rt, steps)
+                    if rt.status != InterpStatus.Ok { return interp_val.val_uninit() }
+                }
+                let dst_slot = base + (dst_place.local - locals_start)
+                let prev = rt.stack[dst_slot]
+                if types.type_is_heap(rt.p.types, dst_place.ty) and prev.kind != interp_val.ValKind.Uninit {
+                    if dup_val.ref_id >= 0 { interp_val.val_release(rt.arena, dup_val) }
+                    fail_internal(rt, "RC leak: Dup overwrites live owned heap local without Drop", stmt.span)
+                    return interp_val.val_uninit()
+                }
+                rt.stack[dst_slot] = dup_val
+                s_idx += 1
+            } else {
+                fail_internal(rt, "unsupported MIR statement kind", stmt.span)
+                return interp_val.val_uninit()
+            }
+        }
+        if not switched_frame and rt.status == InterpStatus.Ok {
+            rt.steps += 1
+            let term = rt.p.terminators[block.terminator]
+            if rt.steps > rt.opts.step_limit {
+                rt.status = InterpStatus.StepLimit
+                rt.trap_msg = "Step limit ({rt.opts.step_limit}) exceeded."
+                rt.trap_span = term.span
+                return interp_val.val_uninit()
+            }
+            if term.kind == mir.TerminatorKind.Goto {
+                rt.frames[f_idx].block = term.target0
+                rt.frames[f_idx].stmt_idx = 0
+            } else if term.kind == mir.TerminatorKind.Branch {
+                let cond = eval_operand(rt, base, locals_start, term.operand)
+                if rt.status != InterpStatus.Ok { return interp_val.val_uninit() }
+                if cond.kind != interp_val.ValKind.Bool {
+                    fail_internal(rt, "branch condition is not bool", term.span)
+                    return interp_val.val_uninit()
+                }
+                rt.frames[f_idx].block = if cond.i != 0 { term.target0 } else { term.target1 }
+                rt.frames[f_idx].stmt_idx = 0
+            } else if term.kind == mir.TerminatorKind.Switch {
+                let discr = eval_operand(rt, base, locals_start, term.operand)
+                if rt.status != InterpStatus.Ok { return interp_val.val_uninit() }
+                let discr_owned = operand_is_owned_eval(rt, term.operand)
+                let mut next_bb = term.target0
+                for cid in term.cases {
+                    let sc = rt.p.switch_cases[cid]
+                    let cv = eval_operand(rt, base, locals_start, sc.constant)
+                    if rt.status != InterpStatus.Ok {
+                        if discr_owned and discr.ref_id >= 0 { interp_val.val_release(rt.arena, discr) }
+                        return interp_val.val_uninit()
+                    }
+                    let matched = interp_val.val_eq(rt.arena, discr, cv)
+                    if operand_is_owned_eval(rt, sc.constant) and cv.ref_id >= 0 { interp_val.val_release(rt.arena, cv) }
+                    if matched { next_bb = sc.target }
+                }
+                if discr_owned and discr.ref_id >= 0 { interp_val.val_release(rt.arena, discr) }
+                rt.frames[f_idx].block = next_bb
+                rt.frames[f_idx].stmt_idx = 0
+            } else if term.kind == mir.TerminatorKind.Return {
+                let ret_val = if term.operand >= 0 {
+                    eval_consuming_operand(rt, base, locals_start, term.operand)
+                } else {
+                    interp_val.val_unit()
+                }
+                if rt.status != InterpStatus.Ok { return interp_val.val_uninit() }
+                let callee_frame = rt.frames[f_idx]
+                if rt.frames.len == target_depth + 1 {
+                    pop_frame_cleanup(rt, true, term.span)
+                    if rt.status != InterpStatus.Ok {
+                        if ret_val.ref_id >= 0 { interp_val.val_release(rt.arena, ret_val) }
+                        return interp_val.val_uninit()
+                    }
+                    return ret_val
+                }
+                // Write back all mut parameters to caller's fixed places before popping callee locals.
+                let mut wi: i64 = 0
+                while wi < callee_frame.wb_len {
+                    let wb = rt.wb_list[callee_frame.wb_start + wi]
+                    let final_v = rt.stack[callee_frame.base + wb.param_idx]
+                    if rt.opts.rc_checked {
+                        if not check_val_alive(rt, final_v, "mut parameter uninitialized at return", term.span) {
+                            if ret_val.ref_id >= 0 { interp_val.val_release(rt.arena, ret_val) }
+                            return interp_val.val_uninit()
+                        }
+                        rt.stack[callee_frame.base + wb.param_idx] = interp_val.val_uninit()
+                        put_resolved_path_unique(rt, wb.caller_slot, rt.wb_steps, wb.steps_start, wb.steps_len, final_v)
+                    } else {
+                        if final_v.ref_id >= 0 { interp_val.val_retain(rt.arena, final_v) }
+                        write_resolved_path(rt, wb.caller_slot, rt.wb_steps, wb.steps_start, wb.steps_len, final_v, wb.span)
+                        if rt.status != InterpStatus.Ok {
+                            if ret_val.ref_id >= 0 { interp_val.val_release(rt.arena, ret_val) }
+                            return interp_val.val_uninit()
+                        }
+                    }
+                    wi += 1
+                }
+                let caller_dest = callee_frame.ret_dest_place
+                let call_sid = callee_frame.call_stmt_id
+                pop_frame_cleanup(rt, true, term.span)
+                if rt.status != InterpStatus.Ok {
+                    if ret_val.ref_id >= 0 { interp_val.val_release(rt.arena, ret_val) }
+                    return interp_val.val_uninit()
+                }
+                let caller = rt.frames[rt.frames.len - 1]
+                write_place(rt, caller.base, caller.locals_start, caller_dest, ret_val, term.span)
+                if rt.status != InterpStatus.Ok { return interp_val.val_uninit() }
+                release_stmt_kills(rt, caller.base, call_sid)
+            } else if term.kind == mir.TerminatorKind.Trap {
+                let mut msg = term.text
+                if term.operand >= 0 {
+                    let mv = eval_operand(rt, base, locals_start, term.operand)
+                    if rt.status != InterpStatus.Ok { return interp_val.val_uninit() }
+                    let custom = interp_val.val_format_default(rt.arena, mv)
+                    if operand_is_owned_eval(rt, term.operand) and mv.ref_id >= 0 { interp_val.val_release(rt.arena, mv) }
+                    if not custom.is_empty() {
+                        msg = "{term.text}: {custom}"
+                    }
+                }
+                fail_trap(rt, term.trap_code, msg, term.span)
+                return interp_val.val_uninit()
+            } else {
+                fail_internal(rt, "reached unreachable terminator", term.span)
+                return interp_val.val_uninit()
+            }
+        }
+    }
+    return interp_val.val_uninit()
+}
+
+fn eval_const_body(rt: mut Interp, body_id: i64) -> interp_val.Val {
+    if rt.frames.len >= rt.opts.call_depth_limit {
+        rt.status = InterpStatus.CallDepthLimit
+        rt.trap_msg = "Call depth limit ({rt.opts.call_depth_limit}) exceeded."
+        rt.trap_span = rt.p.bodies[body_id].span
+        return interp_val.val_uninit()
+    }
+    let depth = rt.frames.len
+    push_frame(rt, body_id, [], -1, -1, rt.wb_list.len, 0, rt.owned_borrow_args.len)
+    return run_until_depth(rt, depth)
+}
+
+// --- Pre-execution capability check (rejects constructs lowered to MIR but unsupported by interp with E4017) ---
+
+pub fn check_supported(p: mir.MirProgram, sources: [source.SourceFile]) -> [diag.Diagnostic] {
+    let mut diags: [diag.Diagnostic] = []
+    let mut seen: {str: bool} = {:}
+    for call in p.calls {
+        let builtin = if call.callee_kind == mir.CalleeKind.Builtin { p.callable_defs[call.callee].id } else { -1 }
+        // The interpreter runs without a task runtime, which the host library needs to run a program, and values of the
+        // interpreter have no form that the JSON functions of the host know.
+        if builtin == std_ops.PROCESS_RUN or builtin == std_ops.JSON_ENCODE or builtin == std_ops.JSON_DECODE {
+            diags.push(diag.diag_error("E4017", "MIR interpreter does not support 'std.{std_ops.name_of(builtin)}'.", call.span, "unsupported in interpreter"))
+        } else if call.callee_kind != mir.CalleeKind.DirectBody
+            and call.callee_kind != mir.CalleeKind.DirectInstance
+            and call.callee_kind != mir.CalleeKind.Builtin
+            and call.callee_kind != mir.CalleeKind.Indirect
+        {
+            let key = "{call.span.file_id}:{call.span.start}:{call.span.end}:call"
+            if not seen.contains(key) {
+                seen[key] = true
+                diags.push(diag.diag_error("E4017", "MIR interpreter does not support this call kind.", call.span, "unsupported in interpreter"))
+            }
+        }
+    }
+    return diag.diag_sort_by_files(sources, diags)
+}
+
+// --- Public entry points ---
+
+pub fn run_body(p: mir.MirProgram, body_id: i64, opts: InterpOptions) -> InterpResult {
+    let mut rt = interp_new(p, opts)
+    push_frame(rt, body_id, [], -1, -1, 0, 0, 0)
+    let ret = run_until_depth(rt, 0)
+    cleanup_all_frames(rt)
+    if rt.opts.rc_checked {
+        if rt.status == InterpStatus.Ok {
+            if ret.ref_id >= 0 {
+                if not interp_val.val_release_checked(rt.arena, ret) {
+                    fail_internal(rt, "double drop / use after free on returned value", p.bodies[body_id].span)
+                }
+            }
+            release_const_caches(rt)
+            if rt.status == InterpStatus.Ok and rt.arena.live_objects != 0 {
+                fail_internal(rt, "RC leak: {rt.arena.live_objects} heap object(s) still live after exit", p.bodies[body_id].span)
+            }
+        } else {
+            if ret.ref_id >= 0 { interp_val.val_release(rt.arena, ret) }
+            release_const_caches(rt)
+        }
+    }
+    return InterpResult {
+        status: rt.status,
+        return_val: ret,
+        stdout: rt.stdout_parts.join(""),
+        trap_code: rt.trap_code,
+        trap_msg: rt.trap_msg,
+        trap_span: rt.trap_span,
+        steps: rt.steps,
+        list_cow_copies: rt.arena.list_cow_copies,
+        exit_code: rt.exit_code,
+    }
+}
+
+pub fn find_main_body(p: mir.MirProgram) -> i64 {
+    let mut i: i64 = 0
+    while i < p.bodies.len {
+        let b = p.bodies[i]
+        if b.kind == mir.BodyKind.Function and b.module_id == 0 and b.name == "main" {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+pub fn find_entry_test_bodies(p: mir.MirProgram) -> [i64] {
+    let mut out: [i64] = []
+    let mut i: i64 = 0
+    while i < p.bodies.len {
+        let b = p.bodies[i]
+        if b.kind == mir.BodyKind.Test and b.module_id == 0 {
+            out.push(i)
+        }
+        i += 1
+    }
+    return out
+}
+
+// --- Helper for inline tests ---
+
+fn run_src_main(src: str, opts: InterpOptions) -> InterpResult {
+    let checked = check.check_source(source.source_new(0, "test.avo", src))
+    assert checked.diagnostics.is_empty()
+    assert checked.verify_errors.is_empty()
+    let lowered = lower.lower(checked.hir)
+    assert lowered.diagnostics.is_empty()
+    assert verify.verify(lowered.program).is_empty()
+    let main_id = find_main_body(lowered.program)
+    assert main_id >= 0
+    return run_body(lowered.program, main_id, opts)
+}
+
+test "interp copy semantics and nested mutation isolation" {
+    let src = "struct Inner \{ xs: [i64], n: i64 \}\nstruct Outer \{ inner: Inner, tag: str \}\nfn main() \{\n    let mut a = Outer \{ inner: Inner \{ xs: [1, 2, 3], n: 10 \}, tag: \"orig\" \}\n    let snap = a\n    a.inner.xs[1] = 99\n    a.inner.n += 5\n    a.tag = \"changed\"\n    println(\"\{snap.inner.xs[1]\}|\{snap.inner.n\}|\{snap.tag\}\")\n    println(\"\{a.inner.xs[1]\}|\{a.inner.n\}|\{a.tag\}\")\n    let mut m: \{str: Inner\} = \{\"k\": Inner \{ xs: [4, 5], n: 1 \}\}\n    let m_snap = m\n    m[\"k\"].xs[0] = 40\n    m[\"k\"].n += 9\n    println(\"\{m_snap[\"k\"].xs[0]\}|\{m_snap[\"k\"].n\}|\{m[\"k\"].xs[0]\}|\{m[\"k\"].n\}\")\n\}\n"
+    let r = run_src_main(src, default_options())
+    assert r.status == InterpStatus.Ok
+    assert r.stdout == "2|10|orig\n99|15|changed\n4|1|40|10\n"
+}
+
+test "interp compound assignment follows spec section 5 order" {
+    let src = "fn bump(x: mut i64) -> i64 \{\n    x += 10\n    return 5\n\}\nfn idx(c: mut i64) -> i64 \{\n    c += 1\n    println(\"idx=\{c\}\")\n    return 0\n\}\nfn rhs(xs: mut [i64]) -> i64 \{\n    println(\"rhs\")\n    xs[0] = 100\n    return 7\n\}\nfn main() \{\n    let mut n = 1\n    n += bump(n)\n    println(n)\n    let mut c = 0\n    let mut xs = [20]\n    xs[idx(c)] += rhs(xs)\n    println(\"\{c\}|\{xs[0]\}\")\n\}\n"
+    let r = run_src_main(src, default_options())
+    assert r.status == InterpStatus.Ok
+    // n += bump(n): reads old n=1, bump sets n=11 and returns 5, stores 1+5=6.
+    // xs[idx(c)] += rhs(xs): idx runs once (c=1), reads old xs[0]=20, rhs sets xs[0]=100 and returns 7, stores 20+7=27.
+    assert r.stdout == "6\nidx=1\nrhs\n1|27\n"
+}
+
+test "interp mut arguments evaluate in order and check bounds after all args" {
+    let src = "struct P \{ x: i64, y: i64 \}\nfn swap<T>(a: mut T, b: mut T) \{\n    let tmp = a\n    a = b\n    b = tmp\n\}\nfn mix(dst: mut i64, snap: i64) \{\n    dst += 10\n    println(\"\{dst\}|\{snap\}\")\n\}\nfn step(label: str, idx: i64) -> i64 \{\n    println(label)\n    return idx\n\}\nfn touch(v: mut i64, other: i64) \{\n    println(\"callee\")\n    v += other\n\}\nfn main() \{\n    let mut ps = [P \{ x: 1, y: 2 \}]\n    swap(ps[step(\"a\", 0)].x, ps[step(\"b\", 0)].y)\n    println(\"\{ps[0].x\}|\{ps[0].y\}\")\n    let mut n = 3\n    mix(n, n)\n    println(n)\n\}\n"
+    let r = run_src_main(src, default_options())
+    assert r.status == InterpStatus.Ok
+    assert r.stdout == "a\nb\n2|1\n13|3\n13\n"
+
+    // Out-of-bounds mut arg checks bounds AFTER later args have run, and skips callee.
+    let src_oob = "fn log_val(s: str, v: i64) -> i64 \{ println(s) return v \}\nfn touch(a: mut i64, b: i64) \{ println(\"callee\") a += b \}\nfn main() \{\n    let mut xs = [10]\n    touch(xs[log_val(\"arg0\", 5)], log_val(\"arg1\", 1))\n\}\n"
+    let r2 = run_src_main(src_oob, default_options())
+    assert r2.status == InterpStatus.Trap
+    assert r2.trap_code == "E3023"
+    assert r2.stdout == "arg0\narg1\n"
+}
+
+test "interp traps with exact codes for arithmetic, shifts, bounds, map key, assert, and zero step" {
+    let r_div = run_src_main("fn main() \{ let a = 1 let b = 0 let _ = a / b \}\n", default_options())
+    assert r_div.status == InterpStatus.Trap and r_div.trap_code == "E3020"
+
+    let r_ovf = run_src_main("fn main() \{ let a: i8 = 127 let b: i8 = 1 let _ = a + b \}\n", default_options())
+    assert r_ovf.status == InterpStatus.Trap and r_ovf.trap_code == "E3021"
+
+    let r_sh = run_src_main("fn main() \{ let a: i32 = 1 let s = 32 let _ = a << s \}\n", default_options())
+    assert r_sh.status == InterpStatus.Trap and r_sh.trap_code == "E3024"
+
+    let r_oob = run_src_main("fn main() \{ let xs = [1, 2] let mut i = -1 let _ = xs[i] \}\n", default_options())
+    assert r_oob.status == InterpStatus.Trap and r_oob.trap_code == "E3023"
+
+    let r_map = run_src_main("fn main() \{ let m = \{\"a\": 1\} let _ = m[\"b\"] \}\n", default_options())
+    assert r_map.status == InterpStatus.Trap and r_map.trap_code == "E3099"
+
+    let r_assert = run_src_main("fn main() \{ assert false, \"nope\" \}\n", default_options())
+    assert r_assert.status == InterpStatus.Trap and r_assert.trap_code == "E3099" and r_assert.trap_msg.contains("nope")
+
+    let r_step = run_src_main("fn main() \{ let mut s = 0 for i in 0..5 by s \{ println(i) \} \}\n", default_options())
+    assert r_step.status == InterpStatus.Trap and r_step.trap_code == "E3099"
+}
+
+test "interp step limit and call depth limit report clear errors" {
+    let opts_step = InterpOptions { step_limit: 200, call_depth_limit: 64, rc_checked: false, program: "", live_output: false }
+    let r1 = run_src_main("fn main() \{ let mut i = 0 while true \{ i += 1 \} \}\n", opts_step)
+    assert r1.status == InterpStatus.StepLimit
+    assert r1.trap_msg.contains("Step limit")
+
+    let opts_depth = InterpOptions { step_limit: 100000, call_depth_limit: 16, rc_checked: false, program: "", live_output: false }
+    let r2 = run_src_main("fn rec(n: i64) -> i64 \{ return rec(n + 1) \}\nfn main() \{ let _ = rec(0) \}\n", opts_depth)
+    assert r2.status == InterpStatus.CallDepthLimit
+    assert r2.trap_msg.contains("Call depth limit")
+}
+
+test "interp handles move, drop, and active enum variant check on hand-built MIR" {
+    let s = source.span_point(0, 0)
+    let mut p = mir.mir_new(types.type_table_new())
+    let en_ty = types.type_enum(p.types, "E", [])
+    p.field_types.push(types.TY_I64)
+    mir.add_variant(p, mir.MirVariantDef { fields_start: 0, fields_len: 0 })
+    mir.add_variant(p, mir.MirVariantDef { fields_start: 0, fields_len: 1 })
+    let def = mir.add_definition(p, mir.MirAggregateDef { kind: mir.AggregateKind.Enum, ty: en_ty, fields_start: 0, fields_len: 0, variants_start: 0, variants_len: 2 })
+    mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "main", ret_ty: types.TY_I64, entry: 0, span: s })
+    let loc_e = mir.add_local(p, mir.MirLocal { body: 0, name: "e", ty: en_ty, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
+    let loc_x = mir.add_local(p, mir.MirLocal { body: 0, name: "x", ty: types.TY_I64, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
+    let loc_y = mir.add_local(p, mir.MirLocal { body: 0, name: "y", ty: types.TY_I64, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
+    let pl_e = mir.add_place(p, mir.MirPlace { local: loc_e, projections: [], ty: en_ty, span: s })
+    let pl_x = mir.add_place(p, mir.MirPlace { local: loc_x, projections: [], ty: types.TY_I64, span: s })
+    let pl_y = mir.add_place(p, mir.MirPlace { local: loc_y, projections: [], ty: types.TY_I64, span: s })
+    let proj_ok = mir.add_projection(p, mir.MirProjection { kind: mir.ProjectionKind.EnumPayload, index: 0, variant: 1, definition: def, ty: types.TY_I64, span: s })
+    let pl_pay = mir.add_place(p, mir.MirPlace { local: loc_e, projections: [proj_ok], ty: types.TY_I64, span: s })
+    let c42 = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.Int, reference_id: -1, bool_value: false, ty: types.TY_I64, place: -1, text: "42", span: s })
+    let copy_pay = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Copy, constant_kind: mir.ConstantKind.Unit, reference_id: -1, bool_value: false, ty: types.TY_I64, place: pl_pay, text: "", span: s })
+    let move_x = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Move, constant_kind: mir.ConstantKind.Unit, reference_id: -1, bool_value: false, ty: types.TY_I64, place: pl_x, text: "", span: s })
+    let copy_y = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Copy, constant_kind: mir.ConstantKind.Unit, reference_id: -1, bool_value: false, ty: types.TY_I64, place: pl_y, text: "", span: s })
+    let rv_v1 = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Enum, ty: en_ty, operands: [c42], indices: [0], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: def, variant: 1, span: s })
+    let rv_v0 = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Enum, ty: en_ty, operands: [], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: def, variant: 0, span: s })
+    let rv_read = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: types.TY_I64, operands: [copy_pay], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let rv_move = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: types.TY_I64, operands: [move_x], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let st_v1 = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: pl_e, value: rv_v1, call: -1, span: s })
+    let st_v0 = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: pl_e, value: rv_v0, call: -1, span: s })
+    let st_read = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: pl_x, value: rv_read, call: -1, span: s })
+    let st_move = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: pl_y, value: rv_move, call: -1, span: s })
+    let term = mir.add_terminator(p, mir.MirTerminator { kind: mir.TerminatorKind.Return, operand: copy_y, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    mir.add_block(p, mir.MirBlock { body: 0, statements: [st_v1, st_read, st_move], terminator: term, span: s })
+    assert verify.verify(p).is_empty()
+    let ok_res = run_body(p, 0, default_options())
+    assert ok_res.status == InterpStatus.Ok and ok_res.return_val.i == 42
+
+    // Now construct variant 0 and read variant 1 payload -> InternalError.
+    let mut b0 = p.blocks[0]
+    b0.statements = [st_v0, st_read, st_move]
+    p.blocks[0] = b0
+    let bad_res = run_body(p, 0, default_options())
+    assert bad_res.status == InterpStatus.InternalError
+    assert bad_res.trap_msg.contains("variant mismatch")
+
+    let st_drop = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Drop, place: pl_e, value: -1, call: -1, span: s })
+    b0.statements = [st_drop]
+    p.blocks[0] = b0
+    let uninitialized_drop = run_body(p, 0, default_options())
+    assert uninitialized_drop.status == InterpStatus.InternalError
+    assert uninitialized_drop.trap_msg.contains("uninitialized")
+
+    b0.statements = [st_v1, st_drop, st_drop]
+    p.blocks[0] = b0
+    let double_drop = run_body(p, 0, default_options())
+    assert double_drop.status == InterpStatus.InternalError
+    assert double_drop.trap_msg.contains("already dropped")
+
+    let st_projected_drop = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Drop, place: pl_pay, value: -1, call: -1, span: s })
+    b0.statements = [st_v1, st_projected_drop]
+    p.blocks[0] = b0
+    let projected_drop = run_body(p, 0, default_options())
+    assert projected_drop.status == InterpStatus.InternalError
+    assert projected_drop.trap_msg.contains("projected place")
+
+    let st_unique = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.MakeUnique, place: pl_e, value: -1, call: -1, span: s })
+    b0.statements = [st_unique]
+    p.blocks[0] = b0
+    let uninitialized_unique = run_body(p, 0, default_options())
+    assert uninitialized_unique.status == InterpStatus.InternalError
+    assert uninitialized_unique.trap_msg.contains("uninitialized")
+
+    let st_projected_unique = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.MakeUnique, place: pl_pay, value: -1, call: -1, span: s })
+    b0.statements = [st_v1, st_projected_unique, st_read, st_move]
+    p.blocks[0] = b0
+    let valid_unique = run_body(p, 0, default_options())
+    assert valid_unique.status == InterpStatus.Ok and valid_unique.return_val.i == 42
+
+    b0.statements = [st_v0, st_projected_unique]
+    p.blocks[0] = b0
+    let projected_unique = run_body(p, 0, default_options())
+    assert projected_unique.status == InterpStatus.InternalError
+    assert projected_unique.trap_msg.contains("variant mismatch")
+
+    let st_dup = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Dup, place: pl_e, value: -1, call: -1, span: s })
+    b0.statements = [st_v1, st_dup]
+    p.blocks[0] = b0
+    let unsupported_dup = run_body(p, 0, default_options())
+    assert unsupported_dup.status == InterpStatus.InternalError
+    assert unsupported_dup.trap_msg.contains("explicit Dup")
+}
+
+test "make unique follows nested paths without changing snapshots" {
+    let s = source.span_point(0, 0)
+    let mut rt = interp_new(mir.mir_new(types.type_table_new()), default_options())
+    let child = interp_val.arena_new_list(rt.arena, types.TY_I64, [interp_val.val_int(types.TY_I64, 3)])
+    let root = interp_val.arena_new_list(rt.arena, types.TY_I64, [child])
+    interp_val.val_retain(rt.arena, root)
+    rt.stack.push(root)
+    let step = ResolvedStep { kind: StepKind.ListIndex, index: 0, variant: -1, key: interp_val.val_int(types.TY_I64, 0), key_owned: false, span: s }
+    make_unique_path(rt, 0, [step], s)
+    assert rt.status == InterpStatus.Ok
+    let changed = rt.stack[0]
+    let changed_child = rt.arena.lists[changed.ref_id][0]
+    assert changed.ref_id != root.ref_id and changed_child.ref_id != child.ref_id
+    assert rt.arena.list_rc[root.ref_id] == 1 and rt.arena.list_rc[child.ref_id] == 1
+    assert rt.arena.list_rc[changed.ref_id] == 1 and rt.arena.list_rc[changed_child.ref_id] == 1
+    make_unique_path(rt, 0, [step], s)
+    assert rt.stack[0].ref_id == changed.ref_id
+    let unchanged_child = rt.arena.lists[changed.ref_id][0]
+    assert unchanged_child.ref_id == changed_child.ref_id
+    rt.arena.lists[changed_child.ref_id][0] = interp_val.val_int(types.TY_I64, 9)
+    assert rt.arena.lists[child.ref_id][0].i == 3
+    let bad_step = ResolvedStep { kind: StepKind.ListIndex, index: 0, variant: -1, key: interp_val.val_int(types.TY_I64, 5), key_owned: false, span: s }
+    make_unique_path(rt, 0, [bad_step], s)
+    assert rt.status == InterpStatus.Trap and rt.trap_code == "E3023"
+    assert rt.stack[0].ref_id == changed.ref_id
+    interp_val.val_release(rt.arena, root)
+    interp_val.val_release(rt.arena, changed)
+}
+
+test "make unique follows tagged payloads" {
+    let s = source.span_point(0, 0)
+    let mut rt = interp_new(mir.mir_new(types.type_table_new()), default_options())
+    let child = interp_val.arena_new_list(rt.arena, types.TY_I64, [interp_val.val_int(types.TY_I64, 7)])
+    let variant = interp_val.arena_new_enum(rt.arena, types.TY_I64, 2, [child])
+    let boxed = interp_val.arena_new_some(rt.arena, types.TY_I64, variant)
+    interp_val.val_retain(rt.arena, boxed)
+    rt.stack.push(boxed)
+    let outer = ResolvedStep { kind: StepKind.OptionalPayload, index: 0, variant: -1, key: interp_val.val_uninit(), key_owned: false, span: s }
+    let inner = ResolvedStep { kind: StepKind.EnumPayload, index: 0, variant: 2, key: interp_val.val_uninit(), key_owned: false, span: s }
+    make_unique_path(rt, 0, [outer, inner], s)
+    assert rt.status == InterpStatus.Ok
+    let new_box = rt.stack[0]
+    let new_variant = rt.arena.boxes[new_box.ref_id]
+    let new_child = rt.arena.enums[new_variant.ref_id][0]
+    assert new_box.ref_id != boxed.ref_id and new_variant.ref_id != variant.ref_id and new_child.ref_id != child.ref_id
+    assert rt.arena.box_rc[boxed.ref_id] == 1 and rt.arena.enum_rc[variant.ref_id] == 1 and rt.arena.list_rc[child.ref_id] == 1
+    interp_val.val_release(rt.arena, boxed)
+    interp_val.val_release(rt.arena, new_box)
+}
+
+test "make unique follows struct tuple map and result paths" {
+    let s = source.span_point(0, 0)
+    let mut rt = interp_new(mir.mir_new(types.type_table_new()), default_options())
+    let child = interp_val.arena_new_list(rt.arena, types.TY_I64, [interp_val.val_int(types.TY_I64, 4)])
+    let result = interp_val.arena_new_err(rt.arena, types.TY_I64, child)
+    let map = interp_val.arena_new_map(rt.arena, types.TY_I64)
+    let key = interp_val.arena_new_str(rt.arena, "k")
+    interp_val.map_set_unique(rt.arena, map.ref_id, key, result)
+    let tuple = interp_val.arena_new_tuple(rt.arena, types.TY_I64, [map])
+    let root = interp_val.arena_new_struct(rt.arena, types.TY_I64, [tuple])
+    interp_val.val_retain(rt.arena, root)
+    rt.stack.push(root)
+    let f = ResolvedStep { kind: StepKind.Field, index: 0, variant: -1, key: interp_val.val_uninit(), key_owned: false, span: s }
+    let t = ResolvedStep { kind: StepKind.TupleIndex, index: 0, variant: -1, key: interp_val.val_uninit(), key_owned: false, span: s }
+    let m = ResolvedStep { kind: StepKind.MapKey, index: 0, variant: -1, key: key, key_owned: false, span: s }
+    let e = ResolvedStep { kind: StepKind.ResultErrPayload, index: 0, variant: -1, key: interp_val.val_uninit(), key_owned: false, span: s }
+    make_unique_path(rt, 0, [f, t, m, e], s)
+    assert rt.status == InterpStatus.Ok
+    let new_root = rt.stack[0]
+    let new_tuple = rt.arena.structs[new_root.ref_id][0]
+    let new_map = rt.arena.tuples[new_tuple.ref_id][0]
+    let new_result = rt.arena.map_vals[new_map.ref_id][0]
+    let new_child = rt.arena.boxes[new_result.ref_id]
+    assert new_root.ref_id != root.ref_id and new_tuple.ref_id != tuple.ref_id and new_map.ref_id != map.ref_id
+    assert new_result.ref_id != result.ref_id and new_child.ref_id != child.ref_id
+    assert rt.arena.list_rc[child.ref_id] == 1 and rt.arena.list_rc[new_child.ref_id] == 1
+    interp_val.val_release(rt.arena, root)
+    interp_val.val_release(rt.arena, new_root)
+}
+
+test "interp list updates in a loop do not copy the list on each iteration" {
+    let src = "fn main() \{\n    let mut xs = [0, 1, 2, 3, 4, 5, 6, 7]\n    let mut i = 0\n    while i < 2000 \{\n        let idx = i % xs.len\n        xs[idx] = xs[idx] + 1\n        i += 1\n    \}\n    println(\"\{xs[0]\}|\{xs[7]\}\")\n\}\n"
+    let r = run_src_main(src, default_options())
+    assert r.status == InterpStatus.Ok
+    assert r.stdout == "250|257\n"
+    assert r.list_cow_copies == 0
+
+    // Nested list updates in a loop also stay in-place (0 COW copies).
+    let src_nested = "fn main() \{\n    let mut grid = [[0, 0, 0, 0], [1, 1, 1, 1]]\n    let mut i = 0\n    while i < 1000 \{\n        let c = i % 4\n        grid[0][c] = grid[0][c] + 1\n        i += 1\n    \}\n    println(\"\{grid[0][0]\}|\{grid[1][0]\}\")\n\}\n"
+    let rn = run_src_main(src_nested, default_options())
+    assert rn.status == InterpStatus.Ok
+    assert rn.stdout == "250|1\n"
+    assert rn.list_cow_copies == 0
+
+    // Mutating a list inside `for x in xs` preserves the loop snapshot and copies at most once.
+    let src_for = "fn main() \{\n    let mut xs = [10, 20, 30, 40]\n    let mut sum = 0\n    for x in xs \{\n        sum += x\n        xs[0] = 999\n        xs[1] = 888\n    \}\n    println(\"\{sum\}|\{xs[0]\}\")\n\}\n"
+    let rf = run_src_main(src_for, default_options())
+    assert rf.status == InterpStatus.Ok
+    assert rf.stdout == "100|999\n"
+    assert rf.list_cow_copies == 1
+
+    // Push in a loop on a unique list stays in-place (0 COW copies).
+    let src_push = "fn main() \{\n    let mut xs: [i64] = []\n    let mut i = 0\n    while i < 2000 \{\n        xs.push(i)\n        i += 1\n    \}\n    println(xs.len)\n\}\n"
+    let rp = run_src_main(src_push, default_options())
+    assert rp.status == InterpStatus.Ok
+    assert rp.stdout == "2000\n"
+    assert rp.list_cow_copies == 0
+}
+
+test "interp handles deep recursion, floats, built-ins, coalesce, and adapters" {
+    let src_deep = "fn rec(n: i64, acc: i64) -> i64 \{\n    if n <= 0 \{ return acc \}\n    return rec(n - 1, acc + 1)\n\}\nfn main() \{ println(rec(3500, 0)) \}\n"
+    let rd = run_src_main(src_deep, default_options())
+    assert rd.status == InterpStatus.Ok and rd.stdout == "3500\n"
+
+    let src_flt = "fn main() \{\n    let nan = 0.0 / 0.0\n    println(\"\{0.1 + 0.2\}|\{nan != nan\}|\{(4.0).sqrt()\}|\{std.math.sqrt(9.0)\}|\{(1.25).to_fixed(1)\}\")\n\}\n"
+    let rf = run_src_main(src_flt, default_options())
+    assert rf.status == InterpStatus.Ok and rf.stdout == "0.30000000000000004|true|2|3|1.2\n"
+
+    let src_clamp = "fn main() \{ let _ = 5.clamp(10, 1) \}\n"
+    let rc = run_src_main(src_clamp, default_options())
+    assert rc.status == InterpStatus.Trap and rc.trap_code == "E3025"
+
+    let src_adp = "fn inc(x: i64) -> i64 \{ return x + 1 \}\nfn main() \{\n    let xs = [3, 1, 2]\n    let ys = xs.sorted().map(inc).filter(|x| x > 2)\n    let o: i64? = Some(5)\n    let v = o.map(|x| x * 2) ?? 0\n    println(\"\{ys.len\}|\{ys[0]\}|\{v\}\")\n\}\n"
+    let ra = run_src_main(src_adp, default_options())
+    assert ra.status == InterpStatus.Ok and ra.stdout == "2|3|10\n"
+}
+
+test "rc-checked mode detects leaks, double drop, use after free, and shared in-place mutation" {
+    let s = source.span_point(0, 0)
+    let mut tt = types.type_table_new()
+    let list_ty = types.type_list(tt, types.TY_I64)
+    let mut p = mir.mir_new(tt)
+    let _ = mir.add_body(p, mir.MirBody { signature: -1, kind: mir.BodyKind.Function, instance_id: -1, module_id: 0, file_id: 0, param_count: 0, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: "main", ret_ty: types.TY_UNIT, entry: 0, span: s })
+    let a = mir.add_local(p, mir.MirLocal { body: 0, name: "a", ty: list_ty, origin: mir.LocalOrigin.Binding, is_mut: true, span: s })
+    let b = mir.add_local(p, mir.MirLocal { body: 0, name: "b", ty: list_ty, origin: mir.LocalOrigin.Binding, is_mut: false, span: s })
+    let u = mir.add_local(p, mir.MirLocal { body: 0, name: "u", ty: types.TY_UNIT, origin: mir.LocalOrigin.Temp, is_mut: false, span: s })
+    let ap = mir.add_place(p, mir.MirPlace { local: a, projections: [], ty: list_ty, span: s })
+    let bp = mir.add_place(p, mir.MirPlace { local: b, projections: [], ty: list_ty, span: s })
+    let up = mir.add_place(p, mir.MirPlace { local: u, projections: [], ty: types.TY_UNIT, span: s })
+
+    let c0 = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.Int, reference_id: -1, bool_value: false, ty: types.TY_I64, place: -1, text: "0", span: s })
+    let c9 = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: mir.ConstantKind.Int, reference_id: -1, bool_value: false, ty: types.TY_I64, place: -1, text: "9", span: s })
+    let idx0 = mir.add_projection(p, mir.MirProjection { kind: mir.ProjectionKind.ListIndex, index: c0, variant: -1, definition: -1, ty: types.TY_I64, span: s })
+    let a0p = mir.add_place(p, mir.MirPlace { local: a, projections: [idx0], ty: types.TY_I64, span: s })
+
+    let rv_list = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.List, ty: list_ty, operands: [c0], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let rv_c9 = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: types.TY_I64, operands: [c9], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let borrow_a = mir.add_operand(p, mir.MirOperand { kind: mir.OperandKind.Borrow, constant_kind: mir.ConstantKind.Unit, reference_id: -1, bool_value: false, ty: list_ty, place: ap, text: "", span: s })
+    let rv_len = mir.add_value(p, mir.MirRvalue { kind: mir.RvalueKind.Len, ty: types.TY_I64, operands: [borrow_a], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: s })
+    let n_loc = mir.add_local(p, mir.MirLocal { body: 0, name: "n", ty: types.TY_I64, origin: mir.LocalOrigin.Temp, is_mut: false, span: s })
+    let np = mir.add_place(p, mir.MirPlace { local: n_loc, projections: [], ty: types.TY_I64, span: s })
+
+    let sig_ty = types.type_fn(p.types, [list_ty, types.TY_I64], types.TY_UNIT)
+    let sig = mir.add_signature(p, mir.MirSignature { ty: sig_ty, mut_params: [true, false] })
+    let bdef = mir.add_callable_def(p, mir.MirCallableDef { kind: mir.CalleeKind.Builtin, id: mir.BUILTIN_LIST_PUSH, signature: sig })
+    let arg0 = mir.add_call_argument(p, mir.MirCallArgument { kind: mir.CallArgumentKind.MutPlace, id: ap, span: s })
+    let arg1 = mir.add_call_argument(p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: c9, span: s })
+    let call_push = mir.add_call(p, mir.MirCall { signature: sig, callee_kind: mir.CalleeKind.Builtin, callee: bdef, args: [arg0, arg1], span: s })
+
+    let st_init_a = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: ap, value: rv_list, call: -1, span: s })
+    let st_dup_b = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Dup, place: bp, value: ap, call: -1, span: s })
+    let st_uniq_a = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.MakeUnique, place: ap, value: -1, call: -1, span: s })
+    let st_mut_a0 = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: a0p, value: rv_c9, call: -1, span: s })
+    let st_push_a = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Call, place: up, value: -1, call: call_push, span: s })
+    let st_len_a = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Assign, place: np, value: rv_len, call: -1, span: s })
+    let st_drop_a = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Drop, place: ap, value: -1, call: -1, span: s })
+    let st_drop_b = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.Drop, place: bp, value: -1, call: -1, span: s })
+    let st_sdead_a = mir.add_statement(p, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: ap, value: -1, call: -1, span: s })
+    let term = mir.add_terminator(p, mir.MirTerminator { kind: mir.TerminatorKind.Return, operand: -1, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: s })
+    let _ = mir.add_block(p, mir.MirBlock { body: 0, statements: [st_init_a], terminator: term, span: s })
+
+    // 1. Leak at return
+    let r_leak = run_body(p, 0, rc_checked_options())
+    assert r_leak.status == InterpStatus.InternalError and r_leak.trap_msg.contains("RC leak")
+
+    // 2. Leak via overwrite without Drop
+    p.blocks[0].statements = [st_init_a, st_init_a, st_drop_a]
+    let r_ow = run_body(p, 0, rc_checked_options())
+    assert r_ow.status == InterpStatus.InternalError and r_ow.trap_msg.contains("RC leak")
+
+    // 3. Leak via StorageDead without Drop
+    p.blocks[0].statements = [st_init_a, st_sdead_a]
+    let r_sd = run_body(p, 0, rc_checked_options())
+    assert r_sd.status == InterpStatus.InternalError and r_sd.trap_msg.contains("RC leak")
+
+    // 4. Double drop
+    p.blocks[0].statements = [st_init_a, st_drop_a, st_drop_a]
+    let r_dd = run_body(p, 0, rc_checked_options())
+    assert r_dd.status == InterpStatus.InternalError and r_dd.trap_msg.contains("already dropped")
+
+    // 5. Use after free (read after Drop)
+    p.blocks[0].statements = [st_init_a, st_drop_a, st_len_a]
+    let r_uaf = run_body(p, 0, rc_checked_options())
+    assert r_uaf.status == InterpStatus.InternalError and r_uaf.trap_msg.contains("uninitialized")
+
+    // 6. In-place mutation of shared list (projected write without MakeUnique)
+    p.blocks[0].statements = [st_init_a, st_dup_b, st_mut_a0, st_drop_a, st_drop_b]
+    let r_shared_w = run_body(p, 0, rc_checked_options())
+    assert r_shared_w.status == InterpStatus.InternalError and r_shared_w.trap_msg.contains("shared heap object")
+
+    // 7. In-place mutation of shared list (mutating builtin without MakeUnique)
+    p.blocks[0].statements = [st_init_a, st_dup_b, st_push_a, st_drop_a, st_drop_b]
+    let r_shared_bi = run_body(p, 0, rc_checked_options())
+    assert r_shared_bi.status == InterpStatus.InternalError and r_shared_bi.trap_msg.contains("shared heap object")
+
+    // 8. Properly MakeUnique'd & balanced program succeeds with zero leaks!
+    p.blocks[0].statements = [st_init_a, st_dup_b, st_uniq_a, st_mut_a0, st_push_a, st_drop_a, st_drop_b]
+    let r_ok = run_body(p, 0, rc_checked_options())
+    assert r_ok.status == InterpStatus.Ok and r_ok.list_cow_copies == 1
+
+    // 9. Generation-checked UAF detection after arena slot reuse.
+    let mut arena = interp_val.arena_new()
+    let v1 = interp_val.arena_new_list(arena, list_ty, [interp_val.val_int(types.TY_I64, 10)])
+    assert interp_val.val_is_alive(arena, v1)
+    assert interp_val.val_release_checked(arena, v1)
+    assert not interp_val.val_is_alive(arena, v1)
+    // Allocate another list: reuses free list slot with bumped generation.
+    let v2 = interp_val.arena_new_list(arena, list_ty, [interp_val.val_int(types.TY_I64, 20)])
+    assert v2.ref_id == v1.ref_id and v2.gen != v1.gen
+    assert not interp_val.val_is_alive(arena, v1)
+    assert not interp_val.val_retain_checked(arena, v1)
+    assert not interp_val.val_release_checked(arena, v1)
+    assert interp_val.val_is_alive(arena, v2)
+    assert interp_val.val_release_checked(arena, v2)
+    assert arena.live_objects == 0
+}

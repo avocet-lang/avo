@@ -1,0 +1,578 @@
+// L6 Conservative interprocedural escape analysis (Week 15 / SC-03).
+// Computes EscapeClass per MirLocal in strictly linear O(V + E) time over the
+// reverse value-flow & call graph (lattice height 4) and stores results in
+// MirProgram.local_escapes.
+
+use base.source
+use sema.types
+use ir.mir
+use ir.std_ops
+use ownership.own
+use ownership.own_borrow
+use ownership.own_rc
+use ownership.own_rc_verify
+use sema.check
+use ir.lower
+use ir.verify
+use interpreter.interp
+
+const RANK_NO_ESCAPE: i64 = 0
+const RANK_ARG_ESCAPE: i64 = 1
+const RANK_CLOSURE_ESCAPE: i64 = 2
+const RANK_RETURN_OR_STORE: i64 = 3
+const RANK_THREAD_ESCAPE: i64 = 4
+
+struct EscapeGraph {
+    n_locals: i64
+    rank: [i64]
+    is_scalar: [bool]
+    is_mut_param: [bool]
+    edge_head: [i64]
+    edge_to: [i64]
+    edge_next: [i64]
+    work: [i64]
+}
+
+fn graph_new(p: mir.MirProgram) -> EscapeGraph {
+    let n = p.locals.len
+    let mut rank: [i64] = []
+    let mut is_scalar: [bool] = []
+    let mut is_mut_param: [bool] = []
+    let mut edge_head: [i64] = []
+    let mut i: i64 = 0
+    while i < n {
+        let loc = p.locals[i]
+        let sc = own.classify_type(p.types, loc.ty) == own.TypeOwnClass.ScalarCopy
+        rank.push(RANK_NO_ESCAPE)
+        is_scalar.push(sc)
+        is_mut_param.push(loc.origin == mir.LocalOrigin.Param and loc.is_mut)
+        edge_head.push(-1)
+        i += 1
+    }
+    return EscapeGraph {
+        n_locals: n,
+        rank: rank,
+        is_scalar: is_scalar,
+        is_mut_param: is_mut_param,
+        edge_head: edge_head,
+        edge_to: [],
+        edge_next: [],
+        work: [],
+    }
+}
+
+fn seed_local(g: mut EscapeGraph, loc: i64, r: i64) {
+    if loc < 0 or loc >= g.n_locals { return }
+    if g.is_scalar[loc] { return }
+    if r > g.rank[loc] {
+        g.rank[loc] = r
+        g.work.push(loc)
+    }
+}
+
+fn add_rev_edge(g: mut EscapeGraph, dst: i64, src: i64) {
+    if dst < 0 or dst >= g.n_locals or src < 0 or src >= g.n_locals { return }
+    if dst == src or g.is_scalar[src] { return }
+    let ei = g.edge_to.len
+    g.edge_to.push(src)
+    g.edge_next.push(g.edge_head[dst])
+    g.edge_head[dst] = ei
+}
+
+fn operand_local(p: mir.MirProgram, oid: i64) -> i64 {
+    if oid < 0 or oid >= p.operands.len { return -1 }
+    let op = p.operands[oid]
+    if op.kind == mir.OperandKind.Constant or op.place < 0 or op.place >= p.places.len { return -1 }
+    return p.places[op.place].local
+}
+
+fn record_place_map_key_stores(p: mir.MirProgram, g: mut EscapeGraph, place_id: i64) {
+    if place_id < 0 or place_id >= p.places.len { return }
+    let pl = p.places[place_id]
+    let dst = pl.local
+    for pid in pl.projections {
+        let proj = p.projections[pid]
+        if proj.kind == mir.ProjectionKind.MapKey {
+            let kl = operand_local(p, proj.index)
+            if kl >= 0 {
+                add_rev_edge(g, dst, kl)
+                if dst >= 0 and dst < g.n_locals and g.is_mut_param[dst] {
+                    seed_local(g, kl, RANK_RETURN_OR_STORE)
+                }
+            }
+        }
+    }
+}
+
+fn rvalue_flows_operands(k: mir.RvalueKind) -> bool {
+    return k == mir.RvalueKind.Use
+        or k == mir.RvalueKind.Tuple
+        or k == mir.RvalueKind.List
+        or k == mir.RvalueKind.Map
+        or k == mir.RvalueKind.Struct
+        or k == mir.RvalueKind.Enum
+        or k == mir.RvalueKind.Some
+        or k == mir.RvalueKind.Ok
+        or k == mir.RvalueKind.Err
+}
+
+fn builtin_extracts_children(bid: i64) -> bool {
+    return bid == mir.BUILTIN_LIST_POP
+        or bid == mir.BUILTIN_LIST_REMOVE
+        or bid == mir.BUILTIN_LIST_GET
+        or bid == mir.BUILTIN_LIST_FIRST
+        or bid == mir.BUILTIN_LIST_LAST
+        or bid == mir.BUILTIN_LIST_SLICE
+        or bid == mir.BUILTIN_LIST_CONCAT
+        or bid == mir.BUILTIN_LIST_REVERSED
+        or bid == mir.BUILTIN_LIST_SORTED
+        or bid == mir.BUILTIN_LIST_MIN
+        or bid == mir.BUILTIN_LIST_MAX
+        or bid == mir.BUILTIN_LIST_ENUMERATE
+        or bid == mir.BUILTIN_MAP_GET
+        or bid == mir.BUILTIN_MAP_REMOVE
+        or bid == mir.BUILTIN_MAP_KEYS
+        or bid == mir.BUILTIN_MAP_ENUMERATE
+        or bid == mir.BUILTIN_MAP_KEY_AT
+        or bid == mir.BUILTIN_MAP_VALUE_AT
+        or bid == mir.BUILTIN_STR_CHAR_AT
+        or bid == mir.BUILTIN_STR_SLICE
+        or bid == mir.BUILTIN_STR_SPLIT
+        or bid == mir.BUILTIN_STR_LINES
+        or bid == mir.BUILTIN_STR_CHARS
+        or bid == mir.BUILTIN_STR_TRIM
+        or bid == mir.BUILTIN_STR_TRIM_START
+        or bid == mir.BUILTIN_STR_TRIM_END
+        or bid == mir.BUILTIN_POOL_GET
+        or bid == mir.BUILTIN_POOL_REMOVE
+}
+
+// Index of the argument that a builtin stores in its receiver, 0 for none.
+fn stored_argument(bid: i64) -> i64 {
+    if bid == mir.BUILTIN_LIST_PUSH or bid == mir.BUILTIN_POOL_INSERT { return 1 }
+    if bid == mir.BUILTIN_LIST_INSERT or bid == mir.BUILTIN_POOL_SET { return 2 }
+    return 0
+}
+
+fn builtin_is_non_escaping_observer(bid: i64) -> bool {
+    return std_ops.is_std(bid)
+        or bid == mir.BUILTIN_PRINT
+        or bid == mir.BUILTIN_PRINTLN
+        or bid == mir.BUILTIN_NUM_TO_STR
+        or bid == mir.BUILTIN_NUM_ABS
+        or bid == mir.BUILTIN_NUM_MIN
+        or bid == mir.BUILTIN_NUM_MAX
+        or bid == mir.BUILTIN_NUM_CLAMP
+        or bid == mir.BUILTIN_FLOAT_TO_FIXED
+        or bid == mir.BUILTIN_FLOAT_SQRT
+        or bid == mir.BUILTIN_STR_IS_EMPTY
+        or bid == mir.BUILTIN_STR_CONTAINS
+        or bid == mir.BUILTIN_STR_STARTS_WITH
+        or bid == mir.BUILTIN_STR_ENDS_WITH
+        or bid == mir.BUILTIN_STR_FIND
+        or bid == mir.BUILTIN_STR_TO_UPPER
+        or bid == mir.BUILTIN_STR_TO_LOWER
+        or bid == mir.BUILTIN_STR_REPLACE
+        or bid == mir.BUILTIN_STR_REPEAT
+        or bid == mir.BUILTIN_STR_COMPARE
+        or bid == mir.BUILTIN_STR_PARSE_INT
+        or bid == mir.BUILTIN_STR_PARSE_FLOAT
+        or bid == mir.BUILTIN_STR_PAD_LEFT
+        or bid == mir.BUILTIN_STR_PAD_RIGHT
+        or bid == mir.BUILTIN_LIST_IS_EMPTY
+        or bid == mir.BUILTIN_LIST_CLEAR
+        or bid == mir.BUILTIN_LIST_CONTAINS
+        or bid == mir.BUILTIN_LIST_INDEX_OF
+        or bid == mir.BUILTIN_LIST_SUM
+        or bid == mir.BUILTIN_LIST_JOIN
+        or bid == mir.BUILTIN_MAP_CONTAINS
+        or (bid >= mir.BUILTIN_POOL_NEW and bid <= mir.BUILTIN_POOL_WITH_CAPACITY)
+        or (bid >= mir.BUILTIN_POOL_CONTAINS and bid <= mir.BUILTIN_POOL_CLEAR)
+}
+
+fn scan_call(p: mir.MirProgram, g: mut EscapeGraph, st: mir.MirStatement) {
+    let call = p.calls[st.call]
+    let dst = p.places[st.place].local
+    record_place_map_key_stores(p, g, st.place)
+
+    if call.callee_kind == mir.CalleeKind.DirectBody or call.callee_kind == mir.CalleeKind.DirectInstance {
+        let callee_id = if call.callee_kind == mir.CalleeKind.DirectBody {
+            call.callee
+        } else {
+            p.instance_bodies[call.callee]
+        }
+        if callee_id < 0 or callee_id >= p.bodies.len { return }
+        let cb = p.bodies[callee_id]
+        let mut ai: i64 = 0
+        while ai < call.args.len {
+            let arg = p.call_arguments[call.args[ai]]
+            let param_loc = cb.locals_start + ai
+            if arg.kind == mir.CallArgumentKind.Value {
+                let src = operand_local(p, arg.id)
+                if src >= 0 {
+                    seed_local(g, src, RANK_ARG_ESCAPE)
+                    add_rev_edge(g, param_loc, src)
+                }
+            } else {
+                let src = p.places[arg.id].local
+                seed_local(g, src, RANK_ARG_ESCAPE)
+                add_rev_edge(g, param_loc, src)
+                record_place_map_key_stores(p, g, arg.id)
+            }
+            ai += 1
+        }
+        return
+    }
+
+    if call.callee_kind == mir.CalleeKind.Indirect {
+        let cl = operand_local(p, call.callee)
+        if cl >= 0 {
+            seed_local(g, cl, RANK_ARG_ESCAPE)
+        }
+        for aid in call.args {
+            let arg = p.call_arguments[aid]
+            if arg.kind == mir.CallArgumentKind.Value {
+                let src = operand_local(p, arg.id)
+                if src >= 0 { seed_local(g, src, RANK_RETURN_OR_STORE) }
+            } else {
+                seed_local(g, p.places[arg.id].local, RANK_RETURN_OR_STORE)
+            }
+        }
+        return
+    }
+
+    if call.callee_kind == mir.CalleeKind.Builtin {
+        let bid = p.callable_defs[call.callee].id
+        let stored = stored_argument(bid)
+        if stored > 0 and stored < call.args.len {
+            let container = p.places[p.call_arguments[call.args[0]].id].local
+            let elem_loc = operand_local(p, p.call_arguments[call.args[stored]].id)
+            if elem_loc >= 0 {
+                add_rev_edge(g, container, elem_loc)
+                if container >= 0 and container < g.n_locals and g.is_mut_param[container] {
+                    seed_local(g, elem_loc, RANK_RETURN_OR_STORE)
+                }
+            }
+            return
+        }
+        if builtin_extracts_children(bid) {
+            for aid in call.args {
+                let arg = p.call_arguments[aid]
+                let src = if arg.kind == mir.CallArgumentKind.Value {
+                    operand_local(p, arg.id)
+                } else {
+                    p.places[arg.id].local
+                }
+                if src >= 0 {
+                    add_rev_edge(g, dst, src)
+                    if dst >= 0 and dst < g.n_locals and g.is_mut_param[dst] {
+                        seed_local(g, src, RANK_RETURN_OR_STORE)
+                    }
+                }
+            }
+            return
+        }
+        if builtin_is_non_escaping_observer(bid) {
+            return
+        }
+    }
+
+    // Opaque Std or unknown Builtin: conservatively mark all heap arguments as ReturnOrStoreEscape.
+    for aid in call.args {
+        let arg = p.call_arguments[aid]
+        if arg.kind == mir.CallArgumentKind.Value {
+            let src = operand_local(p, arg.id)
+            if src >= 0 { seed_local(g, src, RANK_RETURN_OR_STORE) }
+        } else {
+            seed_local(g, p.places[arg.id].local, RANK_RETURN_OR_STORE)
+        }
+    }
+}
+
+pub fn classify_program(p: mut mir.MirProgram) {
+    let mut g = graph_new(p)
+    let mut bid: i64 = 0
+    while bid < p.bodies.len {
+        let body = p.bodies[bid]
+        let mut bi = body.blocks_start
+        let bend = body.blocks_start + body.blocks_len
+        while bi < bend {
+            let block = p.blocks[bi]
+            for sid in block.statements {
+                let st = p.statements[sid]
+                if st.kind == mir.StatementKind.Assign {
+                    let dst = p.places[st.place].local
+                    record_place_map_key_stores(p, g, st.place)
+                    let rv = p.values[st.value]
+                    if rv.kind == mir.RvalueKind.Closure {
+                        let target_ok = rv.definition >= 0 and rv.definition < p.bodies.len
+                        let mut ci: i64 = 0
+                        while ci < rv.operands.len {
+                            let src = operand_local(p, rv.operands[ci])
+                            if src >= 0 {
+                                seed_local(g, src, RANK_CLOSURE_ESCAPE)
+                                add_rev_edge(g, dst, src)
+                                if dst >= 0 and dst < g.n_locals and g.is_mut_param[dst] {
+                                    seed_local(g, src, RANK_RETURN_OR_STORE)
+                                }
+                                if target_ok {
+                                    let cb = p.bodies[rv.definition]
+                                    let user_params = cb.param_count - cb.capture_count
+                                    let cap_param = cb.locals_start + user_params + ci
+                                    add_rev_edge(g, cap_param, src)
+                                }
+                            }
+                            ci += 1
+                        }
+                    } else if rvalue_flows_operands(rv.kind) {
+                        for oid in rv.operands {
+                            let src = operand_local(p, oid)
+                            if src >= 0 {
+                                add_rev_edge(g, dst, src)
+                                if dst >= 0 and dst < g.n_locals and g.is_mut_param[dst] {
+                                    seed_local(g, src, RANK_RETURN_OR_STORE)
+                                }
+                            }
+                        }
+                    }
+                } else if st.kind == mir.StatementKind.Dup and st.value >= 0 {
+                    let dst = p.places[st.place].local
+                    let src = p.places[st.value].local
+                    add_rev_edge(g, dst, src)
+                    if dst >= 0 and dst < g.n_locals and g.is_mut_param[dst] {
+                        seed_local(g, src, RANK_RETURN_OR_STORE)
+                    }
+                } else if st.kind == mir.StatementKind.Call {
+                    scan_call(p, g, st)
+                }
+            }
+            if block.terminator >= 0 {
+                let term = p.terminators[block.terminator]
+                if term.kind == mir.TerminatorKind.Return and term.operand >= 0 {
+                    let rl = operand_local(p, term.operand)
+                    if rl >= 0 {
+                        seed_local(g, rl, RANK_RETURN_OR_STORE)
+                    }
+                }
+            }
+            bi += 1
+        }
+        bid += 1
+    }
+
+    // Worklist fixed point: each local's rank increases at most 4 times -> O(V + E).
+    let mut qpos: i64 = 0
+    while qpos < g.work.len {
+        let u = g.work[qpos]
+        qpos += 1
+        let ru = g.rank[u]
+        let mut ei = g.edge_head[u]
+        while ei >= 0 {
+            let v = g.edge_to[ei]
+            if not g.is_scalar[v] and ru > g.rank[v] {
+                g.rank[v] = ru
+                g.work.push(v)
+            }
+            ei = g.edge_next[ei]
+        }
+    }
+
+    let mut out: [mir.EscapeClass] = []
+    let mut i: i64 = 0
+    while i < g.n_locals {
+        out.push(mir.escape_class_from_rank(g.rank[i]))
+        i += 1
+    }
+    p.local_escapes = out
+}
+
+pub fn dump_escapes(p: mir.MirProgram) -> str {
+    let mut lines: [str] = []
+    let mut bid: i64 = 0
+    while bid < p.bodies.len {
+        let b = p.bodies[bid]
+        lines.push("escape body #{bid} {b.name}:")
+        let mut j = b.locals_start
+        while j < b.locals_start + b.locals_len {
+            let loc = p.locals[j]
+            let ty_s = types.type_display(p.types, loc.ty)
+            let ec = if j < p.local_escapes.len { mir.escape_class_name(p.local_escapes[j]) } else { "unclassified" }
+            lines.push("  local _{j} {loc.name}: {ty_s} -> {ec}")
+            j += 1
+        }
+        bid += 1
+    }
+    return lines.join("\n")
+}
+
+// --- Inline tests ---
+
+fn compile_and_classify(src: str) -> mir.MirProgram {
+    let checked = check.check_source(source.source_new(0, "esc.avo", src))
+    assert checked.diagnostics.is_empty()
+    assert checked.verify_errors.is_empty()
+    let mut lowered = lower.lower(checked.hir)
+    assert lowered.diagnostics.is_empty()
+    assert verify.verify_structural(lowered.program).is_empty()
+    let (_, own_errs) = own.analyze_and_check(lowered.program)
+    assert own_errs.is_empty()
+    assert verify.verify_post_own(lowered.program).is_empty()
+    let borrow = own_borrow.analyze_program(lowered.program)
+    assert borrow.diagnostics.is_empty()
+    let mut rc_prog = own_rc.insert_rc(lowered.program, borrow)
+    assert own_rc_verify.verify_rc_program(rc_prog).is_empty()
+    classify_program(rc_prog)
+    return rc_prog
+}
+
+fn find_local_escape(p: mir.MirProgram, body_name: str, local_name: str) -> mir.EscapeClass {
+    let mut bid: i64 = 0
+    while bid < p.bodies.len {
+        let b = p.bodies[bid]
+        if b.name == body_name {
+            let mut j = b.locals_start
+            while j < b.locals_start + b.locals_len {
+                if p.locals[j].name == local_name {
+                    return p.local_escapes[j]
+                }
+                j += 1
+            }
+        }
+        bid += 1
+    }
+    assert false
+    return mir.EscapeClass.NoEscape
+}
+
+test "escape analysis classifies NoEscape, ArgEscape, ClosureEscape, and ReturnOrStoreEscape" {
+    let src = "struct Pt \{ x: i64, y: i64 \}\n"
+        + "fn manhattan(p: Pt) -> i64 \{ return p.x + p.y \}\n"
+        + "fn push_pt(out: mut [Pt], p: Pt) \{ out.push(p) \}\n"
+        + "fn make_len(xs: [i64]) -> fn() -> i64 \{ let f = || xs.len return f \}\n"
+        + "fn demo() -> [i64] \{\n"
+        + "    let local_only = [1, 2, 3]\n"
+        + "    let n = local_only.len\n"
+        + "    let pt_arg = Pt \{ x: n, y: 4 \}\n"
+        + "    let d = manhattan(pt_arg)\n"
+        + "    let mut bag: [Pt] = []\n"
+        + "    let pt_stored = Pt \{ x: d, y: 5 \}\n"
+        + "    push_pt(bag, pt_stored)\n"
+        + "    let cap_local = [10, 20]\n"
+        + "    let local_cb = || cap_local.len\n"
+        + "    let _ = local_cb()\n"
+        + "    let cap_ret = [30, 40]\n"
+        + "    let _esc_cb = make_len(cap_ret)\n"
+        + "    let ret_val = [7, 8]\n"
+        + "    return ret_val\n"
+        + "\}\n"
+        + "fn main() \{ let _ = demo() \}\n"
+    let p = compile_and_classify(src)
+    assert p.local_escapes.len == p.locals.len
+    assert find_local_escape(p, "manhattan", "p") == mir.EscapeClass.NoEscape
+    assert find_local_escape(p, "push_pt", "p") == mir.EscapeClass.ReturnOrStoreEscape
+    assert find_local_escape(p, "push_pt", "out") == mir.EscapeClass.NoEscape
+    assert find_local_escape(p, "make_len", "xs") == mir.EscapeClass.ReturnOrStoreEscape
+    assert find_local_escape(p, "make_len", "f") == mir.EscapeClass.ReturnOrStoreEscape
+    assert find_local_escape(p, "demo", "local_only") == mir.EscapeClass.NoEscape
+    assert find_local_escape(p, "demo", "n") == mir.EscapeClass.NoEscape
+    assert find_local_escape(p, "demo", "pt_arg") == mir.EscapeClass.ArgEscape
+    assert find_local_escape(p, "demo", "bag") == mir.EscapeClass.ArgEscape
+    assert find_local_escape(p, "demo", "pt_stored") == mir.EscapeClass.ReturnOrStoreEscape
+    assert find_local_escape(p, "demo", "cap_local") == mir.EscapeClass.ClosureEscape
+    assert find_local_escape(p, "demo", "local_cb") == mir.EscapeClass.ArgEscape
+    assert find_local_escape(p, "demo", "cap_ret") == mir.EscapeClass.ReturnOrStoreEscape
+    assert find_local_escape(p, "demo", "ret_val") == mir.EscapeClass.ReturnOrStoreEscape
+}
+
+test "escape analysis handles mutual recursion, indirect calls, and field projection escape" {
+    let src = "struct Boxed \{ items: [i64] \}\n"
+        + "fn even_ret(xs: [i64], n: i64) -> [i64] \{ if n <= 0 \{ return odd_ret(xs, 0) \} return odd_ret(xs, n - 1) \}\n"
+        + "fn odd_ret(xs: [i64], n: i64) -> [i64] \{ if n <= 0 \{ return xs \} return even_ret(xs, n - 1) \}\n"
+        + "fn extract_field(b: Boxed) -> [i64] \{ return b.items \}\n"
+        + "fn call_ind(f: fn([i64]) -> i64) -> i64 \{ let xs = [1, 2] return f(xs) \}\n"
+        + "fn caller() -> [i64] \{\n"
+        + "    let mrec = [9]\n"
+        + "    let _ = even_ret(mrec, 2)\n"
+        + "    let b = Boxed \{ items: [1, 2] \}\n"
+        + "    return extract_field(b)\n"
+        + "\}\n"
+        + "fn main() \{ let _ = caller() let _ = call_ind(|xs: [i64]| xs.len) \}\n"
+    let p = compile_and_classify(src)
+    assert find_local_escape(p, "odd_ret", "xs") == mir.EscapeClass.ReturnOrStoreEscape
+    assert find_local_escape(p, "even_ret", "xs") == mir.EscapeClass.ReturnOrStoreEscape
+    assert find_local_escape(p, "caller", "mrec") == mir.EscapeClass.ReturnOrStoreEscape
+    assert find_local_escape(p, "extract_field", "b") == mir.EscapeClass.ReturnOrStoreEscape
+    assert find_local_escape(p, "caller", "b") == mir.EscapeClass.ReturnOrStoreEscape
+    assert find_local_escape(p, "call_ind", "xs") == mir.EscapeClass.ReturnOrStoreEscape
+    assert find_local_escape(p, "call_ind", "f") == mir.EscapeClass.ArgEscape
+}
+
+
+test "owned closure captures survive container copies and indirect calls under RC" {
+    let src = "struct Box \{ f: fn(i64) -> i64 \}\n"
+        + "fn main() \{\n"
+        + " let mut original = [10, 20]\n"
+        + " let snapshot = original\n"
+        + " let f = |i: i64| snapshot[i]\n"
+        + " original[1] = 99\n"
+        + " let b = Box \{ f: f \}\n"
+        + " let callbacks = [b.f, f]\n"
+        + " assert callbacks[0](1) == 20\n"
+        + " assert callbacks[1](0) == 10\n"
+        + " assert original[1] == 99\n"
+        + "\}\n"
+    let p = compile_and_classify(src)
+    let result = interp.run_body(p, interp.find_main_body(p), interp.rc_checked_options())
+    assert result.status == interp.InterpStatus.Ok
+}
+
+
+test "stored closures drive collection and option result adapters under RC" {
+    let src = "fn main() \{\n"
+        + "    let offset = 2\n"
+        + "    let inc = |x: i64| x + offset\n"
+        + "    let pred = |x: i64| x > offset\n"
+        + "    let sum = |a: i64, b: i64| a + b + offset\n"
+        + "    let less = |a: i64, b: i64| a < b\n"
+        + "    let xs = [3, 1, 4]\n"
+        + "    assert xs.map(inc) == [5, 3, 6]\n"
+        + "    assert xs.filter(pred) == [3, 4]\n"
+        + "    assert xs.any(pred)\n"
+        + "    assert not xs.all(pred)\n"
+        + "    assert xs.count(pred) == 2\n"
+        + "    assert xs.find(pred) == Some(3)\n"
+        + "    assert xs.fold(0, sum) == 14\n"
+        + "    assert xs.sort_by(less) == [1, 3, 4]\n"
+        + "    let opt: i64? = Some(3)\n"
+        + "    assert opt.map(inc) == Some(5)\n"
+        + "    let ok: Result<i64, i64> = Ok(3)\n"
+        + "    let err: Result<i64, i64> = Err(3)\n"
+        + "    assert ok.map(inc) == Ok(5)\n"
+        + "    assert err.map_err(inc) == Err(5)\n"
+        + "\}\n"
+    let p = compile_and_classify(src)
+    let result = interp.run_body(p, interp.find_main_body(p), interp.rc_checked_options())
+    assert result.status == interp.InterpStatus.Ok
+}
+
+test "nested closures propagate owned captures through returned function values" {
+    let src = "fn make(xs: [i64]) -> fn(i64) -> fn() -> i64 \{\n"
+        + " return |i: i64| \{ return || xs[i] \}\n"
+        + "\}\n"
+        + "fn main() \{ let outer = make([10, 20])\n"
+        + " let inner = outer(1) let copy = inner\n"
+        + " assert inner() == 20 assert copy() == 20 \}\n"
+    let p = compile_and_classify(src)
+    let result = interp.run_body(p, interp.find_main_body(p), interp.rc_checked_options())
+    assert result.status == interp.InterpStatus.Ok
+}
+
+test "captured heap value returned by indirect call escapes its creator" {
+    let src = "fn f() -> [i64] \{ let cap = [2, 3]\n"
+        + " let get = || cap return get() \}\n"
+        + "fn main() \{ assert f() == [2, 3] \}\n"
+    let p = compile_and_classify(src)
+    assert find_local_escape(p, "f", "cap") == mir.EscapeClass.ReturnOrStoreEscape
+    let result = interp.run_body(p, interp.find_main_body(p), interp.rc_checked_options())
+    assert result.status == interp.InterpStatus.Ok
+}

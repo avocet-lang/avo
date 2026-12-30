@@ -2,7 +2,7 @@
 
 - **상태**: 구현됨 (Week 27)
 - **기준**: [RFC-0001 코드 생성](../rfcs/0001-compiler-architecture.md#코드-생성-c11-출력과-외부-c-컴파일러)
-- **구현**: `src/build.avo`(`translate`), `src/release.avo`, `src/emit_c*.avo`
+- **구현**: `src/build.avo`(`translate`), `src/codegen/release.avo`, `src/codegen/emit_c*.avo`
 
 MIR을 받아 C 코드를 만드는 단계가 무엇을 받고, 무엇을 내고, 어떻게 실패하는지를 정한다. 식과 문장을 어떤 C 코드로 옮기는지는 [호출과 패턴](calls-and-patterns.md), 런타임과의 약속은 [RFC-0007](../rfcs/0007-runtime-abi.md), C 컴파일러 호출은 [링크 노트](link-notes.md)에 있다.
 

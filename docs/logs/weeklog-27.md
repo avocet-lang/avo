@@ -38,3 +38,7 @@
 ## 다음 작업과 일정 변경
 
 [Week 28](../weekplan/weekplan-28.md)에서 C 라이브러리와의 연결을 구현한다.
+
+## 추가 작업: `src/`의 폴더 구성
+
+`src/` 바로 아래에 모여 있던 모듈 51개를 층별 폴더 7개(`base`, `syntax`, `sema`, `ir`, `interpreter`, `ownership`, `codegen`)로 옮겼다. 한 폴더에 둔 것은 언어의 제약이 아니었다. 구성과 규칙은 [RFC-0001](../rfcs/0001-compiler-architecture.md#파이프라인과-모듈)에 있고 `scripts/check-modules.mjs`가 검사한다. 소스는 `use` 줄만 바뀌었다. 옮기기 전후의 Avo로 각각 Avo를 C로 옮겨 비교하니 파일 경로와 타입의 표시 이름만 달랐고, 전체 검증을 통과했다. 이 로그보다 앞선 로그의 `src/…` 경로는 옮기기 전의 것이다.

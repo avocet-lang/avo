@@ -7,11 +7,11 @@
 
 | 계약 | 정한 곳 | 구현 | 확인 |
 | --- | --- | --- | --- |
-| 값과 객체의 배치 | RFC-0002 | `src/layout.avo` | `scripts/check-layout.mjs`가 GCC와 clang의 단언으로 대조 |
+| 값과 객체의 배치 | RFC-0002 | `src/codegen/layout.avo` | `scripts/check-layout.mjs`가 GCC와 clang의 단언으로 대조 |
 | 할당, 실패, 트랩, 종료 | RFC-0003 | `runtime/avo_mem.c` | `runtime/tests/memory.c`, 할당 실패 주입 |
-| 타입별 해제 | RFC-0004 | `src/release.avo`, `runtime/avo_value.c` | `runtime/tests/value.c`, `scripts/check-release.mjs` |
+| 타입별 해제 | RFC-0004 | `src/codegen/release.avo`, `runtime/avo_value.c` | `runtime/tests/value.c`, `scripts/check-release.mjs` |
 | 참조 계수, COW, 컬렉션, 문자열 | RC와 COW | `runtime/avo_{value,list,map,str}.c` | `runtime/tests/{collections,strings}.c` |
-| `defer`, `Pool`/`Id` | RFC-0005 | `src/lower.avo`, `src/interp_val.avo`, `runtime/avo_pool.c` | `tests/run/109`–`115`, `runtime/tests/pool.c` |
+| `defer`, `Pool`/`Id` | RFC-0005 | `src/ir/lower.avo`, `src/interpreter/interp_val.avo`, `runtime/avo_pool.c` | `tests/run/109`–`115`, `runtime/tests/pool.c` |
 | 파일과 자식 프로세스의 정리 | RFC-0005 | `runtime/avo_sys.c`, `runtime/avo_os_posix.c` | `tests/run/137`, `141`, `runtime/tests/system.c` |
 
 생성된 프로그램은 `scripts/compare-native.mjs`가 참조 계수 검사와 ASan·UBSan으로 실행한다. 런타임 시험은 GCC `-O2`, 검사 빌드(`AVO_RT_CHECK`), ASan·UBSan·LSan, clang `-O2`에서 실행한다. 규칙별 코드와 테스트는 [추적표](traceability.md)에 있다.

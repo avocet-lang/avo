@@ -1,0 +1,570 @@
+// C backend: rvalues, casts and built-in operations as C expressions.
+use base.source
+use sema.types
+use syntax.ast
+use ir.mir
+use ir.std_ops
+use codegen.release
+use codegen.emit_c_core
+
+fn float_suffix(ty: i64) -> str { return if ty == types.TY_F32 { "f" } else { "" } }
+
+fn is_float(ty: i64) -> bool { return ty == types.TY_F32 or ty == types.TY_F64 }
+
+fn int_bits(ty: i64) -> i64 {
+    if ty == types.TY_I8 or ty == types.TY_U8 { return 8 }
+    if ty == types.TY_I16 or ty == types.TY_U16 { return 16 }
+    return if ty == types.TY_I32 or ty == types.TY_U32 { 32 } else { 64 }
+}
+
+fn call_text(name: str, args: [str]) -> str { return name + "(" + args.join(", ") + ")" }
+
+// --- Operators ---
+
+fn is_none(e: emit_c_core.Emitter, operand: i64) -> bool {
+    let op = e.p.operands[operand]
+    return op.kind == mir.OperandKind.Constant and op.constant_kind == mir.ConstantKind.None
+}
+
+fn equality(e: mut emit_c_core.Emitter, ty: i64, a: str, b: str, with_none: bool) -> str {
+    let slot = emit_c_core.slot_of(e, ty)
+    let desc = emit_c_core.desc_of(e, ty)
+    let class = e.r.descs[desc].class
+    if class == release.CLASS_STR { return "avo_str_equal({a}, {b})" }
+    // The tag decides when no variant has a payload, and when one side has none.
+    if class == release.CLASS_TAGGED and (with_none or e.r.descs[desc].fields_len == 0) { return "AVO_TAG({a}) == AVO_TAG({b})" }
+    if slot != release.SLOT_OBJ and slot != release.SLOT_ID { return "{a} == {b}" }
+    return "avo_equal({desc}, {emit_c_core.address(e, ty, a)}, {emit_c_core.address(e, ty, b)})"
+}
+
+fn binary(e: mut emit_c_core.Emitter, rv: mir.MirRvalue) -> str {
+    let v = emit_c_core.operands(e, rv.operands, [false, false])
+    let a = v[0]
+    let b = v[1]
+    let ty = e.p.operands[rv.operands[0]].ty
+    let op = rv.binary_op
+    if op == ast.BinaryOp.And { return "{a} && {b}" }
+    if op == ast.BinaryOp.Or { return "{a} || {b}" }
+    if op == ast.BinaryOp.Eq or op == ast.BinaryOp.Ne {
+        let eq = equality(e, ty, a, b, is_none(e, rv.operands[0]) or is_none(e, rv.operands[1]))
+        return if op == ast.BinaryOp.Eq { eq } else { "!({eq})" }
+    }
+    let compare = match op {
+        ast.BinaryOp.Lt => "<"
+        ast.BinaryOp.Le => "<="
+        ast.BinaryOp.Gt => ">"
+        ast.BinaryOp.Ge => ">="
+        _ => ""
+    }
+    if not compare.is_empty() {
+        return if ty == types.TY_STR { "avo_str_compare({a}, {b}) {compare} 0" } else { "{a} {compare} {b}" }
+    }
+    if ty == types.TY_STR and op == ast.BinaryOp.Add { return "avo_str_concat({a}, {b})" }
+    let name = types.type_display(e.p.types, ty)
+    let t = emit_c_core.c_type(e, ty)
+    if is_float(ty) {
+        let sign = match op {
+            ast.BinaryOp.Add => "+"
+            ast.BinaryOp.Sub => "-"
+            ast.BinaryOp.Mul => "*"
+            ast.BinaryOp.Div => "/"
+            _ => ""
+        }
+        if sign.is_empty() { e.errors.push("float operator without a C form") }
+        return "({t})({a} {sign} {b})"
+    }
+    let bits = match op {
+        ast.BinaryOp.BitAnd => "&"
+        ast.BinaryOp.BitOr => "|"
+        ast.BinaryOp.BitXor => "^"
+        _ => ""
+    }
+    if not bits.is_empty() { return "({t})({a} {bits} {b})" }
+    let at = emit_c_core.position(e, rv.span)
+    if op == ast.BinaryOp.Shl or op == ast.BinaryOp.Shr {
+        let count_ty = e.p.operands[rv.operands[1]].ty
+        let suffix = if types.type_is_unsigned_int(count_ty) { "_unsigned" } else { "" }
+        let width = int_bits(ty)
+        let dir = if op == ast.BinaryOp.Shl { "shl" } else { "shr" }
+        return "avo_{dir}_{name}({a}, avo_shift_count{suffix}({b}, \"{types.type_display(e.p.types, count_ty)}\", {width}, \"{name}\", {at}))"
+    }
+    let word = match op {
+        ast.BinaryOp.Add => "add"
+        ast.BinaryOp.Sub => "sub"
+        ast.BinaryOp.Mul => "mul"
+        ast.BinaryOp.Div => "div"
+        ast.BinaryOp.Mod => "rem"
+        _ => ""
+    }
+    if word.is_empty() { e.errors.push("integer operator without a C form") }
+    return "avo_{word}_{name}({a}, {b}, {at})"
+}
+
+fn unary(e: mut emit_c_core.Emitter, rv: mir.MirRvalue) -> str {
+    let a = emit_c_core.operand(e, rv.operands[0]).text
+    if rv.unary_op == ast.UnaryOp.Not { return "!{a}" }
+    if rv.unary_op == ast.UnaryOp.BitNot { return "({emit_c_core.c_type(e, rv.ty)})~{a}" }
+    if rv.unary_op != ast.UnaryOp.Neg { e.errors.push("unary operator without a C form") }
+    if is_float(rv.ty) { return "-{a}" }
+    return "avo_neg_{types.type_display(e.p.types, rv.ty)}({a}, {emit_c_core.position(e, rv.span)})"
+}
+
+// Range of a type inside another one that needs no check.
+fn fits(from: i64, to: i64) -> bool {
+    if types.type_is_unsigned_int(from) == types.type_is_unsigned_int(to) { return int_bits(from) <= int_bits(to) }
+    return types.type_is_unsigned_int(from) and int_bits(from) < int_bits(to)
+}
+
+fn cast(e: mut emit_c_core.Emitter, rv: mir.MirRvalue) -> str {
+    let a = emit_c_core.operand(e, rv.operands[0]).text
+    let from = e.p.operands[rv.operands[0]].ty
+    let t = emit_c_core.c_type(e, rv.ty)
+    if is_float(rv.ty) or (not is_float(from) and fits(from, rv.ty)) { return "({t}){a}" }
+    let name = types.type_display(e.p.types, rv.ty)
+    let at = emit_c_core.position(e, rv.span)
+    if is_float(from) {
+        if rv.ty == types.TY_U64 { return "avo_u64_from_f64({a}, {at})" }
+        return if rv.ty == types.TY_I64 { "avo_i64_saturated({a})" } else { "avo_{name}_from_i64(avo_i64_saturated({a}), {at})" }
+    }
+    let source_kind = if types.type_is_unsigned_int(from) { "u64" } else { "i64" }
+    return "avo_{name}_from_{source_kind}({a}, {at})"
+}
+
+fn length(e: mut emit_c_core.Emitter, rv: mir.MirRvalue) -> str {
+    let a = emit_c_core.operand(e, rv.operands[0]).text
+    let class = e.r.descs[emit_c_core.desc_of(e, e.p.operands[rv.operands[0]].ty)].class
+    let object = if class == release.CLASS_STR { "avo_str" }
+        else if class == release.CLASS_LIST { "avo_list" }
+        else if class == release.CLASS_MAP { "avo_map" }
+        else if class == release.CLASS_POOL { "avo_pool" }
+        else { "" }
+    if object.is_empty() { e.errors.push("length of a value without elements") }
+    return "AVO_LENGTH({object}, {a})"
+}
+
+// --- New objects ---
+
+// Creates the object and stores the operands at its offsets one after the other.
+fn fill(e: mut emit_c_core.Emitter, rv: mir.MirRvalue, create: str, base: str, offsets: [i64]) -> str {
+    let object = emit_c_core.temp(e)
+    e.pre.push("void *{object} = {create};")
+    let to = if base.is_empty() { object } else { base.replace("@", object) }
+    let mut i: i64 = 0
+    while i < rv.operands.len {
+        let v = emit_c_core.owned_operand(e, rv.operands[i])
+        let t = emit_c_core.c_type(e, e.p.operands[rv.operands[i]].ty)
+        e.pre.push("AVO_AT({t}, {to}, {offsets[i]}) = {v.text};")
+        i += 1
+    }
+    return object
+}
+
+fn record(e: mut emit_c_core.Emitter, rv: mir.MirRvalue, variant: i64) -> str {
+    let kind = emit_c_core.desc_of(e, rv.ty)
+    if variant >= 0 and rv.operands.is_empty() { return emit_c_core.tag_constant(e, rv.ty, variant) }
+    let mut offsets: [i64] = []
+    let mut i: i64 = 0
+    while i < rv.operands.len {
+        let index = if rv.kind == mir.RvalueKind.Struct or rv.kind == mir.RvalueKind.Enum { rv.indices[i] } else { i }
+        offsets.push(emit_c_core.field_offset(e, rv.ty, variant, index))
+        i += 1
+    }
+    let class = if variant >= 0 { "AVO_C_TAGGED" } else { "AVO_C_RECORD" }
+    let object = fill(e, rv, "avo_obj_new({kind}, {class}, {e.r.descs[kind].size})", "", offsets)
+    if variant > 0 { e.pre.push("((avo_tagged *){object})->tag = {variant};") }
+    return object
+}
+
+fn list(e: mut emit_c_core.Emitter, rv: mir.MirRvalue) -> str {
+    let kind = emit_c_core.desc_of(e, rv.ty)
+    let stride = e.r.descs[kind].size
+    let count = rv.operands.len
+    if count == 0 { return "avo_list_new({kind}, 0, {stride})" }
+    let mut offsets: [i64] = []
+    for i in 0..count { offsets.push(i * stride) }
+    let object = fill(e, rv, "avo_list_new({kind}, {count}, {stride})", "((avo_list *)@)->data", offsets)
+    e.pre.push("((avo_list *){object})->length = {count};")
+    return object
+}
+
+fn map(e: mut emit_c_core.Emitter, rv: mir.MirRvalue) -> str {
+    let object = emit_c_core.temp(e)
+    e.pre.push("avo_map *{object} = avo_map_new({emit_c_core.desc_of(e, rv.ty)});")
+    let mut i: i64 = 0
+    while i < rv.operands.len {
+        let key_op = e.p.operands[rv.operands[i]]
+        let pair = emit_c_core.operands(e, [rv.operands[i], rv.operands[i + 1]], [true, true])
+        // The map shares the key; the reference of a moved key ends here.
+        let owned = key_op.kind != mir.OperandKind.Constant and emit_c_core.is_counted(e, key_op.ty)
+        let key = if owned { emit_c_core.hoist(e, key_op.ty, pair[0]) } else { pair[0] }
+        let value = emit_c_core.address(e, e.p.operands[rv.operands[i + 1]].ty, pair[1])
+        e.pre.push("avo_map_set({object}, {emit_c_core.address(e, key_op.ty, key)}, {value});")
+        if owned { e.pre.push("avo_drop({key});") }
+        i += 2
+    }
+    return object
+}
+
+fn closure(e: mut emit_c_core.Emitter, rv: mir.MirRvalue) -> str {
+    let body = e.p.bodies[rv.definition]
+    emit_c_core.want(e, rv.definition)
+    let name = "k{rv.definition}"
+    if rv.operands.is_empty() {
+        // Without captures one static object serves all uses.
+        if not e.declared.contains(name) {
+            e.declared[name] = true
+            let mut function = emit_c_core.body_name(e, rv.definition)
+            if body.kind != mir.BodyKind.Closure {
+                add_thunk(e, rv.definition)
+                function = "{name}_code"
+            }
+            e.closures.push("AVO_STATIC_CLOSURE({name}, {emit_c_core.desc_of(e, rv.ty)}, {function});")
+        }
+        return "(void *)&{name}"
+    }
+    let desc = e.r.by_body.get(rv.definition) ?? -1
+    if desc < 0 {
+        e.errors.push("closure body '{body.name}' has no descriptor")
+        return "0"
+    }
+    let d = e.r.descs[desc]
+    let mut offsets: [i64] = []
+    for i in 0..d.fields_len { offsets.push(e.r.fields[d.fields_start + i].offset) }
+    return fill(e, rv, "avo_closure_new({desc}, (avo_code){emit_c_core.body_name(e, rv.definition)}, {d.fields_len}, {d.size})", "((avo_closure *)@)->captures", offsets)
+}
+
+// The code of a closure receives its captures as last argument. A function that is used as a value has none.
+fn add_thunk(e: mut emit_c_core.Emitter, body_id: i64) {
+    let body = e.p.bodies[body_id]
+    let mut params: [str] = []
+    let mut args: [str] = []
+    for i in 0..body.param_count {
+        params.push(emit_c_core.declare(e, e.p.locals[body.locals_start + i].ty, "a{i}"))
+        args.push("a{i}")
+    }
+    params.push("void *env")
+    let head = "static " + emit_c_core.declare(e, body.ret_ty, "k{body_id}_code({params.join(", ")})")
+    e.prototypes.push(head + ";")
+    e.functions.push("{head} \{\n    (void)env;\n    return {emit_c_core.body_name(e, body_id)}({args.join(", ")});\n\}\n")
+}
+
+// --- Text ---
+
+fn format(e: mut emit_c_core.Emitter, id: i64) -> str {
+    if id < 0 { return "NULL" }
+    let f = e.p.formats[id]
+    let align = match f.align {
+        mir.FormatAlign.Default => "AVO_ALIGN_DEFAULT"
+        mir.FormatAlign.Left => "AVO_ALIGN_LEFT"
+        mir.FormatAlign.Right => "AVO_ALIGN_RIGHT"
+        mir.FormatAlign.Center => "AVO_ALIGN_CENTER"
+    }
+    let kind = match f.kind {
+        mir.FormatKind.Default => "0"
+        mir.FormatKind.LowerHex => "'x'"
+        mir.FormatKind.UpperHex => "'X'"
+        mir.FormatKind.Binary => "'b'"
+        mir.FormatKind.Octal => "'o'"
+        mir.FormatKind.Scientific => "'e'"
+    }
+    // An empty spec is the default text, which keeps the sign of a zero.
+    if kind == "0" and align == "AVO_ALIGN_DEFAULT" and f.fill.is_empty() and not f.sign and not f.zero and f.width_len == 0 and f.precision_len == 0 { return "NULL" }
+    let name = "m{id}"
+    if not e.declared.contains(name) {
+        e.declared[name] = true
+        let fill_text = if f.fill.is_empty() { "NULL" } else { release.c_string(f.fill) }
+        let width = digits(e, f.width_start, f.width_len)
+        let precision = digits(e, f.precision_start, f.precision_len)
+        e.statics.push("static const avo_format {name} = \{{fill_text}, {width}, {precision}, {align}, {kind}, {f.sign}, {f.zero}\};")
+    }
+    return "&{name}"
+}
+
+fn digits(e: emit_c_core.Emitter, start: i64, len: i64) -> str {
+    if len <= 0 { return "-1" }
+    let mut value: i64 = 0
+    for i in 0..len { value = value * 10 + e.p.format_digits[start + i] }
+    return emit_c_core.int_constant(value.to_str())
+}
+
+// Name of the runtime functions that write a value of this type.
+fn text_kind(e: mut emit_c_core.Emitter, ty: i64) -> str {
+    if ty == types.TY_STR { return "str" }
+    if ty == types.TY_BOOL { return "bool" }
+    if is_float(ty) { return "f64" }
+    if types.type_is_unsigned_int(ty) { return "u64" }
+    if not types.type_is_int(ty) { e.errors.push("value of type '{types.type_display(e.p.types, ty)}' has no text") }
+    return "i64"
+}
+
+fn interpolate(e: mut emit_c_core.Emitter, rv: mir.MirRvalue) -> str {
+    let builder = emit_c_core.temp(e)
+    e.pre.push("avo_sb {builder};")
+    e.pre.push("avo_sb_start(&{builder});")
+    let mut i: i64 = 0
+    while i < rv.operands.len {
+        let op = e.p.operands[rv.operands[i]]
+        let v = emit_c_core.operands(e, [rv.operands[i]], [false])
+        e.pre.push("avo_sb_{text_kind(e, op.ty)}(&{builder}, {v[0]}, {format(e, rv.indices[i])});")
+        i += 1
+    }
+    return "avo_sb_finish(&{builder})"
+}
+
+// --- Rvalues ---
+
+pub fn rvalue(e: mut emit_c_core.Emitter, id: i64) -> str {
+    let rv = e.p.values[id]
+    return match rv.kind {
+        mir.RvalueKind.Use => emit_c_core.owned_operand(e, rv.operands[0]).text
+        mir.RvalueKind.Tuple => record(e, rv, -1)
+        mir.RvalueKind.List => list(e, rv)
+        mir.RvalueKind.Map => map(e, rv)
+        mir.RvalueKind.Struct => record(e, rv, -1)
+        mir.RvalueKind.Enum => record(e, rv, rv.variant)
+        mir.RvalueKind.Some => record(e, rv, 1)
+        mir.RvalueKind.None => emit_c_core.tag_constant(e, rv.ty, 0)
+        mir.RvalueKind.Ok => record(e, rv, 0)
+        mir.RvalueKind.Err => record(e, rv, 1)
+        mir.RvalueKind.Unary => unary(e, rv)
+        mir.RvalueKind.Binary => binary(e, rv)
+        mir.RvalueKind.Interpolate => interpolate(e, rv)
+        mir.RvalueKind.Discriminant => "(int64_t)AVO_TAG({emit_c_core.operand(e, rv.operands[0]).text})"
+        mir.RvalueKind.Len => length(e, rv)
+        mir.RvalueKind.Cast => cast(e, rv)
+        mir.RvalueKind.Closure => closure(e, rv)
+    }
+}
+
+// --- Built-in operations ---
+
+// Position of the argument that the operation stores, or -1.
+fn stored_argument(id: i64) -> i64 {
+    if id == mir.BUILTIN_LIST_PUSH or id == mir.BUILTIN_POOL_INSERT { return 1 }
+    if id == mir.BUILTIN_LIST_INSERT or id == mir.BUILTIN_POOL_SET { return 2 }
+    return -1
+}
+
+fn number_builtin(e: mut emit_c_core.Emitter, id: i64, ty: i64, a: [str], at: str) -> str {
+    let name = types.type_display(e.p.types, ty)
+    let f = float_suffix(ty)
+    if id == mir.BUILTIN_NUM_TO_STR {
+        if ty == types.TY_STR { return "avo_dup({a[0]})" }
+        return "avo_{text_kind(e, ty)}_to_str({a[0]})"
+    }
+    if id == mir.BUILTIN_NUM_ABS {
+        if is_float(ty) { return "fabs{f}({a[0]})" }
+        return if types.type_is_unsigned_int(ty) { a[0] } else { "avo_abs_{name}({a[0]}, {at})" }
+    }
+    if id == mir.BUILTIN_NUM_MIN { return "avo_min_{name}({a[0]}, {a[1]})" }
+    if id == mir.BUILTIN_NUM_MAX { return "avo_max_{name}({a[0]}, {a[1]})" }
+    if id == mir.BUILTIN_NUM_CLAMP { return "avo_clamp_{name}({a[0]}, {a[1]}, {a[2]}, {at})" }
+    if id == mir.BUILTIN_FLOAT_TO_FIXED { return "avo_f64_to_fixed({a[0]}, {a[1]})" }
+    return "sqrt{f}({a[0]})"
+}
+
+fn string_builtin(id: i64, a: [str], kind: i64) -> str {
+    if id == mir.BUILTIN_STR_IS_EMPTY { return "AVO_LENGTH(avo_str, {a[0]}) == 0" }
+    if id == mir.BUILTIN_STR_TRIM { return "avo_str_trim({a[0]}, true, true)" }
+    if id == mir.BUILTIN_STR_TRIM_START { return "avo_str_trim({a[0]}, true, false)" }
+    if id == mir.BUILTIN_STR_TRIM_END { return "avo_str_trim({a[0]}, false, true)" }
+    if id == mir.BUILTIN_STR_PAD_LEFT { return "avo_str_pad({a[0]}, {a[1]}, {a[2]}, true)" }
+    if id == mir.BUILTIN_STR_PAD_RIGHT { return "avo_str_pad({a[0]}, {a[1]}, {a[2]}, false)" }
+    if id == mir.BUILTIN_STR_CONTAINS { return call_text("avo_str_contains", a) }
+    if id == mir.BUILTIN_STR_STARTS_WITH { return call_text("avo_str_starts_with", a) }
+    if id == mir.BUILTIN_STR_ENDS_WITH { return call_text("avo_str_ends_with", a) }
+    if id == mir.BUILTIN_STR_TO_UPPER { return call_text("avo_str_to_upper", a) }
+    if id == mir.BUILTIN_STR_TO_LOWER { return call_text("avo_str_to_lower", a) }
+    if id == mir.BUILTIN_STR_REPLACE { return call_text("avo_str_replace", a) }
+    if id == mir.BUILTIN_STR_REPEAT { return call_text("avo_str_repeat", a) }
+    if id == mir.BUILTIN_STR_SLICE { return call_text("avo_str_slice", a) }
+    if id == mir.BUILTIN_STR_COMPARE { return call_text("avo_str_compare", a) }
+    if id == mir.BUILTIN_STR_CHAR_AT { return call_text("avo_str_char_at", a) }
+    let with_kind = a.concat([kind.to_str()])
+    if id == mir.BUILTIN_STR_FIND { return call_text("avo_str_find", with_kind) }
+    if id == mir.BUILTIN_STR_SPLIT { return call_text("avo_str_split", with_kind) }
+    if id == mir.BUILTIN_STR_LINES { return call_text("avo_str_lines", with_kind) }
+    if id == mir.BUILTIN_STR_CHARS { return call_text("avo_str_chars", with_kind) }
+    if id == mir.BUILTIN_STR_PARSE_INT { return call_text("avo_str_parse_int", with_kind) }
+    if id == mir.BUILTIN_STR_PARSE_FLOAT { return call_text("avo_str_parse_float", with_kind) }
+    return ""
+}
+
+// `v` holds the address of the argument that is stored or searched for.
+fn list_builtin(e: mut emit_c_core.Emitter, id: i64, a: [str], v: str, ret_ty: i64, kind: i64, at: str) -> str {
+    let l = a[0]
+    if id == mir.BUILTIN_LIST_IS_EMPTY { return "AVO_LENGTH(avo_list, {l}) == 0" }
+    if id == mir.BUILTIN_LIST_PUSH { return "avo_list_push({l}, {v})" }
+    if id == mir.BUILTIN_LIST_POP { return "avo_list_pop({l}, {kind})" }
+    if id == mir.BUILTIN_LIST_INSERT { return "avo_list_insert({l}, {a[1]}, {v}, {at})" }
+    if id == mir.BUILTIN_LIST_REMOVE { return "avo_list_remove({l}, {a[1]}, {kind})" }
+    if id == mir.BUILTIN_LIST_CLEAR { return "avo_list_clear({l})" }
+    if id == mir.BUILTIN_LIST_GET { return "avo_list_get({l}, {a[1]}, {kind})" }
+    if id == mir.BUILTIN_LIST_FIRST { return "avo_list_get({l}, 0, {kind})" }
+    if id == mir.BUILTIN_LIST_LAST { return "avo_list_get({l}, AVO_LENGTH(avo_list, {l}) - 1, {kind})" }
+    if id == mir.BUILTIN_LIST_CONTAINS { return "avo_list_contains({l}, {v})" }
+    if id == mir.BUILTIN_LIST_INDEX_OF { return "avo_list_index_of({l}, {v}, {kind})" }
+    if id == mir.BUILTIN_LIST_SLICE { return "avo_list_slice({l}, {a[1]}, {a[2]})" }
+    if id == mir.BUILTIN_LIST_CONCAT { return "avo_list_concat({l}, {a[1]})" }
+    if id == mir.BUILTIN_LIST_REVERSED { return "avo_list_reversed({l})" }
+    if id == mir.BUILTIN_LIST_SORTED { return "avo_list_sorted({l})" }
+    if id == mir.BUILTIN_LIST_MIN { return "avo_list_min({l}, {kind})" }
+    if id == mir.BUILTIN_LIST_MAX { return "avo_list_max({l}, {kind})" }
+    if id == mir.BUILTIN_LIST_JOIN { return "avo_list_join({l}, {a[1]})" }
+    if id == mir.BUILTIN_LIST_ENUMERATE { return "avo_list_enumerate({l}, {kind})" }
+    if id == mir.BUILTIN_LIST_SUM {
+        let sum = emit_c_core.hoist(e, ret_ty, "0")
+        e.pre.push("avo_list_sum({l}, &{sum}, {at});")
+        return sum
+    }
+    return ""
+}
+
+fn map_builtin(e: mut emit_c_core.Emitter, id: i64, a: [str], v: str, ret_ty: i64, kind: i64) -> str {
+    let m = a[0]
+    if id == mir.BUILTIN_MAP_CONTAINS { return "avo_map_find({m}, {v}) != NULL" }
+    if id == mir.BUILTIN_MAP_GET { return "avo_map_get({m}, {v}, {kind})" }
+    if id == mir.BUILTIN_MAP_REMOVE { return "avo_map_remove({m}, {v}, {kind})" }
+    if id == mir.BUILTIN_MAP_KEYS { return "avo_map_keys({m}, {kind})" }
+    if id == mir.BUILTIN_MAP_ENUMERATE { return "avo_map_enumerate({m}, {kind})" }
+    if id == mir.BUILTIN_MAP_KEY_AT or id == mir.BUILTIN_MAP_VALUE_AT {
+        let part = if id == mir.BUILTIN_MAP_KEY_AT { "key" } else { "value" }
+        let slot = "*({emit_c_core.c_type(e, ret_ty)} const *)avo_map_{part}_at({m}, {a[1]})"
+        return if emit_c_core.is_counted(e, ret_ty) { "avo_dup({slot})" } else { slot }
+    }
+    return ""
+}
+
+fn pool_builtin(id: i64, a: [str], v: str, kind: i64, at: str) -> str {
+    if id == mir.BUILTIN_POOL_NEW { return "avo_pool_new({kind}, AVO_POOL_DEFAULT, {at})" }
+    if id == mir.BUILTIN_POOL_WITH_CAPACITY { return "avo_pool_new({kind}, {a[0]}, {at})" }
+    if id == mir.BUILTIN_POOL_INSERT { return "avo_pool_insert({a[0]}, {v}, {at})" }
+    if id == mir.BUILTIN_POOL_GET { return "avo_pool_get({a[0]}, {a[1]}, {kind})" }
+    if id == mir.BUILTIN_POOL_SET { return "avo_pool_set({a[0]}, {a[1]}, {v})" }
+    if id == mir.BUILTIN_POOL_REMOVE { return "avo_pool_remove({a[0]}, {a[1]}, {kind})" }
+    if id == mir.BUILTIN_POOL_CONTAINS { return "avo_pool_contains({a[0]}, {a[1]})" }
+    if id == mir.BUILTIN_POOL_IS_EMPTY { return "AVO_LENGTH(avo_pool, {a[0]}) == 0" }
+    if id == mir.BUILTIN_POOL_CLEAR { return "avo_pool_clear({a[0]})" }
+    return ""
+}
+
+// A duration is a number of nanoseconds in i64, so its arithmetic is that of i64.
+fn time_builtin(id: i64, a: [str], at: str) -> str {
+    let unit = match id {
+        100 => "1000000000"
+        101 => "1000000"
+        102 => "1000"
+        106 => "1000"
+        107 => "1000000"
+        108 => "1000000000"
+        _ => ""
+    }
+    if id == std_ops.TIME_NS or id == std_ops.DURATION_AS_NANOS { return a[0] }
+    if id == std_ops.TIME_SECS_F64 { return "avo_i64_saturated({a[0]} * 1e9)" }
+    if id == std_ops.DURATION_AS_SECS_F64 { return "(double){a[0]} / 1e9" }
+    if id <= std_ops.TIME_US { return "avo_mul_i64({a[0]}, INT64_C({unit}), {at})" }
+    if id <= std_ops.DURATION_AS_SECS { return "{a[0]} / INT64_C({unit})" }
+    if id == std_ops.DURATION_ADD or id == std_ops.INSTANT_PLUS { return "avo_add_i64({a[0]}, {a[1]}, {at})" }
+    if id == std_ops.DURATION_SUB or id == std_ops.INSTANT_SINCE { return "avo_sub_i64({a[0]}, {a[1]}, {at})" }
+    if id == std_ops.DURATION_MUL { return "avo_mul_i64({a[0]}, {a[1]}, {at})" }
+    if id == std_ops.DURATION_DIV { return "avo_div_i64({a[0]}, {a[1]}, {at})" }
+    if id == std_ops.DURATION_ABS { return "avo_abs_i64({a[0]}, {at})" }
+    if id == std_ops.DURATION_TO_STR { return "avo_duration_to_str({a[0]})" }
+    if id == std_ops.INSTANT_ELAPSED { return "avo_sub_i64(avo_time_now(), {a[0]}, {at})" }
+    return ""
+}
+
+// The runtime function has the name of the library function. It takes the descriptor of the result after the arguments
+// if it builds a container.
+fn std_builtin(id: i64, a: [str], ret_ty: i64, kind: i64, at: str) -> str {
+    let name = std_ops.name_of(id)
+    if name.is_empty() { return "" }
+    if name.starts_with("io.eprint") { return "avo_io_eprint({a[0]}, {name.ends_with("ln")})" }
+    if id == std_ops.JSON_DECODE { return "avo_json_decode({a[0]}, {kind}, {at})" }
+    let mut args = a
+    if kind >= 0 and ret_ty != types.TY_STR { args.push("{kind}") }
+    let list = args.join(", ")
+    return "avo_{name.replace(".", "_")}({list})"
+}
+
+// Whether the runtime takes the address of this argument.
+fn by_address(id: i64, argument: i64) -> bool {
+    if stored_argument(id) == argument { return true }
+    return argument == 1 and (id == mir.BUILTIN_LIST_CONTAINS or id == mir.BUILTIN_LIST_INDEX_OF
+        or id == mir.BUILTIN_MAP_CONTAINS or id == mir.BUILTIN_MAP_GET or id == mir.BUILTIN_MAP_REMOVE)
+}
+
+// A receiver that the operation changes was made unique before. It is found after all arguments are computed.
+fn builtin_arguments(e: mut emit_c_core.Emitter, id: i64, call: mir.MirCall) -> [str] {
+    let mut ids: [i64] = []
+    let mut owned: [bool] = []
+    let mut receiver: i64 = -1
+    let mut i: i64 = 0
+    for arg_id in call.args {
+        let arg = e.p.call_arguments[arg_id]
+        if arg.kind == mir.CallArgumentKind.MutPlace {
+            receiver = arg.id
+        } else {
+            ids.push(arg.id)
+            owned.push(i == stored_argument(id))
+        }
+        i += 1
+    }
+    let mut values = emit_c_core.operands(e, ids, owned)
+    if receiver < 0 { return values }
+    let object = emit_c_core.place(e, receiver)
+    e.read[e.p.places[receiver].local] = true
+    if object.traps {
+        i = 0
+        while i < ids.len {
+            values[i] = emit_c_core.hoist(e, e.p.operands[ids[i]].ty, values[i])
+            i += 1
+        }
+    }
+    return [object.text].concat(values)
+}
+
+// The operation as an expression of the type `ret_ty`; operations without a result have the C type void.
+pub fn builtin(e: mut emit_c_core.Emitter, call: mir.MirCall, ret_ty: i64) -> str {
+    let id = e.p.callable_defs[call.callee].id
+    let mut args = builtin_arguments(e, id, call)
+    let first = e.p.call_arguments
+    if id == mir.BUILTIN_PRINT or id == mir.BUILTIN_PRINTLN {
+        let ty = e.p.operands[first[call.args[0]].id].ty
+        let newline = id == mir.BUILTIN_PRINTLN
+        if ty == types.TY_STR { return "avo_print({args[0]}, {newline})" }
+        let text = emit_c_core.hoist(e, types.TY_STR, "avo_{text_kind(e, ty)}_to_str({args[0]})")
+        e.pre.push("avo_print({text}, {newline});")
+        return "avo_drop({text})"
+    }
+    let mut stored = ""
+    let mut i: i64 = 1
+    while i < args.len {
+        if by_address(id, i) { stored = emit_c_core.address(e, e.p.operands[first[call.args[i]].id].ty, args[i]) }
+        i += 1
+    }
+    let at = emit_c_core.position(e, call.span)
+    let kind = if emit_c_core.is_counted(e, ret_ty) { emit_c_core.desc_of(e, ret_ty) } else { -1 }
+    let text = if id == std_ops.JSON_ENCODE {
+        let ty = e.p.operands[first[call.args[0]].id].ty
+        "avo_json_encode({emit_c_core.address(e, ty, args[0])}, {emit_c_core.desc_of(e, ty)})"
+    } else if id < mir.BUILTIN_STR_IS_EMPTY {
+        number_builtin(e, id, e.p.operands[first[call.args[0]].id].ty, args, at)
+    } else if id < mir.BUILTIN_LIST_IS_EMPTY {
+        string_builtin(id, args, kind)
+    } else if id < mir.BUILTIN_MAP_CONTAINS {
+        // The last element names the receiver twice.
+        if id == mir.BUILTIN_LIST_LAST { args[0] = emit_c_core.hoist(e, types.TY_STR, args[0]) }
+        list_builtin(e, id, args, stored, ret_ty, kind, at)
+    } else if id < mir.BUILTIN_POOL_NEW {
+        map_builtin(e, id, args, stored, ret_ty, kind)
+    } else if id < std_ops.TIME_SEC {
+        pool_builtin(id, args, stored, kind, at)
+    } else if id < std_ops.FIRST_FUNCTION {
+        time_builtin(id, args, at)
+    } else {
+        std_builtin(id, args, ret_ty, kind, at)
+    }
+    if text.is_empty() { e.errors.push("built-in operation {id} has no C form") }
+    return text
+}

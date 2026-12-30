@@ -1,0 +1,226 @@
+// Contract clauses: `requires` and `ensures` of functions and `invariant` of structs.
+//
+// The clauses of a function become statements of a block around its body, so that every later pass over the HIR meets
+// them. The clauses of a struct become one function that takes the struct and returns the text of the first clause that
+// does not hold, or "": a construction or an assignment then costs one call, however many clauses there are.
+use base.source
+use sema.types
+use syntax.ast
+use sema.hir
+use sema.check_env
+use sema.check_expr
+
+struct ClauseState {
+    in_contract: bool
+    floor: i64
+}
+
+// The clause may change only locals that it declares itself.
+fn enter_clause(c: mut check_env.Checker) -> ClauseState {
+    let saved = ClauseState { in_contract: c.in_contract, floor: c.contract_floor }
+    c.in_contract = true
+    c.contract_floor = c.hir.locals.len
+    return saved
+}
+
+fn leave_clause(c: mut check_env.Checker, saved: ClauseState) {
+    c.in_contract = saved.in_contract
+    c.contract_floor = saved.floor
+}
+
+// The condition on one line, without the keyword.
+fn clause_text(raw: str, keyword: str) -> str {
+    let mut lines: [str] = []
+    for line in raw.slice(keyword.len, raw.len).split("\n") { lines.push(line.trim()) }
+    return lines.join(" ").trim()
+}
+
+fn check_condition(c: mut check_env.Checker, cond: i64, what: str) -> i64 {
+    let ch = check_expr.check_expr(c, cond, types.TY_BOOL)
+    let (_, coerced) = check_env.expect_compatible(c, types.TY_BOOL, ch, c.cur_ast.exprs[cond].span, what)
+    return coerced
+}
+
+fn string_lit(c: mut check_env.Checker, text: str, span: source.Span) -> i64 {
+    let mut lit = hir.hir_make_expr(hir.HirExprKind.StringLit, types.TY_STR, span)
+    lit.text = text
+    return hir.hir_add_expr(c.hir, lit)
+}
+
+// Binds the value of an `old(...)` expression at entry to a local that has no name in the program.
+fn snapshot(c: mut check_env.Checker, node: i64, stmts: mut [i64]) {
+    let e = c.cur_ast.exprs[node]
+    let saved = enter_clause(c)
+    c.in_old = true
+    let value = check_expr.check_expr(c, e.node0, -1)
+    c.in_old = false
+    leave_clause(c, saved)
+    let ty = c.hir.exprs[value].ty
+    if not c.had_error_in_fn and types.type_contains_error(c.hir.types, ty) {
+        check_env.emit_error(c, "E4001", "Cannot infer the type of '{e.text}'.", e.span, "type annotations needed")
+    }
+    let local = hir.hir_add_local(c.hir, e.text, ty, false, e.span)
+    c.old_locals[node] = local
+    let mut pat = hir.hir_make_pat(hir.HirPatKind.Binding, ty, e.span)
+    pat.local_id = local
+    pat.text = e.text
+    let mut st = hir.hir_make_stmt(hir.HirStmtKind.Let, e.span)
+    st.node0 = hir.hir_add_pat(c.hir, pat)
+    st.node1 = value
+    stmts.push(hir.hir_add_stmt(c.hir, st))
+}
+
+// Checks the clauses of a function whose parameters are in scope. The result holds the preconditions, the values that
+// `old` reads and the postconditions, in the order in which they are evaluated.
+pub fn check_function_clauses(c: mut check_env.Checker, start: i64, len: i64, ret_ty: i64) -> [i64] {
+    let mut stmts: [i64] = []
+    c.old_locals = {:}
+    for i in 0..len {
+        let clause = c.cur_ast.contracts[start + i]
+        if clause.kind == ast.ContractKind.Requires {
+            let saved = enter_clause(c)
+            let cond = check_condition(c, clause.cond_expr, "contract condition")
+            leave_clause(c, saved)
+            let mut st = hir.hir_make_stmt(hir.HirStmtKind.Requires, clause.span)
+            st.node0 = cond
+            st.node1 = string_lit(c, clause_text(clause.raw_text, "requires"), clause.span)
+            stmts.push(hir.hir_add_stmt(c.hir, st))
+        }
+    }
+    for i in 0..len {
+        let clause = c.cur_ast.contracts[start + i]
+        if clause.kind == ast.ContractKind.Ensures {
+            // The pool lists an `old` behind the ones it contains. Those are errors, found with the outer one.
+            let mut k = clause.olds_len - 1
+            let mut covered: i64 = -1
+            let mut own: [i64] = []
+            while k >= 0 {
+                let node = c.cur_ast.olds[clause.olds_start + k]
+                let at = c.cur_ast.exprs[node].span.start
+                if covered < 0 or at < covered {
+                    own.push(node)
+                    covered = at
+                }
+                k -= 1
+            }
+            for node in own.reversed() { snapshot(c, node, stmts) }
+        }
+    }
+    let mut result: i64 = -1
+    check_env.push_scope(c)
+    for i in 0..len {
+        let clause = c.cur_ast.contracts[start + i]
+        if clause.kind == ast.ContractKind.Ensures {
+            if result < 0 {
+                // A parameter of this name hides the result.
+                let known = check_env.lookup_symbol(c, "result")
+                let is_param = known >= 0 and c.symbols[known].kind == check_env.SymbolKind.Param
+                result = hir.hir_add_local(c.hir, "result", ret_ty, false, clause.span)
+                if not is_param {
+                    let _ = check_env.define_symbol(c, "result", check_env.SymbolKind.Local, ret_ty, false, false, result, clause.span, 0)
+                }
+            }
+            let saved = enter_clause(c)
+            let cond = check_condition(c, clause.cond_expr, "contract condition")
+            leave_clause(c, saved)
+            let mut st = hir.hir_make_stmt(hir.HirStmtKind.Ensures, clause.span)
+            st.node0 = cond
+            st.node1 = string_lit(c, clause_text(clause.raw_text, "ensures"), clause.span)
+            st.extra_id = result
+            stmts.push(hir.hir_add_stmt(c.hir, st))
+        }
+    }
+    check_env.pop_scope(c)
+    c.old_locals = {:}
+    return stmts
+}
+
+// A block of the clauses with the body as its tail.
+pub fn wrap_body(c: mut check_env.Checker, clauses: [i64], body: i64) -> i64 {
+    let block = c.hir.blocks[body]
+    let mut inner = hir.hir_make_expr(hir.HirExprKind.Block, block.ty, block.span)
+    inner.node0 = body
+    let tail = hir.hir_add_expr(c.hir, inner)
+    return hir.hir_add_block(c.hir, clauses, tail, block.ty, block.span)
+}
+
+// Checks the invariants of a struct in the scope of its fields and adds the function that evaluates them. The caller
+// has set the type parameters of the struct. `meta` describes them for the instances of the function.
+pub fn check_invariants(c: mut check_env.Checker, st_id: i64, start: i64, len: i64, meta: check_env.FnGenericMeta) {
+    let st = c.hir.structs[st_id]
+    let fn_id = c.hir.fns.len
+    let param = c.hir.fn_params.len
+    let first_local = c.hir.locals.len
+    let self_local = hir.hir_add_local(c.hir, "self", st.ty, false, st.span)
+    c.hir.fn_params.push(hir.HirParam { name: "self", local_id: self_local, ty: st.ty, is_mut: false, default_expr: hir.NO_ID, span: st.span })
+    c.fn_param_ast_default.push(ast.NO_NODE)
+    c.fn_param_decl_mod.push(st.module_id)
+    c.fn_gen_meta.push(meta)
+    c.hir.fns.push(hir.HirFn {
+        id: fn_id,
+        module_id: st.module_id,
+        sym_id: hir.NO_ID,
+        impl_id: hir.NO_ID,
+        name: "{st.name}$invariant",
+        ty: types.type_fn(c.hir.types, [st.ty], types.TY_STR),
+        ret_ty: types.TY_STR,
+        is_pub: false,
+        is_async: false,
+        is_inline: false,
+        has_self: false,
+        is_mut_self: false,
+        impl_gparams_count: 0,
+        gparams_count: st.gparams_count,
+        params_start: param,
+        params_len: 1,
+        locals_start: first_local,
+        locals_len: 0,
+        body_block: hir.NO_ID,
+        span: st.span,
+    })
+    let saved_fn = c.current_fn_id
+    let saved_in_fn = c.in_fn
+    let saved_self = c.invariant_self
+    c.current_fn_id = fn_id
+    c.in_fn = true
+    c.invariant_self = self_local
+    check_env.reset_fn_open_state(c)
+    check_env.push_scope(c)
+    for k in 0..st.fields_len {
+        let f = c.hir.struct_fields[st.fields_start + k]
+        let _ = check_env.define_symbol(c, f.name, check_env.SymbolKind.Field, f.ty, false, false, k, f.span, k)
+    }
+    let mut stmts: [i64] = []
+    for i in 0..len {
+        let clause = c.cur_ast.invariants[start + i]
+        let saved = enter_clause(c)
+        let cond = check_condition(c, clause.cond_expr, "struct invariant")
+        leave_clause(c, saved)
+        let mut ret = hir.hir_make_stmt(hir.HirStmtKind.Return, clause.span)
+        ret.node0 = string_lit(c, clause_text(clause.raw_text, "invariant"), clause.span)
+        let ret_id = hir.hir_add_stmt(c.hir, ret)
+        let mut violated = hir.hir_make_expr(hir.HirExprKind.Unary, types.TY_BOOL, clause.span)
+        violated.uop = ast.UnaryOp.Not
+        violated.node0 = cond
+        let mut branch = hir.hir_make_expr(hir.HirExprKind.If, types.TY_UNIT, clause.span)
+        branch.node0 = hir.hir_add_expr(c.hir, violated)
+        branch.node1 = hir.hir_add_block(c.hir, [ret_id], hir.NO_ID, types.TY_NEVER, clause.span)
+        let mut check = hir.hir_make_stmt(hir.HirStmtKind.Expr, clause.span)
+        check.node0 = hir.hir_add_expr(c.hir, branch)
+        stmts.push(hir.hir_add_stmt(c.hir, check))
+    }
+    let holds = string_lit(c, "", st.span)
+    let body = hir.hir_add_block(c.hir, stmts, holds, types.TY_STR, st.span)
+    check_env.check_unresolved_open_locals(c)
+    check_env.pop_scope(c)
+    c.current_fn_id = saved_fn
+    c.in_fn = saved_in_fn
+    c.invariant_self = saved_self
+    let mut f = c.hir.fns[fn_id]
+    f.locals_len = c.hir.locals.len - first_local
+    f.body_block = body
+    c.hir.fns[fn_id] = f
+    let mut checked = c.hir.structs[st_id]
+    checked.invariant_fn = fn_id
+    c.hir.structs[st_id] = checked
+}

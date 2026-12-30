@@ -7,10 +7,10 @@
 
 | 계약 | 정한 곳 | 구현 |
 | --- | --- | --- |
-| 평가 순서, 분기, 반복, `?`, 메서드와 트레이트 호출 | 실행 순서 | `src/lower.avo` |
-| 호출, 패턴, 타입과 C의 대응 | 호출과 패턴 | `src/emit_c*.avo` |
-| 캡처, 출력·파일·프로세스의 순서 | 클로저와 외부 효과 | `src/std_ops.avo`, `src/interp_std.avo`, `runtime/avo_sys.c` |
-| 트랩, 계약 절, 스택 넘침, 실패할 때의 정리 | 오류와 정리 | `src/check_contract.avo`, `src/lower.avo`, `runtime/avo_mem.c` |
+| 평가 순서, 분기, 반복, `?`, 메서드와 트레이트 호출 | 실행 순서 | `src/ir/lower.avo` |
+| 호출, 패턴, 타입과 C의 대응 | 호출과 패턴 | `src/codegen/emit_c*.avo` |
+| 캡처, 출력·파일·프로세스의 순서 | 클로저와 외부 효과 | `src/ir/std_ops.avo`, `src/interpreter/interp_std.avo`, `runtime/avo_sys.c` |
+| 트랩, 계약 절, 스택 넘침, 실패할 때의 정리 | 오류와 정리 | `src/sema/check_contract.avo`, `src/ir/lower.avo`, `runtime/avo_mem.c` |
 
 ## 백엔드와 최적화 수준의 비교
 

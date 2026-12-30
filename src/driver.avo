@@ -1,18 +1,18 @@
 // L9: runs the compiler stages in order and reports their diagnostics on stderr.
 use std.io
-use source
-use diag
-use types
-use hir
-use mir
-use check
-use lower
-use verify
-use own
-use own_borrow
-use own_rc
-use own_rc_verify
-use own_escape
+use base.source
+use base.diag
+use sema.types
+use sema.hir
+use ir.mir
+use sema.check
+use ir.lower
+use ir.verify
+use ownership.own
+use ownership.own_borrow
+use ownership.own_rc
+use ownership.own_rc_verify
+use ownership.own_escape
 
 // How far `compile` goes. Each stage includes the checks of the stages before it.
 pub enum Stage {

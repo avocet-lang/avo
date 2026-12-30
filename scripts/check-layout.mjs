@@ -147,7 +147,7 @@ const FIXTURES = [
     if (!has(16, [0, 8]) || !has(1, [0]) || !has(8, [0])) throw new Error("missing concrete closure environments");
   } },
   // The compiler's own source: the largest real program, needed for self-hosting.
-  { file: "src/main.avo", required: ["std.json.JsonError", "hir.HirProgram"] },
+  { file: "src/main.avo", required: ["std.json.JsonError", "sema.hir.HirProgram"] },
 ];
 
 function expect(condition, message) {

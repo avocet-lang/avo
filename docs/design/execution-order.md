@@ -2,7 +2,7 @@
 
 - **상태**: 구현됨. MIR이 순서를 정하고, 참조 인터프리터와 [C 백엔드](calls-and-patterns.md)가 같은 MIR을 실행한다.
 - **기준**: [명세 §2, §4–5](../spec.md), [MIR](mir.md), [RFC-0005](../rfcs/0005-resources-and-pool-id.md)
-- **구현**: `src/lower.avo`, `src/check_expr.avo`(`?`의 검사), `src/check_safety.avo`(트레이트 호출의 대상)
+- **구현**: `src/ir/lower.avo`, `src/sema/check_expr.avo`(`?`의 검사), `src/sema/check_safety.avo`(트레이트 호출의 대상)
 
 프로그램의 실행 순서는 MIR에서 모두 정해진다. 백엔드는 문장과 블록을 적힌 순서대로 옮기며, C의 피연산자 평가 순서에 기대지 않는다.
 

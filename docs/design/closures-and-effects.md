@@ -2,7 +2,7 @@
 
 - **상태**: 구현됨 (Week 23). Linux에서 검증했고 Windows에서는 실행하지 못했다.
 - **기준**: [명세 §2–3, §5](../spec.md), [실행 순서](execution-order.md), [RFC-0005](../rfcs/0005-resources-and-pool-id.md)
-- **구현**: `src/std_ops.avo`(연산의 표), `src/lower.avo`, `src/emit_c_ops.avo`, `src/interp_std.avo`, `runtime/avo_sys.c`(이식되는 부분), `runtime/avo_os_posix.c`·`avo_os_windows.c`(운영체제)
+- **구현**: `src/ir/std_ops.avo`(연산의 표), `src/ir/lower.avo`, `src/codegen/emit_c_ops.avo`, `src/interpreter/interp_std.avo`, `runtime/avo_sys.c`(이식되는 부분), `runtime/avo_os_posix.c`·`avo_os_windows.c`(운영체제)
 
 클로저가 무엇을 언제 붙잡는지, 출력과 파일처럼 프로그램 밖에서 보이는 일이 어떤 순서로 일어나는지 정한다. 최적화와 새 백엔드는 [마지막 절](#지켜야-할-불변식)의 불변식을 지켜야 한다.
 
@@ -51,7 +51,7 @@
 
 ## 표준 라이브러리의 연결
 
-`std.fs`(비동기 함수 제외), `std.path`, `std.env`, `std.io`, `std.process`, `std.time`의 호출은 MIR의 내장 호출이 된다. 연산은 모두 `src/std_ops.avo`의 표에 있고, C 백엔드는 이름에서 런타임 함수를 정한다(`fs.read_text` → `avo_fs_read_text`). 인자는 빌리고 결과는 호출자가 소유한다.
+`std.fs`(비동기 함수 제외), `std.path`, `std.env`, `std.io`, `std.process`, `std.time`의 호출은 MIR의 내장 호출이 된다. 연산은 모두 `src/ir/std_ops.avo`의 표에 있고, C 백엔드는 이름에서 런타임 함수를 정한다(`fs.read_text` → `avo_fs_read_text`). 인자는 빌리고 결과는 호출자가 소유한다.
 
 `std.url`, `std.mime`, `std.json`은 [JSON과 URL](json-and-url.md)에 있다. `fs.read_text_async`·`write_text_async`는 `E4017`로 거부하며, 네트워크, 데이터베이스, 병렬 실행은 태스크와 함께 다룬다.
 

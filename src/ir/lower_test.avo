@@ -1,0 +1,287 @@
+// Tests of the HIR to MIR lowering.
+use base.source
+use sema.types
+use ir.mir
+use sema.check
+use ir.verify
+use ir.lower
+
+test "lower simple binding into exact MIR" {
+    let input = source.source_new(0, "test.avo", "fn main() \{ let x = 1 \}\n")
+    let checked = check.check_source(input)
+    assert checked.diagnostics.is_empty()
+    assert checked.verify_errors.is_empty()
+    let result = lower.lower(checked.hir)
+    assert result.diagnostics.is_empty()
+    assert verify.verify(result.program).is_empty()
+    let expected = "body #0 main -> () entry=bb0\n  local _0 x: i64 (binding)\n  local _1 : i64 (temp)\n  local _2 : () (temp)\n  bb0:\n    assign _1 = use[;](const(1))\n    storage_live _0\n    assign _0 = use[;](copy(_1))\n    assign _2 = use[;](unit)\n    storage_dead _0\n    return operand=- targets=-1,-1 cases=[] code=\"\" message=\"\""
+    assert mir.mir_dump(result.program) == expected
+}
+
+test "lower explicit fields before default into exact MIR" {
+    let input = source.source_new(0, "test.avo", "struct S \{ a: i64 = 1, b: i64 \}\nfn main() \{ let s = S \{ b: 2 \} \}\n")
+    let checked = check.check_source(input)
+    assert checked.diagnostics.is_empty()
+    assert checked.verify_errors.is_empty()
+    let result = lower.lower(checked.hir)
+    assert result.diagnostics.is_empty()
+    assert verify.verify(result.program).is_empty()
+    let expected = "body #0 main -> () entry=bb0\n  local _0 s: S (binding)\n  local _1 : i64 (temp)\n  local _2 : i64 (temp)\n  local _3 : S (temp)\n  local _4 : () (temp)\n  bb0:\n    assign _1 = use[;](const(2))\n    assign _2 = use[;](const(1))\n    assign _3 = struct[def=7,variant=-1;1,0](copy(_1), copy(_2))\n    storage_live _0\n    assign _0 = use[;](copy(_3))\n    assign _4 = use[;](unit)\n    storage_dead _0\n    return operand=- targets=-1,-1 cases=[] code=\"\" message=\"\""
+    assert mir.mir_dump(result.program) == expected
+}
+
+test "match on an integer starts with one switch and leaves out unreachable arms" {
+    let src = "fn f(n: i64) -> i64 \{ return match n \{ 1 => 2 0x1 => 3 2 => 4 _ => 5 _ => 6 \} \}\nfn main() \{\}\n"
+    let checked = check.check_source(source.source_new(0, "test.avo", src))
+    let result = lower.lower(checked.hir)
+    assert result.diagnostics.is_empty()
+    assert verify.verify(result.program).is_empty()
+    let dump = mir.mir_dump(result.program)
+    assert dump.contains("cases=[const(1):bb1,const(2):bb2]")
+    assert dump.contains("const(4)") and dump.contains("const(5)")
+    assert not dump.contains("const(3)") and not dump.contains("const(6)")
+}
+
+test "the last variant of an exhaustive match needs no test" {
+    let src = "enum E \{ A B(i64) C \}\nfn f(e: E) -> i64 \{ return match e \{ E.C => 1 E.B(n) => n E.A => 3 \} \}\nfn main() \{\}\n"
+    let checked = check.check_source(source.source_new(0, "test.avo", src))
+    let result = lower.lower(checked.hir)
+    assert result.diagnostics.is_empty()
+    assert verify.verify(result.program).is_empty()
+    let dump = mir.mir_dump(result.program)
+    assert dump.contains("cases=[const(2):bb1,const(1):bb2]")
+    assert not dump.contains("unreachable")
+}
+
+test "a failed guard ends the names of its arm" {
+    let src = "fn f(o: str?) -> i64 \{ return match o \{ Some(s) if s.len > 1 => 1 Some(t) => t.len none => 0 \} \}\nfn main() \{\}\n"
+    let checked = check.check_source(source.source_new(0, "test.avo", src))
+    let result = lower.lower(checked.hir)
+    assert result.diagnostics.is_empty()
+    assert verify.verify(result.program).is_empty()
+    let mut dead_s: i64 = 0
+    for st in result.program.statements {
+        if st.kind == mir.StatementKind.StorageDead and result.program.locals[result.program.places[st.place].local].name == "s" { dead_s += 1 }
+    }
+    assert dead_s == 2
+}
+
+test "question marks share the cleanup of returns" {
+    let src = "fn g(n: i64) -> i64? \{ return Some(n) \}\nfn f() -> i64? \{ let xs = [1] let a = g(1)? let b = g(2)? return Some(a + b + xs[0]) \}\nfn main() \{\}\n"
+    let checked = check.check_source(source.source_new(0, "test.avo", src))
+    let result = lower.lower(checked.hir)
+    assert result.diagnostics.is_empty()
+    assert verify.verify(result.program).is_empty()
+    let mut dead_xs: i64 = 0
+    for st in result.program.statements {
+        if st.kind == mir.StatementKind.StorageDead and result.program.locals[result.program.places[st.place].local].name == "xs" { dead_xs += 1 }
+    }
+    assert dead_xs == 1
+}
+
+test "ordinary named arguments are rejected by the checker" {
+    let input = source.source_new(0, "test.avo", "fn f(a: i64, b: i64) \{ \}\nfn main() \{ f(b: 2, a: 1) \}\n")
+    let checked = check.check_source(input)
+    assert checked.diagnostics.len == 2
+    let first = checked.diagnostics[0]
+    let second = checked.diagnostics[1]
+    assert first.code == "E4003"
+    assert second.code == "E4003"
+}
+
+test "lower makes one function body for each concrete instance" {
+    let input = source.source_new(0, "test.avo", "fn id<T>(v: T) -> T \{ return v \}\nfn main() \{ let a = id(1) let b = id(\"x\") \}\n")
+    let checked = check.check_source(input)
+    assert checked.diagnostics.is_empty()
+    let result = lower.lower(checked.hir)
+    assert result.diagnostics.is_empty()
+    assert verify.verify(result.program).is_empty()
+    assert result.program.bodies.len == 3
+    let first = result.program.bodies[1]
+    let second = result.program.bodies[2]
+    assert first.ret_ty == types.TY_I64
+    assert second.ret_ty == types.TY_STR
+}
+
+test "lower retains typed string format settings" {
+    let input = source.source_new(0, "test.avo", "fn main() \{ let n = 12 println(\"n=\{n:0>8x\}\") \}\n")
+    let checked = check.check_source(input)
+    assert checked.diagnostics.is_empty()
+    let result = lower.lower(checked.hir)
+    assert result.diagnostics.is_empty()
+    assert verify.verify(result.program).is_empty()
+    assert result.program.formats.len == 1
+    let fmt = result.program.formats[0]
+    assert fmt.fill == "0"
+    assert fmt.align == mir.FormatAlign.Right
+    assert fmt.width_len == 1
+    let width = result.program.format_digits[fmt.width_start]
+    assert width == 8
+    assert fmt.kind == mir.FormatKind.LowerHex
+}
+
+test "lower reports nested unsupported constructs separately" {
+    let src = "fn inc(n: mut i64) \{ n += 1 \}\nfn main() \{ if true \{ return \} let f = inc let g = [inc] \}\n"
+    let checked = check.check_source(source.source_new(0, "test.avo", src))
+    assert checked.diagnostics.is_empty()
+    let result = lower.lower(checked.hir)
+    assert result.diagnostics.len == 2
+    let first = result.diagnostics[0]
+    let second = result.diagnostics[1]
+    assert first.code == "E4017" and first.message.contains("function reference with mut parameter")
+    assert second.code == "E4017" and second.message.contains("function reference with mut parameter") and second.span.start > first.span.start
+}
+
+test "lower gives generic function instances their own local const bodies" {
+    let input = source.source_new(0, "test.avo", "fn id<T>(v: T) -> T \{ const K: i64 = 7 let n = K return v \}\nfn main() \{ let a = id(1) let b = id(\"x\") \}\n")
+    let checked = check.check_source(input)
+    assert checked.diagnostics.is_empty()
+    let result = lower.lower(checked.hir)
+    assert result.diagnostics.is_empty()
+    assert verify.verify(result.program).is_empty()
+    assert result.program.bodies.len == 5
+    let a = result.program.bodies[3]
+    let b = result.program.bodies[4]
+    assert a.kind == mir.BodyKind.ConstInitializer
+    assert b.kind == mir.BodyKind.ConstInitializer
+    assert a.ret_ty == types.TY_I64
+    assert b.ret_ty == types.TY_I64
+    assert a.instance_id >= 0
+    assert b.instance_id >= 0
+    assert a.instance_id != b.instance_id
+}
+
+test "lower rejects cyclic constant initializers" {
+    let input = source.source_new(0, "test.avo", "const A: i64 = B\nconst B: i64 = A\nfn main() \{ \}\n")
+    let checked = check.check_source(input)
+    assert checked.diagnostics.is_empty()
+    let result = lower.lower(checked.hir)
+    assert result.diagnostics.len == 2
+    let first = result.diagnostics[0]
+    let second = result.diagnostics[1]
+    assert first.code == "E4017"
+    assert second.code == "E4017"
+    assert first.message.contains("cyclic constant")
+}
+
+test "cyclic constants are reported alongside unrelated unsupported constructs" {
+    let input = source.source_new(0, "test.avo", "const A: i64 = A\nfn inc(n: mut i64) \{ n += 1 \}\nfn main() \{ let f = inc \}\n")
+    let checked = check.check_source(input)
+    assert checked.diagnostics.is_empty()
+    let result = lower.lower(checked.hir)
+    assert result.diagnostics.len == 2
+    let first = result.diagnostics[0]
+    let second = result.diagnostics[1]
+    assert first.message.contains("cyclic constant")
+    assert second.message.contains("function reference with mut parameter")
+}
+
+test "lower compound assignment preserves spec section 5 order" {
+    let src = "fn idx() -> i64 \{ return 0 \}\nfn rhs() -> i64 \{ return 3 \}\nfn main() \{ let mut xs = [10] xs[idx()] += rhs() \}\n"
+    let checked = check.check_source(source.source_new(0, "test.avo", src))
+    assert checked.diagnostics.is_empty()
+    assert checked.verify_errors.is_empty()
+    let result = lower.lower(checked.hir)
+    assert result.diagnostics.is_empty()
+    assert verify.verify(result.program).is_empty()
+    let dump = mir.mir_dump(result.program)
+    // Verify order: call idx -> read old at fixed place -> call rhs -> binary add -> assign back to same fixed place.
+    let p_idx = dump.find("call _7 = body#0()") ?? -1
+    let p_old = dump.find("assign _8 = use[;](copy(_4.index(copy(_7))))") ?? -1
+    let p_rhs = dump.find("call _9 = body#1()") ?? -1
+    let p_add = dump.find("assign _10 = binary[+;](copy(_8), copy(_9))") ?? -1
+    let p_put = dump.find("assign _4.index(copy(_7)) = use[;](copy(_10))") ?? -1
+    assert p_idx >= 0 and p_old > p_idx and p_rhs > p_old and p_add > p_rhs and p_put > p_add
+}
+
+test "early returns share cleanup after storing the return value" {
+    let src = "fn choose(c: bool) -> [i64] \{ let a = [1] let b = [2] if c \{ return a \} return b \}\nfn main() \{\}\n"
+    let checked = check.check_source(source.source_new(0, "test.avo", src))
+    assert checked.diagnostics.is_empty()
+    let result = lower.lower(checked.hir)
+    assert result.diagnostics.is_empty()
+    let p = result.program
+    assert verify.verify(p).is_empty()
+    let body = p.bodies[0]
+    let mut dead_a: i64 = 0
+    let mut dead_b: i64 = 0
+    let mut returns: i64 = 0
+    let mut b = body.blocks_start
+    while b < body.blocks_start + body.blocks_len {
+        let block = p.blocks[b]
+        if p.terminators[block.terminator].kind == mir.TerminatorKind.Return { returns += 1 }
+        for sid in block.statements {
+            let st = p.statements[sid]
+            if st.kind == mir.StatementKind.StorageDead {
+                let local = p.locals[p.places[st.place].local]
+                if local.name == "a" { dead_a += 1 }
+                if local.name == "b" { dead_b += 1 }
+            }
+        }
+        b += 1
+    }
+    assert returns == 1 and dead_a == 1 and dead_b == 1
+}
+
+test "lower direct calls with borrowed and mut nested places" {
+    let src = "struct P \{ x: i64, y: i64 \}\nfn swap<T>(a: mut T, b: mut T) \{ let t = a a = b b = t \}\nfn mix(a: mut i64, snap: i64) \{ a += snap \}\nfn main() \{ let mut ps = [P \{ x: 1, y: 2 \}] let mut i = 0 swap(ps[i].x, ps[i].y) mix(i, i) \}\n"
+    let checked = check.check_source(source.source_new(0, "test.avo", src))
+    assert checked.diagnostics.is_empty()
+    assert checked.verify_errors.is_empty()
+    let result = lower.lower(checked.hir)
+    assert result.diagnostics.is_empty()
+    assert verify.verify(result.program).is_empty()
+    let dump = mir.mir_dump(result.program)
+    assert dump.contains("mut _6.index(copy(_13)).field(0,variant=-1,def=7)")
+    assert dump.contains("mut _6.index(copy(_14)).field(1,variant=-1,def=7)")
+    assert dump.contains("call _17 = body#0(mut _7, copy(_16))")
+}
+
+test "lower if while for range list len index assert and short-circuit" {
+    let src = "fn check_all(xs: [i64], flag: bool) -> i64 \{\n    let mut acc: i64 = 0\n    if flag and xs.len > 0 \{\n        acc = xs[0]\n    \} else if flag or xs.len == 0 \{\n        return -1\n    \} else \{\n        acc = 2\n    \}\n    let mut i: i64 = 0\n    while i < xs.len \{\n        acc += xs[i]\n        i += 1\n    \}\n    for k in 0..5 \{\n        acc += k\n    \}\n    let s: i8 = -2\n    for d in i8(10)..i8(0) by s \{\n        acc += i64(d)\n    \}\n    for u in u8(0)..u8(4) by u8(2) \{\n        acc += i64(u)\n    \}\n    for v in xs \{\n        acc += v\n    \}\n    assert acc >= 0, \"non-negative\"\n    return acc\n\}\nfn main() \{ let _ = check_all([1, 2, 3], true) \}\n"
+    let checked = check.check_source(source.source_new(0, "test.avo", src))
+    assert checked.diagnostics.is_empty()
+    assert checked.verify_errors.is_empty()
+    let result = lower.lower(checked.hir)
+    assert result.diagnostics.is_empty()
+    let errs = verify.verify(result.program)
+    assert errs.is_empty()
+}
+
+test "lower diverging return expression and dead statements cleanly" {
+    let src = "fn f(a: bool) -> i64 \{\n    let x: i64 = if a \{ 10 \} else \{ return 5 \}\n    return x\n    let dead = 99\n\}\nfn g(a: bool) -> i64 \{\n    if a \{ return 1 \} else \{ return 2 \}\n\}\nfn main() \{ let _ = f(true) let _ = g(false) \}\n"
+    let checked = check.check_source(source.source_new(0, "test.avo", src))
+    assert checked.diagnostics.is_empty()
+    assert checked.verify_errors.is_empty()
+    let result = lower.lower(checked.hir)
+    assert result.diagnostics.is_empty()
+    assert verify.verify(result.program).is_empty()
+}
+
+test "scope marker places are shared without losing statement locations" {
+    let input = source.source_new(0, "test.avo", "fn f(c: bool) \{ let a = [1] if c \{ return \} \}\nfn main() \{\}\n")
+    let checked = check.check_source(input)
+    assert checked.diagnostics.is_empty()
+    let result = lower.lower(checked.hir)
+    assert result.diagnostics.is_empty()
+    assert verify.verify(result.program).is_empty()
+    let mut marker_place: i64 = -1
+    let mut first_dead_start: i64 = -1
+    let mut dead_count: i64 = 0
+    for stmt in result.program.statements {
+        if stmt.kind == mir.StatementKind.StorageLive or stmt.kind == mir.StatementKind.StorageDead {
+            let place = result.program.places[stmt.place]
+            let local = result.program.locals[place.local]
+            if local.name == "a" {
+                if marker_place < 0 { marker_place = stmt.place }
+                assert stmt.place == marker_place
+                if stmt.kind == mir.StatementKind.StorageDead {
+                    if first_dead_start < 0 { first_dead_start = stmt.span.start }
+                    else { assert stmt.span.start != first_dead_start }
+                    dead_count += 1
+                }
+            }
+        }
+    }
+    assert marker_place >= 0 and dead_count == 2
+}

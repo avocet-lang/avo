@@ -1,0 +1,1903 @@
+// L6 Explicit RC (Dup/Drop) and COW (MakeUnique) MIR insertion pass (Week 14).
+// Produces a new MirProgram without mutating the input; runs in linear time using
+// bit-parallel CFG dataflow (up to 512 cross-block locals per batch) and O(1) indexed
+// mutation sites from own_alias.
+
+use base.source
+use sema.types
+use syntax.ast
+use ir.mir
+use ir.verify
+use ownership.own
+use ownership.own_alias
+use ownership.own_borrow
+use sema.check
+use ir.lower
+
+fn rvalue_is_consuming(k: mir.RvalueKind) -> bool {
+    return k == mir.RvalueKind.Use
+        or k == mir.RvalueKind.Tuple
+        or k == mir.RvalueKind.List
+        or k == mir.RvalueKind.Map
+        or k == mir.RvalueKind.Struct
+        or k == mir.RvalueKind.Enum
+        or k == mir.RvalueKind.Some
+        or k == mir.RvalueKind.Ok
+        or k == mir.RvalueKind.Err
+        or k == mir.RvalueKind.Closure
+}
+
+fn call_arg_is_consuming(p: mir.MirProgram, call: mir.MirCall, arg_idx: i64) -> bool {
+    if call.callee_kind == mir.CalleeKind.Builtin {
+        let def = p.callable_defs[call.callee]
+        if def.id == mir.BUILTIN_LIST_PUSH and arg_idx == 1 { return true }
+        if def.id == mir.BUILTIN_LIST_INSERT and arg_idx == 2 { return true }
+        if def.id == mir.BUILTIN_POOL_INSERT and arg_idx == 1 { return true }
+        if def.id == mir.BUILTIN_POOL_SET and arg_idx == 2 { return true }
+    }
+    return false
+}
+
+fn sort_i64_desc_dedup(arr: [i64]) -> [i64] {
+    if arr.len <= 1 { return arr }
+    let sorted = merge_sort_desc(arr)
+    let mut out: [i64] = []
+    for x in sorted {
+        if out.is_empty() or out[out.len - 1] != x {
+            out.push(x)
+        }
+    }
+    return out
+}
+
+fn merge_sort_desc(arr: [i64]) -> [i64] {
+    if arr.len <= 1 { return arr }
+    let mid = arr.len / 2
+    let mut left: [i64] = []
+    let mut right: [i64] = []
+    let mut i: i64 = 0
+    while i < mid { left.push(arr[i]) i += 1 }
+    while i < arr.len { right.push(arr[i]) i += 1 }
+    let sl = merge_sort_desc(left)
+    let sr = merge_sort_desc(right)
+    let mut out: [i64] = []
+    let mut li: i64 = 0
+    let mut ri: i64 = 0
+    while li < sl.len and ri < sr.len {
+        if sl[li] >= sr[ri] { out.push(sl[li]) li += 1 }
+        else { out.push(sr[ri]) ri += 1 }
+    }
+    while li < sl.len { out.push(sl[li]) li += 1 }
+    while ri < sr.len { out.push(sr[ri]) ri += 1 }
+    return out
+}
+
+// --- Per-body ownership summary for RC Drop placement ---
+
+struct RcTouch {
+    locals_start: i64
+    cur_block: i64
+    is_owned_heap: [bool]
+    is_mut_heap: [bool]
+    has_marker: [bool]
+    has_slive: [bool]
+    has_sdead: [bool]
+    has_move_or_drop: [bool]
+    slive_uninit_exit: [bool]
+    slive_in_block: [i64]
+    first_block: [i64]
+    multi_block: [bool]
+
+    // Per-(block, local) ownership summary
+    touch_var: [i64]
+    touch_block: [i64]
+    touch_has_mod: [bool]
+    touch_has_slive: [bool]
+    touch_exit_state: [i64]
+    touch_want_in: [bool]
+    touch_want_out: [bool]
+    touch_in_owned: [bool]
+    touch_next_var: [i64]
+    touch_next_block: [i64]
+    var_touch_head: [i64]
+    block_touch_head: [i64]
+    local_stamp: [i64]
+    local_touch_id: [i64]
+
+    // Per-(block, local) backward want_live summaries
+    kill_stamp: [i64]
+    read_stamp: [i64]
+    sdead_stamp: [i64]
+    mod_before_sdead_stamp: [i64]
+    term_read_stamp: [i64]
+
+    ue_read_head: [i64]
+    ue_read_block: [i64]
+    ue_read_next: [i64]
+
+    ue_sdead_head: [i64]
+    ue_sdead_block: [i64]
+    ue_sdead_next: [i64]
+
+    kill_head: [i64]
+    kill_block: [i64]
+    kill_next: [i64]
+
+    term_read_head: [i64]
+    term_read_block: [i64]
+    term_read_next: [i64]
+}
+
+fn rc_get_or_add(rt: mut RcTouch, v: i64) -> i64 {
+    if rt.local_stamp[v] == rt.cur_block {
+        return rt.local_touch_id[v]
+    }
+    let tid = rt.touch_var.len
+    rt.touch_var.push(v)
+    rt.touch_block.push(rt.cur_block)
+    rt.touch_has_mod.push(false)
+    rt.touch_has_slive.push(false)
+    rt.touch_exit_state.push(own.STATE_BOTTOM)
+    rt.touch_want_in.push(false)
+    rt.touch_want_out.push(false)
+    rt.touch_in_owned.push(false)
+    rt.touch_next_var.push(rt.var_touch_head[v])
+    rt.var_touch_head[v] = tid
+    rt.touch_next_block.push(rt.block_touch_head[rt.cur_block])
+    rt.block_touch_head[rt.cur_block] = tid
+    let fb = rt.first_block[v]
+    if fb == -1 { rt.first_block[v] = rt.cur_block }
+    else if fb != rt.cur_block { rt.multi_block[v] = true }
+    rt.local_stamp[v] = rt.cur_block
+    rt.local_touch_id[v] = tid
+    return tid
+}
+
+fn rc_note_kill(rt: mut RcTouch, v: i64) {
+    if rt.kill_stamp[v] != rt.cur_block {
+        rt.kill_stamp[v] = rt.cur_block
+        let id = rt.kill_block.len
+        rt.kill_block.push(rt.cur_block)
+        rt.kill_next.push(rt.kill_head[v])
+        rt.kill_head[v] = id
+    }
+}
+
+fn rc_note_read(rt: mut RcTouch, v: i64, in_term: bool) {
+    if not rt.is_owned_heap[v] and not rt.is_mut_heap[v] { return }
+    let _ = rc_get_or_add(rt, v)
+    if not rt.is_owned_heap[v] { return }
+    if rt.kill_stamp[v] != rt.cur_block and rt.read_stamp[v] != rt.cur_block {
+        rt.read_stamp[v] = rt.cur_block
+        let id = rt.ue_read_block.len
+        rt.ue_read_block.push(rt.cur_block)
+        rt.ue_read_next.push(rt.ue_read_head[v])
+        rt.ue_read_head[v] = id
+    }
+    if in_term and rt.term_read_stamp[v] != rt.cur_block {
+        rt.term_read_stamp[v] = rt.cur_block
+        let id = rt.term_read_block.len
+        rt.term_read_block.push(rt.cur_block)
+        rt.term_read_next.push(rt.term_read_head[v])
+        rt.term_read_head[v] = id
+    }
+}
+
+fn rc_note_mod(rt: mut RcTouch, v: i64, state: i64, kills_entry: bool, is_sdead: bool) {
+    if not rt.is_owned_heap[v] and not rt.is_mut_heap[v] { return }
+    let tid = rc_get_or_add(rt, v)
+    if is_sdead and rt.is_owned_heap[v] {
+        if rt.mod_before_sdead_stamp[v] != rt.cur_block and rt.sdead_stamp[v] != rt.cur_block {
+            rt.sdead_stamp[v] = rt.cur_block
+            let id = rt.ue_sdead_block.len
+            rt.ue_sdead_block.push(rt.cur_block)
+            rt.ue_sdead_next.push(rt.ue_sdead_head[v])
+            rt.ue_sdead_head[v] = id
+        }
+    }
+    rt.mod_before_sdead_stamp[v] = rt.cur_block
+    rt.touch_has_mod[tid] = true
+    rt.touch_exit_state[tid] = state
+    if kills_entry and rt.is_owned_heap[v] {
+        rc_note_kill(rt, v)
+    }
+}
+
+fn rc_scan_place_read(p: mir.MirProgram, rt: mut RcTouch, pid: i64, in_term: bool) {
+    let pl = p.places[pid]
+    rc_note_read(rt, pl.local - rt.locals_start, in_term)
+    for prid in pl.projections {
+        let proj = p.projections[prid]
+        if proj.kind == mir.ProjectionKind.ListIndex or proj.kind == mir.ProjectionKind.MapKey {
+            rc_scan_operand(p, rt, proj.index, in_term)
+        }
+    }
+}
+
+fn rc_scan_operand(p: mir.MirProgram, rt: mut RcTouch, oid: i64, in_term: bool) {
+    if oid < 0 { return }
+    let op = p.operands[oid]
+    if op.kind == mir.OperandKind.Constant { return }
+    let pl = p.places[op.place]
+    rc_scan_place_read(p, rt, op.place, in_term)
+    if op.kind == mir.OperandKind.Move and pl.projections.is_empty() {
+        rc_note_mod(rt, pl.local - rt.locals_start, own.STATE_MOVED, false, false)
+    }
+}
+
+fn rc_scan_write(p: mir.MirProgram, rt: mut RcTouch, pid: i64) {
+    let pl = p.places[pid]
+    if pl.projections.is_empty() {
+        rc_note_mod(rt, pl.local - rt.locals_start, own.STATE_OWNED, true, false)
+    } else {
+        rc_scan_place_read(p, rt, pid, false)
+    }
+}
+
+// --- Per-body MIR builder context (maps old local/block/place/operand IDs into out) ---
+
+struct BodyBuilder {
+    bid: i64
+    old_locals_start: i64
+    new_locals_start: i64
+    old_blocks_start: i64
+    new_blocks_start: i64
+    // Cached unprojected local place IDs in `out` for locals of this body (relative to new_locals_start).
+    local_place_cache: [i64]
+    // Current block's statement buffer while emitting statements.
+    stmts: [i64]
+}
+
+fn bb_local_place(out: mut mir.MirProgram, bb: mut BodyBuilder, new_local: i64, span: source.Span) -> i64 {
+    let rel = new_local - bb.new_locals_start
+    while bb.local_place_cache.len <= rel {
+        bb.local_place_cache.push(-1)
+    }
+    if bb.local_place_cache[rel] >= 0 {
+        return bb.local_place_cache[rel]
+    }
+    let ty = out.locals[new_local].ty
+    let pid = mir.add_place(out, mir.MirPlace { local: new_local, projections: [], ty: ty, span: span })
+    bb.local_place_cache[rel] = pid
+    return pid
+}
+
+fn bb_new_temp(out: mut mir.MirProgram, bb: mut BodyBuilder, ty: i64, span: source.Span) -> (i64, i64) {
+    let lid = mir.add_local(out, mir.MirLocal {
+        body: bb.bid,
+        name: "",
+        ty: ty,
+        origin: mir.LocalOrigin.Temp,
+        is_mut: false,
+        span: span,
+    })
+    let pid = bb_local_place(out, bb, lid, span)
+    return (lid, pid)
+}
+
+fn bb_map_local(bb: BodyBuilder, old_local: i64) -> i64 {
+    return bb.new_locals_start + (old_local - bb.old_locals_start)
+}
+
+fn bb_map_block(bb: BodyBuilder, old_block: i64) -> i64 {
+    if old_block < 0 { return -1 }
+    return bb.new_blocks_start + (old_block - bb.old_blocks_start)
+}
+
+fn bb_emit_stmt(out: mut mir.MirProgram, bb: mut BodyBuilder, st: mir.MirStatement) {
+    let sid = mir.add_statement(out, st)
+    bb.stmts.push(sid)
+}
+
+fn bb_emit_drop_local(out: mut mir.MirProgram, bb: mut BodyBuilder, new_local: i64, span: source.Span) {
+    let pid = bb_local_place(out, bb, new_local, span)
+    bb_emit_stmt(out, bb, mir.MirStatement { kind: mir.StatementKind.Drop, place: pid, value: -1, call: -1, span: span })
+}
+
+fn bb_map_operand(p: mir.MirProgram, out: mut mir.MirProgram, bb: mut BodyBuilder, oid: i64, force_borrow_if_heap_copy: bool) -> i64 {
+    if oid < 0 { return -1 }
+    let op = p.operands[oid]
+    if op.kind == mir.OperandKind.Constant {
+        return mir.add_operand(out, op)
+    }
+    let new_place = bb_map_place(p, out, bb, op.place)
+    let mut kind = op.kind
+    if force_borrow_if_heap_copy and kind == mir.OperandKind.Copy and types.type_is_heap(p.types, op.ty) {
+        kind = mir.OperandKind.Borrow
+    }
+    return mir.add_operand(out, mir.MirOperand {
+        kind: kind,
+        constant_kind: op.constant_kind,
+        reference_id: op.reference_id,
+        bool_value: op.bool_value,
+        ty: op.ty,
+        place: new_place,
+        text: op.text,
+        span: op.span,
+    })
+}
+
+fn bb_map_place_prefix(p: mir.MirProgram, out: mut mir.MirProgram, bb: mut BodyBuilder, pid: i64, prefix_len: i64) -> i64 {
+    let pl = p.places[pid]
+    let new_local = bb_map_local(bb, pl.local)
+    if prefix_len == 0 {
+        return bb_local_place(out, bb, new_local, pl.span)
+    }
+    let mut new_projs: [i64] = []
+    let mut ty = out.locals[new_local].ty
+    let mut i: i64 = 0
+    while i < prefix_len {
+        let proj = p.projections[pl.projections[i]]
+        let new_idx = if proj.kind == mir.ProjectionKind.ListIndex or proj.kind == mir.ProjectionKind.MapKey {
+            bb_map_operand(p, out, bb, proj.index, true)
+        } else {
+            proj.index
+        }
+        let npr = mir.add_projection(out, mir.MirProjection {
+            kind: proj.kind,
+            index: new_idx,
+            variant: proj.variant,
+            definition: proj.definition,
+            ty: proj.ty,
+            span: proj.span,
+        })
+        new_projs.push(npr)
+        ty = proj.ty
+        i += 1
+    }
+    return mir.add_place(out, mir.MirPlace { local: new_local, projections: new_projs, ty: ty, span: pl.span })
+}
+
+fn bb_map_place(p: mir.MirProgram, out: mut mir.MirProgram, bb: mut BodyBuilder, pid: i64) -> i64 {
+    let pl = p.places[pid]
+    return bb_map_place_prefix(p, out, bb, pid, pl.projections.len)
+}
+
+fn bb_emit_dup_to_move(p: mir.MirProgram, out: mut mir.MirProgram, bb: mut BodyBuilder, op: mir.MirOperand) -> i64 {
+    let src_place = bb_map_place(p, out, bb, op.place)
+    let (_, tmp_place) = bb_new_temp(out, bb, op.ty, op.span)
+    bb_emit_stmt(out, bb, mir.MirStatement {
+        kind: mir.StatementKind.Dup,
+        place: tmp_place,
+        value: src_place,
+        call: -1,
+        span: op.span,
+    })
+    return mir.add_operand(out, mir.MirOperand {
+        kind: mir.OperandKind.Move,
+        constant_kind: mir.ConstantKind.Unit,
+        reference_id: -1,
+        bool_value: false,
+        ty: op.ty,
+        place: tmp_place,
+        text: "",
+        span: op.span,
+    })
+}
+
+fn bb_make_move_op(out: mut mir.MirProgram, place_id: i64, ty: i64, span: source.Span) -> i64 {
+    return mir.add_operand(out, mir.MirOperand {
+        kind: mir.OperandKind.Move,
+        constant_kind: mir.ConstantKind.Unit,
+        reference_id: -1,
+        bool_value: false,
+        ty: ty,
+        place: place_id,
+        text: "",
+        span: span,
+    })
+}
+
+// --- Backward per-block last-use scan for un-marked OwnedHeap Temp locals ---
+
+fn temp_mark_read(p: mir.MirProgram, locals_start: i64, is_temp_nomarker: [bool], pid: i64, si: i64, needed_after: mut [bool], drop_head: mut [i64], drop_var: mut [i64], drop_next: mut [i64]) {
+    let pl = p.places[pid]
+    let v = pl.local - locals_start
+    if is_temp_nomarker[v] and not needed_after[v] {
+        needed_after[v] = true
+        let nid = drop_var.len
+        drop_var.push(v)
+        drop_next.push(drop_head[si])
+        drop_head[si] = nid
+    }
+    for prid in pl.projections {
+        let proj = p.projections[prid]
+        if proj.kind == mir.ProjectionKind.ListIndex or proj.kind == mir.ProjectionKind.MapKey {
+            temp_mark_op(p, locals_start, is_temp_nomarker, proj.index, si, needed_after, drop_head, drop_var, drop_next)
+        }
+    }
+}
+
+fn temp_mark_op(p: mir.MirProgram, locals_start: i64, is_temp_nomarker: [bool], oid: i64, si: i64, needed_after: mut [bool], drop_head: mut [i64], drop_var: mut [i64], drop_next: mut [i64]) {
+    if oid < 0 { return }
+    let op = p.operands[oid]
+    if op.kind == mir.OperandKind.Constant { return }
+    temp_mark_read(p, locals_start, is_temp_nomarker, op.place, si, needed_after, drop_head, drop_var, drop_next)
+}
+
+fn temp_mark_term_place(p: mir.MirProgram, locals_start: i64, is_temp_nomarker: [bool], pid: i64, needed_after: mut [bool]) {
+    let pl = p.places[pid]
+    let v = pl.local - locals_start
+    if is_temp_nomarker[v] { needed_after[v] = true }
+    for prid in pl.projections {
+        let proj = p.projections[prid]
+        if proj.kind == mir.ProjectionKind.ListIndex or proj.kind == mir.ProjectionKind.MapKey {
+            temp_mark_term_op(p, locals_start, is_temp_nomarker, proj.index, needed_after)
+        }
+    }
+}
+
+fn temp_mark_term_op(p: mir.MirProgram, locals_start: i64, is_temp_nomarker: [bool], oid: i64, needed_after: mut [bool]) {
+    if oid < 0 { return }
+    let op = p.operands[oid]
+    if op.kind == mir.OperandKind.Constant { return }
+    temp_mark_term_place(p, locals_start, is_temp_nomarker, op.place, needed_after)
+}
+
+fn create_edge_drop_block(out: mut mir.MirProgram, bb: BodyBuilder, drop_rels: [i64], target_new_block: i64, span: source.Span) -> i64 {
+    let sorted = sort_i64_desc_dedup(drop_rels)
+    let mut estmts: [i64] = []
+    for rel in sorted {
+        let new_local = bb.new_locals_start + rel
+        let ty = out.locals[new_local].ty
+        let pl = mir.add_place(out, mir.MirPlace { local: new_local, projections: [], ty: ty, span: span })
+        estmts.push(mir.add_statement(out, mir.MirStatement { kind: mir.StatementKind.Drop, place: pl, value: -1, call: -1, span: span }))
+    }
+    let tid = mir.add_terminator(out, mir.MirTerminator {
+        kind: mir.TerminatorKind.Goto,
+        operand: -1,
+        target0: target_new_block,
+        target1: -1,
+        text: "",
+        trap_code: "",
+        cases: [],
+        span: span,
+    })
+    return mir.add_block(out, mir.MirBlock { body: bb.bid, statements: estmts, terminator: tid, span: span })
+}
+
+// --- Per-body transformation ---
+
+fn transform_body(
+    p: mir.MirProgram,
+    bid: i64,
+    mutations: [own_alias.MutationSite],
+    stmt_mut_head: [i64],
+    mut_next: [i64],
+    out: mut mir.MirProgram,
+) {
+    let body = p.bodies[bid]
+    let new_locals_start = out.locals.len
+    let new_blocks_start = out.blocks.len
+    let _ = mir.add_body(out, mir.MirBody {
+        signature: body.signature,
+        kind: body.kind,
+        instance_id: body.instance_id,
+        module_id: body.module_id,
+        file_id: body.file_id,
+        param_count: body.param_count,
+        capture_count: body.capture_count,
+        locals_start: new_locals_start,
+        locals_len: 0,
+        blocks_start: new_blocks_start,
+        blocks_len: 0,
+        name: body.name,
+        ret_ty: body.ret_ty,
+        entry: new_blocks_start + (body.entry - body.blocks_start),
+        span: body.span,
+    })
+
+    // Copy original locals contiguously into `out`.
+    let mut i: i64 = 0
+    while i < body.locals_len {
+        let loc = p.locals[body.locals_start + i]
+        let _ = mir.add_local(out, loc)
+        i += 1
+    }
+
+    // Reserve original blocks contiguously in `out` so block ID mapping is O(1) before edge splits.
+    i = 0
+    while i < body.blocks_len {
+        let ob = p.blocks[body.blocks_start + i]
+        let _ = mir.add_block(out, mir.MirBlock { body: bid, statements: [], terminator: -1, span: ob.span })
+        i += 1
+    }
+
+    let mut bb = BodyBuilder {
+        bid: bid,
+        old_locals_start: body.locals_start,
+        new_locals_start: new_locals_start,
+        old_blocks_start: body.blocks_start,
+        new_blocks_start: new_blocks_start,
+        local_place_cache: [],
+        stmts: [],
+    }
+    i = 0
+    while i < body.locals_len { bb.local_place_cache.push(-1) i += 1 }
+
+    let cfg = own_alias.build_mir_cfg(p, bid)
+    if cfg.bcount == 0 { return }
+
+    // Step 1: Classify locals and scan reachable blocks for OwnedHeap events.
+    let mut rt = RcTouch {
+        locals_start: cfg.locals_start,
+        cur_block: 0,
+        is_owned_heap: [],
+        is_mut_heap: [],
+        has_marker: [],
+        has_slive: [],
+        has_sdead: [],
+        has_move_or_drop: [],
+        slive_uninit_exit: [],
+        slive_in_block: [],
+        first_block: [],
+        multi_block: [],
+        touch_var: [],
+        touch_block: [],
+        touch_has_mod: [],
+        touch_has_slive: [],
+        touch_exit_state: [],
+        touch_want_in: [],
+        touch_want_out: [],
+        touch_in_owned: [],
+        touch_next_var: [],
+        touch_next_block: [],
+        var_touch_head: [],
+        block_touch_head: [],
+        local_stamp: [],
+        local_touch_id: [],
+        kill_stamp: [],
+        read_stamp: [],
+        sdead_stamp: [],
+        mod_before_sdead_stamp: [],
+        term_read_stamp: [],
+        ue_read_head: [],
+        ue_read_block: [],
+        ue_read_next: [],
+        ue_sdead_head: [],
+        ue_sdead_block: [],
+        ue_sdead_next: [],
+        kill_head: [],
+        kill_block: [],
+        kill_next: [],
+        term_read_head: [],
+        term_read_block: [],
+        term_read_next: [],
+    }
+    let mut any_tracked_heap = false
+    let mut v: i64 = 0
+    while v < cfg.w {
+        let loc_id = cfg.locals_start + v
+        let lc = own.classify_local(p, loc_id)
+        let is_oh = lc == own.LocalOwnClass.OwnedHeap
+        let is_mh = lc == own.LocalOwnClass.MutPlace and types.type_is_heap(p.types, p.locals[loc_id].ty)
+        if is_oh or is_mh { any_tracked_heap = true }
+        rt.is_owned_heap.push(is_oh)
+        rt.is_mut_heap.push(is_mh)
+        rt.has_marker.push(false)
+        rt.has_slive.push(false)
+        rt.has_sdead.push(false)
+        rt.has_move_or_drop.push(false)
+        rt.slive_uninit_exit.push(false)
+        rt.slive_in_block.push(-1)
+        rt.first_block.push(-1)
+        rt.multi_block.push(false)
+        rt.var_touch_head.push(-1)
+        rt.local_stamp.push(-1)
+        rt.local_touch_id.push(-1)
+        rt.kill_stamp.push(-1)
+        rt.read_stamp.push(-1)
+        rt.sdead_stamp.push(-1)
+        rt.mod_before_sdead_stamp.push(-1)
+        rt.term_read_stamp.push(-1)
+        rt.ue_read_head.push(-1)
+        rt.ue_sdead_head.push(-1)
+        rt.kill_head.push(-1)
+        rt.term_read_head.push(-1)
+        v += 1
+    }
+
+    let mut b: i64 = 0
+    while b < cfg.bcount {
+        rt.block_touch_head.push(-1)
+        b += 1
+    }
+
+    if any_tracked_heap {
+        b = 0
+        while b < cfg.bcount {
+            if cfg.reachable[b] {
+                rt.cur_block = b
+                let block = p.blocks[cfg.blocks_start + b]
+                for sid in block.statements {
+                    let st = p.statements[sid]
+                    if st.kind == mir.StatementKind.StorageLive {
+                        let lv = p.places[st.place].local - cfg.locals_start
+                        rt.has_marker[lv] = true
+                        rt.has_slive[lv] = true
+                        rt.slive_in_block[lv] = b
+                        if rt.is_owned_heap[lv] {
+                            let tid = rc_get_or_add(rt, lv)
+                            rt.touch_has_slive[tid] = true
+                        }
+                        rc_note_mod(rt, lv, own.STATE_UNINIT, true, false)
+                    } else if st.kind == mir.StatementKind.StorageDead {
+                        let lv = p.places[st.place].local - cfg.locals_start
+                        rt.has_marker[lv] = true
+                        rt.has_sdead[lv] = true
+                        rc_note_mod(rt, lv, own.STATE_UNINIT, true, true)
+                    } else if st.kind == mir.StatementKind.Assign {
+                        let rv = p.values[st.value]
+                        for oid in rv.operands {
+                            let op = p.operands[oid]
+                            if op.kind == mir.OperandKind.Move {
+                                let opl = p.places[op.place]
+                                if opl.projections.is_empty() { rt.has_move_or_drop[opl.local - cfg.locals_start] = true }
+                            }
+                            rc_scan_operand(p, rt, oid, false)
+                        }
+                        rc_scan_write(p, rt, st.place)
+                    } else if st.kind == mir.StatementKind.Call {
+                        let call = p.calls[st.call]
+                        if call.callee_kind == mir.CalleeKind.Indirect { rc_scan_operand(p, rt, call.callee, false) }
+                        for aid in call.args {
+                            let arg = p.call_arguments[aid]
+                            if arg.kind == mir.CallArgumentKind.Value {
+                                let op = p.operands[arg.id]
+                                if op.kind == mir.OperandKind.Move {
+                                    let opl = p.places[op.place]
+                                    if opl.projections.is_empty() { rt.has_move_or_drop[opl.local - cfg.locals_start] = true }
+                                }
+                                rc_scan_operand(p, rt, arg.id, false)
+                            }
+                            else { rc_scan_place_read(p, rt, arg.id, false) }
+                        }
+                        rc_scan_write(p, rt, st.place)
+                    } else if st.kind == mir.StatementKind.Drop {
+                        let pl = p.places[st.place]
+                        if pl.projections.is_empty() {
+                            rt.has_move_or_drop[pl.local - cfg.locals_start] = true
+                            rc_note_read(rt, pl.local - cfg.locals_start, false)
+                            rc_note_mod(rt, pl.local - cfg.locals_start, own.STATE_MOVED, false, false)
+                        } else {
+                            rc_scan_place_read(p, rt, st.place, false)
+                        }
+                    } else if st.kind == mir.StatementKind.Dup and st.value >= 0 {
+                        rc_scan_place_read(p, rt, st.value, false)
+                        rc_scan_write(p, rt, st.place)
+                    } else {
+                        rc_scan_place_read(p, rt, st.place, false)
+                    }
+                }
+                let term = p.terminators[block.terminator]
+                if term.operand != mir.NO_ID {
+                    let top = p.operands[term.operand]
+                    if top.kind == mir.OperandKind.Move {
+                        let tpl = p.places[top.place]
+                        if tpl.projections.is_empty() { rt.has_move_or_drop[tpl.local - cfg.locals_start] = true }
+                    }
+                    let is_ctrl = term.kind == mir.TerminatorKind.Branch or term.kind == mir.TerminatorKind.Switch
+                    rc_scan_operand(p, rt, term.operand, is_ctrl)
+                }
+                // Check if any local that opened StorageLive in this block exited UNINIT (not initialized in same block).
+                let mut tid = rt.block_touch_head[b]
+                while tid >= 0 {
+                    if rt.touch_has_slive[tid] and rt.touch_exit_state[tid] != own.STATE_OWNED {
+                        rt.slive_uninit_exit[rt.touch_var[tid]] = true
+                    }
+                    tid = rt.touch_next_block[tid]
+                }
+            }
+            b += 1
+        }
+    }
+
+    let mut is_temp_nomarker: [bool] = []
+    let mut cross_marked: [i64] = []
+    let mut cross_nonmarked: [i64] = []
+    v = 0
+    while v < cfg.w {
+        let is_tnm = rt.is_owned_heap[v] and not rt.has_marker[v] and p.locals[cfg.locals_start + v].origin == mir.LocalOrigin.Temp
+        is_temp_nomarker.push(is_tnm)
+        if rt.is_owned_heap[v] and rt.multi_block[v] {
+            // Scope-complete optimization (sound by M-06): a StorageLive/StorageDead-scoped
+            // OwnedHeap local that is never moved/dropped and is always initialized in its
+            // StorageLive block is definitely OWNED at entry of every other block that touches it,
+            // drops solely at StorageDead, and needs zero CFG bitset propagation.
+            if rt.has_slive[v] and rt.has_sdead[v] and not rt.has_move_or_drop[v] and not rt.slive_uninit_exit[v] {
+                let mut t = rt.var_touch_head[v]
+                while t >= 0 {
+                    rt.touch_want_in[t] = not rt.touch_has_slive[t]
+                    rt.touch_want_out[t] = false
+                    t = rt.touch_next_var[t]
+                }
+            } else if rt.has_marker[v] {
+                cross_marked.push(v)
+            } else {
+                cross_nonmarked.push(v)
+            }
+        } else if rt.is_mut_heap[v] {
+            cross_nonmarked.push(v)
+        }
+        v += 1
+    }
+    let mut cross: [i64] = []
+    for mv in cross_marked { cross.push(mv) }
+    for uv in cross_nonmarked { cross.push(uv) }
+
+    // Per-edge drop lists for cross-block OwnedHeap locals (indexed by CFG succ edge id).
+    let ecount = cfg.succ_to.len
+    let mut edge_drop_head: [i64] = []
+    let mut ei: i64 = 0
+    while ei < ecount { edge_drop_head.push(-1) ei += 1 }
+    let mut edge_drop_var: [i64] = []
+    let mut edge_drop_next: [i64] = []
+
+    // Step 2: Bit-parallel forward def_owned + backward want_live_in solver (up to 512 locals/batch).
+    if not cross.is_empty() {
+        let wshift = if cross.len > 256 { 3 } else if cross.len > 128 { 2 } else if cross.len > 64 { 1 } else { 0 }
+        let max_batch = 64 << wshift
+        let max_words = 1 << wshift
+        let total_words = cfg.bcount << wshift
+
+        let mut in_o: [u64] = []
+        let mut out_o: [u64] = []
+        let mut in_no: [u64] = []
+        let mut out_no: [u64] = []
+        let mut go: [u64] = []
+        let mut gm: [u64] = []
+        let mut gu: [u64] = []
+        let mut ue_r: [u64] = []
+        let mut ue_sd: [u64] = []
+        let mut kill_e: [u64] = []
+        let mut t_read: [u64] = []
+        let mut live_in: [u64] = []
+        let mut live_out: [u64] = []
+        let mut want_in: [u64] = []
+        let mut want_out: [u64] = []
+        let mut active_stamp: [i64] = []
+
+        let mut wi: i64 = 0
+        while wi < total_words {
+            in_o.push(0) out_o.push(0) in_no.push(0) out_no.push(0)
+            go.push(0) gm.push(0) gu.push(0)
+            ue_r.push(0) ue_sd.push(0) kill_e.push(0) t_read.push(0)
+            live_in.push(0) live_out.push(0)
+            want_in.push(0) want_out.push(0)
+            wi += 1
+        }
+        b = 0
+        while b < cfg.bcount { active_stamp.push(0) b += 1 }
+
+        let mut wl = verify.rpo_work_new(cfg.rpo.len)
+        let all: u64 = 18446744073709551615
+        let one: u64 = 1
+        let mut batch_id: i64 = 0
+        let mut base: i64 = 0
+        let mut ybuf: [u64] = []
+        let mut lbuf: [u64] = []
+        let mut temp_mask: [u64] = []
+        let mut marked_mask: [u64] = []
+        let mut nonmarked_mask: [u64] = []
+        let mut owned_mask: [u64] = []
+        let mut mut_entry_mask: [u64] = []
+        wi = 0
+        while wi < max_words {
+            ybuf.push(0) lbuf.push(0) temp_mask.push(0) marked_mask.push(0) nonmarked_mask.push(0) owned_mask.push(0) mut_entry_mask.push(0)
+            wi += 1
+        }
+
+        let split_at = cross_marked.len
+        while base < cross.len {
+            batch_id += 1
+            let group_end = if base < split_at { split_at } else { cross.len }
+            let mut batch_count = group_end - base
+            if batch_count > max_batch { batch_count = max_batch }
+            let words = (batch_count + 63) >> 6
+            let mut active: [i64] = []
+            let mut k: i64 = 0
+            while k < words { temp_mask[k] = 0 marked_mask[k] = 0 nonmarked_mask[k] = 0 owned_mask[k] = 0 mut_entry_mask[k] = 0 k += 1 }
+            let mut any_mut_entry = false
+            let mut any_nonmarked = false
+
+            let mut n: i64 = 0
+            while n < batch_count {
+                let cv = cross[base + n]
+                let w = n >> 6
+                let bit = one << (n & 63)
+                if is_temp_nomarker[cv] { temp_mask[w] = temp_mask[w] | bit }
+                if rt.has_marker[cv] {
+                    marked_mask[w] = marked_mask[w] | bit
+                } else {
+                    nonmarked_mask[w] = nonmarked_mask[w] | bit
+                    any_nonmarked = true
+                }
+                if rt.is_owned_heap[cv] { owned_mask[w] = owned_mask[w] | bit }
+                if rt.is_mut_heap[cv] {
+                    mut_entry_mask[w] = mut_entry_mask[w] | bit
+                    marked_mask[w] = marked_mask[w] | bit
+                    any_mut_entry = true
+                }
+                let mut t = rt.var_touch_head[cv]
+                while t >= 0 {
+                    let tb = rt.touch_block[t]
+                    if active_stamp[tb] != batch_id { active_stamp[tb] = batch_id active.push(tb) }
+                    if rt.touch_has_mod[t] {
+                        let idx = (tb << wshift) + w
+                        if rt.touch_exit_state[t] == own.STATE_OWNED { go[idx] = go[idx] | bit }
+                        else if rt.touch_exit_state[t] == own.STATE_MOVED { gm[idx] = gm[idx] | bit }
+                        else { gu[idx] = gu[idx] | bit }
+                    }
+                    t = rt.touch_next_var[t]
+                }
+                let mut re = rt.ue_read_head[cv]
+                while re >= 0 {
+                    let rb = rt.ue_read_block[re]
+                    if active_stamp[rb] != batch_id { active_stamp[rb] = batch_id active.push(rb) }
+                    let idx = (rb << wshift) + w
+                    ue_r[idx] = ue_r[idx] | bit
+                    re = rt.ue_read_next[re]
+                }
+                let mut sde = rt.ue_sdead_head[cv]
+                while sde >= 0 {
+                    let sb = rt.ue_sdead_block[sde]
+                    if active_stamp[sb] != batch_id { active_stamp[sb] = batch_id active.push(sb) }
+                    let idx = (sb << wshift) + w
+                    ue_sd[idx] = ue_sd[idx] | bit
+                    sde = rt.ue_sdead_next[sde]
+                }
+                let mut ke = rt.kill_head[cv]
+                while ke >= 0 {
+                    let kb = rt.kill_block[ke]
+                    if active_stamp[kb] != batch_id { active_stamp[kb] = batch_id active.push(kb) }
+                    let idx = (kb << wshift) + w
+                    kill_e[idx] = kill_e[idx] | bit
+                    ke = rt.kill_next[ke]
+                }
+                let mut tre = rt.term_read_head[cv]
+                while tre >= 0 {
+                    let trb = rt.term_read_block[tre]
+                    if active_stamp[trb] != batch_id { active_stamp[trb] = batch_id active.push(trb) }
+                    let idx = (trb << wshift) + w
+                    t_read[idx] = t_read[idx] | bit
+                    tre = rt.term_read_next[tre]
+                }
+                n += 1
+            }
+
+            // Step 2.0: Backward liveness for non-marked OwnedHeap locals so forward in_o
+            // never leaks dead unmarked temps past their live range.
+            if any_nonmarked {
+                for ab in active {
+                    let aoff = ab << wshift
+                    let mut any_u: u64 = 0
+                    k = 0
+                    while k < words { any_u = any_u | (ue_r[aoff + k] & nonmarked_mask[k]) k += 1 }
+                    if any_u != 0 { verify.rpo_work_push(wl, cfg.rpo_index[ab]) }
+                }
+                while wl.count > 0 {
+                    let cur = cfg.rpo[verify.rpo_work_pop_rev(wl)]
+                    let coff = cur << wshift
+                    let mut in_changed = false
+                    k = 0
+                    while k < words {
+                        let ck = coff + k
+                        let li = (ue_r[ck] | (live_out[ck] & (kill_e[ck] ^ all))) & nonmarked_mask[k]
+                        ybuf[k] = li
+                        if li != live_in[ck] {
+                            live_in[ck] = li
+                            in_changed = true
+                        }
+                        k += 1
+                    }
+                    if in_changed {
+                        let mut pe = cfg.pred_head[cur]
+                        while pe >= 0 {
+                            let pred = cfg.pred_from[pe]
+                            if cfg.reachable[pred] {
+                                let poff = pred << wshift
+                                let mut pushed = false
+                                k = 0
+                                while k < words {
+                                    let pk = poff + k
+                                    let add = ybuf[k] & (live_out[pk] ^ all)
+                                    if add != 0 {
+                                        live_out[pk] = live_out[pk] | add
+                                        pushed = true
+                                    }
+                                    k += 1
+                                }
+                                if pushed {
+                                    if active_stamp[pred] != batch_id { active_stamp[pred] = batch_id active.push(pred) }
+                                    verify.rpo_work_push(wl, cfg.rpo_index[pred])
+                                }
+                            }
+                            pe = cfg.pred_next[pe]
+                        }
+                    }
+                }
+            }
+
+            // Step 2A: Sparse RPO forward may-OWNED propagation (clamped by live_in for non-marked locals).
+            if any_mut_entry {
+                if active_stamp[cfg.entry_rel] != batch_id { active_stamp[cfg.entry_rel] = batch_id active.push(cfg.entry_rel) }
+                let eoff = cfg.entry_rel << wshift
+                k = 0
+                while k < words {
+                    in_o[eoff + k] = in_o[eoff + k] | mut_entry_mask[k]
+                    k += 1
+                }
+                verify.rpo_work_push(wl, cfg.rpo_index[cfg.entry_rel])
+            }
+            for ab in active {
+                let aoff = ab << wshift
+                let mut any_g: u64 = 0
+                k = 0
+                while k < words { any_g = any_g | go[aoff + k] k += 1 }
+                if any_g != 0 { verify.rpo_work_push(wl, cfg.rpo_index[ab]) }
+            }
+            while wl.count > 0 {
+                let cur = cfg.rpo[verify.rpo_work_pop_fwd(wl)]
+                let coff = cur << wshift
+                let mut out_changed = false
+                k = 0
+                while k < words {
+                    let ck = coff + k
+                    let yo = (in_o[ck] & ((gm[ck] | gu[ck]) ^ all)) | go[ck]
+                    ybuf[k] = yo
+                    if yo != out_o[ck] {
+                        out_o[ck] = yo
+                        out_changed = true
+                    }
+                    k += 1
+                }
+                if out_changed {
+                    let mut se = cfg.succ_head[cur]
+                    while se >= 0 {
+                        let succ = cfg.succ_to[se]
+                        let soff = succ << wshift
+                        let mut pushed = false
+                        k = 0
+                        if any_nonmarked {
+                            while k < words {
+                                let sk = soff + k
+                                let prop = ybuf[k] & (marked_mask[k] | live_in[sk])
+                                let add = prop & (in_o[sk] ^ all)
+                                if add != 0 {
+                                    in_o[sk] = in_o[sk] | add
+                                    pushed = true
+                                }
+                                k += 1
+                            }
+                        } else {
+                            while k < words {
+                                let sk = soff + k
+                                let add = ybuf[k] & (in_o[sk] ^ all)
+                                if add != 0 {
+                                    in_o[sk] = in_o[sk] | add
+                                    pushed = true
+                                }
+                                k += 1
+                            }
+                        }
+                        if pushed {
+                            if active_stamp[succ] != batch_id { active_stamp[succ] = batch_id active.push(succ) }
+                            verify.rpo_work_push(wl, cfg.rpo_index[succ])
+                        }
+                        se = cfg.succ_next[se]
+                    }
+                }
+            }
+
+            // Step 2B: Sparse RPO forward may-NOT-OWNED strictly inside in_o.
+            let mut any_no_seeded = false
+            for cur in active {
+                let p0 = cfg.pred_head[cur]
+                if cur == cfg.entry_rel or (p0 >= 0 and cfg.pred_next[p0] >= 0) {
+                    let coff = cur << wshift
+                    let mut seeded = false
+                    k = 0
+                    while k < words {
+                        let ck = coff + k
+                        let cur_io = in_o[ck] & owned_mask[k]
+                        if cur_io != 0 {
+                            let mut seed_no: u64 = if cur == cfg.entry_rel { cur_io } else { 0 }
+                            let mut pe = p0
+                            while pe >= 0 {
+                                let pred = cfg.pred_from[pe]
+                                if cfg.reachable[pred] {
+                                    seed_no = seed_no | (cur_io & (out_o[(pred << wshift) + k] ^ all))
+                                }
+                                pe = cfg.pred_next[pe]
+                            }
+                            if seed_no != 0 {
+                                in_no[ck] = seed_no
+                                seeded = true
+                            }
+                        }
+                        k += 1
+                    }
+                    if seeded { any_no_seeded = true verify.rpo_work_push(wl, cfg.rpo_index[cur]) }
+                }
+            }
+            while wl.count > 0 {
+                let cur = cfg.rpo[verify.rpo_work_pop_fwd(wl)]
+                let coff = cur << wshift
+                let mut out_changed = false
+                k = 0
+                while k < words {
+                    let ck = coff + k
+                    let yno = (in_no[ck] & (go[ck] ^ all)) & out_o[ck]
+                    ybuf[k] = yno
+                    if yno != out_no[ck] {
+                        out_no[ck] = yno
+                        out_changed = true
+                    }
+                    k += 1
+                }
+                if out_changed {
+                    let mut se = cfg.succ_head[cur]
+                    while se >= 0 {
+                        let succ = cfg.succ_to[se]
+                        let soff = succ << wshift
+                        let mut pushed = false
+                        k = 0
+                        while k < words {
+                            let sk = soff + k
+                            let add = ybuf[k] & in_o[sk] & (in_no[sk] ^ all)
+                            if add != 0 {
+                                in_no[sk] = in_no[sk] | add
+                                pushed = true
+                            }
+                            k += 1
+                        }
+                        if pushed { verify.rpo_work_push(wl, cfg.rpo_index[succ]) }
+                        se = cfg.succ_next[se]
+                    }
+                }
+            }
+
+            // Step 2C: Sparse reverse-RPO backward want_in / want_out clamped by def_owned_in.
+            for cur in active {
+                let coff = cur << wshift
+                let mut any_seed: u64 = 0
+                k = 0
+                while k < words {
+                    let ck = coff + k
+                    let def_in = in_o[ck] & (in_no[ck] ^ all) & owned_mask[k]
+                    let sd = (ue_r[ck] | ue_sd[ck]) & def_in
+                    any_seed = any_seed | sd
+                    k += 1
+                }
+                if any_seed != 0 { verify.rpo_work_push(wl, cfg.rpo_index[cur]) }
+            }
+            while wl.count > 0 {
+                let cur = cfg.rpo[verify.rpo_work_pop_rev(wl)]
+                let coff = cur << wshift
+                let mut in_changed = false
+                k = 0
+                while k < words {
+                    let ck = coff + k
+                    let def_in = in_o[ck] & (in_no[ck] ^ all) & owned_mask[k]
+                    let wi_new = ((ue_r[ck] | ue_sd[ck]) | (want_out[ck] & (kill_e[ck] ^ all))) & def_in
+                    ybuf[k] = wi_new
+                    if wi_new != want_in[ck] {
+                        want_in[ck] = wi_new
+                        in_changed = true
+                    }
+                    k += 1
+                }
+                if in_changed {
+                    let mut pe = cfg.pred_head[cur]
+                    while pe >= 0 {
+                        let pred = cfg.pred_from[pe]
+                        if cfg.reachable[pred] {
+                            let poff = pred << wshift
+                            let mut pushed = false
+                            k = 0
+                            while k < words {
+                                let pk = poff + k
+                                let add = ybuf[k] & (want_out[pk] ^ all)
+                                if add != 0 {
+                                    want_out[pk] = want_out[pk] | add
+                                    pushed = true
+                                }
+                                k += 1
+                            }
+                            if pushed {
+                                if active_stamp[pred] != batch_id { active_stamp[pred] = batch_id active.push(pred) }
+                                verify.rpo_work_push(wl, cfg.rpo_index[pred])
+                            }
+                        }
+                        pe = cfg.pred_next[pe]
+                    }
+                }
+            }
+
+            // Record exact want_in and want_out on every touch node of this batch.
+            n = 0
+            while n < batch_count {
+                let cv = cross[base + n]
+                let w = n >> 6
+                let bit = one << (n & 63)
+                let mut t = rt.var_touch_head[cv]
+                while t >= 0 {
+                    let idx = (rt.touch_block[t] << wshift) + w
+                    rt.touch_want_in[t] = (want_in[idx] & bit) != 0
+                    rt.touch_want_out[t] = (want_out[idx] & bit) != 0
+                    rt.touch_in_owned[t] = (in_o[idx] & bit) != 0
+                    t = rt.touch_next_var[t]
+                }
+                n += 1
+            }
+
+            // Materialize exact cross-block edge drops: live_exit[cur] & ~want_in[succ].
+            for cur in active {
+                let term_kind = p.terminators[p.blocks[cfg.blocks_start + cur].terminator].kind
+                if term_kind == mir.TerminatorKind.Goto or term_kind == mir.TerminatorKind.Branch or term_kind == mir.TerminatorKind.Switch {
+                    let coff = cur << wshift
+                    let mut any_live_exit: u64 = 0
+                    k = 0
+                    while k < words {
+                        let ck = coff + k
+                        let raw_exit = ((want_in[ck] & ((gm[ck] | gu[ck]) ^ all)) | go[ck]) & owned_mask[k]
+                        let mid_dropped = raw_exit & temp_mask[k] & (want_out[ck] ^ all) & (t_read[ck] ^ all)
+                        let le = raw_exit & (mid_dropped ^ all)
+                        lbuf[k] = le
+                        any_live_exit = any_live_exit | le
+                        k += 1
+                    }
+                    if any_live_exit != 0 {
+                        let mut se = cfg.succ_head[cur]
+                        while se >= 0 {
+                            let succ = cfg.succ_to[se]
+                            let soff = succ << wshift
+                            let mut any_drop: u64 = 0
+                            k = 0
+                            while k < words {
+                                let dm = lbuf[k] & (want_in[soff + k] ^ all)
+                                ybuf[k] = dm
+                                any_drop = any_drop | dm
+                                k += 1
+                            }
+                            if any_drop != 0 {
+                                k = 0
+                                while k < words {
+                                    let mut bits = ybuf[k]
+                                    while bits != 0 {
+                                        let pos = verify.ctz64(bits)
+                                        let cv = cross[base + (k << 6) + pos]
+                                        let nid = edge_drop_var.len
+                                        edge_drop_var.push(cv)
+                                        edge_drop_next.push(edge_drop_head[se])
+                                        edge_drop_head[se] = nid
+                                        bits = bits & (bits - 1)
+                                    }
+                                    k += 1
+                                }
+                            }
+                            se = cfg.succ_next[se]
+                        }
+                    }
+                }
+            }
+
+            // Clear only active blocks for next batch.
+            for cur in active {
+                let coff = cur << wshift
+                k = 0
+                while k < words {
+                    let ck = coff + k
+                    in_o[ck] = 0 out_o[ck] = 0
+                    go[ck] = 0 gm[ck] = 0 gu[ck] = 0
+                    ue_r[ck] = 0 ue_sd[ck] = 0 kill_e[ck] = 0 t_read[ck] = 0
+                    want_in[ck] = 0 want_out[ck] = 0
+                    if any_no_seeded { in_no[ck] = 0 out_no[ck] = 0 }
+                    if any_nonmarked { live_in[ck] = 0 live_out[ck] = 0 }
+                    k += 1
+                }
+            }
+            base += batch_count
+        }
+    }
+
+    // Step 3: Transform every block into `out`.
+    let mut cur_live: [bool] = []
+    let mut needed_after: [bool] = []
+    let mut touched_in_block: [i64] = []
+    v = 0
+    while v < cfg.w {
+        cur_live.push(rt.is_mut_heap[v])
+        needed_after.push(false)
+        v += 1
+    }
+
+    b = 0
+    while b < cfg.bcount {
+        let old_block_id = cfg.blocks_start + b
+        let new_block_id = new_blocks_start + b
+        let block = p.blocks[old_block_id]
+
+        if not cfg.reachable[b] {
+            let utid = mir.add_terminator(out, mir.MirTerminator {
+                kind: mir.TerminatorKind.Unreachable,
+                operand: -1,
+                target0: -1,
+                target1: -1,
+                text: "",
+                trap_code: "",
+                cases: [],
+                span: block.span,
+            })
+            out.blocks[new_block_id].statements = []
+            out.blocks[new_block_id].terminator = utid
+            b += 1
+        } else {
+            // Initialize per-block live state and backward liveness seed for un-marked temps.
+            touched_in_block = []
+            let mut tid = rt.block_touch_head[b]
+            while tid >= 0 {
+                let tv = rt.touch_var[tid]
+                touched_in_block.push(tv)
+                if rt.is_mut_heap[tv] {
+                    cur_live[tv] = rt.touch_in_owned[tid]
+                    needed_after[tv] = false
+                } else {
+                    cur_live[tv] = if rt.multi_block[tv] { rt.touch_want_in[tid] } else { false }
+                    needed_after[tv] = if rt.multi_block[tv] { rt.touch_want_out[tid] } else { false }
+                }
+                tid = rt.touch_next_block[tid]
+            }
+
+            let term = p.terminators[block.terminator]
+            if term.operand != mir.NO_ID {
+                temp_mark_term_op(p, cfg.locals_start, is_temp_nomarker, term.operand, needed_after)
+            }
+
+            // Backward pass inside block `b` to schedule immediate last-use drops for un-marked temps.
+            let slen = block.statements.len
+            let mut drop_head: [i64] = []
+            let mut si: i64 = 0
+            while si < slen { drop_head.push(-1) si += 1 }
+            let mut drop_var: [i64] = []
+            let mut drop_next: [i64] = []
+
+            si = slen - 1
+            while si >= 0 {
+                let sid = block.statements[si]
+                let st = p.statements[sid]
+                if st.kind == mir.StatementKind.Assign {
+                    let dst = p.places[st.place]
+                    let dv = dst.local - cfg.locals_start
+                    if dst.projections.is_empty() {
+                        if is_temp_nomarker[dv] {
+                            if not needed_after[dv] {
+                                let nid = drop_var.len
+                                drop_var.push(dv)
+                                drop_next.push(drop_head[si])
+                                drop_head[si] = nid
+                            }
+                            needed_after[dv] = false
+                        }
+                    } else {
+                        temp_mark_read(p, cfg.locals_start, is_temp_nomarker, st.place, si, needed_after, drop_head, drop_var, drop_next)
+                    }
+                    let rv = p.values[st.value]
+                    let mut oi = rv.operands.len - 1
+                    while oi >= 0 {
+                        temp_mark_op(p, cfg.locals_start, is_temp_nomarker, rv.operands[oi], si, needed_after, drop_head, drop_var, drop_next)
+                        oi -= 1
+                    }
+                } else if st.kind == mir.StatementKind.Call {
+                    let dst = p.places[st.place]
+                    let dv = dst.local - cfg.locals_start
+                    if dst.projections.is_empty() {
+                        if is_temp_nomarker[dv] {
+                            if not needed_after[dv] {
+                                let nid = drop_var.len
+                                drop_var.push(dv)
+                                drop_next.push(drop_head[si])
+                                drop_head[si] = nid
+                            }
+                            needed_after[dv] = false
+                        }
+                    } else {
+                        temp_mark_read(p, cfg.locals_start, is_temp_nomarker, st.place, si, needed_after, drop_head, drop_var, drop_next)
+                    }
+                    let call = p.calls[st.call]
+                    let mut ai = call.args.len - 1
+                    while ai >= 0 {
+                        let arg = p.call_arguments[call.args[ai]]
+                        if arg.kind == mir.CallArgumentKind.Value {
+                            temp_mark_op(p, cfg.locals_start, is_temp_nomarker, arg.id, si, needed_after, drop_head, drop_var, drop_next)
+                        } else {
+                            temp_mark_read(p, cfg.locals_start, is_temp_nomarker, arg.id, si, needed_after, drop_head, drop_var, drop_next)
+                        }
+                        ai -= 1
+                    }
+                    if call.callee_kind == mir.CalleeKind.Indirect {
+                        temp_mark_op(p, cfg.locals_start, is_temp_nomarker, call.callee, si, needed_after, drop_head, drop_var, drop_next)
+                    }
+                } else if st.kind == mir.StatementKind.Dup and st.value >= 0 {
+                    let dst = p.places[st.place]
+                    let dv = dst.local - cfg.locals_start
+                    if dst.projections.is_empty() and is_temp_nomarker[dv] {
+                        if not needed_after[dv] {
+                            let nid = drop_var.len
+                            drop_var.push(dv)
+                            drop_next.push(drop_head[si])
+                            drop_head[si] = nid
+                        }
+                        needed_after[dv] = false
+                    }
+                    temp_mark_read(p, cfg.locals_start, is_temp_nomarker, st.value, si, needed_after, drop_head, drop_var, drop_next)
+                } else if st.kind == mir.StatementKind.StorageLive or st.kind == mir.StatementKind.StorageDead {
+                    // Marked locals are not in is_temp_nomarker.
+                } else {
+                    temp_mark_read(p, cfg.locals_start, is_temp_nomarker, st.place, si, needed_after, drop_head, drop_var, drop_next)
+                }
+                si -= 1
+            }
+
+            // Forward transform of every statement in block `b`.
+            bb.stmts = []
+            si = 0
+            while si < slen {
+                let sid = block.statements[si]
+                let st = p.statements[sid]
+                if st.kind == mir.StatementKind.StorageLive or st.kind == mir.StatementKind.StorageDead {
+                    let pl = p.places[st.place]
+                    let lv = pl.local - cfg.locals_start
+                    let new_local = bb_map_local(bb, pl.local)
+                    if rt.is_owned_heap[lv] and cur_live[lv] {
+                        bb_emit_drop_local(out, bb, new_local, st.span)
+                        cur_live[lv] = false
+                    }
+                    let new_pl = bb_local_place(out, bb, new_local, pl.span)
+                    bb_emit_stmt(out, bb, mir.MirStatement { kind: st.kind, place: new_pl, value: -1, call: -1, span: st.span })
+                    if rt.is_owned_heap[lv] { cur_live[lv] = false }
+                } else if st.kind == mir.StatementKind.Drop {
+                    let pl = p.places[st.place]
+                    let lv = pl.local - cfg.locals_start
+                    if pl.projections.is_empty() and (rt.is_owned_heap[lv] or rt.is_mut_heap[lv]) {
+                        if cur_live[lv] {
+                            bb_emit_drop_local(out, bb, bb_map_local(bb, pl.local), st.span)
+                            cur_live[lv] = false
+                        }
+                    } else {
+                        let new_pl = bb_map_place(p, out, bb, st.place)
+                        bb_emit_stmt(out, bb, mir.MirStatement { kind: mir.StatementKind.Drop, place: new_pl, value: -1, call: -1, span: st.span })
+                    }
+                } else if st.kind == mir.StatementKind.MakeUnique {
+                    let new_pl = bb_map_place(p, out, bb, st.place)
+                    bb_emit_stmt(out, bb, mir.MirStatement { kind: mir.StatementKind.MakeUnique, place: new_pl, value: -1, call: -1, span: st.span })
+                } else if st.kind == mir.StatementKind.Dup and st.value >= 0 {
+                    let dst = p.places[st.place]
+                    let dv = dst.local - cfg.locals_start
+                    let new_src = bb_map_place(p, out, bb, st.value)
+                    let is_hd = rt.is_owned_heap[dv] or rt.is_mut_heap[dv]
+                    if is_hd and cur_live[dv] {
+                        let (_, tmp_pl) = bb_new_temp(out, bb, dst.ty, st.span)
+                        bb_emit_stmt(out, bb, mir.MirStatement { kind: mir.StatementKind.Dup, place: tmp_pl, value: new_src, call: -1, span: st.span })
+                        let new_dst = bb_local_place(out, bb, bb_map_local(bb, dst.local), dst.span)
+                        bb_emit_drop_local(out, bb, bb_map_local(bb, dst.local), st.span)
+                        let mop = bb_make_move_op(out, tmp_pl, dst.ty, st.span)
+                        let rv_id = mir.add_value(out, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: dst.ty, operands: [mop], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: st.span })
+                        bb_emit_stmt(out, bb, mir.MirStatement { kind: mir.StatementKind.Assign, place: new_dst, value: rv_id, call: -1, span: st.span })
+                        cur_live[dv] = true
+                    } else {
+                        let new_dst = bb_map_place(p, out, bb, st.place)
+                        bb_emit_stmt(out, bb, mir.MirStatement { kind: mir.StatementKind.Dup, place: new_dst, value: new_src, call: -1, span: st.span })
+                        if is_hd { cur_live[dv] = true }
+                    }
+                } else if st.kind == mir.StatementKind.Assign {
+                    let rv = p.values[st.value]
+                    let cons = rvalue_is_consuming(rv.kind)
+                    let mut new_ops: [i64] = []
+                    let mut moved_vars: [i64] = []
+                    for oid in rv.operands {
+                        let op = p.operands[oid]
+                        if cons and op.kind != mir.OperandKind.Constant and types.type_is_heap(p.types, op.ty) and op.kind != mir.OperandKind.Move {
+                            new_ops.push(bb_emit_dup_to_move(p, out, bb, op))
+                        } else {
+                            new_ops.push(bb_map_operand(p, out, bb, oid, not cons))
+                            if op.kind == mir.OperandKind.Move {
+                                let opl = p.places[op.place]
+                                if opl.projections.is_empty() {
+                                    moved_vars.push(opl.local - cfg.locals_start)
+                                }
+                            }
+                        }
+                    }
+                    let new_rv_id = mir.add_value(out, mir.MirRvalue {
+                        kind: rv.kind,
+                        ty: rv.ty,
+                        operands: new_ops,
+                        indices: rv.indices,
+                        unary_op: rv.unary_op,
+                        binary_op: rv.binary_op,
+                        checked: rv.checked,
+                        definition: rv.definition,
+                        variant: rv.variant,
+                        span: rv.span,
+                    })
+                    for mv in moved_vars {
+                        if rt.is_owned_heap[mv] or rt.is_mut_heap[mv] { cur_live[mv] = false }
+                    }
+
+                    let dst = p.places[st.place]
+                    let dv = dst.local - cfg.locals_start
+                    if dst.projections.is_empty() {
+                        let new_dst_local = bb_map_local(bb, dst.local)
+                        let new_dst = bb_local_place(out, bb, new_dst_local, dst.span)
+                        let is_hd = rt.is_owned_heap[dv] or rt.is_mut_heap[dv]
+                        if is_hd and cur_live[dv] {
+                            // Fast path when RHS is Use(Constant | Move(other != dst)): drop dst directly then assign.
+                            let mut can_drop_before = false
+                            if rv.kind == mir.RvalueKind.Use and new_ops.len == 1 {
+                                let nop = out.operands[new_ops[0]]
+                                if nop.kind == mir.OperandKind.Constant {
+                                    can_drop_before = true
+                                } else if nop.kind == mir.OperandKind.Move {
+                                    let npl = out.places[nop.place]
+                                    if npl.local != new_dst_local { can_drop_before = true }
+                                }
+                            }
+                            if can_drop_before {
+                                bb_emit_drop_local(out, bb, new_dst_local, st.span)
+                                bb_emit_stmt(out, bb, mir.MirStatement { kind: mir.StatementKind.Assign, place: new_dst, value: new_rv_id, call: -1, span: st.span })
+                            } else {
+                                let (_, res_pl) = bb_new_temp(out, bb, dst.ty, st.span)
+                                bb_emit_stmt(out, bb, mir.MirStatement { kind: mir.StatementKind.Assign, place: res_pl, value: new_rv_id, call: -1, span: st.span })
+                                bb_emit_drop_local(out, bb, new_dst_local, st.span)
+                                let mop = bb_make_move_op(out, res_pl, dst.ty, st.span)
+                                let move_rv = mir.add_value(out, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: dst.ty, operands: [mop], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: st.span })
+                                bb_emit_stmt(out, bb, mir.MirStatement { kind: mir.StatementKind.Assign, place: new_dst, value: move_rv, call: -1, span: st.span })
+                            }
+                            cur_live[dv] = true
+                        } else {
+                            bb_emit_stmt(out, bb, mir.MirStatement { kind: mir.StatementKind.Assign, place: new_dst, value: new_rv_id, call: -1, span: st.span })
+                            if is_hd { cur_live[dv] = true }
+                        }
+                    } else {
+                        // Projected assign: emit MakeUnique(parent) right before assign if CheckCowPath.
+                        let mut mi = stmt_mut_head[sid]
+                        while mi >= 0 {
+                            let m = mutations[mi]
+                            if m.kind == own_alias.MutationKind.ProjectedAssign and m.cow == own_alias.CowRequirement.CheckCowPath {
+                                let parent_pl = bb_map_place_prefix(p, out, bb, st.place, dst.projections.len - 1)
+                                bb_emit_stmt(out, bb, mir.MirStatement { kind: mir.StatementKind.MakeUnique, place: parent_pl, value: -1, call: -1, span: st.span })
+                            }
+                            mi = mut_next[mi]
+                        }
+                        let new_dst = bb_map_place(p, out, bb, st.place)
+                        bb_emit_stmt(out, bb, mir.MirStatement { kind: mir.StatementKind.Assign, place: new_dst, value: new_rv_id, call: -1, span: st.span })
+                    }
+                } else if st.kind == mir.StatementKind.Call {
+                    let call = p.calls[st.call]
+                    let new_callee = if call.callee_kind == mir.CalleeKind.Indirect {
+                        bb_map_operand(p, out, bb, call.callee, true)
+                    } else {
+                        call.callee
+                    }
+                    let mut new_args: [i64] = []
+                    let mut moved_vars: [i64] = []
+                    let mut ai: i64 = 0
+                    while ai < call.args.len {
+                        let arg = p.call_arguments[call.args[ai]]
+                        if arg.kind == mir.CallArgumentKind.Value {
+                            let cons = call_arg_is_consuming(p, call, ai)
+                            let op = p.operands[arg.id]
+                            let new_op = if cons and op.kind != mir.OperandKind.Constant and types.type_is_heap(p.types, op.ty) and op.kind != mir.OperandKind.Move {
+                                bb_emit_dup_to_move(p, out, bb, op)
+                            } else {
+                                if op.kind == mir.OperandKind.Move {
+                                    let opl = p.places[op.place]
+                                    if opl.projections.is_empty() { moved_vars.push(opl.local - cfg.locals_start) }
+                                }
+                                bb_map_operand(p, out, bb, arg.id, not cons)
+                            }
+                            new_args.push(mir.add_call_argument(out, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: new_op, span: arg.span }))
+                        } else {
+                            let new_pl = bb_map_place(p, out, bb, arg.id)
+                            new_args.push(mir.add_call_argument(out, mir.MirCallArgument { kind: mir.CallArgumentKind.MutPlace, id: new_pl, span: arg.span }))
+                        }
+                        ai += 1
+                    }
+
+                    // Collect mutation sites for this call in original order.
+                    let mut call_muts: [i64] = []
+                    let mut mi = stmt_mut_head[sid]
+                    while mi >= 0 { call_muts.push(mi) mi = mut_next[mi] }
+                    let mut dst_needs_cow = false
+                    let mut seen_root_unique: [i64] = []
+                    let mut cmi = call_muts.len - 1
+                    while cmi >= 0 {
+                        let m = mutations[call_muts[cmi]]
+                        if m.cow == own_alias.CowRequirement.CheckCowPath {
+                            if m.kind == own_alias.MutationKind.MutBuiltinMethod {
+                                let target_pl = bb_map_place(p, out, bb, m.place)
+                                bb_emit_stmt(out, bb, mir.MirStatement { kind: mir.StatementKind.MakeUnique, place: target_pl, value: -1, call: -1, span: m.span })
+                            } else if m.kind == own_alias.MutationKind.MutCallArg {
+                                let mpl = p.places[m.place]
+                                let plen = mpl.projections.len - 1
+                                let mut skip_dup_root = false
+                                if plen == 0 {
+                                    for sr in seen_root_unique { if sr == mpl.local { skip_dup_root = true } }
+                                    if not skip_dup_root { seen_root_unique.push(mpl.local) }
+                                }
+                                if not skip_dup_root {
+                                    let parent_pl = bb_map_place_prefix(p, out, bb, m.place, plen)
+                                    bb_emit_stmt(out, bb, mir.MirStatement { kind: mir.StatementKind.MakeUnique, place: parent_pl, value: -1, call: -1, span: m.span })
+                                }
+                            } else if m.kind == own_alias.MutationKind.ProjectedAssign {
+                                dst_needs_cow = true
+                            }
+                        }
+                        cmi -= 1
+                    }
+
+                    for mv in moved_vars {
+                        if rt.is_owned_heap[mv] or rt.is_mut_heap[mv] { cur_live[mv] = false }
+                    }
+
+                    let new_call_id = mir.add_call(out, mir.MirCall {
+                        signature: call.signature,
+                        callee_kind: call.callee_kind,
+                        callee: new_callee,
+                        args: new_args,
+                        span: call.span,
+                    })
+                    let dst = p.places[st.place]
+                    let dv = dst.local - cfg.locals_start
+                    if dst.projections.is_empty() {
+                        let new_dst_local = bb_map_local(bb, dst.local)
+                        let new_dst = bb_local_place(out, bb, new_dst_local, dst.span)
+                        let is_hd = rt.is_owned_heap[dv] or rt.is_mut_heap[dv]
+                        if is_hd and cur_live[dv] {
+                            let (_, res_pl) = bb_new_temp(out, bb, dst.ty, st.span)
+                            bb_emit_stmt(out, bb, mir.MirStatement { kind: mir.StatementKind.Call, place: res_pl, value: -1, call: new_call_id, span: st.span })
+                            bb_emit_drop_local(out, bb, new_dst_local, st.span)
+                            let mop = bb_make_move_op(out, res_pl, dst.ty, st.span)
+                            let move_rv = mir.add_value(out, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: dst.ty, operands: [mop], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: st.span })
+                            bb_emit_stmt(out, bb, mir.MirStatement { kind: mir.StatementKind.Assign, place: new_dst, value: move_rv, call: -1, span: st.span })
+                            cur_live[dv] = true
+                        } else {
+                            bb_emit_stmt(out, bb, mir.MirStatement { kind: mir.StatementKind.Call, place: new_dst, value: -1, call: new_call_id, span: st.span })
+                            if is_hd { cur_live[dv] = true }
+                        }
+                    } else {
+                        let (_, res_pl) = bb_new_temp(out, bb, dst.ty, st.span)
+                        bb_emit_stmt(out, bb, mir.MirStatement { kind: mir.StatementKind.Call, place: res_pl, value: -1, call: new_call_id, span: st.span })
+                        if dst_needs_cow {
+                            let parent_pl = bb_map_place_prefix(p, out, bb, st.place, dst.projections.len - 1)
+                            bb_emit_stmt(out, bb, mir.MirStatement { kind: mir.StatementKind.MakeUnique, place: parent_pl, value: -1, call: -1, span: st.span })
+                        }
+                        let new_dst = bb_map_place(p, out, bb, st.place)
+                        let mop = bb_make_move_op(out, res_pl, dst.ty, st.span)
+                        let move_rv = mir.add_value(out, mir.MirRvalue { kind: mir.RvalueKind.Use, ty: dst.ty, operands: [mop], indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: st.span })
+                        bb_emit_stmt(out, bb, mir.MirStatement { kind: mir.StatementKind.Assign, place: new_dst, value: move_rv, call: -1, span: st.span })
+                    }
+                } else {
+                    // Legacy unary Dup fallback: map place.
+                    let new_pl = bb_map_place(p, out, bb, st.place)
+                    bb_emit_stmt(out, bb, mir.MirStatement { kind: st.kind, place: new_pl, value: st.value, call: st.call, span: st.span })
+                }
+
+                // Emit scheduled immediate drops for un-marked Temp locals dead after statement `si`.
+                let mut dn = drop_head[si]
+                if dn >= 0 {
+                    let mut to_drop: [i64] = []
+                    while dn >= 0 {
+                        let tv = drop_var[dn]
+                        if cur_live[tv] {
+                            to_drop.push(tv)
+                            cur_live[tv] = false
+                        }
+                        dn = drop_next[dn]
+                    }
+                    let ordered = sort_i64_desc_dedup(to_drop)
+                    for tv in ordered {
+                        bb_emit_drop_local(out, bb, new_locals_start + tv, st.span)
+                    }
+                }
+                si += 1
+            }
+
+            // Transform terminator and attach edge / return drops.
+            let mut new_term_id: i64 = -1
+            if term.kind == mir.TerminatorKind.Return {
+                let mut new_op = -1
+                if term.operand != mir.NO_ID {
+                    let op = p.operands[term.operand]
+                    if op.kind != mir.OperandKind.Constant and types.type_is_heap(p.types, op.ty) and op.kind != mir.OperandKind.Move {
+                        new_op = bb_emit_dup_to_move(p, out, bb, op)
+                    } else {
+                        new_op = bb_map_operand(p, out, bb, term.operand, false)
+                        if op.kind == mir.OperandKind.Move {
+                            let opl = p.places[op.place]
+                            if opl.projections.is_empty() {
+                                let mv = opl.local - cfg.locals_start
+                                if rt.is_owned_heap[mv] or rt.is_mut_heap[mv] { cur_live[mv] = false }
+                            }
+                        }
+                    }
+                }
+                let mut rem_drops: [i64] = []
+                for tv in touched_in_block {
+                    if rt.is_owned_heap[tv] and cur_live[tv] {
+                        rem_drops.push(tv)
+                        cur_live[tv] = false
+                    }
+                }
+                let ordered = sort_i64_desc_dedup(rem_drops)
+                for tv in ordered {
+                    bb_emit_drop_local(out, bb, new_locals_start + tv, term.span)
+                }
+                new_term_id = mir.add_terminator(out, mir.MirTerminator {
+                    kind: mir.TerminatorKind.Return,
+                    operand: new_op,
+                    target0: -1,
+                    target1: -1,
+                    text: "",
+                    trap_code: "",
+                    cases: [],
+                    span: term.span,
+                })
+            } else if term.kind == mir.TerminatorKind.Goto {
+                let mut drops: [i64] = []
+                for tv in touched_in_block {
+                    if not rt.multi_block[tv] and rt.is_owned_heap[tv] and cur_live[tv] {
+                        drops.push(tv)
+                        cur_live[tv] = false
+                    }
+                }
+                let se = cfg.succ_head[b]
+                if se >= 0 {
+                    let mut ed = edge_drop_head[se]
+                    while ed >= 0 {
+                        drops.push(edge_drop_var[ed])
+                        ed = edge_drop_next[ed]
+                    }
+                }
+                let ordered = sort_i64_desc_dedup(drops)
+                for tv in ordered {
+                    bb_emit_drop_local(out, bb, new_locals_start + tv, term.span)
+                }
+                new_term_id = mir.add_terminator(out, mir.MirTerminator {
+                    kind: mir.TerminatorKind.Goto,
+                    operand: -1,
+                    target0: bb_map_block(bb, term.target0),
+                    target1: -1,
+                    text: "",
+                    trap_code: "",
+                    cases: [],
+                    span: term.span,
+                })
+            } else if term.kind == mir.TerminatorKind.Branch or term.kind == mir.TerminatorKind.Switch {
+                let new_op = bb_map_operand(p, out, bb, term.operand, true)
+                let mut single_rem: [i64] = []
+                for tv in touched_in_block {
+                    if not rt.multi_block[tv] and rt.is_owned_heap[tv] and cur_live[tv] {
+                        single_rem.push(tv)
+                        cur_live[tv] = false
+                    }
+                }
+                // Find the edge-drop list for any successor rel-block of `b`.
+                // For Branch/Switch, redirect each target with non-empty drops through an edge-cleanup block.
+                let mut new_t0 = bb_map_block(bb, term.target0)
+                let mut new_t1 = bb_map_block(bb, term.target1)
+
+                let t0_rel = term.target0 - cfg.blocks_start
+                let mut drops0: [i64] = []
+                for sr in single_rem { drops0.push(sr) }
+                let mut se = cfg.succ_head[b]
+                while se >= 0 {
+                    if cfg.succ_to[se] == t0_rel {
+                        let mut ed = edge_drop_head[se]
+                        while ed >= 0 { drops0.push(edge_drop_var[ed]) ed = edge_drop_next[ed] }
+                        se = -1
+                    } else {
+                        se = cfg.succ_next[se]
+                    }
+                }
+                if not drops0.is_empty() {
+                    new_t0 = create_edge_drop_block(out, bb, drops0, new_t0, term.span)
+                }
+
+                if term.kind == mir.TerminatorKind.Branch {
+                    let t1_rel = term.target1 - cfg.blocks_start
+                    let mut drops1: [i64] = []
+                    for sr in single_rem { drops1.push(sr) }
+                    se = cfg.succ_head[b]
+                    while se >= 0 {
+                        if cfg.succ_to[se] == t1_rel {
+                            let mut ed = edge_drop_head[se]
+                            while ed >= 0 { drops1.push(edge_drop_var[ed]) ed = edge_drop_next[ed] }
+                            se = -1
+                        } else {
+                            se = cfg.succ_next[se]
+                        }
+                    }
+                    if not drops1.is_empty() {
+                        new_t1 = create_edge_drop_block(out, bb, drops1, new_t1, term.span)
+                    }
+                }
+
+                let mut new_cases: [i64] = []
+                if term.kind == mir.TerminatorKind.Switch {
+                    for cid in term.cases {
+                        let sc = p.switch_cases[cid]
+                        let c_op = bb_map_operand(p, out, bb, sc.constant, true)
+                        let mut c_target = bb_map_block(bb, sc.target)
+                        let c_rel = sc.target - cfg.blocks_start
+                        let mut cdrops: [i64] = []
+                        for sr in single_rem { cdrops.push(sr) }
+                        se = cfg.succ_head[b]
+                        while se >= 0 {
+                            if cfg.succ_to[se] == c_rel {
+                                let mut ed = edge_drop_head[se]
+                                while ed >= 0 { cdrops.push(edge_drop_var[ed]) ed = edge_drop_next[ed] }
+                                se = -1
+                            } else {
+                                se = cfg.succ_next[se]
+                            }
+                        }
+                        if not cdrops.is_empty() {
+                            c_target = create_edge_drop_block(out, bb, cdrops, c_target, term.span)
+                        }
+                        new_cases.push(mir.add_switch_case(out, mir.MirSwitchCase { constant: c_op, target: c_target }))
+                    }
+                }
+
+                new_term_id = mir.add_terminator(out, mir.MirTerminator {
+                    kind: term.kind,
+                    operand: new_op,
+                    target0: new_t0,
+                    target1: new_t1,
+                    text: term.text,
+                    trap_code: term.trap_code,
+                    cases: new_cases,
+                    span: term.span,
+                })
+            } else {
+                // Trap or Unreachable
+                let new_op = if term.operand != mir.NO_ID { bb_map_operand(p, out, bb, term.operand, true) } else { -1 }
+                new_term_id = mir.add_terminator(out, mir.MirTerminator {
+                    kind: term.kind,
+                    operand: new_op,
+                    target0: -1,
+                    target1: -1,
+                    text: term.text,
+                    trap_code: term.trap_code,
+                    cases: [],
+                    span: term.span,
+                })
+            }
+
+            out.blocks[new_block_id].statements = bb.stmts
+            out.blocks[new_block_id].terminator = new_term_id
+            b += 1
+        }
+    }
+}
+
+pub fn insert_rc(p: mir.MirProgram, borrow: own_borrow.BorrowAnalysis) -> mir.MirProgram {
+    let mut out = mir.MirProgram {
+        types: p.types,
+        definitions: p.definitions,
+        variants: p.variants,
+        field_types: p.field_types,
+        bodies: [],
+        locals: [],
+        blocks: [],
+        projections: [],
+        places: [],
+        operands: [],
+        values: [],
+        formats: p.formats,
+        format_digits: p.format_digits,
+        invariants: p.invariants,
+        statements: [],
+        terminators: [],
+        signatures: p.signatures,
+        callable_defs: p.callable_defs,
+        instance_bodies: p.instance_bodies,
+        calls: [],
+        call_arguments: [],
+        switch_cases: [],
+        local_escapes: [],
+    }
+
+    // Index borrow.mutations by statement ID in O(statements + mutations).
+    let mut stmt_mut_head: [i64] = []
+    let mut i: i64 = 0
+    while i < p.statements.len { stmt_mut_head.push(-1) i += 1 }
+    let mut mut_next: [i64] = []
+    i = 0
+    while i < borrow.mutations.len {
+        let sid = borrow.mutations[i].statement
+        if sid >= 0 and sid < stmt_mut_head.len {
+            mut_next.push(stmt_mut_head[sid])
+            stmt_mut_head[sid] = i
+        } else {
+            mut_next.push(-1)
+        }
+        i += 1
+    }
+
+    let mut bid: i64 = 0
+    while bid < p.bodies.len {
+        transform_body(p, bid, borrow.mutations, stmt_mut_head, mut_next, out)
+        bid += 1
+    }
+    return out
+}
+
+pub fn insert_rc_program(p: mir.MirProgram) -> mir.MirProgram {
+    let borrow = own_borrow.analyze_program(p)
+    return insert_rc(p, borrow)
+}
+
+// --- Inline tests ---
+
+fn lower_own_rc(src: str) -> (mir.MirProgram, mir.MirProgram) {
+    let checked = check.check_source(source.source_new(0, "rc_test.avo", src))
+    assert checked.diagnostics.is_empty()
+    assert checked.verify_errors.is_empty()
+    let mut lowered = lower.lower(checked.hir)
+    assert lowered.diagnostics.is_empty()
+    assert verify.verify_structural(lowered.program).is_empty()
+    let (_, own_errors) = own.analyze_and_check(lowered.program)
+    assert own_errors.is_empty()
+    assert verify.verify_post_own(lowered.program).is_empty()
+    let borrow = own_borrow.analyze_program(lowered.program)
+    assert borrow.diagnostics.is_empty()
+    let before_dump = mir.mir_dump(lowered.program)
+    let rc_prog = insert_rc(lowered.program, borrow)
+    // Input program must not be mutated.
+    assert mir.mir_dump(lowered.program) == before_dump
+    assert verify.verify(rc_prog).is_empty()
+    return (lowered.program, rc_prog)
+}
+
+test "insert_rc lowers heap copies to Dup+Move, inserts Drop and MakeUnique, and preserves input" {
+    let src = "fn main() \{\n    let mut xs = [1, 2]\n    let snap = xs\n    xs[0] = 9\n    xs.push(3)\n    let _ = snap[0]\n\}\n"
+    let (_, rc_prog) = lower_own_rc(src)
+    let dump = mir.mir_dump(rc_prog)
+    assert dump.contains("dup _")
+    assert dump.contains("make_unique _")
+    assert dump.contains("drop _")
+}
+
+test "insert_rc skips RC ops for scalar-only functions" {
+    let src = "fn add(a: i64, b: i64) -> i64 \{\n    let mut s = a + b\n    s += 1\n    return s\n\}\nfn main() \{ let _ = add(1, 2) \}\n"
+    let (_, rc_prog) = lower_own_rc(src)
+    let dump = mir.mir_dump(rc_prog)
+    assert not dump.contains("dup ")
+    assert not dump.contains("drop ")
+    assert not dump.contains("make_unique ")
+}
+
+test "insert_rc shares cleanup Drops on early returns with equal ownership state" {
+    let src = "fn f(c: i64) -> i64 \{\n    let a = [1]\n    let b = [2]\n    let d = [3]\n    if c == 0 \{ return a.len \}\n    if c == 1 \{ return b.len \}\n    if c == 2 \{ return d.len \}\n    return 0\n\}\nfn main() \{ let _ = f(1) \}\n"
+    let (_, rc_prog) = lower_own_rc(src)
+    let body = rc_prog.bodies[0]
+    let mut drop_a: i64 = 0
+    let mut drop_b: i64 = 0
+    let mut drop_d: i64 = 0
+    let mut bi = body.blocks_start
+    while bi < body.blocks_start + body.blocks_len {
+        for sid in rc_prog.blocks[bi].statements {
+            let st = rc_prog.statements[sid]
+            if st.kind == mir.StatementKind.Drop {
+                let name = rc_prog.locals[rc_prog.places[st.place].local].name
+                if name == "a" { drop_a += 1 }
+                if name == "b" { drop_b += 1 }
+                if name == "d" { drop_d += 1 }
+            }
+        }
+        bi += 1
+    }
+    assert drop_a == 1 and drop_b == 1 and drop_d == 1
+}

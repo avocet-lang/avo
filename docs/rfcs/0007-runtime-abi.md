@@ -4,7 +4,7 @@
 - **작성일**: 2026-12-30
 - **작성자**: Claude
 - **관련 문서**: [런타임 기호 목록](../design/runtime-symbols.md), [RFC-0002](0002-value-layout.md), [RFC-0003](0003-runtime-memory.md), [RFC-0004](0004-value-descriptors.md), [RFC-0006](0006-target-abi.md)
-- **구현 상태**: 완료 (`runtime/avo_rt.h`, `runtime/avo_ops.h`, `src/emit_c.avo`, `src/build.avo`). Windows 호스트에서는 실행하지 못했다.
+- **구현 상태**: 완료 (`runtime/avo_rt.h`, `runtime/avo_ops.h`, `src/codegen/emit_c.avo`, `src/build.avo`). Windows 호스트에서는 실행하지 못했다.
 
 ## 문제와 배경
 

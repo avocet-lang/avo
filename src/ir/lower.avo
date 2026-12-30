@@ -1,0 +1,3125 @@
+// HIR to MIR lowering. Each expression is evaluated into a typed temporary.
+use base.source
+use sema.types
+use syntax.ast
+use sema.hir
+use ir.mir
+use base.diag
+use ir.std_ops
+
+pub struct LowerResult {
+    pub program: mir.MirProgram
+    pub diagnostics: [diag.Diagnostic]
+}
+
+struct BodyPlan {
+    kind: mir.BodyKind
+    hir_id: i64
+    instance_id: i64
+    subst: [i64]
+    is_variant_ctor: bool
+    enum_def_id: i64
+    variant_idx: i64
+    closure_ty: i64
+}
+
+struct Lowerer {
+    h: hir.HirProgram
+    p: mir.MirProgram
+    diagnostics: [diag.Diagnostic]
+    reported: {str: bool}
+    plans: [BodyPlan]
+    fn_bodies: {str: i64}
+    const_bodies: {str: i64}
+    ctor_bodies: {str: i64}
+    trait_targets: {str: i64}
+    definitions: {i64: i64}
+    closure_seq: i64
+    body: i64
+    block: i64
+    pending_statements: [i64]
+    hir_locals_start: i64
+    hir_locals_len: i64
+    mir_locals_start: i64
+    use_local_map: bool
+    local_map: {i64: i64}
+    subst: [i64]
+    ended: bool
+    std_ids: {str: i64} // by the full name of the library function
+    scope_starts: [i64]
+    // Cleanup nodes of the open scopes, outermost first. A node ends the storage of a local
+    // (`cleanup_places`) or runs a deferred body (`cleanup_defers`, a HIR expression).
+    scope_nodes: [i64]
+    cleanup_ids: {i64: i64}
+    cleanup_places: [i64]
+    cleanup_defers: [i64]
+    cleanup_parents: [i64]
+    cleanup_blocks: [i64]
+    return_block: i64
+    return_place: i64
+    // Clauses of the body to check when it returns. `return_block` then stays open until they are lowered into it.
+    postconditions: [i64]
+    result_local: i64 // HIR local that stands for `return_place`, -1 outside postconditions
+    invariant_fns: {str: i64} // by the canonical name of the structs that have invariants
+}
+
+fn fn_key(id: i64, args: [i64]) -> str {
+    let mut parts: [str] = ["{id}"]
+    for a in args { parts.push("{a}") }
+    return parts.join(":")
+}
+
+fn substituted(c: mut Lowerer, ty: i64) -> i64 {
+    return types.type_substitute(c.p.types, ty, c.subst)
+}
+
+fn unsupported(c: mut Lowerer, what: str, span: source.Span) {
+    let key = "{span.file_id}:{span.start}:{span.end}:{what}"
+    if not c.reported.contains(key) {
+        c.reported[key] = true
+        c.diagnostics.push(diag.diag_error("E4017", "MIR lowering does not support {what}.", span, "unsupported construct"))
+    }
+}
+
+fn body_new(kind: mir.BodyKind, name: str, ret: i64, module: i64, instance: i64, count: i64, signature: i64, span: source.Span) -> mir.MirBody {
+    return mir.MirBody { signature: signature, kind: kind, instance_id: instance, module_id: module, file_id: span.file_id, param_count: count, capture_count: 0, locals_start: 0, locals_len: 0, blocks_start: 0, blocks_len: 0, name: name, ret_ty: ret, entry: -1, span: span }
+}
+
+fn plan_function(c: mut Lowerer, id: i64, instance: i64, args: [i64]) {
+    let f = c.h.fns[id]
+    let mut params: [i64] = []
+    let mut modes: [bool] = []
+    let mut i: i64 = 0
+    while i < f.params_len {
+        let param = c.h.fn_params[f.params_start + i]
+        params.push(types.type_substitute(c.p.types, param.ty, args))
+        modes.push(param.is_mut)
+        i += 1
+    }
+    let ret = types.type_substitute(c.p.types, f.ret_ty, args)
+    let sig_ty = types.type_fn(c.p.types, params, ret)
+    let sig = mir.add_signature(c.p, mir.MirSignature { ty: sig_ty, mut_params: modes })
+    let body = mir.add_body(c.p, body_new(mir.BodyKind.Function, f.name, ret, f.module_id, instance, f.params_len, sig, f.span))
+    c.plans.push(BodyPlan { kind: mir.BodyKind.Function, hir_id: id, instance_id: instance, subst: args, is_variant_ctor: false, enum_def_id: -1, variant_idx: -1, closure_ty: -1 })
+    c.fn_bodies[fn_key(id, args)] = body
+    if instance >= 0 { c.p.instance_bodies[instance] = body }
+}
+
+fn plan_const(c: mut Lowerer, co: hir.HirConst, args: [i64], instance: i64) {
+    let ty = types.type_substitute(c.p.types, co.ty, args)
+    let body = mir.add_body(c.p, body_new(mir.BodyKind.ConstInitializer, co.name, ty, co.module_id, instance, 0, -1, co.span))
+    c.const_bodies[fn_key(co.id, args)] = body
+    c.plans.push(BodyPlan { kind: mir.BodyKind.ConstInitializer, hir_id: co.id, instance_id: instance, subst: args, is_variant_ctor: false, enum_def_id: -1, variant_idx: -1, closure_ty: -1 })
+}
+
+fn init_plans(c: mut Lowerer) {
+    for _ in c.h.mono_instances { c.p.instance_bodies.push(-1) }
+    let mut i: i64 = 0
+    while i < c.h.fns.len {
+        let f = c.h.fns[i]
+        if f.gparams_count == 0 and f.impl_gparams_count == 0 { plan_function(c, i, -1, []) }
+        i += 1
+    }
+    for inst in c.h.mono_instances {
+        if inst.kind == hir.HirMonoKind.Fn {
+            let mut args: [i64] = []
+            i = 0
+            while i < inst.targs_len { args.push(c.h.id_pool[inst.targs_start + i]) i += 1 }
+            plan_function(c, inst.def_id, inst.id, args)
+        }
+    }
+    let function_count = c.plans.len
+    let mut const_heads: [i64] = []
+    let mut const_next: [i64] = []
+    for _ in c.h.fns { const_heads.push(-1) }
+    for co in c.h.consts {
+        if co.owner_fn >= 0 {
+            const_next.push(const_heads[co.owner_fn])
+            const_heads[co.owner_fn] = co.id
+        } else {
+            const_next.push(-1)
+            plan_const(c, co, [], -1)
+        }
+    }
+    i = 0
+    while i < function_count {
+        let plan = c.plans[i]
+        let mut const_id = const_heads[plan.hir_id]
+        while const_id >= 0 {
+            let co = c.h.consts[const_id]
+            plan_const(c, co, plan.subst, plan.instance_id)
+            const_id = const_next[const_id]
+        }
+        i += 1
+    }
+    for t in c.h.tests {
+        mir.add_body(c.p, body_new(mir.BodyKind.Test, t.name, types.TY_UNIT, t.module_id, -1, 0, -1, t.span))
+        c.plans.push(BodyPlan { kind: mir.BodyKind.Test, hir_id: t.id, instance_id: -1, subst: [], is_variant_ctor: false, enum_def_id: -1, variant_idx: -1, closure_ty: -1 })
+    }
+}
+
+fn add_block(c: mut Lowerer, span: source.Span) -> i64 {
+    return mir.add_block(c.p, mir.MirBlock { body: c.body, statements: [], terminator: -1, span: span })
+}
+
+fn emit_stmt(c: mut Lowerer, stmt: mir.MirStatement) {
+    let id = mir.add_statement(c.p, stmt)
+    c.pending_statements.push(id)
+}
+
+fn open_scope(c: mut Lowerer) {
+    c.scope_starts.push(c.scope_nodes.len)
+}
+
+// Opens a cleanup node under the innermost one. Equal nodes are shared: a deferred body that is
+// lowered for several exits then has one cleanup chain for the `return`s inside it.
+fn push_cleanup(c: mut Lowerer, place: i64, body_expr: i64) {
+    let parent = if c.scope_nodes.is_empty() { -1 } else { c.scope_nodes[c.scope_nodes.len - 1] }
+    let what = if body_expr >= 0 { 2 * body_expr + 1 } else { 2 * c.p.places[place].local }
+    let key = ((parent + 1) << 32) | what
+    let known = c.cleanup_ids.get(key) ?? -1
+    if known >= 0 {
+        c.scope_nodes.push(known)
+        return
+    }
+    let node = c.cleanup_places.len
+    c.cleanup_ids[key] = node
+    c.cleanup_places.push(place)
+    c.cleanup_defers.push(body_expr)
+    c.cleanup_parents.push(parent)
+    c.cleanup_blocks.push(-1)
+    c.scope_nodes.push(node)
+}
+
+fn register_scope_local(c: mut Lowerer, mir_local: i64, span: source.Span) {
+    let ty = c.p.locals[mir_local].ty
+    let pl = place_local(c, mir_local, ty, span)
+    emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.StorageLive, place: pl, value: -1, call: -1, span: span })
+    push_cleanup(c, pl, -1)
+}
+
+fn close_scope(c: mut Lowerer, span: source.Span) {
+    let start = c.scope_starts[c.scope_starts.len - 1]
+    while c.scope_nodes.len > start {
+        let node = c.scope_nodes[c.scope_nodes.len - 1]
+        let _ = c.scope_nodes.pop()
+        if not c.ended {
+            if c.cleanup_defers[node] >= 0 {
+                let _ = lower_expr(c, c.cleanup_defers[node])
+            } else {
+                // Storage marker identity is the local; the statement retains this occurrence's span.
+                emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: c.cleanup_places[node], value: -1, call: -1, span: span })
+            }
+        }
+    }
+    let _ = c.scope_starts.pop()
+}
+
+fn switch_block(c: mut Lowerer, blk: i64) {
+    c.block = blk
+    c.pending_statements = []
+    c.ended = false
+}
+
+fn terminate_full(c: mut Lowerer, term: mir.MirTerminator) -> i64 {
+    let tid = mir.add_terminator(c.p, term)
+    let mut block = c.p.blocks[c.block]
+    block.statements = c.pending_statements
+    block.terminator = tid
+    c.p.blocks[c.block] = block
+    c.pending_statements = []
+    c.ended = true
+    return tid
+}
+
+fn terminate(c: mut Lowerer, kind: mir.TerminatorKind, op: i64, span: source.Span) {
+    let _ = terminate_full(c, mir.MirTerminator { kind: kind, operand: op, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: span })
+}
+
+fn terminate_goto(c: mut Lowerer, target: i64, span: source.Span) -> i64 {
+    return terminate_full(c, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: target, target1: -1, text: "", trap_code: "", cases: [], span: span })
+}
+
+fn terminate_branch(c: mut Lowerer, cond: i64, true_bb: i64, false_bb: i64, span: source.Span) -> i64 {
+    return terminate_full(c, mir.MirTerminator { kind: mir.TerminatorKind.Branch, operand: cond, target0: true_bb, target1: false_bb, text: "", trap_code: "", cases: [], span: span })
+}
+
+fn terminate_switch(c: mut Lowerer, op: i64, cases: [i64], default_bb: i64, span: source.Span) {
+    let _ = terminate_full(c, mir.MirTerminator { kind: mir.TerminatorKind.Switch, operand: op, target0: default_bb, target1: -1, text: "", trap_code: "", cases: cases, span: span })
+}
+
+fn terminate_trap(c: mut Lowerer, code: str, message: str, op: i64, span: source.Span) -> i64 {
+    return terminate_full(c, mir.MirTerminator { kind: mir.TerminatorKind.Trap, operand: op, target0: -1, target1: -1, text: message, trap_code: code, cases: [], span: span })
+}
+
+fn place_local(c: mut Lowerer, local: i64, ty: i64, span: source.Span) -> i64 {
+    return mir.add_place(c.p, mir.MirPlace { local: local, projections: [], ty: ty, span: span })
+}
+
+fn temp(c: mut Lowerer, ty: i64, span: source.Span) -> i64 {
+    let id = mir.add_local(c.p, mir.MirLocal { body: c.body, name: "", ty: ty, origin: mir.LocalOrigin.Temp, is_mut: false, span: span })
+    return place_local(c, id, ty, span)
+}
+
+fn temp_mut(c: mut Lowerer, ty: i64, span: source.Span) -> i64 {
+    let id = mir.add_local(c.p, mir.MirLocal { body: c.body, name: "", ty: ty, origin: mir.LocalOrigin.Temp, is_mut: true, span: span })
+    return place_local(c, id, ty, span)
+}
+
+fn operand_place(c: mut Lowerer, place: i64, span: source.Span) -> i64 {
+    let p = c.p.places[place]
+    return mir.add_operand(c.p, mir.MirOperand { kind: mir.OperandKind.Copy, constant_kind: mir.ConstantKind.Unit, reference_id: -1, bool_value: false, ty: p.ty, place: place, text: "", span: span })
+}
+
+fn constant(c: mut Lowerer, kind: mir.ConstantKind, ty: i64, text: str, flag: bool, ref_id: i64, span: source.Span) -> i64 {
+    return mir.add_operand(c.p, mir.MirOperand { kind: mir.OperandKind.Constant, constant_kind: kind, reference_id: ref_id, bool_value: flag, ty: ty, place: -1, text: text, span: span })
+}
+
+fn make_value(kind: mir.RvalueKind, ty: i64, args: [i64], span: source.Span) -> mir.MirRvalue {
+    return mir.MirRvalue { kind: kind, ty: ty, operands: args, indices: [], unary_op: ast.UnaryOp.Not, binary_op: ast.BinaryOp.Add, checked: false, definition: -1, variant: -1, span: span }
+}
+
+fn assign(c: mut Lowerer, dest: i64, value: mir.MirRvalue) {
+    let id = mir.add_value(c.p, value)
+    emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.Assign, place: dest, value: id, call: -1, span: value.span })
+}
+
+fn materialize(c: mut Lowerer, value: mir.MirRvalue) -> i64 {
+    let dest = temp(c, value.ty, value.span)
+    assign(c, dest, value)
+    return operand_place(c, dest, value.span)
+}
+
+fn materialize_operand(c: mut Lowerer, op: i64, span: source.Span) -> i64 {
+    if op < 0 { return -1 }
+    let o = c.p.operands[op]
+    return materialize(c, make_value(mir.RvalueKind.Use, o.ty, [op], span))
+}
+
+fn shared_return(c: mut Lowerer, op: i64, span: source.Span) {
+    let ty = c.p.bodies[c.body].ret_ty
+    if ty != types.TY_UNIT and op < 0 {
+        terminate(c, mir.TerminatorKind.Unreachable, -1, span)
+        return
+    }
+    if c.return_block < 0 {
+        let mut ret_op: i64 = -1
+        if ty != types.TY_UNIT {
+            c.return_place = temp_mut(c, ty, span)
+            ret_op = operand_place(c, c.return_place, span)
+        }
+        if c.postconditions.is_empty() {
+            let tid = mir.add_terminator(c.p, mir.MirTerminator { kind: mir.TerminatorKind.Return, operand: ret_op, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: span })
+            c.return_block = mir.add_block(c.p, mir.MirBlock { body: c.body, statements: [], terminator: tid, span: span })
+        } else {
+            c.return_block = add_block(c, span)
+        }
+    }
+    if ty != types.TY_UNIT {
+        assign(c, c.return_place, make_value(mir.RvalueKind.Use, ty, [op], span))
+    }
+    let mut missing: [i64] = []
+    while not c.scope_nodes.is_empty() and c.cleanup_blocks[c.scope_nodes[c.scope_nodes.len - 1]] < 0 {
+        missing.push(c.scope_nodes[c.scope_nodes.len - 1])
+        let _ = c.scope_nodes.pop()
+    }
+    let saved_block = c.block
+    let saved_statements = c.pending_statements
+    let mut next = if c.scope_nodes.is_empty() { c.return_block } else { c.cleanup_blocks[c.scope_nodes[c.scope_nodes.len - 1]] }
+    while not missing.is_empty() {
+        let current = missing[missing.len - 1]
+        let _ = missing.pop()
+        let entry = add_block(c, span)
+        switch_block(c, entry)
+        if c.cleanup_defers[current] >= 0 {
+            // The scope stack holds exactly the nodes outside this one, so a `return` in the body
+            // replaces the result and continues with the remaining outer cleanups.
+            let _ = lower_expr(c, c.cleanup_defers[current])
+        } else {
+            emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: c.cleanup_places[current], value: -1, call: -1, span: span })
+        }
+        if not c.ended { let _ = terminate_goto(c, next, span) }
+        next = entry
+        c.cleanup_blocks[current] = entry
+        c.scope_nodes.push(current)
+    }
+    switch_block(c, saved_block)
+    c.pending_statements = saved_statements
+    let _ = terminate_goto(c, next, span)
+}
+
+fn local_place(c: mut Lowerer, hir_id: i64, ty: i64, span: source.Span) -> i64 {
+    if hir_id >= 0 and hir_id == c.result_local and not c.use_local_map { return place_local(c, c.p.places[c.return_place].local, ty, span) }
+    if c.use_local_map {
+        match c.local_map.get(hir_id) {
+            Some(mid) => return place_local(c, mid, ty, span)
+            none => {}
+        }
+        if hir_id < 0 or hir_id >= c.h.locals.len {
+            unsupported(c, "local reference outside its body", span)
+            return -1
+        }
+        let hloc = c.h.locals[hir_id]
+        let mid = mir.add_local(c.p, mir.MirLocal { body: c.body, name: hloc.name, ty: ty, origin: mir.LocalOrigin.Binding, is_mut: hloc.is_mut, span: hloc.span })
+        c.local_map[hir_id] = mid
+        return place_local(c, mid, ty, span)
+    }
+    if hir_id < c.hir_locals_start or hir_id >= c.hir_locals_start + c.hir_locals_len {
+        unsupported(c, "local reference outside its body", span)
+        return -1
+    }
+    return place_local(c, c.mir_locals_start + hir_id - c.hir_locals_start, ty, span)
+}
+
+fn def_id(c: mut Lowerer, ty: i64) -> i64 {
+    let known = c.definitions.get(ty) ?? -1
+    let entry = c.p.types.entries[ty]
+    if known >= 0 or entry.tag != types.TypeTag.Struct or entry.name != "std.arena.Id" { return known }
+    // `Id<T>` is a built-in generic record, so no collected instance brings its definition.
+    for st in c.h.structs {
+        if st.canonical_name == entry.name {
+            c.definitions[ty] = c.p.definitions.len
+            mir.copy_struct_definition(c.p, c.h, st.id, types.type_args_of(c.p.types, ty))
+            return c.p.definitions.len - 1
+        }
+    }
+    return -1
+}
+
+fn projection(c: mut Lowerer, base: i64, kind: mir.ProjectionKind, index: i64, ty: i64, definition: i64, variant: i64, span: source.Span) -> i64 {
+    let b = c.p.places[base]
+    let pr = mir.add_projection(c.p, mir.MirProjection { kind: kind, index: index, variant: variant, definition: definition, ty: ty, span: span })
+    let mut items = b.projections
+    items.push(pr)
+    return mir.add_place(c.p, mir.MirPlace { local: b.local, projections: items, ty: ty, span: span })
+}
+
+fn assign_to_binary_op(op: ast.AssignOp) -> ast.BinaryOp {
+    match op {
+        ast.AssignOp.AddAssign => return ast.BinaryOp.Add
+        ast.AssignOp.SubAssign => return ast.BinaryOp.Sub
+        ast.AssignOp.MulAssign => return ast.BinaryOp.Mul
+        ast.AssignOp.DivAssign => return ast.BinaryOp.Div
+        ast.AssignOp.ModAssign => return ast.BinaryOp.Mod
+        ast.AssignOp.BitAndAssign => return ast.BinaryOp.BitAnd
+        ast.AssignOp.BitXorAssign => return ast.BinaryOp.BitXor
+        ast.AssignOp.BitOrAssign => return ast.BinaryOp.BitOr
+        ast.AssignOp.ShlAssign => return ast.BinaryOp.Shl
+        ast.AssignOp.ShrAssign => return ast.BinaryOp.Shr
+        ast.AssignOp.Assign => return ast.BinaryOp.Add
+    }
+}
+
+fn int_bounds(ty: i64) -> (str, str) {
+    if ty == types.TY_I8 { return ("-128", "127") }
+    if ty == types.TY_I16 { return ("-32768", "32767") }
+    if ty == types.TY_I32 { return ("-2147483648", "2147483647") }
+    if ty == types.TY_I64 { return ("-9223372036854775808", "9223372036854775807") }
+    if ty == types.TY_U8 { return ("0", "255") }
+    if ty == types.TY_U16 { return ("0", "65535") }
+    if ty == types.TY_U32 { return ("0", "4294967295") }
+    return ("0", "18446744073709551615")
+}
+
+fn find_bracket_span(c: Lowerer, base_span: source.Span, idx_span: source.Span, fallback: source.Span) -> source.Span {
+    if base_span.file_id >= 0 and base_span.file_id < c.h.sources.len and base_span.file_id == idx_span.file_id {
+        let src = c.h.sources[base_span.file_id]
+        if base_span.end <= idx_span.start and idx_span.start <= src.content.len {
+            let gap = source.source_slice(src, base_span.end, idx_span.start)
+            match gap.find("[") {
+                Some(off) => return source.span_new(base_span.file_id, base_span.end + off, base_span.end + off + 1)
+                none => {}
+            }
+        }
+    }
+    return fallback
+}
+
+fn find_op_span(c: Lowerer, left_span: source.Span, right_span: source.Span, op_text: str, fallback: source.Span) -> source.Span {
+    if left_span.file_id >= 0 and left_span.file_id < c.h.sources.len and left_span.file_id == right_span.file_id {
+        let src = c.h.sources[left_span.file_id]
+        if left_span.end <= right_span.start and right_span.start <= src.content.len {
+            let gap = source.source_slice(src, left_span.end, right_span.start)
+            match gap.find(op_text) {
+                Some(off) => return source.span_new(left_span.file_id, left_span.end + off, left_span.end + off + op_text.len)
+                none => {}
+            }
+        }
+    }
+    return fallback
+}
+
+// Lowers a mutable place root-to-leaf, evaluating dynamic list indexes and map keys once left-to-right.
+fn lower_place(c: mut Lowerer, id: i64) -> i64 {
+    let e = c.h.exprs[id]
+    let ty = substituted(c, e.ty)
+    if types.type_contains_param(c.p.types, ty) or types.type_contains_error(c.p.types, ty) {
+        unsupported(c, "place with unresolved type", e.span)
+        scan_expr(c, id)
+        return -1
+    }
+    if e.kind == hir.HirExprKind.Local {
+        return local_place(c, e.sym_id, ty, e.span)
+    }
+    if e.kind == hir.HirExprKind.Field or e.kind == hir.HirExprKind.TupleIndex {
+        let base = lower_place(c, e.node0)
+        if c.ended or base < 0 { return -1 }
+        let bplace = c.p.places[base]
+        let kind = if e.kind == hir.HirExprKind.Field { mir.ProjectionKind.Field } else { mir.ProjectionKind.TupleIndex }
+        let definition = if e.kind == hir.HirExprKind.Field { def_id(c, bplace.ty) } else { -1 }
+        if kind == mir.ProjectionKind.Field and definition < 0 {
+            unsupported(c, "field of unsupported aggregate", e.span)
+            return -1
+        }
+        return projection(c, base, kind, e.extra_id, ty, definition, -1, e.span)
+    }
+    if e.kind == hir.HirExprKind.Index {
+        let base = lower_place(c, e.node0)
+        if c.ended { scan_expr(c, e.node1) return -1 }
+        let idx = lower_expr(c, e.node1)
+        if c.ended or base < 0 or idx < 0 { return -1 }
+        let kind = if e.flag { mir.ProjectionKind.MapKey } else { mir.ProjectionKind.ListIndex }
+        let proj_span = if e.flag { e.span } else { find_bracket_span(c, c.h.exprs[e.node0].span, c.h.exprs[e.node1].span, e.span) }
+        return projection(c, base, kind, idx, ty, -1, -1, proj_span)
+    }
+    unsupported(c, "non-place mutation target", e.span)
+    scan_expr(c, id)
+    return -1
+}
+
+fn lower_short_circuit(c: mut Lowerer, e: hir.HirExpr) -> i64 {
+    let lhs = lower_expr(c, e.node0)
+    if c.ended or lhs < 0 {
+        scan_expr(c, e.node1)
+        return -1
+    }
+    let res = temp(c, types.TY_BOOL, e.span)
+    let rhs_bb = add_block(c, c.h.exprs[e.node1].span)
+    let short_bb = add_block(c, e.span)
+    let join_bb = add_block(c, e.span)
+    let is_and = e.bop == ast.BinaryOp.And
+    if is_and {
+        let _ = terminate_branch(c, lhs, rhs_bb, short_bb, e.span)
+    } else {
+        let _ = terminate_branch(c, lhs, short_bb, rhs_bb, e.span)
+    }
+    switch_block(c, short_bb)
+    let short_val = constant(c, mir.ConstantKind.Bool, types.TY_BOOL, "", not is_and, -1, e.span)
+    assign(c, res, make_value(mir.RvalueKind.Use, types.TY_BOOL, [short_val], e.span))
+    let _ = terminate_goto(c, join_bb, e.span)
+
+    switch_block(c, rhs_bb)
+    let rhs = lower_expr(c, e.node1)
+    if not c.ended {
+        if rhs >= 0 { assign(c, res, make_value(mir.RvalueKind.Use, types.TY_BOOL, [rhs], e.span)) }
+        let _ = terminate_goto(c, join_bb, e.span)
+    }
+    switch_block(c, join_bb)
+    return operand_place(c, res, e.span)
+}
+
+fn lower_if(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
+    let cond = lower_expr(c, e.node0)
+    if c.ended or cond < 0 {
+        scan_block(c, e.node1)
+        if e.node2 >= 0 { scan_expr(c, e.node2) }
+        return -1
+    }
+    let then_bb = add_block(c, c.h.blocks[e.node1].span)
+    if e.node2 < 0 {
+        let join_bb = add_block(c, e.span)
+        let _ = terminate_branch(c, cond, then_bb, join_bb, e.span)
+        switch_block(c, then_bb)
+        let _ = lower_block(c, e.node1)
+        if not c.ended {
+            let _ = terminate_goto(c, join_bb, e.span)
+        }
+        switch_block(c, join_bb)
+        return materialize_operand(c, constant(c, mir.ConstantKind.Unit, types.TY_UNIT, "", false, -1, e.span), e.span)
+    }
+    let else_bb = add_block(c, c.h.exprs[e.node2].span)
+    let needs_val = ty != types.TY_UNIT and ty != types.TY_NEVER
+    let res = if needs_val { temp(c, ty, e.span) } else { -1 }
+    let _ = terminate_branch(c, cond, then_bb, else_bb, e.span)
+
+    switch_block(c, then_bb)
+    let tv = lower_block(c, e.node1)
+    let mut then_term: i64 = -1
+    if not c.ended {
+        if needs_val and tv >= 0 { assign(c, res, make_value(mir.RvalueKind.Use, ty, [tv], e.span)) }
+        then_term = terminate_goto(c, -1, e.span)
+    }
+
+    switch_block(c, else_bb)
+    let ev = lower_expr(c, e.node2)
+    let mut else_term: i64 = -1
+    if not c.ended {
+        if needs_val and ev >= 0 { assign(c, res, make_value(mir.RvalueKind.Use, ty, [ev], e.span)) }
+        else_term = terminate_goto(c, -1, e.span)
+    }
+
+    if then_term < 0 and else_term < 0 {
+        c.ended = true
+        return -1
+    }
+    let join_bb = add_block(c, e.span)
+    if then_term >= 0 {
+        let mut t = c.p.terminators[then_term]
+        t.target0 = join_bb
+        c.p.terminators[then_term] = t
+    }
+    if else_term >= 0 {
+        let mut t = c.p.terminators[else_term]
+        t.target0 = join_bb
+        c.p.terminators[else_term] = t
+    }
+    switch_block(c, join_bb)
+    if ty == types.TY_UNIT {
+        return materialize_operand(c, constant(c, mir.ConstantKind.Unit, types.TY_UNIT, "", false, -1, e.span), e.span)
+    }
+    if res >= 0 { return operand_place(c, res, e.span) }
+    return -1
+}
+
+fn lower_expr(c: mut Lowerer, id: i64) -> i64 {
+    let e = c.h.exprs[id]
+    let ty = substituted(c, e.ty)
+    if types.type_contains_param(c.p.types, ty) or types.type_contains_error(c.p.types, ty) {
+        unsupported(c, "expression with unresolved type", e.span)
+        scan_expr(c, id)
+        return -1
+    }
+    if e.kind == hir.HirExprKind.IntLit { return materialize_operand(c, constant(c, mir.ConstantKind.Int, ty, e.text, false, -1, e.span), e.span) }
+    if e.kind == hir.HirExprKind.FloatLit { return materialize_operand(c, constant(c, mir.ConstantKind.Float, ty, e.text, false, -1, e.span), e.span) }
+    if e.kind == hir.HirExprKind.StringLit { return materialize_operand(c, constant(c, mir.ConstantKind.String, ty, e.text, false, -1, e.span), e.span) }
+    if e.kind == hir.HirExprKind.BoolLit { return materialize_operand(c, constant(c, mir.ConstantKind.Bool, ty, "", e.flag, -1, e.span), e.span) }
+    if e.kind == hir.HirExprKind.UnitLit { return materialize_operand(c, constant(c, mir.ConstantKind.Unit, ty, "", false, -1, e.span), e.span) }
+    if e.kind == hir.HirExprKind.NoneLit { return materialize_operand(c, constant(c, mir.ConstantKind.None, ty, "", false, -1, e.span), e.span) }
+    if e.kind == hir.HirExprKind.ConstRef {
+        let co = c.h.consts[e.extra_id]
+        let args = if co.owner_fn >= 0 { c.subst } else { [] }
+        let body = match c.const_bodies.get(fn_key(e.extra_id, args)) { Some(id) => id none => -1 }
+        if body < 0 { unsupported(c, "unavailable constant instance", e.span) return -1 }
+        return materialize_operand(c, constant(c, mir.ConstantKind.ConstRef, ty, "", false, body, e.span), e.span)
+    }
+    if e.kind == hir.HirExprKind.Local {
+        let place = local_place(c, e.sym_id, ty, e.span)
+        if place < 0 { return -1 }
+        return materialize_operand(c, operand_place(c, place, e.span), e.span)
+    }
+    if e.kind == hir.HirExprKind.Field or e.kind == hir.HirExprKind.TupleIndex {
+        let base = lower_expr(c, e.node0)
+        if base < 0 { return -1 }
+        let op = c.p.operands[base]
+        let original = c.p.places[op.place]
+        let kind = if e.kind == hir.HirExprKind.Field { mir.ProjectionKind.Field } else { mir.ProjectionKind.TupleIndex }
+        let definition = if e.kind == hir.HirExprKind.Field { def_id(c, original.ty) } else { -1 }
+        if kind == mir.ProjectionKind.Field and definition < 0 { unsupported(c, "field of unsupported aggregate", e.span) return -1 }
+        let place = projection(c, op.place, kind, e.extra_id, ty, definition, -1, e.span)
+        return materialize_operand(c, operand_place(c, place, e.span), e.span)
+    }
+    if e.kind == hir.HirExprKind.Index {
+        let base = lower_expr(c, e.node0)
+        if c.ended { scan_expr(c, e.node1) return -1 }
+        let idx = lower_expr(c, e.node1)
+        if c.ended or base < 0 or idx < 0 { return -1 }
+        let op = c.p.operands[base]
+        let kind = if e.flag { mir.ProjectionKind.MapKey } else { mir.ProjectionKind.ListIndex }
+        let proj_span = if e.flag { e.span } else { find_bracket_span(c, c.h.exprs[e.node0].span, c.h.exprs[e.node1].span, e.span) }
+        let place = projection(c, op.place, kind, idx, ty, -1, -1, proj_span)
+        return materialize_operand(c, operand_place(c, place, proj_span), proj_span)
+    }
+    if e.kind == hir.HirExprKind.Coalesce { return lower_coalesce(c, e, ty) }
+    if e.kind == hir.HirExprKind.Try { return lower_try(c, e, ty) }
+    if e.kind == hir.HirExprKind.Match { return lower_match(c, e, ty) }
+    if e.kind == hir.HirExprKind.Len {
+        let operand = lower_expr(c, e.node0)
+        if c.ended or operand < 0 { return -1 }
+        return materialize(c, make_value(mir.RvalueKind.Len, ty, [operand], e.span))
+    }
+    if e.kind == hir.HirExprKind.If { return lower_if(c, e, ty) }
+    if e.kind == hir.HirExprKind.Return {
+        let op = if e.node0 >= 0 { lower_expr(c, e.node0) } else { -1 }
+        if not c.ended {
+            shared_return(c, op, e.span)
+        }
+        return -1
+    }
+    if e.kind == hir.HirExprKind.Some or e.kind == hir.HirExprKind.CoerceSome or e.kind == hir.HirExprKind.Ok or e.kind == hir.HirExprKind.Err or e.kind == hir.HirExprKind.Cast or e.kind == hir.HirExprKind.Unary {
+        if e.kind == hir.HirExprKind.Unary and e.uop == ast.UnaryOp.Await { scan_expr(c, id) return -1 }
+        let operand = lower_expr(c, e.node0)
+        if c.ended or operand < 0 { return -1 }
+        let mut kind = mir.RvalueKind.Some
+        if e.kind == hir.HirExprKind.Ok { kind = mir.RvalueKind.Ok }
+        if e.kind == hir.HirExprKind.Err { kind = mir.RvalueKind.Err }
+        if e.kind == hir.HirExprKind.Cast { kind = mir.RvalueKind.Cast }
+        if e.kind == hir.HirExprKind.Unary { kind = mir.RvalueKind.Unary }
+        let mut value = make_value(kind, ty, [operand], e.span)
+        value.unary_op = e.uop
+        value.checked = true
+        return materialize(c, value)
+    }
+    if e.kind == hir.HirExprKind.Binary {
+        if e.bop == ast.BinaryOp.And or e.bop == ast.BinaryOp.Or { return lower_short_circuit(c, e) }
+        if e.bop == ast.BinaryOp.Coalesce { scan_expr(c, id) return -1 }
+        let a = lower_expr(c, e.node0)
+        if c.ended { scan_expr(c, e.node1) return -1 }
+        let b = lower_expr(c, e.node1)
+        if c.ended or a < 0 or b < 0 { return -1 }
+        if types.type_is_time(c.p.types, ty) {
+            return call_with_operands(c, if e.bop == ast.BinaryOp.Add { std_ops.DURATION_ADD } else { std_ops.DURATION_SUB }, [a, b], ty, e.span)
+        }
+        let mut rv_span = e.span
+        if e.bop == ast.BinaryOp.Shl {
+            rv_span = find_op_span(c, c.h.exprs[e.node0].span, c.h.exprs[e.node1].span, "<<", e.span)
+        } else if e.bop == ast.BinaryOp.Shr {
+            rv_span = find_op_span(c, c.h.exprs[e.node0].span, c.h.exprs[e.node1].span, ">>", e.span)
+        } else if e.bop == ast.BinaryOp.Div or e.bop == ast.BinaryOp.Mod {
+            rv_span = c.h.exprs[e.node1].span
+        }
+        let mut value = make_value(mir.RvalueKind.Binary, ty, [a, b], rv_span)
+        value.binary_op = e.bop
+        value.checked = true
+        return materialize(c, value)
+    }
+    return lower_composite(c, id, e, ty)
+}
+
+fn lower_composite(c: mut Lowerer, id: i64, e: hir.HirExpr, ty: i64) -> i64 {
+    if e.kind == hir.HirExprKind.Block { return lower_block(c, e.node0) }
+    if e.kind == hir.HirExprKind.CallFn { return lower_direct_call(c, e, ty) }
+    if e.kind == hir.HirExprKind.CallTrait { return lower_trait_call(c, id, e, ty) }
+    if e.kind == hir.HirExprKind.CallIndirect { return lower_call_indirect(c, e, ty) }
+    if e.kind == hir.HirExprKind.FnRef { return lower_fn_ref(c, e, ty) }
+    if e.kind == hir.HirExprKind.Lambda { return lower_closure_lambda(c, id, e, ty) }
+    if e.kind == hir.HirExprKind.CallPrint { return lower_print(c, e) }
+    if e.kind == hir.HirExprKind.CallStd { return lower_std_call(c, id, e, ty) }
+    if e.kind == hir.HirExprKind.CallMethod { return if e.extra_id >= 0 { lower_direct_call(c, e, ty) } else { lower_builtin_method(c, id, e, ty) } }
+    if e.kind == hir.HirExprKind.StringInterp {
+        let mut args: [i64] = []
+        let mut indices: [i64] = []
+        let mut ok = true
+        let mut i: i64 = 0
+        while i < e.list0_len {
+            let part = c.h.string_parts[e.list0_start + i]
+            if part.is_expr {
+                let v = lower_expr(c, part.expr_id)
+                if c.ended {
+                    let mut rest = i + 1
+                    while rest < e.list0_len {
+                        let rp = c.h.string_parts[e.list0_start + rest]
+                        if rp.is_expr { scan_expr(c, rp.expr_id) }
+                        rest += 1
+                    }
+                    return -1
+                }
+                let format = parse_format(c, part.format_spec, part.span)
+                if v < 0 or format < 0 { ok = false } else {
+                    // The text of a duration follows the format like any other text.
+                    let is_time = types.type_is_time(c.p.types, c.p.operands[v].ty)
+                    args.push(if is_time { call_with_operands(c, std_ops.DURATION_TO_STR, [v], types.TY_STR, part.span) } else { v })
+                    indices.push(format)
+                }
+            } else {
+                let v = materialize_operand(c, constant(c, mir.ConstantKind.String, types.TY_STR, part.text, false, -1, part.span), part.span)
+                args.push(v)
+                indices.push(-1)
+            }
+            i += 1
+        }
+        if not ok { return -1 }
+        let mut val = make_value(mir.RvalueKind.Interpolate, ty, args, e.span)
+        val.indices = indices
+        return materialize(c, val)
+    }
+    let is_seq = e.kind == hir.HirExprKind.ListLit or e.kind == hir.HirExprKind.TupleLit or e.kind == hir.HirExprKind.EnumTuple
+    let is_struct = e.kind == hir.HirExprKind.StructLit or e.kind == hir.HirExprKind.EnumStruct
+    if is_seq or is_struct or e.kind == hir.HirExprKind.MapLit or e.kind == hir.HirExprKind.EnumUnit {
+        let mut args: [i64] = []
+        let mut indices: [i64] = []
+        let mut ok = true
+        let mut i: i64 = 0
+        while i < e.list0_len {
+            if is_seq {
+                let child = c.h.id_pool[e.list0_start + i]
+                let op = lower_expr(c, child)
+                if c.ended {
+                    let mut rest = i + 1
+                    while rest < e.list0_len { scan_expr(c, c.h.id_pool[e.list0_start + rest]) rest += 1 }
+                    return -1
+                }
+                if op < 0 { ok = false } else { args.push(op) indices.push(i) }
+            } else if is_struct {
+                let field = c.h.struct_inits[e.list0_start + i]
+                let op = lower_expr(c, field.val_expr)
+                if c.ended {
+                    let mut rest = i + 1
+                    while rest < e.list0_len { scan_expr(c, c.h.struct_inits[e.list0_start + rest].val_expr) rest += 1 }
+                    return -1
+                }
+                if op < 0 { ok = false } else { args.push(op) indices.push(field.field_idx) }
+            } else if e.kind == hir.HirExprKind.MapLit {
+                let entry = c.h.map_entries[e.list0_start + i]
+                let key = lower_expr(c, entry.key_expr)
+                if c.ended {
+                    scan_expr(c, entry.val_expr)
+                    let mut rest = i + 1
+                    while rest < e.list0_len {
+                        let re = c.h.map_entries[e.list0_start + rest]
+                        scan_expr(c, re.key_expr)
+                        scan_expr(c, re.val_expr)
+                        rest += 1
+                    }
+                    return -1
+                }
+                let value = lower_expr(c, entry.val_expr)
+                if c.ended {
+                    let mut rest = i + 1
+                    while rest < e.list0_len {
+                        let re = c.h.map_entries[e.list0_start + rest]
+                        scan_expr(c, re.key_expr)
+                        scan_expr(c, re.val_expr)
+                        rest += 1
+                    }
+                    return -1
+                }
+                if key < 0 or value < 0 { ok = false } else { args.push(key) args.push(value) }
+            }
+            i += 1
+        }
+        if not ok { return -1 }
+        let mut kind = mir.RvalueKind.Tuple
+        if e.kind == hir.HirExprKind.ListLit { kind = mir.RvalueKind.List }
+        if e.kind == hir.HirExprKind.MapLit { kind = mir.RvalueKind.Map }
+        if e.kind == hir.HirExprKind.StructLit { kind = mir.RvalueKind.Struct }
+        if e.kind == hir.HirExprKind.EnumTuple or e.kind == hir.HirExprKind.EnumUnit or e.kind == hir.HirExprKind.EnumStruct { kind = mir.RvalueKind.Enum }
+        let mut value = make_value(kind, ty, args, e.span)
+        value.indices = indices
+        if kind == mir.RvalueKind.Struct or kind == mir.RvalueKind.Enum {
+            value.definition = def_id(c, ty)
+            value.variant = e.node0
+            if value.definition < 0 { unsupported(c, "aggregate without a concrete definition", e.span) return -1 }
+        }
+        let made = materialize(c, value)
+        if kind == mir.RvalueKind.Struct { check_invariants(c, c.p.operands[made].place, e.span) }
+        return made
+    }
+    scan_expr(c, id)
+    return -1
+}
+
+fn lower_fn_ref(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
+    let fn_entry = c.p.types.entries[ty]
+    if fn_entry.tag != types.TypeTag.Fn {
+        unsupported(c, "non-function reference", e.span)
+        return -1
+    }
+    if e.flag {
+        // Enum tuple variant constructor (e.g. Msg.Add, Maybe<i64>.Just): wrap in a cached 0-capture closure body.
+        let enum_ty = fn_entry.arg0
+        let edef = def_id(c, enum_ty)
+        if edef < 0 {
+            unsupported(c, "variant constructor without concrete enum definition", e.span)
+            return -1
+        }
+        let key = "{enum_ty}:{e.node1}"
+        let body_id = match c.ctor_bodies.get(key) {
+            Some(bid) => bid
+            none => {
+                let mut modes: [bool] = []
+                let mut i: i64 = 0
+                while i < fn_entry.args_len { modes.push(false) i += 1 }
+                let sig = mir.add_signature(c.p, mir.MirSignature { ty: ty, mut_params: modes })
+                let cur_mod = c.p.bodies[c.body].module_id
+                let b = mir.MirBody {
+                    signature: sig,
+                    kind: mir.BodyKind.Closure,
+                    instance_id: -1,
+                    module_id: cur_mod,
+                    file_id: e.span.file_id,
+                    param_count: fn_entry.args_len,
+                    capture_count: 0,
+                    locals_start: 0,
+                    locals_len: 0,
+                    blocks_start: 0,
+                    blocks_len: 0,
+                    name: "{e.text}$ctor",
+                    ret_ty: enum_ty,
+                    entry: -1,
+                    span: e.span,
+                }
+                let nid = mir.add_body(c.p, b)
+                c.plans.push(BodyPlan {
+                    kind: mir.BodyKind.Closure,
+                    hir_id: -1,
+                    instance_id: -1,
+                    subst: [],
+                    is_variant_ctor: true,
+                    enum_def_id: edef,
+                    variant_idx: e.node1,
+                    closure_ty: ty,
+                })
+                c.ctor_bodies[key] = nid
+                nid
+            }
+        }
+        let mut rv = make_value(mir.RvalueKind.Closure, ty, [], e.span)
+        rv.definition = body_id
+        return materialize(c, rv)
+    }
+
+    let mut targs: [i64] = []
+    let mut i: i64 = 0
+    while i < e.targs_len {
+        targs.push(substituted(c, c.h.id_pool[e.targs_start + i]))
+        i += 1
+    }
+    let body = match c.fn_bodies.get(fn_key(e.extra_id, targs)) { Some(bid) => bid none => -1 }
+    if body < 0 {
+        unsupported(c, "unavailable function reference instance", e.span)
+        return -1
+    }
+    if has_mut_param(c.h, e.extra_id) {
+        unsupported(c, "function reference with mut parameter", e.span)
+        return -1
+    }
+    let mut rv = make_value(mir.RvalueKind.Closure, ty, [], e.span)
+    rv.definition = body
+    return materialize(c, rv)
+}
+
+fn has_mut_param(h: hir.HirProgram, id: i64) -> bool {
+    let f = h.fns[id]
+    for i in 0..f.params_len { if h.fn_params[f.params_start + i].is_mut { return true } }
+    return false
+}
+
+fn lower_closure_lambda(c: mut Lowerer, id: i64, e: hir.HirExpr, fn_ty: i64) -> i64 {
+    if e.extra_id == 1 {
+        unsupported(c, "task scope callback", e.span)
+        return -1
+    }
+    let fn_entry = c.p.types.entries[fn_ty]
+    if fn_entry.tag != types.TypeTag.Fn {
+        unsupported(c, "non-function lambda", e.span)
+        return -1
+    }
+    let user_params = fn_entry.args_len
+    let ret_ty = fn_entry.arg0
+    let mut cap_ops: [i64] = []
+    let mut i: i64 = 0
+    while i < e.captures_len {
+        let cid = c.h.id_pool[e.captures_start + i]
+        let hloc = c.h.locals[cid]
+        let cap_ty = substituted(c, hloc.ty)
+        let pl = local_place(c, cid, cap_ty, e.span)
+        if pl < 0 { return -1 }
+        cap_ops.push(materialize_operand(c, operand_place(c, pl, e.span), e.span))
+        i += 1
+    }
+    let mut modes: [bool] = []
+    i = 0
+    while i < user_params { modes.push(false) i += 1 }
+    let sig = mir.add_signature(c.p, mir.MirSignature { ty: fn_ty, mut_params: modes })
+    let cur_body = c.p.bodies[c.body]
+    let cname = "{cur_body.name}$closure${c.closure_seq}"
+    c.closure_seq += 1
+    let body_id = mir.add_body(c.p, mir.MirBody {
+        signature: sig,
+        kind: mir.BodyKind.Closure,
+        instance_id: -1,
+        module_id: cur_body.module_id,
+        file_id: e.span.file_id,
+        param_count: user_params + e.captures_len,
+        capture_count: e.captures_len,
+        locals_start: 0,
+        locals_len: 0,
+        blocks_start: 0,
+        blocks_len: 0,
+        name: cname,
+        ret_ty: ret_ty,
+        entry: -1,
+        span: e.span,
+    })
+    c.plans.push(BodyPlan {
+        kind: mir.BodyKind.Closure,
+        hir_id: id,
+        instance_id: -1,
+        subst: c.subst,
+        is_variant_ctor: false,
+        enum_def_id: -1,
+        variant_idx: -1,
+        closure_ty: fn_ty,
+    })
+    let mut rv = make_value(mir.RvalueKind.Closure, fn_ty, cap_ops, e.span)
+    rv.definition = body_id
+    return materialize(c, rv)
+}
+
+fn emit_indirect_call(c: mut Lowerer, callee_op: i64, arg_ops: [i64], ret_ty: i64, span: source.Span) -> i64 {
+    let callee_ty = c.p.operands[callee_op].ty
+    let mut modes: [bool] = []
+    let mut call_args: [i64] = []
+    for aop in arg_ops {
+        modes.push(false)
+        call_args.push(mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: aop, span: span }))
+    }
+    let sig = mir.add_signature(c.p, mir.MirSignature { ty: callee_ty, mut_params: modes })
+    let dest = temp(c, ret_ty, span)
+    let call = mir.add_call(c.p, mir.MirCall { signature: sig, callee_kind: mir.CalleeKind.Indirect, callee: callee_op, args: call_args, span: span })
+    emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.Call, place: dest, value: -1, call: call, span: span })
+    return operand_place(c, dest, span)
+}
+
+fn lower_call_indirect(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
+    let callee_op = lower_expr(c, e.node0)
+    if c.ended or callee_op < 0 {
+        let mut rest: i64 = 0
+        while rest < e.list0_len { scan_expr(c, c.h.id_pool[e.list0_start + rest]) rest += 1 }
+        return -1
+    }
+    let mut arg_ops: [i64] = []
+    let mut valid = true
+    let mut i: i64 = 0
+    while i < e.list0_len {
+        let child = c.h.id_pool[e.list0_start + i]
+        let op = lower_expr(c, child)
+        if c.ended {
+            let mut rest = i + 1
+            while rest < e.list0_len { scan_expr(c, c.h.id_pool[e.list0_start + rest]) rest += 1 }
+            return -1
+        }
+        if op < 0 { valid = false } else { arg_ops.push(op) }
+        i += 1
+    }
+    if not valid { return -1 }
+    return emit_indirect_call(c, callee_op, arg_ops, ty, e.span)
+}
+
+// Calls a function or method of the program. A receiver is the first argument.
+fn lower_call(c: mut Lowerer, e: hir.HirExpr, ty: i64, fn_id: i64, targs: [i64]) -> i64 {
+    let mut children: [i64] = []
+    if e.kind != hir.HirExprKind.CallFn { children.push(e.node0) }
+    let mut i: i64 = 0
+    while i < e.list0_len { children.push(c.h.id_pool[e.list0_start + i]) i += 1 }
+    let f = c.h.fns[fn_id]
+    let mut args: [i64] = []
+    let mut valid = true
+    i = 0
+    while i < children.len {
+        let child = children[i]
+        let is_mut = c.h.fn_params[f.params_start + i].is_mut
+        let id = if is_mut { lower_place(c, child) } else { lower_expr(c, child) }
+        if c.ended {
+            i += 1
+            while i < children.len { scan_expr(c, children[i]) i += 1 }
+            return -1
+        }
+        if id < 0 { valid = false }
+        let kind = if is_mut { mir.CallArgumentKind.MutPlace } else { mir.CallArgumentKind.Value }
+        args.push(mir.add_call_argument(c.p, mir.MirCallArgument { kind: kind, id: id, span: c.h.exprs[child].span }))
+        i += 1
+    }
+    let body = c.fn_bodies.get(fn_key(fn_id, targs)) ?? -1
+    if body < 0 { unsupported(c, "unavailable function instance", e.span) return -1 }
+    if not valid { return -1 }
+    let dest = temp(c, ty, e.span)
+    let call = mir.add_call(c.p, mir.MirCall { signature: c.p.bodies[body].signature, callee_kind: mir.CalleeKind.DirectBody, callee: body, args: args, span: e.span })
+    emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.Call, place: dest, value: -1, call: call, span: e.span })
+    if c.invariant_fns.len > 0 {
+        for arg in args {
+            let a = c.p.call_arguments[arg]
+            if a.kind == mir.CallArgumentKind.MutPlace { check_owner(c, a.id, a.span) }
+        }
+    }
+    return operand_place(c, dest, e.span)
+}
+
+// The struct at `place` has been made or changed: evaluates its invariants.
+fn check_invariants(c: mut Lowerer, place: i64, span: source.Span) {
+    let ty = c.p.places[place].ty
+    let id = c.invariant_fns.get(c.p.types.entries[ty].name) ?? -1
+    if id < 0 or c.p.types.entries[ty].tag != types.TypeTag.Struct { return }
+    let body = c.fn_bodies.get(fn_key(id, types.type_args_of(c.p.types, ty))) ?? -1
+    if body < 0 {
+        unsupported(c, "unavailable function instance", span)
+        return
+    }
+    let arg = mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: operand_place(c, place, span), span: span })
+    let text = temp(c, types.TY_STR, span)
+    let call = mir.add_call(c.p, mir.MirCall { signature: c.p.bodies[body].signature, callee_kind: mir.CalleeKind.DirectBody, callee: body, args: [arg], span: span })
+    emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.Call, place: text, value: -1, call: call, span: span })
+    let size = materialize(c, make_value(mir.RvalueKind.Len, types.TY_I64, [operand_place(c, text, span)], span))
+    let none_violated = mir.add_switch_case(c.p, mir.MirSwitchCase { constant: constant(c, mir.ConstantKind.Int, types.TY_I64, "0", false, -1, span), target: add_block(c, span) })
+    let ok_bb = c.p.switch_cases[none_violated].target
+    let fail_bb = add_block(c, span)
+    terminate_switch(c, size, [none_violated], fail_bb, span)
+    switch_block(c, fail_bb)
+    let _ = terminate_trap(c, "E3014", "Invariant of '{types.type_display(c.p.types, ty)}' failed", operand_place(c, text, span), span)
+    switch_block(c, ok_bb)
+}
+
+// A field was assigned or passed as a `mut` argument: evaluates the invariants of the struct that it belongs to.
+fn check_owner(c: mut Lowerer, place: i64, span: source.Span) {
+    if c.invariant_fns.len == 0 { return }
+    let p = c.p.places[place]
+    if p.projections.is_empty() or c.p.projections[p.projections[p.projections.len - 1]].kind != mir.ProjectionKind.Field { return }
+    let outer = p.projections.len - 1
+    let ty = if outer == 0 { c.p.locals[p.local].ty } else { c.p.projections[p.projections[outer - 1]].ty }
+    if not c.invariant_fns.contains(c.p.types.entries[ty].name) { return }
+    let owner = mir.add_place(c.p, mir.MirPlace { local: p.local, projections: p.projections.slice(0, outer), ty: ty, span: span })
+    check_invariants(c, owner, span)
+}
+
+fn lower_direct_call(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
+    let mut targs: [i64] = []
+    let mut i: i64 = 0
+    while i < e.targs_len {
+        targs.push(substituted(c, c.h.id_pool[e.targs_start + i]))
+        i += 1
+    }
+    return lower_call(c, e, ty, e.extra_id, targs)
+}
+
+// The type arguments of this instance make the receiver concrete, which selects the implementation.
+fn lower_trait_call(c: mut Lowerer, id: i64, e: hir.HirExpr, ty: i64) -> i64 {
+    let recv_ty = substituted(c, c.h.exprs[e.node0].ty)
+    let found = c.trait_targets.get("{id}:{recv_ty}") ?? -1
+    if found < 0 {
+        unsupported(c, "trait call without a known implementation", e.span)
+        return -1
+    }
+    let target = c.h.trait_targets[found]
+    let mut targs: [i64] = []
+    let mut i: i64 = 0
+    while i < target.targs_len { targs.push(c.h.id_pool[target.targs_start + i]) i += 1 }
+    return lower_call(c, e, ty, target.fn_id, targs)
+}
+
+fn lower_print(c: mut Lowerer, e: hir.HirExpr) -> i64 {
+    let op = lower_expr(c, e.node0)
+    if op < 0 { return -1 }
+    let operand = c.p.operands[op]
+    let sig_ty = types.type_fn(c.p.types, [operand.ty], types.TY_UNIT)
+    let sig = mir.add_signature(c.p, mir.MirSignature { ty: sig_ty, mut_params: [false] })
+    let builtin_id = if e.flag { 1 } else { 0 }
+    let builtin = mir.add_callable_def(c.p, mir.MirCallableDef { kind: mir.CalleeKind.Builtin, id: builtin_id, signature: sig })
+    let arg = mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: op, span: e.span })
+    let call = mir.add_call(c.p, mir.MirCall { signature: sig, callee_kind: mir.CalleeKind.Builtin, callee: builtin, args: [arg], span: e.span })
+    let dest = temp(c, types.TY_UNIT, e.span)
+    emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.Call, place: dest, value: -1, call: call, span: e.span })
+    return operand_place(c, dest, e.span)
+}
+
+// --- Built-in call emission, Coalesce (??/unwrap_or), and inline closure adapters ---
+
+fn emit_builtin_call(c: mut Lowerer, builtin_id: i64, param_tys: [i64], mut_modes: [bool], call_args: [i64], ret_ty: i64, span: source.Span) -> i64 {
+    let sig_ty = types.type_fn(c.p.types, param_tys, ret_ty)
+    let sig = mir.add_signature(c.p, mir.MirSignature { ty: sig_ty, mut_params: mut_modes })
+    let bdef = mir.add_callable_def(c.p, mir.MirCallableDef { kind: mir.CalleeKind.Builtin, id: builtin_id, signature: sig })
+    let call = mir.add_call(c.p, mir.MirCall { signature: sig, callee_kind: mir.CalleeKind.Builtin, callee: bdef, args: call_args, span: span })
+    let dest = temp(c, ret_ty, span)
+    emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.Call, place: dest, value: -1, call: call, span: span })
+    return operand_place(c, dest, span)
+}
+
+fn emit_list_push(c: mut Lowerer, list_place: i64, elem_op: i64, span: source.Span) {
+    let list_ty = c.p.places[list_place].ty
+    let elem_ty = c.p.operands[elem_op].ty
+    let a0 = mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.MutPlace, id: list_place, span: span })
+    let a1 = mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: elem_op, span: span })
+    let _ = emit_builtin_call(c, mir.BUILTIN_LIST_PUSH, [list_ty, elem_ty], [true, false], [a0, a1], types.TY_UNIT, span)
+}
+
+// The operation of a library call, or -1 if this compiler does not translate it.
+fn std_call_id(c: Lowerer, name: str) -> i64 {
+    return match name {
+        "std.math.sqrt" => mir.BUILTIN_FLOAT_SQRT
+        "std.arena.Pool.new" => mir.BUILTIN_POOL_NEW
+        "std.arena.Pool.with_capacity" => mir.BUILTIN_POOL_WITH_CAPACITY
+        _ => c.std_ids.get(name) ?? -1
+    }
+}
+
+// Lowers `len` expressions from the ID pool as the last arguments of a built-in call. False if the code after them is unreachable or one is unsupported.
+fn lower_builtin_args(c: mut Lowerer, start: i64, len: i64, param_tys: mut [i64], mut_modes: mut [bool], call_args: mut [i64]) -> bool {
+    let mut i: i64 = 0
+    while i < len {
+        let aid = c.h.id_pool[start + i]
+        let aop = lower_expr(c, aid)
+        if c.ended or aop < 0 {
+            let mut rest = i + 1
+            while rest < len { scan_expr(c, c.h.id_pool[start + rest]) rest += 1 }
+            return false
+        }
+        param_tys.push(c.p.operands[aop].ty)
+        mut_modes.push(false)
+        call_args.push(mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: aop, span: c.h.exprs[aid].span }))
+        i += 1
+    }
+    return true
+}
+
+fn lower_std_call(c: mut Lowerer, id: i64, e: hir.HirExpr, ty: i64) -> i64 {
+    let builtin = std_call_id(c, e.text)
+    if builtin < 0 {
+        scan_expr(c, id)
+        return -1
+    }
+    let mut param_tys: [i64] = []
+    let mut mut_modes: [bool] = []
+    let mut call_args: [i64] = []
+    if not lower_builtin_args(c, e.list0_start, e.list0_len, param_tys, mut_modes, call_args) { return -1 }
+    let result = emit_builtin_call(c, builtin, param_tys, mut_modes, call_args, ty, e.span)
+    if builtin != std_ops.PROCESS_EXIT { return result }
+    terminate(c, mir.TerminatorKind.Unreachable, -1, e.span)
+    return -1
+}
+
+// A built-in call whose arguments are operands that are computed already.
+fn call_with_operands(c: mut Lowerer, builtin: i64, operands: [i64], ty: i64, span: source.Span) -> i64 {
+    let mut param_tys: [i64] = []
+    let mut mut_modes: [bool] = []
+    let mut call_args: [i64] = []
+    for op in operands {
+        param_tys.push(c.p.operands[op].ty)
+        mut_modes.push(false)
+        call_args.push(mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: op, span: span }))
+    }
+    return emit_builtin_call(c, builtin, param_tys, mut_modes, call_args, ty, span)
+}
+
+fn lower_coalesce(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
+    let lhs = lower_expr(c, e.node0)
+    if c.ended or lhs < 0 {
+        scan_expr(c, e.node1)
+        return -1
+    }
+    let lhs_op = c.p.operands[lhs]
+    let discr = materialize(c, make_value(mir.RvalueKind.Discriminant, types.TY_I64, [lhs], e.span))
+    let ok_tag = if e.flag { "0" } else { "1" }
+    let tag_const = constant(c, mir.ConstantKind.Int, types.TY_I64, ok_tag, false, -1, e.span)
+    let mut cmp = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [discr, tag_const], e.span)
+    cmp.binary_op = ast.BinaryOp.Eq
+    let has_val = materialize(c, cmp)
+
+    let ok_bb = add_block(c, e.span)
+    let fallback_bb = add_block(c, c.h.exprs[e.node1].span)
+    let res = temp(c, ty, e.span)
+    let _ = terminate_branch(c, has_val, ok_bb, fallback_bb, e.span)
+
+    switch_block(c, ok_bb)
+    let proj_kind = if e.flag { mir.ProjectionKind.ResultOkPayload } else { mir.ProjectionKind.OptionalPayload }
+    let pay_place = projection(c, lhs_op.place, proj_kind, 0, ty, -1, -1, e.span)
+    let pay_op = materialize_operand(c, operand_place(c, pay_place, e.span), e.span)
+    assign(c, res, make_value(mir.RvalueKind.Use, ty, [pay_op], e.span))
+    let ok_term = terminate_goto(c, -1, e.span)
+
+    switch_block(c, fallback_bb)
+    let rhs = lower_expr(c, e.node1)
+    let mut fb_term: i64 = -1
+    if not c.ended {
+        if rhs >= 0 { assign(c, res, make_value(mir.RvalueKind.Use, ty, [rhs], e.span)) }
+        fb_term = terminate_goto(c, -1, e.span)
+    }
+
+    let join_bb = add_block(c, e.span)
+    let mut ot = c.p.terminators[ok_term]
+    ot.target0 = join_bb
+    c.p.terminators[ok_term] = ot
+    if fb_term >= 0 {
+        let mut ft = c.p.terminators[fb_term]
+        ft.target0 = join_bb
+        c.p.terminators[fb_term] = ft
+    }
+    switch_block(c, join_bb)
+    return operand_place(c, res, e.span)
+}
+
+fn is_inline_or_direct_fnref(c: Lowerer, cb_expr_id: i64) -> bool {
+    let cb = c.h.exprs[cb_expr_id]
+    if cb.kind == hir.HirExprKind.Lambda and cb.flag { return true }
+    if cb.kind == hir.HirExprKind.FnRef and not cb.flag { return true }
+    return false
+}
+
+// `?` continues with the payload of `Some` or `Ok`. `none` and `Err` leave the function like a `return`.
+fn lower_try(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
+    let operand = lower_expr(c, e.node0)
+    if c.ended or operand < 0 { return -1 }
+    let source_op = c.p.operands[operand]
+    let ret_ty = c.p.bodies[c.body].ret_ty
+    let is_result = types.type_is_result(c.p.types, source_op.ty)
+    if if is_result { not types.type_is_result(c.p.types, ret_ty) } else { not types.type_is_option(c.p.types, ret_ty) } {
+        unsupported(c, "'?' in a function or closure that returns another kind of value", e.span)
+        return -1
+    }
+    let tag = materialize(c, make_value(mir.RvalueKind.Discriminant, types.TY_I64, [operand], e.span))
+    let go_bb = add_block(c, e.span)
+    let leave_bb = add_block(c, e.span)
+    let go_case = mir.add_switch_case(c.p, mir.MirSwitchCase { constant: constant(c, mir.ConstantKind.Int, types.TY_I64, if is_result { "0" } else { "1" }, false, -1, e.span), target: go_bb })
+    terminate_switch(c, tag, [go_case], leave_bb, e.span)
+
+    switch_block(c, leave_bb)
+    let mut left = make_value(mir.RvalueKind.None, ret_ty, [], e.span)
+    if is_result {
+        let (_, err_ty) = types.type_unwrap_result(c.p.types, source_op.ty) ?? (types.TY_ERROR, types.TY_ERROR)
+        let err = projection(c, source_op.place, mir.ProjectionKind.ResultErrPayload, 0, err_ty, -1, -1, e.span)
+        left = make_value(mir.RvalueKind.Err, ret_ty, [materialize_operand(c, operand_place(c, err, e.span), e.span)], e.span)
+    }
+    shared_return(c, materialize(c, left), e.span)
+
+    switch_block(c, go_bb)
+    let kind = if is_result { mir.ProjectionKind.ResultOkPayload } else { mir.ProjectionKind.OptionalPayload }
+    let payload = projection(c, source_op.place, kind, 0, ty, -1, -1, e.span)
+    return materialize_operand(c, operand_place(c, payload, e.span), e.span)
+}
+
+// --- Patterns and `match` ---
+
+// Arms are tried in source order. Consecutive arms whose pattern asks for a tag or an integer form a run that starts
+// with one switch: a case enters the first arm for its key, and an arm that does not match goes on with the next arm of
+// the run that has the same key, or behind the run. Every arm is lowered once, and an arm that nothing leads to is left
+// out, so the size of the result is proportional to the size of the patterns and bodies.
+struct MatchPlan {
+    keys: [str]        // per arm: the tag or integer that the whole pattern asks for, "" if it is not one of these
+    runs: [i64]        // per arm: its run
+    next_same: [i64]   // per arm: the next arm of the run with the same key, or -1
+    is_first: [bool]   // per arm: no earlier arm of the run has the same key
+    arm_blocks: [i64]  // created when something leads there
+    run_starts: [i64]
+    run_blocks: [i64]  // created when something leads there
+    dead_block: i64    // behind the last run, which the exhaustiveness check rules out
+}
+
+fn pattern_key(pat: hir.HirPat) -> str {
+    match pat.kind {
+        hir.HirPatKind.IntLit => return types.type_int_literal_decimal(pat.text)
+        hir.HirPatKind.BoolLit => return if pat.flag { "1" } else { "0" }
+        hir.HirPatKind.NoneLit => return "0"
+        hir.HirPatKind.Some => return "1"
+        hir.HirPatKind.Ok => return "0"
+        hir.HirPatKind.Err => return "1"
+        hir.HirPatKind.EnumUnit => return "{pat.variant_idx}"
+        hir.HirPatKind.EnumTuple => return "{pat.variant_idx}"
+        hir.HirPatKind.EnumStruct => return "{pat.variant_idx}"
+        _ => return ""
+    }
+}
+
+fn plan_match(c: Lowerer, e: hir.HirExpr) -> MatchPlan {
+    let mut m = MatchPlan { keys: [], runs: [], next_same: [], is_first: [], arm_blocks: [], run_starts: [], run_blocks: [], dead_block: -1 }
+    let mut last: {str: i64} = {:}
+    let mut i: i64 = 0
+    while i < e.list0_len {
+        let key = pattern_key(c.h.pats[c.h.match_arms[e.list0_start + i].pat_id])
+        if i == 0 or key == "" or m.keys[i - 1] == "" {
+            m.run_starts.push(i)
+            m.run_blocks.push(-1)
+            last = {:}
+        }
+        let before = last.get(key) ?? -1
+        if before >= 0 { m.next_same[before] = i }
+        last[key] = i
+        m.keys.push(key)
+        m.runs.push(m.run_starts.len - 1)
+        m.next_same.push(-1)
+        m.is_first.push(before < 0)
+        m.arm_blocks.push(-1)
+        i += 1
+    }
+    return m
+}
+
+fn arm_block(c: mut Lowerer, m: mut MatchPlan, arm: i64, span: source.Span) -> i64 {
+    if m.arm_blocks[arm] < 0 { m.arm_blocks[arm] = add_block(c, span) }
+    return m.arm_blocks[arm]
+}
+
+fn block_behind_run(c: mut Lowerer, m: mut MatchPlan, run: i64, span: source.Span) -> i64 {
+    if run + 1 < m.run_starts.len {
+        if m.run_blocks[run + 1] < 0 { m.run_blocks[run + 1] = add_block(c, span) }
+        return m.run_blocks[run + 1]
+    }
+    if m.dead_block < 0 {
+        let tid = mir.add_terminator(c.p, mir.MirTerminator { kind: mir.TerminatorKind.Unreachable, operand: -1, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: span })
+        m.dead_block = mir.add_block(c.p, mir.MirBlock { body: c.body, statements: [], terminator: tid, span: span })
+    }
+    return m.dead_block
+}
+
+fn block_after_failure(c: mut Lowerer, m: mut MatchPlan, arm: i64, span: source.Span) -> i64 {
+    if m.next_same[arm] >= 0 { return arm_block(c, m, m.next_same[arm], span) }
+    return block_behind_run(c, m, m.runs[arm], span)
+}
+
+// Number of different keys that a value of the type can have, 0 for integers.
+fn key_count(c: mut Lowerer, ty: i64) -> i64 {
+    if types.type_is_int(ty) { return 0 }
+    if c.p.types.entries[ty].tag == types.TypeTag.Enum { return c.p.definitions[def_id(c, ty)].variants_len }
+    return 2
+}
+
+// Leaves the current block for the block of the value's key.
+fn switch_on_key(c: mut Lowerer, place: i64, keys: [str], targets: [i64], default_bb: i64, span: source.Span) {
+    let ty = c.p.places[place].ty
+    let mut op = operand_place(c, place, span)
+    if ty == types.TY_BOOL {
+        let mut yes = default_bb
+        let mut no = default_bb
+        let mut i: i64 = 0
+        while i < keys.len {
+            if keys[i] == "1" { yes = targets[i] } else { no = targets[i] }
+            i += 1
+        }
+        let _ = terminate_branch(c, op, yes, no, span)
+        return
+    }
+    if not types.type_is_int(ty) { op = materialize(c, make_value(mir.RvalueKind.Discriminant, types.TY_I64, [op], span)) }
+    let key_ty = c.p.operands[op].ty
+    let mut cases: [i64] = []
+    let mut i: i64 = 0
+    while i < keys.len {
+        cases.push(mir.add_switch_case(c.p, mir.MirSwitchCase { constant: constant(c, mir.ConstantKind.Int, key_ty, keys[i], false, -1, span), target: targets[i] }))
+        i += 1
+    }
+    terminate_switch(c, op, cases, default_bb, span)
+}
+
+fn lower_run_switch(c: mut Lowerer, m: mut MatchPlan, run: i64, place: i64, span: source.Span) {
+    let mut keys: [str] = []
+    let mut targets: [i64] = []
+    let end = if run + 1 < m.run_starts.len { m.run_starts[run + 1] } else { m.keys.len }
+    let mut arm = m.run_starts[run]
+    while arm < end {
+        if m.is_first[arm] {
+            keys.push(m.keys[arm])
+            targets.push(arm_block(c, m, arm, span))
+        }
+        arm += 1
+    }
+    let mut default_bb: i64 = -1
+    if keys.len == key_count(c, c.p.places[place].ty) {
+        // Every key has an arm, so the last one needs no test.
+        default_bb = targets[targets.len - 1]
+        let _ = keys.pop()
+        let _ = targets.pop()
+        if keys.is_empty() {
+            let _ = terminate_goto(c, default_bb, span)
+            return
+        }
+    } else { default_bb = block_behind_run(c, m, run, span) }
+    switch_on_key(c, place, keys, targets, default_bb, span)
+}
+
+fn pattern_part_count(pat: hir.HirPat) -> i64 {
+    match pat.kind {
+        hir.HirPatKind.Some => return 1
+        hir.HirPatKind.Ok => return 1
+        hir.HirPatKind.Err => return 1
+        hir.HirPatKind.Tuple => return pat.list_len
+        hir.HirPatKind.EnumTuple => return pat.list_len
+        hir.HirPatKind.EnumStruct => return pat.list_len
+        _ => return 0
+    }
+}
+
+fn pattern_part(c: Lowerer, pat: hir.HirPat, i: i64) -> i64 {
+    if pat.kind == hir.HirPatKind.Tuple or pat.kind == hir.HirPatKind.EnumTuple { return c.h.id_pool[pat.list_start + i] }
+    if pat.kind == hir.HirPatKind.EnumStruct { return c.h.field_pats[pat.list_start + i].pat_id }
+    return pat.node0
+}
+
+fn pattern_part_place(c: mut Lowerer, pat: hir.HirPat, place: i64, i: i64) -> i64 {
+    let part = c.h.pats[pattern_part(c, pat, i)]
+    let ty = substituted(c, part.ty)
+    match pat.kind {
+        hir.HirPatKind.Some => return projection(c, place, mir.ProjectionKind.OptionalPayload, 0, ty, -1, -1, part.span)
+        hir.HirPatKind.Ok => return projection(c, place, mir.ProjectionKind.ResultOkPayload, 0, ty, -1, -1, part.span)
+        hir.HirPatKind.Err => return projection(c, place, mir.ProjectionKind.ResultErrPayload, 0, ty, -1, -1, part.span)
+        hir.HirPatKind.Tuple => return projection(c, place, mir.ProjectionKind.TupleIndex, i, ty, -1, -1, part.span)
+        _ => {
+            let index = if pat.kind == hir.HirPatKind.EnumStruct { c.h.field_pats[pat.list_start + i].field_idx } else { i }
+            let definition = def_id(c, c.p.places[place].ty)
+            return projection(c, place, mir.ProjectionKind.EnumPayload, index, ty, definition, pat.variant_idx, part.span)
+        }
+    }
+}
+
+fn pattern_is_open(c: Lowerer, id: i64) -> bool {
+    let kind = c.h.pats[id].kind
+    return kind == hir.HirPatKind.Wildcard or kind == hir.HirPatKind.Binding
+}
+
+// Continues in the current block if the value at `place` matches; `known` says that its key was tested already.
+fn lower_pattern_tests(c: mut Lowerer, m: mut MatchPlan, arm: i64, id: i64, place: i64, known: bool) {
+    let pat = c.h.pats[id]
+    let is_text = pat.kind == hir.HirPatKind.StringLit or pat.kind == hir.HirPatKind.FloatLit
+    let key = pattern_key(pat)
+    if is_text or (key != "" and not known and key_count(c, c.p.places[place].ty) != 1) {
+        let match_bb = add_block(c, pat.span)
+        let fail_bb = block_after_failure(c, m, arm, pat.span)
+        if is_text {
+            let ty = c.p.places[place].ty
+            let kind = if ty == types.TY_STR { mir.ConstantKind.String } else { mir.ConstantKind.Float }
+            let expected = constant(c, kind, ty, pat.text, false, -1, pat.span)
+            let mut equal = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, place, pat.span), expected], pat.span)
+            equal.binary_op = ast.BinaryOp.Eq
+            let _ = terminate_branch(c, materialize(c, equal), match_bb, fail_bb, pat.span)
+        } else { switch_on_key(c, place, [key], [match_bb], fail_bb, pat.span) }
+        switch_block(c, match_bb)
+    }
+    let parts = pattern_part_count(pat)
+    let mut i: i64 = 0
+    while i < parts {
+        let part = pattern_part(c, pat, i)
+        if not pattern_is_open(c, part) { lower_pattern_tests(c, m, arm, part, pattern_part_place(c, pat, place, i), false) }
+        i += 1
+    }
+}
+
+// Declares the names of a pattern that is known to match.
+fn lower_bindings(c: mut Lowerer, id: i64, place: i64) {
+    let pat = c.h.pats[id]
+    if pat.kind == hir.HirPatKind.Binding {
+        let ty = substituted(c, pat.ty)
+        let dest = local_place(c, pat.local_id, ty, pat.span)
+        if dest >= 0 {
+            register_scope_local(c, c.p.places[dest].local, pat.span)
+            assign(c, dest, make_value(mir.RvalueKind.Use, ty, [operand_place(c, place, pat.span)], pat.span))
+        }
+        return
+    }
+    let parts = pattern_part_count(pat)
+    let mut i: i64 = 0
+    while i < parts {
+        let part = pattern_part(c, pat, i)
+        if c.h.pats[part].kind != hir.HirPatKind.Wildcard { lower_bindings(c, part, pattern_part_place(c, pat, place, i)) }
+        i += 1
+    }
+}
+
+fn scan_arms(c: mut Lowerer, e: hir.HirExpr) {
+    let mut i: i64 = 0
+    while i < e.list0_len {
+        let arm = c.h.match_arms[e.list0_start + i]
+        scan_expr(c, arm.guard_expr)
+        scan_expr(c, arm.body_expr)
+        i += 1
+    }
+}
+
+fn lower_match(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
+    let value = lower_expr(c, e.node0)
+    if c.ended or value < 0 {
+        scan_arms(c, e)
+        return -1
+    }
+    let place = c.p.operands[value].place
+    let mut m = plan_match(c, e)
+    let needs_val = ty != types.TY_UNIT and ty != types.TY_NEVER
+    let res = if needs_val { temp(c, ty, e.span) } else { -1 }
+    let mut exits: [i64] = []
+    let mut i: i64 = 0
+    while i < e.list0_len {
+        let arm = c.h.match_arms[e.list0_start + i]
+        let run = m.runs[i]
+        let has_switch = m.keys[i] != ""
+        if i == m.run_starts[run] and (run == 0 or m.run_blocks[run] >= 0) {
+            if run > 0 { switch_block(c, m.run_blocks[run]) }
+            if has_switch { lower_run_switch(c, m, run, place, e.span) } else { m.arm_blocks[i] = c.block }
+        }
+        if m.arm_blocks[i] < 0 {
+            // Earlier arms take every value.
+            scan_expr(c, arm.guard_expr)
+            scan_expr(c, arm.body_expr)
+        } else {
+            if has_switch { switch_block(c, m.arm_blocks[i]) }
+            lower_pattern_tests(c, m, i, arm.pat_id, place, has_switch)
+            open_scope(c)
+            lower_bindings(c, arm.pat_id, place)
+            if arm.guard_expr >= 0 { lower_guard(c, m, i, arm.guard_expr) }
+            if c.ended { scan_expr(c, arm.body_expr) } else {
+                let v = lower_expr(c, arm.body_expr)
+                if not c.ended and needs_val and v >= 0 { assign(c, res, make_value(mir.RvalueKind.Use, ty, [v], e.span)) }
+            }
+            close_scope(c, arm.span)
+            if not c.ended { exits.push(terminate_goto(c, -1, e.span)) }
+        }
+        i += 1
+    }
+    if exits.is_empty() {
+        c.ended = true
+        return -1
+    }
+    let join_bb = add_block(c, e.span)
+    for exit in exits {
+        let mut t = c.p.terminators[exit]
+        t.target0 = join_bb
+        c.p.terminators[exit] = t
+    }
+    switch_block(c, join_bb)
+    if ty == types.TY_UNIT { return materialize_operand(c, constant(c, mir.ConstantKind.Unit, types.TY_UNIT, "", false, -1, e.span), e.span) }
+    return if needs_val { operand_place(c, res, e.span) } else { -1 }
+}
+
+// The guard sees the names of the pattern. Their storage ends before the next arm is tried.
+fn lower_guard(c: mut Lowerer, m: mut MatchPlan, arm: i64, guard: i64) {
+    let span = c.h.exprs[guard].span
+    let cond = lower_expr(c, guard)
+    if c.ended or cond < 0 { return }
+    let body_bb = add_block(c, span)
+    let mut fail_bb = block_after_failure(c, m, arm, span)
+    let start = c.scope_starts[c.scope_starts.len - 1]
+    if c.scope_nodes.len == start {
+        let _ = terminate_branch(c, cond, body_bb, fail_bb, span)
+    } else {
+        let next = fail_bb
+        fail_bb = add_block(c, span)
+        let _ = terminate_branch(c, cond, body_bb, fail_bb, span)
+        switch_block(c, fail_bb)
+        let mut i = c.scope_nodes.len - 1
+        while i >= start {
+            emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: c.cleanup_places[c.scope_nodes[i]], value: -1, call: -1, span: span })
+            i -= 1
+        }
+        let _ = terminate_goto(c, next, span)
+    }
+    switch_block(c, body_bb)
+}
+
+// Applies an inline Lambda, direct FnRef, or pre-evaluated first-class closure operand to arguments.
+fn lower_apply_callback(c: mut Lowerer, cb_expr_id: i64, cb_op: i64, arg_ops: [i64], ret_ty: i64, span: source.Span) -> i64 {
+    if cb_op >= 0 {
+        return emit_indirect_call(c, cb_op, arg_ops, ret_ty, span)
+    }
+    let cb = c.h.exprs[cb_expr_id]
+    if cb.kind == hir.HirExprKind.Lambda {
+        open_scope(c)
+        let mut i: i64 = 0
+        while i < cb.list0_len and i < arg_ops.len {
+            let lid = c.h.id_pool[cb.list0_start + i]
+            let aop = arg_ops[i]
+            let aty = c.p.operands[aop].ty
+            let pl = local_place(c, lid, aty, cb.span)
+            if pl >= 0 {
+                register_scope_local(c, c.p.places[pl].local, cb.span)
+                assign(c, pl, make_value(mir.RvalueKind.Use, aty, [aop], cb.span))
+            }
+            i += 1
+        }
+        let res = lower_expr(c, cb.node0)
+        close_scope(c, cb.span)
+        return res
+    }
+    if cb.kind == hir.HirExprKind.FnRef and not cb.flag {
+        let mut targs: [i64] = []
+        let mut i: i64 = 0
+        while i < cb.targs_len {
+            targs.push(substituted(c, c.h.id_pool[cb.targs_start + i]))
+            i += 1
+        }
+        let body = match c.fn_bodies.get(fn_key(cb.extra_id, targs)) { Some(bid) => bid none => -1 }
+        if body < 0 {
+            unsupported(c, "unavailable callback function instance", cb.span)
+            return -1
+        }
+        let mut call_args: [i64] = []
+        for aop in arg_ops {
+            call_args.push(mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: aop, span: span }))
+        }
+        let b = c.p.bodies[body]
+        let dest = temp(c, ret_ty, span)
+        let call = mir.add_call(c.p, mir.MirCall { signature: b.signature, callee_kind: mir.CalleeKind.DirectBody, callee: body, args: call_args, span: span })
+        emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.Call, place: dest, value: -1, call: call, span: span })
+        return operand_place(c, dest, span)
+    }
+    unsupported(c, "indirect closure in method call", cb.span)
+    return -1
+}
+
+fn lookup_regular_builtin_id(c: Lowerer, recv_ty: i64, method: str) -> (i64, bool) {
+    if types.type_is_time(c.p.types, recv_ty) { return (std_ops.method_id(c.p.types.entries[recv_ty].name, method), false) }
+    if recv_ty == types.TY_STR {
+        if method == "is_empty" { return (mir.BUILTIN_STR_IS_EMPTY, false) }
+        if method == "contains" { return (mir.BUILTIN_STR_CONTAINS, false) }
+        if method == "starts_with" { return (mir.BUILTIN_STR_STARTS_WITH, false) }
+        if method == "ends_with" { return (mir.BUILTIN_STR_ENDS_WITH, false) }
+        if method == "find" { return (mir.BUILTIN_STR_FIND, false) }
+        if method == "trim" { return (mir.BUILTIN_STR_TRIM, false) }
+        if method == "trim_start" { return (mir.BUILTIN_STR_TRIM_START, false) }
+        if method == "trim_end" { return (mir.BUILTIN_STR_TRIM_END, false) }
+        if method == "to_upper" { return (mir.BUILTIN_STR_TO_UPPER, false) }
+        if method == "to_lower" { return (mir.BUILTIN_STR_TO_LOWER, false) }
+        if method == "replace" { return (mir.BUILTIN_STR_REPLACE, false) }
+        if method == "repeat" { return (mir.BUILTIN_STR_REPEAT, false) }
+        if method == "split" { return (mir.BUILTIN_STR_SPLIT, false) }
+        if method == "lines" { return (mir.BUILTIN_STR_LINES, false) }
+        if method == "chars" { return (mir.BUILTIN_STR_CHARS, false) }
+        if method == "slice" { return (mir.BUILTIN_STR_SLICE, false) }
+        if method == "compare" { return (mir.BUILTIN_STR_COMPARE, false) }
+        if method == "parse_int" { return (mir.BUILTIN_STR_PARSE_INT, false) }
+        if method == "parse_float" { return (mir.BUILTIN_STR_PARSE_FLOAT, false) }
+        if method == "pad_left" { return (mir.BUILTIN_STR_PAD_LEFT, false) }
+        if method == "pad_right" { return (mir.BUILTIN_STR_PAD_RIGHT, false) }
+        return (-1, false)
+    }
+    if recv_ty == types.TY_BOOL {
+        if method == "to_str" { return (mir.BUILTIN_NUM_TO_STR, false) }
+        return (-1, false)
+    }
+    if types.type_is_numeric(recv_ty) {
+        if method == "to_str" { return (mir.BUILTIN_NUM_TO_STR, false) }
+        if method == "abs" { return (mir.BUILTIN_NUM_ABS, false) }
+        if method == "min" { return (mir.BUILTIN_NUM_MIN, false) }
+        if method == "max" { return (mir.BUILTIN_NUM_MAX, false) }
+        if method == "clamp" { return (mir.BUILTIN_NUM_CLAMP, false) }
+        if types.type_is_float(recv_ty) {
+            if method == "to_fixed" { return (mir.BUILTIN_FLOAT_TO_FIXED, false) }
+            if method == "sqrt" { return (mir.BUILTIN_FLOAT_SQRT, false) }
+        }
+        return (-1, false)
+    }
+    if types.type_is_list(c.p.types, recv_ty) {
+        if method == "is_empty" { return (mir.BUILTIN_LIST_IS_EMPTY, false) }
+        if method == "push" { return (mir.BUILTIN_LIST_PUSH, true) }
+        if method == "pop" { return (mir.BUILTIN_LIST_POP, true) }
+        if method == "insert" { return (mir.BUILTIN_LIST_INSERT, true) }
+        if method == "remove" { return (mir.BUILTIN_LIST_REMOVE, true) }
+        if method == "clear" { return (mir.BUILTIN_LIST_CLEAR, true) }
+        if method == "get" { return (mir.BUILTIN_LIST_GET, false) }
+        if method == "first" { return (mir.BUILTIN_LIST_FIRST, false) }
+        if method == "last" { return (mir.BUILTIN_LIST_LAST, false) }
+        if method == "contains" { return (mir.BUILTIN_LIST_CONTAINS, false) }
+        if method == "index_of" { return (mir.BUILTIN_LIST_INDEX_OF, false) }
+        if method == "slice" { return (mir.BUILTIN_LIST_SLICE, false) }
+        if method == "concat" { return (mir.BUILTIN_LIST_CONCAT, false) }
+        if method == "reversed" { return (mir.BUILTIN_LIST_REVERSED, false) }
+        if method == "sorted" { return (mir.BUILTIN_LIST_SORTED, false) }
+        if method == "sum" { return (mir.BUILTIN_LIST_SUM, false) }
+        if method == "min" { return (mir.BUILTIN_LIST_MIN, false) }
+        if method == "max" { return (mir.BUILTIN_LIST_MAX, false) }
+        if method == "join" { return (mir.BUILTIN_LIST_JOIN, false) }
+        if method == "enumerate" { return (mir.BUILTIN_LIST_ENUMERATE, false) }
+        return (-1, false)
+    }
+    if types.type_is_map(c.p.types, recv_ty) {
+        if method == "contains" { return (mir.BUILTIN_MAP_CONTAINS, false) }
+        if method == "get" { return (mir.BUILTIN_MAP_GET, false) }
+        if method == "remove" { return (mir.BUILTIN_MAP_REMOVE, true) }
+        if method == "keys" { return (mir.BUILTIN_MAP_KEYS, false) }
+        if method == "enumerate" { return (mir.BUILTIN_MAP_ENUMERATE, false) }
+        return (-1, false)
+    }
+    if types.type_is_pool(c.p.types, recv_ty) {
+        if method == "insert" { return (mir.BUILTIN_POOL_INSERT, true) }
+        if method == "get" { return (mir.BUILTIN_POOL_GET, false) }
+        if method == "set" { return (mir.BUILTIN_POOL_SET, true) }
+        if method == "remove" { return (mir.BUILTIN_POOL_REMOVE, true) }
+        if method == "contains" { return (mir.BUILTIN_POOL_CONTAINS, false) }
+        if method == "is_empty" { return (mir.BUILTIN_POOL_IS_EMPTY, false) }
+        if method == "clear" { return (mir.BUILTIN_POOL_CLEAR, true) }
+        return (-1, false)
+    }
+    return (-1, false)
+}
+
+fn is_supported_builtin_method_hir(c: mut Lowerer, e: hir.HirExpr) -> bool {
+    if e.extra_id >= 0 { return false }
+    if e.text == "clone" or e.text == "range_enumerate" { return true }
+    if e.node0 < 0 or e.node0 >= c.h.exprs.len { return false }
+    let recv_ty = substituted(c, c.h.exprs[e.node0].ty)
+    if types.type_contains_error(c.p.types, recv_ty) or types.type_contains_param(c.p.types, recv_ty) { return false }
+    let (bid, _) = lookup_regular_builtin_id(c, recv_ty, e.text)
+    if bid >= 0 { return true }
+    if types.type_is_pool(c.p.types, recv_ty) and e.text == "len" { return true }
+    if types.type_is_option(c.p.types, recv_ty) and e.text == "map" and e.list0_len == 1 {
+        return true
+    }
+    if types.type_is_result(c.p.types, recv_ty) and (e.text == "map" or e.text == "map_err") and e.list0_len == 1 {
+        return true
+    }
+    if types.type_is_list(c.p.types, recv_ty) {
+        if (e.text == "map" or e.text == "filter" or e.text == "any" or e.text == "all" or e.text == "count" or e.text == "find" or e.text == "sort_by") and e.list0_len == 1 {
+            return true
+        }
+        if e.text == "fold" and e.list0_len == 2 {
+            return true
+        }
+    }
+    return false
+}
+
+fn lower_option_result_map(c: mut Lowerer, e: hir.HirExpr, recv_ty: i64, out_ty: i64) -> i64 {
+    let cb_id = c.h.id_pool[e.list0_start]
+    let recv = lower_expr(c, e.node0)
+    if c.ended or recv < 0 {
+        scan_expr(c, cb_id)
+        return -1
+    }
+    let cb_op = if is_inline_or_direct_fnref(c, cb_id) { -1 } else { lower_expr(c, cb_id) }
+    if c.ended or (not is_inline_or_direct_fnref(c, cb_id) and cb_op < 0) { return -1 }
+    let recv_place = c.p.operands[recv].place
+    let discr = materialize(c, make_value(mir.RvalueKind.Discriminant, types.TY_I64, [recv], e.span))
+    let res = temp(c, out_ty, e.span)
+
+    if types.type_is_option(c.p.types, recv_ty) {
+        let in_inner = types.type_unwrap_option(c.p.types, recv_ty) ?? types.TY_ERROR
+        let out_inner = types.type_unwrap_option(c.p.types, out_ty) ?? types.TY_ERROR
+        let one_c = constant(c, mir.ConstantKind.Int, types.TY_I64, "1", false, -1, e.span)
+        let mut cmp = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [discr, one_c], e.span)
+        cmp.binary_op = ast.BinaryOp.Eq
+        let is_some = materialize(c, cmp)
+        let some_bb = add_block(c, e.span)
+        let none_bb = add_block(c, e.span)
+        let join_bb = add_block(c, e.span)
+        let _ = terminate_branch(c, is_some, some_bb, none_bb, e.span)
+
+        switch_block(c, some_bb)
+        let pay_pl = projection(c, recv_place, mir.ProjectionKind.OptionalPayload, 0, in_inner, -1, -1, e.span)
+        let pay_op = materialize_operand(c, operand_place(c, pay_pl, e.span), e.span)
+        let mapped = lower_apply_callback(c, cb_id, cb_op, [pay_op], out_inner, e.span)
+        if not c.ended and mapped >= 0 {
+            assign(c, res, make_value(mir.RvalueKind.Some, out_ty, [mapped], e.span))
+            let _ = terminate_goto(c, join_bb, e.span)
+        }
+
+        switch_block(c, none_bb)
+        assign(c, res, make_value(mir.RvalueKind.None, out_ty, [], e.span))
+        let _ = terminate_goto(c, join_bb, e.span)
+
+        switch_block(c, join_bb)
+        return operand_place(c, res, e.span)
+    }
+
+    // Result.map / Result.map_err
+    let (in_ok, in_err) = types.type_unwrap_result(c.p.types, recv_ty) ?? (types.TY_ERROR, types.TY_ERROR)
+    let (out_ok, out_err) = types.type_unwrap_result(c.p.types, out_ty) ?? (types.TY_ERROR, types.TY_ERROR)
+    let is_map_err = e.text == "map_err"
+    let zero_c = constant(c, mir.ConstantKind.Int, types.TY_I64, "0", false, -1, e.span)
+    let mut cmp = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [discr, zero_c], e.span)
+    cmp.binary_op = ast.BinaryOp.Eq
+    let is_ok = materialize(c, cmp)
+    let ok_bb = add_block(c, e.span)
+    let err_bb = add_block(c, e.span)
+    let join_bb = add_block(c, e.span)
+    let _ = terminate_branch(c, is_ok, ok_bb, err_bb, e.span)
+
+    switch_block(c, ok_bb)
+    let ok_pl = projection(c, recv_place, mir.ProjectionKind.ResultOkPayload, 0, in_ok, -1, -1, e.span)
+    let ok_op = materialize_operand(c, operand_place(c, ok_pl, e.span), e.span)
+    if is_map_err {
+        assign(c, res, make_value(mir.RvalueKind.Ok, out_ty, [ok_op], e.span))
+        let _ = terminate_goto(c, join_bb, e.span)
+    } else {
+        let mapped = lower_apply_callback(c, cb_id, cb_op, [ok_op], out_ok, e.span)
+        if not c.ended and mapped >= 0 {
+            assign(c, res, make_value(mir.RvalueKind.Ok, out_ty, [mapped], e.span))
+            let _ = terminate_goto(c, join_bb, e.span)
+        }
+    }
+
+    switch_block(c, err_bb)
+    let err_pl = projection(c, recv_place, mir.ProjectionKind.ResultErrPayload, 0, in_err, -1, -1, e.span)
+    let err_op = materialize_operand(c, operand_place(c, err_pl, e.span), e.span)
+    if is_map_err {
+        let mapped = lower_apply_callback(c, cb_id, cb_op, [err_op], out_err, e.span)
+        if not c.ended and mapped >= 0 {
+            assign(c, res, make_value(mir.RvalueKind.Err, out_ty, [mapped], e.span))
+            let _ = terminate_goto(c, join_bb, e.span)
+        }
+    } else {
+        assign(c, res, make_value(mir.RvalueKind.Err, out_ty, [err_op], e.span))
+        let _ = terminate_goto(c, join_bb, e.span)
+    }
+
+    switch_block(c, join_bb)
+    return operand_place(c, res, e.span)
+}
+
+fn lower_list_adapter(c: mut Lowerer, e: hir.HirExpr, recv_ty: i64, out_ty: i64) -> i64 {
+    let elem_ty = types.type_unwrap_list(c.p.types, recv_ty) ?? types.TY_ERROR
+    let cb_idx = if e.text == "fold" { 1 } else { 0 }
+    let cb_id = c.h.id_pool[e.list0_start + cb_idx]
+    let xs_op = lower_expr(c, e.node0)
+    if c.ended or xs_op < 0 {
+        if e.text == "fold" { scan_expr(c, c.h.id_pool[e.list0_start]) }
+        scan_expr(c, cb_id)
+        return -1
+    }
+    let xs_place = c.p.operands[xs_op].place
+    let len_op = materialize(c, make_value(mir.RvalueKind.Len, types.TY_I64, [xs_op], e.span))
+    let zero_op = constant(c, mir.ConstantKind.Int, types.TY_I64, "0", false, -1, e.span)
+    let one_op = constant(c, mir.ConstantKind.Int, types.TY_I64, "1", false, -1, e.span)
+
+    if e.text == "sort_by" {
+        let cb_op = if is_inline_or_direct_fnref(c, cb_id) { -1 } else { lower_expr(c, cb_id) }
+        if c.ended or (not is_inline_or_direct_fnref(c, cb_id) and cb_op < 0) { return -1 }
+        return lower_list_sort_by(c, xs_op, len_op, elem_ty, recv_ty, cb_id, cb_op, e.span)
+    }
+
+    let acc_place = temp_mut(c, out_ty, e.span)
+    if e.text == "fold" {
+        let init_op = lower_expr(c, c.h.id_pool[e.list0_start])
+        if c.ended or init_op < 0 {
+            scan_expr(c, cb_id)
+            return -1
+        }
+        assign(c, acc_place, make_value(mir.RvalueKind.Use, out_ty, [init_op], e.span))
+    } else if e.text == "map" or e.text == "filter" {
+        assign(c, acc_place, make_value(mir.RvalueKind.List, out_ty, [], e.span))
+    } else if e.text == "any" {
+        assign(c, acc_place, make_value(mir.RvalueKind.Use, types.TY_BOOL, [constant(c, mir.ConstantKind.Bool, types.TY_BOOL, "", false, -1, e.span)], e.span))
+    } else if e.text == "all" {
+        assign(c, acc_place, make_value(mir.RvalueKind.Use, types.TY_BOOL, [constant(c, mir.ConstantKind.Bool, types.TY_BOOL, "", true, -1, e.span)], e.span))
+    } else if e.text == "count" {
+        assign(c, acc_place, make_value(mir.RvalueKind.Use, types.TY_I64, [zero_op], e.span))
+    } else if e.text == "find" {
+        assign(c, acc_place, make_value(mir.RvalueKind.None, out_ty, [], e.span))
+    }
+    let cb_op = if is_inline_or_direct_fnref(c, cb_id) { -1 } else { lower_expr(c, cb_id) }
+    if c.ended or (not is_inline_or_direct_fnref(c, cb_id) and cb_op < 0) { return -1 }
+
+    let idx_place = temp_mut(c, types.TY_I64, e.span)
+    assign(c, idx_place, make_value(mir.RvalueKind.Use, types.TY_I64, [zero_op], e.span))
+    let head_bb = add_block(c, e.span)
+    let body_bb = add_block(c, e.span)
+    let exit_bb = add_block(c, e.span)
+    let _ = terminate_goto(c, head_bb, e.span)
+
+    switch_block(c, head_bb)
+    let mut cmp = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, idx_place, e.span), len_op], e.span)
+    cmp.binary_op = ast.BinaryOp.Lt
+    let cond = materialize(c, cmp)
+    let _ = terminate_branch(c, cond, body_bb, exit_bb, e.span)
+
+    switch_block(c, body_bb)
+    let idx_snap = materialize_operand(c, operand_place(c, idx_place, e.span), e.span)
+    let el_pl = projection(c, xs_place, mir.ProjectionKind.ListIndex, idx_snap, elem_ty, -1, -1, e.span)
+    let el_op = materialize_operand(c, operand_place(c, el_pl, e.span), e.span)
+
+    if e.text == "map" {
+        let out_elem = types.type_unwrap_list(c.p.types, out_ty) ?? types.TY_ERROR
+        let mapped = lower_apply_callback(c, cb_id, cb_op, [el_op], out_elem, e.span)
+        if not c.ended and mapped >= 0 { emit_list_push(c, acc_place, mapped, e.span) }
+    } else if e.text == "fold" {
+        let cur_acc = materialize_operand(c, operand_place(c, acc_place, e.span), e.span)
+        let next_acc = lower_apply_callback(c, cb_id, cb_op, [cur_acc, el_op], out_ty, e.span)
+        if not c.ended and next_acc >= 0 {
+            assign(c, acc_place, make_value(mir.RvalueKind.Use, out_ty, [next_acc], e.span))
+        }
+    } else {
+        let pred = lower_apply_callback(c, cb_id, cb_op, [el_op], types.TY_BOOL, e.span)
+        if not c.ended and pred >= 0 {
+            let hit_bb = add_block(c, e.span)
+            let cont_bb = add_block(c, e.span)
+            if e.text == "all" {
+                let _ = terminate_branch(c, pred, cont_bb, hit_bb, e.span)
+            } else {
+                let _ = terminate_branch(c, pred, hit_bb, cont_bb, e.span)
+            }
+            switch_block(c, hit_bb)
+            if e.text == "filter" {
+                emit_list_push(c, acc_place, el_op, e.span)
+                let _ = terminate_goto(c, cont_bb, e.span)
+            } else if e.text == "count" {
+                let mut add1 = make_value(mir.RvalueKind.Binary, types.TY_I64, [operand_place(c, acc_place, e.span), one_op], e.span)
+                add1.binary_op = ast.BinaryOp.Add
+                add1.checked = true
+                let inc = materialize(c, add1)
+                assign(c, acc_place, make_value(mir.RvalueKind.Use, types.TY_I64, [inc], e.span))
+                let _ = terminate_goto(c, cont_bb, e.span)
+            } else if e.text == "any" {
+                assign(c, acc_place, make_value(mir.RvalueKind.Use, types.TY_BOOL, [constant(c, mir.ConstantKind.Bool, types.TY_BOOL, "", true, -1, e.span)], e.span))
+                let _ = terminate_goto(c, exit_bb, e.span)
+            } else if e.text == "all" {
+                assign(c, acc_place, make_value(mir.RvalueKind.Use, types.TY_BOOL, [constant(c, mir.ConstantKind.Bool, types.TY_BOOL, "", false, -1, e.span)], e.span))
+                let _ = terminate_goto(c, exit_bb, e.span)
+            } else if e.text == "find" {
+                assign(c, acc_place, make_value(mir.RvalueKind.Some, out_ty, [el_op], e.span))
+                let _ = terminate_goto(c, exit_bb, e.span)
+            }
+            switch_block(c, cont_bb)
+        }
+    }
+
+    if not c.ended {
+        let mut adv = make_value(mir.RvalueKind.Binary, types.TY_I64, [operand_place(c, idx_place, e.span), one_op], e.span)
+        adv.binary_op = ast.BinaryOp.Add
+        adv.checked = true
+        let next_i = materialize(c, adv)
+        assign(c, idx_place, make_value(mir.RvalueKind.Use, types.TY_I64, [next_i], e.span))
+        let _ = terminate_goto(c, head_bb, e.span)
+    }
+
+    switch_block(c, exit_bb)
+    return operand_place(c, acc_place, e.span)
+}
+
+// Bottom-up stable iterative merge sort in MIR for `xs.sort_by(cmp)`.
+fn lower_list_sort_by(c: mut Lowerer, xs_op: i64, len_op: i64, elem_ty: i64, list_ty: i64, cb_id: i64, cb_op: i64, span: source.Span) -> i64 {
+    let zero_op = constant(c, mir.ConstantKind.Int, types.TY_I64, "0", false, -1, span)
+    let one_op = constant(c, mir.ConstantKind.Int, types.TY_I64, "1", false, -1, span)
+    let two_op = constant(c, mir.ConstantKind.Int, types.TY_I64, "2", false, -1, span)
+
+    let cur_place = temp_mut(c, list_ty, span)
+    assign(c, cur_place, make_value(mir.RvalueKind.Use, list_ty, [xs_op], span))
+    let width_place = temp_mut(c, types.TY_I64, span)
+    assign(c, width_place, make_value(mir.RvalueKind.Use, types.TY_I64, [one_op], span))
+
+    let outer_head = add_block(c, span)
+    let outer_body = add_block(c, span)
+    let outer_exit = add_block(c, span)
+    let _ = terminate_goto(c, outer_head, span)
+
+    switch_block(c, outer_head)
+    let mut w_lt = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, width_place, span), len_op], span)
+    w_lt.binary_op = ast.BinaryOp.Lt
+    let _ = terminate_branch(c, materialize(c, w_lt), outer_body, outer_exit, span)
+
+    switch_block(c, outer_body)
+    let next_place = temp_mut(c, list_ty, span)
+    assign(c, next_place, make_value(mir.RvalueKind.List, list_ty, [], span))
+    let left_place = temp_mut(c, types.TY_I64, span)
+    assign(c, left_place, make_value(mir.RvalueKind.Use, types.TY_I64, [zero_op], span))
+    let mut w2_rv = make_value(mir.RvalueKind.Binary, types.TY_I64, [operand_place(c, width_place, span), two_op], span)
+    w2_rv.binary_op = ast.BinaryOp.Mul
+    w2_rv.checked = true
+    let step_w2 = materialize(c, w2_rv)
+
+    let run_head = add_block(c, span)
+    let run_body = add_block(c, span)
+    let run_exit = add_block(c, span)
+    let _ = terminate_goto(c, run_head, span)
+
+    switch_block(c, run_head)
+    let mut l_lt = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, left_place, span), len_op], span)
+    l_lt.binary_op = ast.BinaryOp.Lt
+    let _ = terminate_branch(c, materialize(c, l_lt), run_body, run_exit, span)
+
+    switch_block(c, run_body)
+    // mid = min(left + width, len), right = min(left + 2*width, len)
+    let mut mid_raw_rv = make_value(mir.RvalueKind.Binary, types.TY_I64, [operand_place(c, left_place, span), operand_place(c, width_place, span)], span)
+    mid_raw_rv.binary_op = ast.BinaryOp.Add
+    mid_raw_rv.checked = true
+    let mid_raw = materialize(c, mid_raw_rv)
+    let a_min0 = mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: mid_raw, span: span })
+    let a_min1 = mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: len_op, span: span })
+    let mid_op = emit_builtin_call(c, mir.BUILTIN_NUM_MIN, [types.TY_I64, types.TY_I64], [false, false], [a_min0, a_min1], types.TY_I64, span)
+
+    let mut right_raw_rv = make_value(mir.RvalueKind.Binary, types.TY_I64, [operand_place(c, left_place, span), step_w2], span)
+    right_raw_rv.binary_op = ast.BinaryOp.Add
+    right_raw_rv.checked = true
+    let right_raw = materialize(c, right_raw_rv)
+    let b_min0 = mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: right_raw, span: span })
+    let b_min1 = mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: len_op, span: span })
+    let right_op = emit_builtin_call(c, mir.BUILTIN_NUM_MIN, [types.TY_I64, types.TY_I64], [false, false], [b_min0, b_min1], types.TY_I64, span)
+
+    let i_place = temp_mut(c, types.TY_I64, span)
+    assign(c, i_place, make_value(mir.RvalueKind.Use, types.TY_I64, [operand_place(c, left_place, span)], span))
+    let j_place = temp_mut(c, types.TY_I64, span)
+    assign(c, j_place, make_value(mir.RvalueKind.Use, types.TY_I64, [mid_op], span))
+
+    // Merge loop: while i < mid and j < right
+    let m_head = add_block(c, span)
+    let m_check_j = add_block(c, span)
+    let m_body = add_block(c, span)
+    let tail_i_head = add_block(c, span)
+    let _ = terminate_goto(c, m_head, span)
+
+    switch_block(c, m_head)
+    let mut i_lt_m = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, i_place, span), mid_op], span)
+    i_lt_m.binary_op = ast.BinaryOp.Lt
+    let _ = terminate_branch(c, materialize(c, i_lt_m), m_check_j, tail_i_head, span)
+
+    switch_block(c, m_check_j)
+    let mut j_lt_r = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, j_place, span), right_op], span)
+    j_lt_r.binary_op = ast.BinaryOp.Lt
+    let _ = terminate_branch(c, materialize(c, j_lt_r), m_body, tail_i_head, span)
+
+    switch_block(c, m_body)
+    let i_snap = materialize_operand(c, operand_place(c, i_place, span), span)
+    let j_snap = materialize_operand(c, operand_place(c, j_place, span), span)
+    let li_op = materialize_operand(c, operand_place(c, projection(c, cur_place, mir.ProjectionKind.ListIndex, i_snap, elem_ty, -1, -1, span), span), span)
+    let rj_op = materialize_operand(c, operand_place(c, projection(c, cur_place, mir.ProjectionKind.ListIndex, j_snap, elem_ty, -1, -1, span), span), span)
+    // Stability: take right only if cmp(right, left) is true; otherwise take left!
+    let take_right = lower_apply_callback(c, cb_id, cb_op, [rj_op, li_op], types.TY_BOOL, span)
+    let tr_bb = add_block(c, span)
+    let tl_bb = add_block(c, span)
+    if not c.ended and take_right >= 0 {
+        let _ = terminate_branch(c, take_right, tr_bb, tl_bb, span)
+    }
+
+    switch_block(c, tr_bb)
+    emit_list_push(c, next_place, rj_op, span)
+    let mut j_inc = make_value(mir.RvalueKind.Binary, types.TY_I64, [operand_place(c, j_place, span), one_op], span)
+    j_inc.binary_op = ast.BinaryOp.Add
+    j_inc.checked = true
+    assign(c, j_place, make_value(mir.RvalueKind.Use, types.TY_I64, [materialize(c, j_inc)], span))
+    let _ = terminate_goto(c, m_head, span)
+
+    switch_block(c, tl_bb)
+    emit_list_push(c, next_place, li_op, span)
+    let mut i_inc = make_value(mir.RvalueKind.Binary, types.TY_I64, [operand_place(c, i_place, span), one_op], span)
+    i_inc.binary_op = ast.BinaryOp.Add
+    i_inc.checked = true
+    assign(c, i_place, make_value(mir.RvalueKind.Use, types.TY_I64, [materialize(c, i_inc)], span))
+    let _ = terminate_goto(c, m_head, span)
+
+    // Drain left remainder: while i < mid
+    let tail_i_body = add_block(c, span)
+    let tail_j_head = add_block(c, span)
+    switch_block(c, tail_i_head)
+    let mut ti_lt = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, i_place, span), mid_op], span)
+    ti_lt.binary_op = ast.BinaryOp.Lt
+    let _ = terminate_branch(c, materialize(c, ti_lt), tail_i_body, tail_j_head, span)
+
+    switch_block(c, tail_i_body)
+    let ti_snap = materialize_operand(c, operand_place(c, i_place, span), span)
+    let ti_el = materialize_operand(c, operand_place(c, projection(c, cur_place, mir.ProjectionKind.ListIndex, ti_snap, elem_ty, -1, -1, span), span), span)
+    emit_list_push(c, next_place, ti_el, span)
+    let mut ti_inc = make_value(mir.RvalueKind.Binary, types.TY_I64, [operand_place(c, i_place, span), one_op], span)
+    ti_inc.binary_op = ast.BinaryOp.Add
+    ti_inc.checked = true
+    assign(c, i_place, make_value(mir.RvalueKind.Use, types.TY_I64, [materialize(c, ti_inc)], span))
+    let _ = terminate_goto(c, tail_i_head, span)
+
+    // Drain right remainder: while j < right
+    let tail_j_body = add_block(c, span)
+    let run_next = add_block(c, span)
+    switch_block(c, tail_j_head)
+    let mut tj_lt = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, j_place, span), right_op], span)
+    tj_lt.binary_op = ast.BinaryOp.Lt
+    let _ = terminate_branch(c, materialize(c, tj_lt), tail_j_body, run_next, span)
+
+    switch_block(c, tail_j_body)
+    let tj_snap = materialize_operand(c, operand_place(c, j_place, span), span)
+    let tj_el = materialize_operand(c, operand_place(c, projection(c, cur_place, mir.ProjectionKind.ListIndex, tj_snap, elem_ty, -1, -1, span), span), span)
+    emit_list_push(c, next_place, tj_el, span)
+    let mut tj_inc = make_value(mir.RvalueKind.Binary, types.TY_I64, [operand_place(c, j_place, span), one_op], span)
+    tj_inc.binary_op = ast.BinaryOp.Add
+    tj_inc.checked = true
+    assign(c, j_place, make_value(mir.RvalueKind.Use, types.TY_I64, [materialize(c, tj_inc)], span))
+    let _ = terminate_goto(c, tail_j_head, span)
+
+    switch_block(c, run_next)
+    assign(c, left_place, make_value(mir.RvalueKind.Use, types.TY_I64, [right_op], span))
+    let _ = terminate_goto(c, run_head, span)
+
+    switch_block(c, run_exit)
+    assign(c, cur_place, make_value(mir.RvalueKind.Use, list_ty, [operand_place(c, next_place, span)], span))
+    assign(c, width_place, make_value(mir.RvalueKind.Use, types.TY_I64, [step_w2], span))
+    let _ = terminate_goto(c, outer_head, span)
+
+    switch_block(c, outer_exit)
+    return operand_place(c, cur_place, span)
+}
+
+fn lower_range_enumerate(c: mut Lowerer, e: hir.HirExpr, out_ty: i64) -> i64 {
+    let start_op = lower_expr(c, c.h.id_pool[e.list0_start])
+    if c.ended or start_op < 0 {
+        scan_expr(c, c.h.id_pool[e.list0_start + 1])
+        if e.list0_len >= 3 { scan_expr(c, c.h.id_pool[e.list0_start + 2]) }
+        return -1
+    }
+    let end_op = lower_expr(c, c.h.id_pool[e.list0_start + 1])
+    if c.ended or end_op < 0 {
+        if e.list0_len >= 3 { scan_expr(c, c.h.id_pool[e.list0_start + 2]) }
+        return -1
+    }
+    let elem_ty = c.p.operands[start_op].ty
+    let has_step = e.list0_len >= 3
+    let step_op = if has_step {
+        lower_expr(c, c.h.id_pool[e.list0_start + 2])
+    } else {
+        materialize_operand(c, constant(c, mir.ConstantKind.Int, elem_ty, "1", false, -1, e.span), e.span)
+    }
+    if c.ended or step_op < 0 { return -1 }
+
+    let zero_el = constant(c, mir.ConstantKind.Int, elem_ty, "0", false, -1, e.span)
+    if has_step {
+        let step_span = c.h.exprs[c.h.id_pool[e.list0_start + 2]].span
+        let mut eqz = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [step_op, zero_el], step_span)
+        eqz.binary_op = ast.BinaryOp.Eq
+        let trap_bb = add_block(c, step_span)
+        let cont_bb = add_block(c, e.span)
+        let _ = terminate_branch(c, materialize(c, eqz), trap_bb, cont_bb, step_span)
+        switch_block(c, trap_bb)
+        let _ = terminate_trap(c, "E3099", "range step cannot be zero", -1, step_span)
+        switch_block(c, cont_bb)
+    }
+
+    let pair_ty = types.type_unwrap_list(c.p.types, out_ty) ?? types.TY_ERROR
+    let out_place = temp_mut(c, out_ty, e.span)
+    assign(c, out_place, make_value(mir.RvalueKind.List, out_ty, [], e.span))
+    let idx_place = temp_mut(c, types.TY_I64, e.span)
+    assign(c, idx_place, make_value(mir.RvalueKind.Use, types.TY_I64, [constant(c, mir.ConstantKind.Int, types.TY_I64, "0", false, -1, e.span)], e.span))
+    let cur_place = temp_mut(c, elem_ty, e.span)
+    assign(c, cur_place, make_value(mir.RvalueKind.Use, elem_ty, [start_op], e.span))
+
+    let (min_s, max_s) = int_bounds(elem_ty)
+    let max_op = constant(c, mir.ConstantKind.Int, elem_ty, max_s, false, -1, e.span)
+    let min_op = constant(c, mir.ConstantKind.Int, elem_ty, min_s, false, -1, e.span)
+    let is_signed = types.type_is_signed_int(elem_ty)
+    let head_bb = add_block(c, e.span)
+    let body_bb = add_block(c, e.span)
+    let exit_bb = add_block(c, e.span)
+
+    let mut is_pos_op: i64 = -1
+    let limit_place = temp(c, elem_ty, e.span)
+    if not has_step or not is_signed {
+        let mut lim = make_value(mir.RvalueKind.Binary, elem_ty, [max_op, step_op], e.span)
+        lim.binary_op = ast.BinaryOp.Sub
+        lim.checked = true
+        assign(c, limit_place, lim)
+        let _ = terminate_goto(c, head_bb, e.span)
+    } else {
+        let mut gtz = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [step_op, zero_el], e.span)
+        gtz.binary_op = ast.BinaryOp.Gt
+        is_pos_op = materialize(c, gtz)
+        let pl_bb = add_block(c, e.span)
+        let nl_bb = add_block(c, e.span)
+        let _ = terminate_branch(c, is_pos_op, pl_bb, nl_bb, e.span)
+        switch_block(c, pl_bb)
+        let mut ps = make_value(mir.RvalueKind.Binary, elem_ty, [max_op, step_op], e.span)
+        ps.binary_op = ast.BinaryOp.Sub
+        ps.checked = true
+        assign(c, limit_place, ps)
+        let _ = terminate_goto(c, head_bb, e.span)
+        switch_block(c, nl_bb)
+        let mut ns = make_value(mir.RvalueKind.Binary, elem_ty, [min_op, step_op], e.span)
+        ns.binary_op = ast.BinaryOp.Sub
+        ns.checked = true
+        assign(c, limit_place, ns)
+        let _ = terminate_goto(c, head_bb, e.span)
+    }
+
+    switch_block(c, head_bb)
+    if is_pos_op < 0 {
+        let mut cmp = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, cur_place, e.span), end_op], e.span)
+        cmp.binary_op = ast.BinaryOp.Lt
+        let _ = terminate_branch(c, materialize(c, cmp), body_bb, exit_bb, e.span)
+    } else {
+        let pc = add_block(c, e.span)
+        let nc = add_block(c, e.span)
+        let _ = terminate_branch(c, is_pos_op, pc, nc, e.span)
+        switch_block(c, pc)
+        let mut pcmp = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, cur_place, e.span), end_op], e.span)
+        pcmp.binary_op = ast.BinaryOp.Lt
+        let _ = terminate_branch(c, materialize(c, pcmp), body_bb, exit_bb, e.span)
+        switch_block(c, nc)
+        let mut ncmp = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, cur_place, e.span), end_op], e.span)
+        ncmp.binary_op = ast.BinaryOp.Gt
+        let _ = terminate_branch(c, materialize(c, ncmp), body_bb, exit_bb, e.span)
+    }
+
+    switch_block(c, body_bb)
+    let tup_op = materialize(c, make_value(mir.RvalueKind.Tuple, pair_ty, [operand_place(c, idx_place, e.span), operand_place(c, cur_place, e.span)], e.span))
+    emit_list_push(c, out_place, tup_op, e.span)
+    let one64 = constant(c, mir.ConstantKind.Int, types.TY_I64, "1", false, -1, e.span)
+    let mut i_inc = make_value(mir.RvalueKind.Binary, types.TY_I64, [operand_place(c, idx_place, e.span), one64], e.span)
+    i_inc.binary_op = ast.BinaryOp.Add
+    i_inc.checked = true
+    assign(c, idx_place, make_value(mir.RvalueKind.Use, types.TY_I64, [materialize(c, i_inc)], e.span))
+
+    let step_bb = add_block(c, e.span)
+    if is_pos_op < 0 {
+        let mut adv = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, cur_place, e.span), operand_place(c, limit_place, e.span)], e.span)
+        adv.binary_op = ast.BinaryOp.Le
+        let _ = terminate_branch(c, materialize(c, adv), step_bb, exit_bb, e.span)
+    } else {
+        let pa = add_block(c, e.span)
+        let na = add_block(c, e.span)
+        let _ = terminate_branch(c, is_pos_op, pa, na, e.span)
+        switch_block(c, pa)
+        let mut padv = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, cur_place, e.span), operand_place(c, limit_place, e.span)], e.span)
+        padv.binary_op = ast.BinaryOp.Le
+        let _ = terminate_branch(c, materialize(c, padv), step_bb, exit_bb, e.span)
+        switch_block(c, na)
+        let mut nadv = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, cur_place, e.span), operand_place(c, limit_place, e.span)], e.span)
+        nadv.binary_op = ast.BinaryOp.Ge
+        let _ = terminate_branch(c, materialize(c, nadv), step_bb, exit_bb, e.span)
+    }
+
+    switch_block(c, step_bb)
+    let mut c_add = make_value(mir.RvalueKind.Binary, elem_ty, [operand_place(c, cur_place, e.span), step_op], e.span)
+    c_add.binary_op = ast.BinaryOp.Add
+    c_add.checked = true
+    assign(c, cur_place, make_value(mir.RvalueKind.Use, elem_ty, [materialize(c, c_add)], e.span))
+    let _ = terminate_goto(c, head_bb, e.span)
+
+    switch_block(c, exit_bb)
+    return operand_place(c, out_place, e.span)
+}
+
+fn lower_builtin_method(c: mut Lowerer, id: i64, e: hir.HirExpr, ty: i64) -> i64 {
+    if e.text == "range_enumerate" {
+        return lower_range_enumerate(c, e, ty)
+    }
+    if e.text == "clone" and e.list0_len == 0 {
+        return lower_expr(c, e.node0)
+    }
+    let recv_ty = substituted(c, c.h.exprs[e.node0].ty)
+    if types.type_contains_error(c.p.types, recv_ty) or types.type_contains_param(c.p.types, recv_ty) {
+        unsupported(c, "method call with unresolved receiver type", e.span)
+        scan_expr(c, id)
+        return -1
+    }
+    if (types.type_is_option(c.p.types, recv_ty) and e.text == "map")
+        or (types.type_is_result(c.p.types, recv_ty) and (e.text == "map" or e.text == "map_err"))
+    {
+        return lower_option_result_map(c, e, recv_ty, ty)
+    }
+    if types.type_is_list(c.p.types, recv_ty)
+        and (e.text == "map" or e.text == "filter" or e.text == "any" or e.text == "all"
+            or e.text == "count" or e.text == "find" or e.text == "sort_by" or e.text == "fold")
+    {
+        return lower_list_adapter(c, e, recv_ty, ty)
+    }
+
+    if types.type_is_pool(c.p.types, recv_ty) and e.text == "len" {
+        let pool = lower_expr(c, e.node0)
+        if c.ended or pool < 0 { return -1 }
+        return materialize(c, make_value(mir.RvalueKind.Len, ty, [pool], e.span))
+    }
+
+    let (bid, is_mut_recv) = lookup_regular_builtin_id(c, recv_ty, e.text)
+    if bid < 0 {
+        scan_expr(c, id)
+        return -1
+    }
+
+    let mut param_tys: [i64] = [recv_ty]
+    let mut mut_modes: [bool] = [is_mut_recv]
+    let mut call_args: [i64] = []
+    if is_mut_recv {
+        let rplace = lower_place(c, e.node0)
+        if c.ended or rplace < 0 {
+            let mut k: i64 = 0
+            while k < e.list0_len { scan_expr(c, c.h.id_pool[e.list0_start + k]) k += 1 }
+            return -1
+        }
+        call_args.push(mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.MutPlace, id: rplace, span: c.h.exprs[e.node0].span }))
+    } else {
+        let rop = lower_expr(c, e.node0)
+        if c.ended or rop < 0 {
+            let mut k: i64 = 0
+            while k < e.list0_len { scan_expr(c, c.h.id_pool[e.list0_start + k]) k += 1 }
+            return -1
+        }
+        call_args.push(mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: rop, span: c.h.exprs[e.node0].span }))
+    }
+
+    let receiver = call_args[0]
+    if not lower_builtin_args(c, e.list0_start, e.list0_len, param_tys, mut_modes, call_args) { return -1 }
+    let value = emit_builtin_call(c, bid, param_tys, mut_modes, call_args, ty, e.span)
+    if is_mut_recv { check_owner(c, c.p.call_arguments[receiver].id, e.span) }
+    return value
+}
+
+fn lower_assign(c: mut Lowerer, st: hir.HirStmt) {
+    let target = lower_place(c, st.node0)
+    if c.ended or target < 0 {
+        scan_expr(c, st.node1)
+        return
+    }
+    let target_ty = c.p.places[target].ty
+    let target_span = c.h.exprs[st.node0].span
+    if st.op == ast.AssignOp.Assign {
+        let rhs = lower_expr(c, st.node1)
+        if c.ended or rhs < 0 { return }
+        assign(c, target, make_value(mir.RvalueKind.Use, target_ty, [rhs], st.span))
+        check_owner(c, target, target_span)
+        return
+    }
+    // Spec section 5 compound assignment: locate once -> read old (1st check) -> eval RHS -> checked op -> re-check & store.
+    let old_op = materialize_operand(c, operand_place(c, target, target_span), target_span)
+    let rhs = lower_expr(c, st.node1)
+    if c.ended or rhs < 0 { return }
+    let mut rv_span = st.span
+    let bop = assign_to_binary_op(st.op)
+    if bop == ast.BinaryOp.Shl {
+        rv_span = find_op_span(c, target_span, c.h.exprs[st.node1].span, "<<=", st.span)
+    } else if bop == ast.BinaryOp.Shr {
+        rv_span = find_op_span(c, target_span, c.h.exprs[st.node1].span, ">>=", st.span)
+    }
+    let mut rv = make_value(mir.RvalueKind.Binary, target_ty, [old_op, rhs], rv_span)
+    rv.binary_op = bop
+    rv.checked = true
+    let res_op = materialize(c, rv)
+    assign(c, target, make_value(mir.RvalueKind.Use, target_ty, [res_op], st.span))
+    check_owner(c, target, target_span)
+}
+
+// A condition of the function's contract.
+fn lower_clause(c: mut Lowerer, st: hir.HirStmt, code: str, what: str) {
+    let cond = lower_expr(c, st.node0)
+    if c.ended or cond < 0 { return }
+    let ok_bb = add_block(c, st.span)
+    let fail_bb = add_block(c, st.span)
+    let _ = terminate_branch(c, cond, ok_bb, fail_bb, st.span)
+    switch_block(c, fail_bb)
+    let _ = terminate_trap(c, code, "{what} of '{c.p.bodies[c.body].name}' failed: {c.h.exprs[st.node1].text}", -1, st.span)
+    switch_block(c, ok_bb)
+}
+
+// A function with postconditions. `block` holds the clauses, with the body as its tail. Every way out of the body ends
+// in `return_block` after the cleanups of the body have run, so the conditions see what the caller will see.
+fn lower_with_postconditions(c: mut Lowerer, block: hir.HirBlock, span: source.Span) {
+    let ret_ty = c.p.bodies[c.body].ret_ty
+    open_scope(c)
+    for i in 0..block.stmts_len {
+        let sid = c.h.id_pool[block.stmts_start + i]
+        if c.h.stmts[sid].kind == hir.HirStmtKind.Ensures { c.postconditions.push(sid) }
+        if c.ended { scan_stmt(c, sid) } else { lower_stmt(c, sid) }
+    }
+    if c.ended {
+        scan_expr(c, block.tail_expr)
+        close_scope(c, span)
+        return
+    }
+    // The values of `old` outlive the scopes of the body.
+    let starts = c.scope_starts
+    let nodes = c.scope_nodes
+    c.scope_starts = []
+    c.scope_nodes = []
+    let op = lower_expr(c, block.tail_expr)
+    if not c.ended {
+        if ret_ty == types.TY_UNIT or (op >= 0 and c.p.operands[op].ty == ret_ty) { shared_return(c, op, span) }
+        else { terminate(c, mir.TerminatorKind.Unreachable, -1, span) }
+    }
+    c.scope_starts = starts
+    c.scope_nodes = nodes
+    if c.return_block >= 0 { switch_block(c, c.return_block) }
+    if ret_ty == types.TY_UNIT and not c.ended {
+        let unit = materialize_operand(c, constant(c, mir.ConstantKind.Unit, types.TY_UNIT, "", false, -1, span), span)
+        c.return_place = c.p.operands[unit].place
+    }
+    for sid in c.postconditions {
+        let st = c.h.stmts[sid]
+        if c.ended { scan_expr(c, st.node0) } else {
+            c.result_local = st.extra_id
+            lower_clause(c, st, "E3013", "Postcondition")
+        }
+    }
+    let result = if ret_ty != types.TY_UNIT and not c.ended { operand_place(c, c.return_place, span) } else { -1 }
+    close_scope(c, span)
+    if not c.ended { terminate(c, mir.TerminatorKind.Return, result, span) }
+}
+
+fn lower_assert(c: mut Lowerer, st: hir.HirStmt) {
+    let cond = lower_expr(c, st.node0)
+    if c.ended or cond < 0 {
+        if st.node1 >= 0 { scan_expr(c, st.node1) }
+        return
+    }
+    let ok_bb = add_block(c, st.span)
+    let fail_bb = add_block(c, st.span)
+    let _ = terminate_branch(c, cond, ok_bb, fail_bb, st.span)
+    switch_block(c, fail_bb)
+    let mut msg_op: i64 = -1
+    if st.node1 >= 0 {
+        msg_op = lower_expr(c, st.node1)
+    }
+    if not c.ended {
+        let _ = terminate_trap(c, "E3099", "assertion failed", msg_op, st.span)
+    }
+    switch_block(c, ok_bb)
+}
+
+fn lower_while(c: mut Lowerer, st: hir.HirStmt) {
+    let head_bb = add_block(c, st.span)
+    let _ = terminate_goto(c, head_bb, st.span)
+    switch_block(c, head_bb)
+    let cond = lower_expr(c, st.node0)
+    if c.ended or cond < 0 {
+        scan_block(c, st.node1)
+        return
+    }
+    let body_bb = add_block(c, c.h.blocks[st.node1].span)
+    let exit_bb = add_block(c, st.span)
+    let _ = terminate_branch(c, cond, body_bb, exit_bb, st.span)
+    switch_block(c, body_bb)
+    let _ = lower_block(c, st.node1)
+    if not c.ended {
+        let _ = terminate_goto(c, head_bb, st.span)
+    }
+    switch_block(c, exit_bb)
+}
+
+fn lower_for_range(c: mut Lowerer, st: hir.HirStmt) {
+    let start_op = lower_expr(c, st.node1)
+    if c.ended or start_op < 0 {
+        scan_expr(c, st.node2)
+        if st.node3 >= 0 { scan_expr(c, st.node3) }
+        scan_block(c, st.extra_id)
+        return
+    }
+    let end_op = lower_expr(c, st.node2)
+    if c.ended or end_op < 0 {
+        if st.node3 >= 0 { scan_expr(c, st.node3) }
+        scan_block(c, st.extra_id)
+        return
+    }
+    let elem_ty = c.p.operands[start_op].ty
+    let has_step = st.node3 >= 0
+    let step_op = if has_step {
+        lower_expr(c, st.node3)
+    } else {
+        materialize_operand(c, constant(c, mir.ConstantKind.Int, elem_ty, "1", false, -1, st.span), st.span)
+    }
+    if c.ended or step_op < 0 {
+        scan_block(c, st.extra_id)
+        return
+    }
+    let zero_op = constant(c, mir.ConstantKind.Int, elem_ty, "0", false, -1, st.span)
+    if has_step {
+        let step_span = c.h.exprs[st.node3].span
+        let mut eq_zero = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [step_op, zero_op], step_span)
+        eq_zero.binary_op = ast.BinaryOp.Eq
+        let is_zero = materialize(c, eq_zero)
+        let trap_bb = add_block(c, step_span)
+        let cont_bb = add_block(c, st.span)
+        let _ = terminate_branch(c, is_zero, trap_bb, cont_bb, step_span)
+        switch_block(c, trap_bb)
+        let _ = terminate_trap(c, "E3099", "range step cannot be zero", -1, step_span)
+        switch_block(c, cont_bb)
+    }
+    let cur_place = temp_mut(c, elem_ty, st.span)
+    assign(c, cur_place, make_value(mir.RvalueKind.Use, elem_ty, [start_op], st.span))
+    let (min_s, max_s) = int_bounds(elem_ty)
+    let max_op = constant(c, mir.ConstantKind.Int, elem_ty, max_s, false, -1, st.span)
+    let is_signed = types.type_is_signed_int(elem_ty)
+    let head_bb = add_block(c, st.span)
+    let body_bb = add_block(c, c.h.blocks[st.extra_id].span)
+    let exit_bb = add_block(c, st.span)
+
+    if not has_step or not is_signed {
+        let mut lim_val = make_value(mir.RvalueKind.Binary, elem_ty, [max_op, step_op], st.span)
+        lim_val.binary_op = ast.BinaryOp.Sub
+        lim_val.checked = true
+        let limit_op = materialize(c, lim_val)
+        let _ = terminate_goto(c, head_bb, st.span)
+
+        switch_block(c, head_bb)
+        let mut cmp = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, cur_place, st.span), end_op], st.span)
+        cmp.binary_op = ast.BinaryOp.Lt
+        let cond = materialize(c, cmp)
+        let _ = terminate_branch(c, cond, body_bb, exit_bb, st.span)
+
+        switch_block(c, body_bb)
+        let item = materialize_operand(c, operand_place(c, cur_place, st.span), st.span)
+        lower_loop_body(c, st, [st.node0], [c.p.operands[item].place])
+        if not c.ended {
+            let mut adv_cmp = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, cur_place, st.span), limit_op], st.span)
+            adv_cmp.binary_op = ast.BinaryOp.Le
+            let can_adv = materialize(c, adv_cmp)
+            let step_bb = add_block(c, st.span)
+            let _ = terminate_branch(c, can_adv, step_bb, exit_bb, st.span)
+            switch_block(c, step_bb)
+            let mut add_v = make_value(mir.RvalueKind.Binary, elem_ty, [operand_place(c, cur_place, st.span), step_op], st.span)
+            add_v.binary_op = ast.BinaryOp.Add
+            add_v.checked = true
+            let next_v = materialize(c, add_v)
+            assign(c, cur_place, make_value(mir.RvalueKind.Use, elem_ty, [next_v], st.span))
+            let _ = terminate_goto(c, head_bb, st.span)
+        }
+        switch_block(c, exit_bb)
+        return
+    }
+
+    // Signed integer with dynamic step: support both positive and negative directions without overflow.
+    let min_op = constant(c, mir.ConstantKind.Int, elem_ty, min_s, false, -1, st.span)
+    let mut gt_zero = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [step_op, zero_op], st.span)
+    gt_zero.binary_op = ast.BinaryOp.Gt
+    let is_pos = materialize(c, gt_zero)
+    let limit_place = temp(c, elem_ty, st.span)
+    let pos_lim_bb = add_block(c, st.span)
+    let neg_lim_bb = add_block(c, st.span)
+    let pos_cond_bb = add_block(c, st.span)
+    let neg_cond_bb = add_block(c, st.span)
+    let _ = terminate_branch(c, is_pos, pos_lim_bb, neg_lim_bb, st.span)
+
+    switch_block(c, pos_lim_bb)
+    let mut pos_sub = make_value(mir.RvalueKind.Binary, elem_ty, [max_op, step_op], st.span)
+    pos_sub.binary_op = ast.BinaryOp.Sub
+    pos_sub.checked = true
+    assign(c, limit_place, pos_sub)
+    let _ = terminate_goto(c, head_bb, st.span)
+
+    switch_block(c, neg_lim_bb)
+    let mut neg_sub = make_value(mir.RvalueKind.Binary, elem_ty, [min_op, step_op], st.span)
+    neg_sub.binary_op = ast.BinaryOp.Sub
+    neg_sub.checked = true
+    assign(c, limit_place, neg_sub)
+    let _ = terminate_goto(c, head_bb, st.span)
+
+    switch_block(c, head_bb)
+    let _ = terminate_branch(c, is_pos, pos_cond_bb, neg_cond_bb, st.span)
+
+    switch_block(c, pos_cond_bb)
+    let mut pos_cmp = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, cur_place, st.span), end_op], st.span)
+    pos_cmp.binary_op = ast.BinaryOp.Lt
+    let pos_cond = materialize(c, pos_cmp)
+    let _ = terminate_branch(c, pos_cond, body_bb, exit_bb, st.span)
+
+    switch_block(c, neg_cond_bb)
+    let mut neg_cmp = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, cur_place, st.span), end_op], st.span)
+    neg_cmp.binary_op = ast.BinaryOp.Gt
+    let neg_cond = materialize(c, neg_cmp)
+    let _ = terminate_branch(c, neg_cond, body_bb, exit_bb, st.span)
+
+    switch_block(c, body_bb)
+    let item = materialize_operand(c, operand_place(c, cur_place, st.span), st.span)
+    lower_loop_body(c, st, [st.node0], [c.p.operands[item].place])
+    if not c.ended {
+        let pos_adv_bb = add_block(c, st.span)
+        let neg_adv_bb = add_block(c, st.span)
+        let step_bb = add_block(c, st.span)
+        let _ = terminate_branch(c, is_pos, pos_adv_bb, neg_adv_bb, st.span)
+
+        switch_block(c, pos_adv_bb)
+        let mut pos_adv = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, cur_place, st.span), operand_place(c, limit_place, st.span)], st.span)
+        pos_adv.binary_op = ast.BinaryOp.Le
+        let pos_ok = materialize(c, pos_adv)
+        let _ = terminate_branch(c, pos_ok, step_bb, exit_bb, st.span)
+
+        switch_block(c, neg_adv_bb)
+        let mut neg_adv = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, cur_place, st.span), operand_place(c, limit_place, st.span)], st.span)
+        neg_adv.binary_op = ast.BinaryOp.Ge
+        let neg_ok = materialize(c, neg_adv)
+        let _ = terminate_branch(c, neg_ok, step_bb, exit_bb, st.span)
+
+        switch_block(c, step_bb)
+        let mut add_v = make_value(mir.RvalueKind.Binary, elem_ty, [operand_place(c, cur_place, st.span), step_op], st.span)
+        add_v.binary_op = ast.BinaryOp.Add
+        add_v.checked = true
+        let next_v = materialize(c, add_v)
+        assign(c, cur_place, make_value(mir.RvalueKind.Use, elem_ty, [next_v], st.span))
+        let _ = terminate_goto(c, head_bb, st.span)
+    }
+    switch_block(c, exit_bb)
+}
+
+fn pattern_can_fail(c: Lowerer, id: i64) -> bool {
+    let pat = c.h.pats[id]
+    if pat.kind == hir.HirPatKind.StringLit or pat.kind == hir.HirPatKind.FloatLit or pattern_key(pat) != "" { return true }
+    let parts = pattern_part_count(pat)
+    let mut i: i64 = 0
+    while i < parts {
+        if pattern_can_fail(c, pattern_part(c, pat, i)) { return true }
+        i += 1
+    }
+    return false
+}
+
+// Runs the body of a `for` for the item at `places`, one per pattern, and goes on where the next item is chosen. The
+// loop passes over an item that a pattern does not match.
+fn lower_loop_body(c: mut Lowerer, st: hir.HirStmt, patterns: [i64], places: [i64]) {
+    let mut next_bb: i64 = -1
+    for id in patterns { if next_bb < 0 and pattern_can_fail(c, id) { next_bb = add_block(c, st.span) } }
+    let mut m = MatchPlan { keys: [""], runs: [0], next_same: [-1], is_first: [true], arm_blocks: [-1], run_starts: [0], run_blocks: [-1], dead_block: next_bb }
+    let mut i: i64 = 0
+    while i < patterns.len {
+        lower_pattern_tests(c, m, 0, patterns[i], places[i], false)
+        i += 1
+    }
+    open_scope(c)
+    i = 0
+    while i < patterns.len {
+        lower_bindings(c, patterns[i], places[i])
+        i += 1
+    }
+    let _ = lower_block(c, st.extra_id)
+    close_scope(c, st.span)
+    if next_bb >= 0 {
+        if not c.ended { let _ = terminate_goto(c, next_bb, st.span) }
+        switch_block(c, next_bb)
+    }
+}
+
+// `for` over a list or a map visits positions, over a string byte offsets. The loop keeps the value that the expression
+// had: a change of the variable in the body makes a copy.
+fn lower_for_items(c: mut Lowerer, st: hir.HirStmt) {
+    let items_op = lower_expr(c, st.node1)
+    if c.ended or items_op < 0 {
+        scan_block(c, st.extra_id)
+        return
+    }
+    let items = c.p.operands[items_op].place
+    let len_op = materialize(c, make_value(mir.RvalueKind.Len, types.TY_I64, [items_op], st.span))
+    let at_place = temp_mut(c, types.TY_I64, st.span)
+    assign(c, at_place, make_value(mir.RvalueKind.Use, types.TY_I64, [constant(c, mir.ConstantKind.Int, types.TY_I64, "0", false, -1, st.span)], st.span))
+    let head_bb = add_block(c, st.span)
+    let body_bb = add_block(c, c.h.blocks[st.extra_id].span)
+    let exit_bb = add_block(c, st.span)
+    let _ = terminate_goto(c, head_bb, st.span)
+
+    switch_block(c, head_bb)
+    let mut cmp = make_value(mir.RvalueKind.Binary, types.TY_BOOL, [operand_place(c, at_place, st.span), len_op], st.span)
+    cmp.binary_op = ast.BinaryOp.Lt
+    let _ = terminate_branch(c, materialize(c, cmp), body_bb, exit_bb, st.span)
+
+    switch_block(c, body_bb)
+    let at = materialize_operand(c, operand_place(c, at_place, st.span), st.span)
+    let mut step = constant(c, mir.ConstantKind.Int, types.TY_I64, "1", false, -1, st.span)
+    if st.kind == hir.HirStmtKind.ForMap {
+        lower_map_entry(c, st, items, at)
+    } else if st.kind == hir.HirStmtKind.ForStr {
+        let ch = emit_item_call(c, mir.BUILTIN_STR_CHAR_AT, items, at, types.TY_STR, st.span)
+        step = materialize(c, make_value(mir.RvalueKind.Len, types.TY_I64, [ch], st.span))
+        lower_loop_body(c, st, [st.node0], [c.p.operands[ch].place])
+    } else {
+        let elem = projection(c, items, mir.ProjectionKind.ListIndex, at, substituted(c, c.h.pats[st.node0].ty), -1, -1, st.span)
+        let item = materialize_operand(c, operand_place(c, elem, st.span), st.span)
+        lower_loop_body(c, st, [st.node0], [c.p.operands[item].place])
+    }
+    if not c.ended {
+        let mut next = make_value(mir.RvalueKind.Binary, types.TY_I64, [operand_place(c, at_place, st.span), step], st.span)
+        next.binary_op = ast.BinaryOp.Add
+        next.checked = true
+        assign(c, at_place, make_value(mir.RvalueKind.Use, types.TY_I64, [materialize(c, next)], st.span))
+        let _ = terminate_goto(c, head_bb, st.span)
+    }
+    switch_block(c, exit_bb)
+}
+
+fn emit_item_call(c: mut Lowerer, builtin_id: i64, items: i64, at: i64, ty: i64, span: source.Span) -> i64 {
+    let a0 = mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: operand_place(c, items, span), span: span })
+    let a1 = mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: at, span: span })
+    return emit_builtin_call(c, builtin_id, [c.p.places[items].ty, types.TY_I64], [false, false], [a0, a1], ty, span)
+}
+
+// A pattern `(k, v)` reads the parts that it names; any other pattern takes the entry as a tuple.
+fn lower_map_entry(c: mut Lowerer, st: hir.HirStmt, items: i64, at: i64) {
+    let pat = c.h.pats[st.node0]
+    let (key_ty, value_ty) = types.type_unwrap_map(c.p.types, c.p.places[items].ty) ?? (types.TY_ERROR, types.TY_ERROR)
+    let builtins = [mir.BUILTIN_MAP_KEY_AT, mir.BUILTIN_MAP_VALUE_AT]
+    let part_tys = [key_ty, value_ty]
+    let mut patterns: [i64] = []
+    let mut parts: [i64] = []
+    let mut i: i64 = 0
+    while i < 2 {
+        let part = if pat.kind == hir.HirPatKind.Tuple { pattern_part(c, pat, i) } else { st.node0 }
+        if c.h.pats[part].kind != hir.HirPatKind.Wildcard {
+            patterns.push(part)
+            parts.push(emit_item_call(c, builtins[i], items, at, part_tys[i], st.span))
+        }
+        i += 1
+    }
+    let mut places: [i64] = []
+    if pat.kind == hir.HirPatKind.Binding {
+        let entry = materialize(c, make_value(mir.RvalueKind.Tuple, substituted(c, pat.ty), parts, st.span))
+        patterns = [st.node0]
+        places = [c.p.operands[entry].place]
+    } else { for op in parts { places.push(c.p.operands[op].place) } }
+    lower_loop_body(c, st, patterns, places)
+}
+
+fn lower_stmt(c: mut Lowerer, id: i64) {
+    let st = c.h.stmts[id]
+    if st.kind == hir.HirStmtKind.Let {
+        let op = lower_expr(c, st.node1)
+        if not c.ended and op >= 0 { lower_bindings(c, st.node0, c.p.operands[op].place) }
+    } else if st.kind == hir.HirStmtKind.Const {
+        // Local const initializers have their own constant bodies.
+    } else if st.kind == hir.HirStmtKind.Return {
+        let op = if st.node0 >= 0 { lower_expr(c, st.node0) } else { -1 }
+        if c.ended { return }
+        shared_return(c, op, st.span)
+    } else if st.kind == hir.HirStmtKind.Assign {
+        lower_assign(c, st)
+    } else if st.kind == hir.HirStmtKind.Assert {
+        lower_assert(c, st)
+    } else if st.kind == hir.HirStmtKind.Requires {
+        lower_clause(c, st, "E3012", "Precondition")
+    } else if st.kind == hir.HirStmtKind.Ensures {
+        // Lowered where the function returns.
+    } else if st.kind == hir.HirStmtKind.While {
+        lower_while(c, st)
+    } else if st.kind == hir.HirStmtKind.ForRange {
+        lower_for_range(c, st)
+    } else if st.kind == hir.HirStmtKind.ForList or st.kind == hir.HirStmtKind.ForMap or st.kind == hir.HirStmtKind.ForStr {
+        lower_for_items(c, st)
+    } else if st.kind == hir.HirStmtKind.Expr {
+        let _ = lower_expr(c, st.node0)
+    } else if st.kind == hir.HirStmtKind.Defer {
+        push_cleanup(c, -1, st.node0)
+    }
+}
+
+fn lower_block(c: mut Lowerer, id: i64) -> i64 {
+    let block = c.h.blocks[id]
+    open_scope(c)
+    let mut i: i64 = 0
+    while i < block.stmts_len {
+        let sid = c.h.id_pool[block.stmts_start + i]
+        if c.ended { scan_stmt(c, sid) } else { lower_stmt(c, sid) }
+        i += 1
+    }
+    if block.tail_expr >= 0 {
+        if c.ended {
+            scan_expr(c, block.tail_expr)
+            close_scope(c, block.span)
+            return -1
+        }
+        let res = lower_expr(c, block.tail_expr)
+        close_scope(c, block.span)
+        return res
+    }
+    if c.ended {
+        close_scope(c, block.span)
+        return -1
+    }
+    let unit_res = materialize_operand(c, constant(c, mir.ConstantKind.Unit, types.TY_UNIT, "", false, -1, block.span), block.span)
+    close_scope(c, block.span)
+    return unit_res
+}
+
+// The checker puts the postconditions last.
+fn has_postconditions(c: Lowerer, block: hir.HirBlock) -> bool {
+    return block.stmts_len > 0 and c.h.stmts[c.h.id_pool[block.stmts_start + block.stmts_len - 1]].kind == hir.HirStmtKind.Ensures
+}
+
+fn lower_plan(c: mut Lowerer, id: i64) {
+    let plan = c.plans[id]
+    c.body = id
+    c.subst = plan.subst
+    c.ended = false
+    c.pending_statements = []
+    c.scope_starts = []
+    c.scope_nodes = []
+    c.cleanup_ids = {:}
+    c.cleanup_places = []
+    c.cleanup_defers = []
+    c.cleanup_parents = []
+    c.cleanup_blocks = []
+    c.return_block = -1
+    c.return_place = -1
+    c.postconditions = []
+    c.result_local = -1
+    c.hir_locals_start = 0
+    c.hir_locals_len = 0
+    c.use_local_map = false
+    c.local_map = {:}
+    let mut b = c.p.bodies[id]
+    c.block = add_block(c, b.span)
+    b = c.p.bodies[id]
+    b.entry = c.block
+    c.p.bodies[id] = b
+    if plan.kind == mir.BodyKind.Closure {
+        c.mir_locals_start = c.p.locals.len
+        if plan.is_variant_ctor {
+            let fn_entry = c.p.types.entries[plan.closure_ty]
+            let mut args: [i64] = []
+            let mut indices: [i64] = []
+            let mut pi: i64 = 0
+            while pi < fn_entry.args_len {
+                let pty = c.p.types.type_args[fn_entry.args_start + pi]
+                let lid = mir.add_local(c.p, mir.MirLocal { body: id, name: "p{pi}", ty: pty, origin: mir.LocalOrigin.Param, is_mut: false, span: b.span })
+                let pl = place_local(c, lid, pty, b.span)
+                args.push(operand_place(c, pl, b.span))
+                indices.push(pi)
+                pi += 1
+            }
+            let mut rv = make_value(mir.RvalueKind.Enum, b.ret_ty, args, b.span)
+            rv.definition = plan.enum_def_id
+            rv.variant = plan.variant_idx
+            rv.indices = indices
+            let res = materialize(c, rv)
+            terminate(c, mir.TerminatorKind.Return, res, b.span)
+            return
+        }
+        c.use_local_map = true
+        let lam = c.h.exprs[plan.hir_id]
+        let fn_entry = c.p.types.entries[plan.closure_ty]
+        let mut pi: i64 = 0
+        while pi < lam.list0_len {
+            let hlid = c.h.id_pool[lam.list0_start + pi]
+            let hloc = c.h.locals[hlid]
+            let pty = c.p.types.type_args[fn_entry.args_start + pi]
+            let mlid = mir.add_local(c.p, mir.MirLocal { body: id, name: hloc.name, ty: pty, origin: mir.LocalOrigin.Param, is_mut: false, span: hloc.span })
+            c.local_map[hlid] = mlid
+            pi += 1
+        }
+        let mut ci: i64 = 0
+        while ci < lam.captures_len {
+            let hcid = c.h.id_pool[lam.captures_start + ci]
+            let hcap = c.h.locals[hcid]
+            let cty = substituted(c, hcap.ty)
+            let mlid = mir.add_local(c.p, mir.MirLocal { body: id, name: hcap.name, ty: cty, origin: mir.LocalOrigin.Param, is_mut: false, span: hcap.span })
+            c.local_map[hcid] = mlid
+            ci += 1
+        }
+        let op = lower_expr(c, lam.node0)
+        if not c.ended {
+            if b.ret_ty == types.TY_UNIT { terminate(c, mir.TerminatorKind.Return, -1, b.span) }
+            else if op >= 0 and c.p.operands[op].ty == b.ret_ty { terminate(c, mir.TerminatorKind.Return, op, b.span) }
+            else { terminate(c, mir.TerminatorKind.Unreachable, -1, b.span) }
+        }
+        return
+    }
+    let mut block_id: i64 = -1
+    let mut expr_id: i64 = -1
+    if plan.kind == mir.BodyKind.Function {
+        let f = c.h.fns[plan.hir_id]
+        c.hir_locals_start = f.locals_start
+        c.hir_locals_len = f.locals_len
+        block_id = f.body_block
+    } else if plan.kind == mir.BodyKind.Test {
+        let t = c.h.tests[plan.hir_id]
+        c.hir_locals_start = t.locals_start
+        c.hir_locals_len = t.locals_len
+        block_id = t.body_block
+    } else {
+        let co = c.h.consts[plan.hir_id]
+        expr_id = co.init_expr
+    }
+    c.mir_locals_start = c.p.locals.len
+    let mut i: i64 = 0
+    while i < c.hir_locals_len {
+        let local = c.h.locals[c.hir_locals_start + i]
+        let origin = if i < b.param_count { mir.LocalOrigin.Param } else { mir.LocalOrigin.Binding }
+        let ty = substituted(c, local.ty)
+        mir.add_local(c.p, mir.MirLocal { body: id, name: local.name, ty: ty, origin: origin, is_mut: local.is_mut, span: local.span })
+        i += 1
+    }
+    if plan.kind == mir.BodyKind.Function and has_postconditions(c, c.h.blocks[block_id]) {
+        lower_with_postconditions(c, c.h.blocks[block_id], b.span)
+        return
+    }
+    let op = if block_id >= 0 { lower_block(c, block_id) } else { lower_expr(c, expr_id) }
+    if not c.ended {
+        if b.ret_ty == types.TY_UNIT { terminate(c, mir.TerminatorKind.Return, -1, b.span) }
+        else if op >= 0 and c.p.operands[op].ty == b.ret_ty { terminate(c, mir.TerminatorKind.Return, op, b.span) }
+        else { terminate(c, mir.TerminatorKind.Unreachable, -1, b.span) }
+    }
+}
+
+fn reject_const_cycles(c: mut Lowerer) {
+    let mut heads: [i64] = []
+    let mut indegree: [i64] = []
+    for _ in c.p.bodies { heads.push(-1) indegree.push(0) }
+    let mut edge_to: [i64] = []
+    let mut edge_next: [i64] = []
+    let mut id: i64 = 0
+    while id < c.p.bodies.len {
+        let body = c.p.bodies[id]
+        if body.kind == mir.BodyKind.ConstInitializer {
+            let mut bi = body.blocks_start
+            while bi < body.blocks_start + body.blocks_len {
+                let block = c.p.blocks[bi]
+                for sid in block.statements {
+                    let stmt = c.p.statements[sid]
+                    if stmt.kind == mir.StatementKind.Assign {
+                        let value = c.p.values[stmt.value]
+                        for oid in value.operands {
+                            let op = c.p.operands[oid]
+                            if op.kind == mir.OperandKind.Constant and op.constant_kind == mir.ConstantKind.ConstRef {
+                                let dependency = op.reference_id
+                                if dependency >= 0 and dependency < c.p.bodies.len {
+                                    edge_to.push(id)
+                                    edge_next.push(heads[dependency])
+                                    heads[dependency] = edge_to.len - 1
+                                    indegree[id] += 1
+                                }
+                            }
+                        }
+                    }
+                }
+                bi += 1
+            }
+        }
+        id += 1
+    }
+    let mut queue: [i64] = []
+    id = 0
+    while id < c.p.bodies.len {
+        let body = c.p.bodies[id]
+        if body.kind == mir.BodyKind.ConstInitializer and indegree[id] == 0 { queue.push(id) }
+        id += 1
+    }
+    let mut pos: i64 = 0
+    while pos < queue.len {
+        let current = queue[pos]
+        let mut edge = heads[current]
+        while edge >= 0 {
+            let dependent = edge_to[edge]
+            indegree[dependent] -= 1
+            if indegree[dependent] == 0 { queue.push(dependent) }
+            edge = edge_next[edge]
+        }
+        pos += 1
+    }
+    id = 0
+    while id < c.p.bodies.len {
+        let body = c.p.bodies[id]
+        if body.kind == mir.BodyKind.ConstInitializer and indegree[id] > 0 { unsupported(c, "cyclic constant initializer", body.span) }
+        id += 1
+    }
+}
+
+pub fn lower(h: hir.HirProgram) -> LowerResult {
+    let mut c = Lowerer { h: h, p: mir.mir_new(h.types), diagnostics: [], reported: {:}, plans: [], fn_bodies: {:}, const_bodies: {:}, ctor_bodies: {:}, trait_targets: {:}, definitions: {:}, closure_seq: 0, body: -1, block: -1, pending_statements: [], hir_locals_start: 0, hir_locals_len: 0, mir_locals_start: 0, use_local_map: false, local_map: {:}, subst: [], ended: false, std_ids: std_ops.ids(), scope_starts: [], scope_nodes: [], cleanup_ids: {:}, cleanup_places: [], cleanup_defers: [], cleanup_parents: [], cleanup_blocks: [], return_block: -1, return_place: -1, postconditions: [], result_local: -1, invariant_fns: {:} }
+    mir.copy_hir_definitions(c.p, h)
+    let mut i: i64 = 0
+    for definition in c.p.definitions { c.definitions[definition.ty] = i i += 1 }
+    i = 0
+    for target in h.trait_targets { c.trait_targets["{target.expr_id}:{target.recv_ty}"] = i i += 1 }
+    for st in h.structs {
+        if st.invariant_fn >= 0 { c.invariant_fns[st.canonical_name] = st.invariant_fn }
+    }
+    init_plans(c)
+    // `std.json.decode` makes structs without a type argument, whose bodies always exist.
+    for st in h.structs {
+        if st.invariant_fn >= 0 and st.gparams_count == 0 { c.p.invariants[st.ty] = c.fn_bodies[fn_key(st.invariant_fn, [])] }
+    }
+    i = 0
+    while i < c.plans.len { lower_plan(c, i) i += 1 }
+    reject_const_cycles(c)
+    return LowerResult { program: c.p, diagnostics: diag.diag_sort_by_files(h.sources, c.diagnostics) }
+}
+
+fn digit(ch: str) -> i64 {
+    match ch { "0" => 0 "1" => 1 "2" => 2 "3" => 3 "4" => 4 "5" => 5 "6" => 6 "7" => 7 "8" => 8 "9" => 9 _ => -1 }
+}
+
+fn align(ch: str) -> mir.FormatAlign {
+    match ch { "<" => mir.FormatAlign.Left ">" => mir.FormatAlign.Right "^" => mir.FormatAlign.Center _ => mir.FormatAlign.Default }
+}
+
+fn parse_format(c: mut Lowerer, spec: str, span: source.Span) -> i64 {
+    let mut fmt = mir.MirFormat { fill: "", align: mir.FormatAlign.Default, sign: false, zero: false, width_start: 0, width_len: 0, precision_start: 0, precision_len: 0, kind: mir.FormatKind.Default }
+    let chars = spec.chars()
+    let mut i: i64 = 0
+    if i + 1 < chars.len and align(chars[i + 1]) != mir.FormatAlign.Default {
+        fmt.fill = chars[i]
+        fmt.align = align(chars[i + 1])
+        i += 2
+    } else if i < chars.len and align(chars[i]) != mir.FormatAlign.Default {
+        fmt.align = align(chars[i])
+        i += 1
+    }
+    if i < chars.len and chars[i] == "+" { fmt.sign = true i += 1 }
+    if i < chars.len and chars[i] == "0" { fmt.zero = true i += 1 }
+    fmt.width_start = c.p.format_digits.len
+    while i < chars.len and digit(chars[i]) >= 0 {
+        c.p.format_digits.push(digit(chars[i]))
+        fmt.width_len += 1
+        i += 1
+    }
+    fmt.precision_start = c.p.format_digits.len
+    if i < chars.len and chars[i] == "." {
+        i += 1
+        while i < chars.len and digit(chars[i]) >= 0 {
+            c.p.format_digits.push(digit(chars[i]))
+            fmt.precision_len += 1
+            i += 1
+        }
+    }
+    if i < chars.len {
+        match chars[i] {
+            "x" => { fmt.kind = mir.FormatKind.LowerHex }
+            "X" => { fmt.kind = mir.FormatKind.UpperHex }
+            "b" => { fmt.kind = mir.FormatKind.Binary }
+            "o" => { fmt.kind = mir.FormatKind.Octal }
+            "e" => { fmt.kind = mir.FormatKind.Scientific }
+            _ => { unsupported(c, "format type", span) return -1 }
+        }
+    }
+    return mir.add_format(c.p, fmt)
+}
+
+fn scan_expr(c: mut Lowerer, id: i64) {
+    if id < 0 { return }
+    let e = c.h.exprs[id]
+    let k = e.kind
+    if k == hir.HirExprKind.Lambda and e.extra_id == 1 {
+        unsupported(c, "task scope callback", e.span)
+    }
+    if k == hir.HirExprKind.CallStd and std_call_id(c, e.text) < 0 {
+        unsupported(c, "standard library call", e.span)
+    }
+    if k == hir.HirExprKind.FnRef and not e.flag and has_mut_param(c.h, e.extra_id) {
+        unsupported(c, "function reference with mut parameter", e.span)
+    }
+    if k == hir.HirExprKind.CallMethod and e.extra_id < 0 and not is_supported_builtin_method_hir(c, e) {
+        unsupported(c, "method call", e.span)
+    }
+    if k == hir.HirExprKind.Unary and e.uop == ast.UnaryOp.Await { unsupported(c, "await", e.span) }
+    if k == hir.HirExprKind.Binary and e.bop == ast.BinaryOp.Coalesce { unsupported(c, "short-circuit binary expression", e.span) }
+    if k == hir.HirExprKind.CallMethod and is_supported_builtin_method_hir(c, e) {
+        scan_expr(c, e.node0)
+        let mut i: i64 = 0
+        while i < e.list0_len {
+            let child = c.h.id_pool[e.list0_start + i]
+            let ce = c.h.exprs[child]
+            if ce.kind == hir.HirExprKind.Lambda {
+                scan_expr(c, ce.node0)
+            } else if ce.kind != hir.HirExprKind.FnRef {
+                scan_expr(c, child)
+            }
+            i += 1
+        }
+        return
+    }
+    if k == hir.HirExprKind.ListLit or k == hir.HirExprKind.TupleLit or k == hir.HirExprKind.EnumTuple or k == hir.HirExprKind.CallFn or k == hir.HirExprKind.CallStd or k == hir.HirExprKind.CallMethod or k == hir.HirExprKind.CallTrait or k == hir.HirExprKind.CallIndirect {
+        if k == hir.HirExprKind.CallMethod or k == hir.HirExprKind.CallTrait or k == hir.HirExprKind.CallIndirect { scan_expr(c, e.node0) }
+        let mut i: i64 = 0
+        while i < e.list0_len {
+            let child = c.h.id_pool[e.list0_start + i]
+            scan_expr(c, child)
+            i += 1
+        }
+    } else if k == hir.HirExprKind.StructLit or k == hir.HirExprKind.EnumStruct {
+        let mut i: i64 = 0
+        while i < e.list0_len { let f = c.h.struct_inits[e.list0_start + i] scan_expr(c, f.val_expr) i += 1 }
+    } else if k == hir.HirExprKind.MapLit {
+        let mut i: i64 = 0
+        while i < e.list0_len { let entry = c.h.map_entries[e.list0_start + i] scan_expr(c, entry.key_expr) scan_expr(c, entry.val_expr) i += 1 }
+    } else if k == hir.HirExprKind.StringInterp {
+        let mut i: i64 = 0
+        while i < e.list0_len { let part = c.h.string_parts[e.list0_start + i] if part.is_expr { scan_expr(c, part.expr_id) } i += 1 }
+    } else if k == hir.HirExprKind.If {
+        scan_expr(c, e.node0)
+        scan_block(c, e.node1)
+        scan_expr(c, e.node2)
+    } else if k == hir.HirExprKind.Match {
+        scan_expr(c, e.node0)
+        scan_arms(c, e)
+    } else if k == hir.HirExprKind.Block { scan_block(c, e.node0) }
+    else if k == hir.HirExprKind.Binary or k == hir.HirExprKind.Coalesce or k == hir.HirExprKind.Index {
+        scan_expr(c, e.node0)
+        scan_expr(c, e.node1)
+    } else if k == hir.HirExprKind.Some or k == hir.HirExprKind.Ok or k == hir.HirExprKind.Err or k == hir.HirExprKind.CoerceSome or k == hir.HirExprKind.Cast or k == hir.HirExprKind.Unary or k == hir.HirExprKind.Try or k == hir.HirExprKind.Field or k == hir.HirExprKind.TupleIndex or k == hir.HirExprKind.Len or k == hir.HirExprKind.CallPrint or k == hir.HirExprKind.Return or k == hir.HirExprKind.Lambda { scan_expr(c, e.node0) }
+}
+
+fn scan_stmt(c: mut Lowerer, id: i64) {
+    let s = c.h.stmts[id]
+    if s.kind == hir.HirStmtKind.Let { scan_expr(c, s.node1) }
+    else if s.kind == hir.HirStmtKind.Const { }
+    else if s.kind == hir.HirStmtKind.Return or s.kind == hir.HirStmtKind.Expr or s.kind == hir.HirStmtKind.Defer or s.kind == hir.HirStmtKind.Requires or s.kind == hir.HirStmtKind.Ensures { scan_expr(c, s.node0) }
+    else if s.kind == hir.HirStmtKind.Assert or s.kind == hir.HirStmtKind.Assign {
+        scan_expr(c, s.node0)
+        scan_expr(c, s.node1)
+    } else if s.kind == hir.HirStmtKind.While {
+        scan_expr(c, s.node0)
+        scan_block(c, s.node1)
+    } else if s.kind == hir.HirStmtKind.ForRange {
+        scan_expr(c, s.node1)
+        scan_expr(c, s.node2)
+        scan_expr(c, s.node3)
+        scan_block(c, s.extra_id)
+    } else if s.kind == hir.HirStmtKind.ForList or s.kind == hir.HirStmtKind.ForMap or s.kind == hir.HirStmtKind.ForStr {
+        scan_expr(c, s.node1)
+        scan_block(c, s.extra_id)
+    }
+}
+
+fn scan_block(c: mut Lowerer, id: i64) {
+    if id < 0 { return }
+    let block = c.h.blocks[id]
+    let mut i: i64 = 0
+    while i < block.stmts_len { scan_stmt(c, c.h.id_pool[block.stmts_start + i]) i += 1 }
+    scan_expr(c, block.tail_expr)
+}

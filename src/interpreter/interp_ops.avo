@@ -1,0 +1,563 @@
+// Width-checked integer arithmetic, bitwise/shift ops, casts, comparisons, and literal parsing
+// for the MIR interpreter. Never relies on host wrapping or traps; all guest violations return OpResult.
+
+use sema.types
+use syntax.ast
+use interpreter.interp_val
+use base.ieee754
+
+const U64_MAX: u64 = 18446744073709551615
+
+pub struct OpResult {
+    pub ok: bool
+    pub val: interp_val.Val
+    pub trap_code: str
+    pub trap_msg: str
+    pub internal_err: bool
+}
+
+pub fn op_ok(v: interp_val.Val) -> OpResult {
+    return OpResult { ok: true, val: v, trap_code: "", trap_msg: "", internal_err: false }
+}
+
+pub fn op_trap(code: str, msg: str) -> OpResult {
+    return OpResult { ok: false, val: interp_val.val_uninit(), trap_code: code, trap_msg: msg, internal_err: false }
+}
+
+pub fn op_internal(msg: str) -> OpResult {
+    return OpResult { ok: false, val: interp_val.val_uninit(), trap_code: "", trap_msg: msg, internal_err: true }
+}
+
+// --- Integer width metadata ---
+
+fn signed_min(ty: i64) -> i64 {
+    if ty == types.TY_I8 { return -128 }
+    if ty == types.TY_I16 { return -32768 }
+    if ty == types.TY_I32 { return -2147483648 }
+    return -9223372036854775808
+}
+
+fn signed_max(ty: i64) -> i64 {
+    if ty == types.TY_I8 { return 127 }
+    if ty == types.TY_I16 { return 32767 }
+    if ty == types.TY_I32 { return 2147483647 }
+    return 9223372036854775807
+}
+
+fn signed_min_mag(ty: i64) -> u64 {
+    if ty == types.TY_I8 { return u64(128) }
+    if ty == types.TY_I16 { return u64(32768) }
+    if ty == types.TY_I32 { return u64(2147483648) }
+    return u64(9223372036854775807) + u64(1)
+}
+
+fn unsigned_max(ty: i64) -> u64 {
+    if ty == types.TY_U8 { return u64(255) }
+    if ty == types.TY_U16 { return u64(65535) }
+    if ty == types.TY_U32 { return u64(4294967295) }
+    return U64_MAX
+}
+
+fn int_width(ty: i64) -> i64 {
+    if ty == types.TY_I8 or ty == types.TY_U8 { return 8 }
+    if ty == types.TY_I16 or ty == types.TY_U16 { return 16 }
+    if ty == types.TY_I32 or ty == types.TY_U32 { return 32 }
+    return 64
+}
+
+fn int_type_name(ty: i64) -> str {
+    if ty == types.TY_I8 { return "i8" }
+    if ty == types.TY_I16 { return "i16" }
+    if ty == types.TY_I32 { return "i32" }
+    if ty == types.TY_I64 { return "i64" }
+    if ty == types.TY_U8 { return "u8" }
+    if ty == types.TY_U16 { return "u16" }
+    if ty == types.TY_U32 { return "u32" }
+    if ty == types.TY_U64 { return "u64" }
+    return "int"
+}
+
+fn check_signed_range(ty: i64, v: i64) -> OpResult {
+    if v < signed_min(ty) or v > signed_max(ty) {
+        let name = int_type_name(ty)
+        return op_trap("E3021", "Integer overflow: the value does not fit in '{name}'.")
+    }
+    return op_ok(interp_val.val_int(ty, v))
+}
+
+fn mag_to_signed(ty: i64, neg: bool, mag: u64) -> OpResult {
+    if neg {
+        let max_neg = signed_min_mag(ty)
+        if mag > max_neg {
+            let name = int_type_name(ty)
+            return op_trap("E3021", "Integer overflow: the value does not fit in '{name}'.")
+        }
+        if mag == max_neg {
+            return op_ok(interp_val.val_int(ty, signed_min(ty)))
+        }
+        return op_ok(interp_val.val_int(ty, 0 - i64(mag)))
+    }
+    let max_pos = u64(signed_max(ty))
+    if mag > max_pos {
+        let name = int_type_name(ty)
+        return op_trap("E3021", "Integer overflow: the value does not fit in '{name}'.")
+    }
+    return op_ok(interp_val.val_int(ty, i64(mag)))
+}
+
+// Convert signed i64 into its two's-complement bit pattern as u64 without host sign-conversion trap.
+fn signed_to_bits(v: i64) -> u64 {
+    if v >= 0 { return u64(v) }
+    // For negative v, 2^64 + v = (u64::MAX - abs(v)) + 1.
+    let mag = interp_val.int_abs_u64(v)
+    return (U64_MAX - mag) + u64(1)
+}
+
+// Sign-extend low `width` bits of `bits` back to i64 safely without host overflow.
+fn bits_to_signed(bits: u64, width: i64) -> i64 {
+    let sign_bit: u64 = u64(1) << (width - 1)
+    let mask: u64 = if width == 64 { U64_MAX } else { (u64(1) << width) - u64(1) }
+    let low = bits & mask
+    if (low & sign_bit) == u64(0) {
+        return i64(low)
+    }
+    // Negative value: magnitude is ((~low) & mask) + 1.
+    let inv = (mask - low) + u64(1)
+    if width == 64 and inv == (u64(9223372036854775807) + u64(1)) {
+        return -9223372036854775808
+    }
+    return 0 - i64(inv)
+}
+
+// --- Constant integer parsing ---
+
+fn hex_digit(ch: str) -> i64 {
+    match ch {
+        "0" => 0 "1" => 1 "2" => 2 "3" => 3 "4" => 4
+        "5" => 5 "6" => 6 "7" => 7 "8" => 8 "9" => 9
+        "a" => 10 "b" => 11 "c" => 12 "d" => 13 "e" => 14 "f" => 15
+        "A" => 10 "B" => 11 "C" => 12 "D" => 13 "E" => 14 "F" => 15
+        _ => -1
+    }
+}
+
+pub fn parse_int_constant(ty: i64, raw: str) -> OpResult {
+    let cs = raw.chars()
+    let mut i: i64 = 0
+    let mut neg = false
+    if i < cs.len and cs[i] == "-" {
+        neg = true
+        i += 1
+    }
+    let mut base: u64 = u64(10)
+    if i + 1 < cs.len and cs[i] == "0" {
+        let p = cs[i + 1]
+        if p == "x" or p == "X" { base = u64(16) i += 2 }
+        else if p == "b" or p == "B" { base = u64(2) i += 2 }
+        else if p == "o" or p == "O" { base = u64(8) i += 2 }
+    }
+    let umax = U64_MAX
+    let mut acc: u64 = u64(0)
+    while i < cs.len {
+        let ch = cs[i]
+        if ch != "_" {
+            let d = hex_digit(ch)
+            if d < 0 or u64(d) >= base {
+                return op_internal("invalid integer literal '{raw}'")
+            }
+            let du = u64(d)
+            if acc > (umax - du) / base {
+                return op_trap("E3021", "Integer overflow while parsing literal '{raw}'.")
+            }
+            acc = acc * base + du
+        }
+        i += 1
+    }
+    if types.type_is_signed_int(ty) {
+        return mag_to_signed(ty, neg, acc)
+    }
+    if neg and acc > u64(0) {
+        let name = int_type_name(ty)
+        return op_trap("E3021", "Integer overflow: negative value does not fit in '{name}'.")
+    }
+    if acc > unsigned_max(ty) {
+        let name = int_type_name(ty)
+        return op_trap("E3021", "Integer overflow: the value does not fit in '{name}'.")
+    }
+    return op_ok(interp_val.val_uint(ty, acc))
+}
+
+// --- Unary operations ---
+
+pub fn eval_unary(a: mut interp_val.ValueArena, op: ast.UnaryOp, ty: i64, v: interp_val.Val) -> OpResult {
+    if op == ast.UnaryOp.Not {
+        if v.kind != interp_val.ValKind.Bool { return op_internal("not on non-bool") }
+        return op_ok(interp_val.val_bool(v.i == 0))
+    }
+    if op == ast.UnaryOp.Neg {
+        if v.kind == interp_val.ValKind.Int {
+            if v.i == signed_min(ty) {
+                let name = int_type_name(ty)
+                return op_trap("E3021", "Integer overflow: cannot negate minimum '{name}'.")
+            }
+            return op_ok(interp_val.val_int(ty, 0 - v.i))
+        }
+        if v.kind == interp_val.ValKind.Float {
+            let nb = if ty == types.TY_F32 { ieee754.f32_neg(v.u) } else { ieee754.f64_neg(v.u) }
+            return op_ok(interp_val.val_float(ty, nb))
+        }
+        return op_internal("negation on unsupported type")
+    }
+    if op == ast.UnaryOp.BitNot {
+        if v.kind == interp_val.ValKind.Int {
+            // In two's complement at any signed width, ~x == -1 - x and stays in [min_w, max_w].
+            return op_ok(interp_val.val_int(ty, -1 - v.i))
+        }
+        if v.kind == interp_val.ValKind.UInt {
+            return op_ok(interp_val.val_uint(ty, unsigned_max(ty) - v.u))
+        }
+        return op_internal("bitwise not on non-integer")
+    }
+    return op_internal("unsupported unary operator")
+}
+
+// --- Checked integer binary operations ---
+
+fn eval_signed_arith(op: ast.BinaryOp, ty: i64, x: i64, y: i64) -> OpResult {
+    let min64: i64 = -9223372036854775808
+    let max64: i64 = 9223372036854775807
+    if op == ast.BinaryOp.Add {
+        if (y > 0 and x > max64 - y) or (y < 0 and x < min64 - y) {
+            let name = int_type_name(ty)
+            return op_trap("E3021", "Integer overflow: the value does not fit in '{name}'.")
+        }
+        return check_signed_range(ty, x + y)
+    }
+    if op == ast.BinaryOp.Sub {
+        if (y < 0 and x > max64 + y) or (y > 0 and x < min64 + y) {
+            let name = int_type_name(ty)
+            return op_trap("E3021", "Integer overflow: the value does not fit in '{name}'.")
+        }
+        return check_signed_range(ty, x - y)
+    }
+    if op == ast.BinaryOp.Mul {
+        if x == 0 or y == 0 { return op_ok(interp_val.val_int(ty, 0)) }
+        let ux = interp_val.int_abs_u64(x)
+        let uy = interp_val.int_abs_u64(y)
+        let umax = U64_MAX
+        if ux > umax / uy {
+            let name = int_type_name(ty)
+            return op_trap("E3021", "Integer overflow: the value does not fit in '{name}'.")
+        }
+        let neg = (x < 0) != (y < 0)
+        return mag_to_signed(ty, neg, ux * uy)
+    }
+    if op == ast.BinaryOp.Div {
+        if y == 0 { return op_trap("E3020", "Integer division by zero.") }
+        if x == signed_min(ty) and y == -1 {
+            let name = int_type_name(ty)
+            return op_trap("E3021", "Integer overflow: division of minimum '{name}' by -1.")
+        }
+        return check_signed_range(ty, x / y)
+    }
+    if op == ast.BinaryOp.Mod {
+        if y == 0 { return op_trap("E3020", "Integer remainder by zero.") }
+        if x == signed_min(ty) and y == -1 {
+            return op_ok(interp_val.val_int(ty, 0))
+        }
+        return op_ok(interp_val.val_int(ty, x % y))
+    }
+    if op == ast.BinaryOp.BitAnd { return op_ok(interp_val.val_int(ty, x & y)) }
+    if op == ast.BinaryOp.BitXor { return op_ok(interp_val.val_int(ty, x ^ y)) }
+    if op == ast.BinaryOp.BitOr { return op_ok(interp_val.val_int(ty, x | y)) }
+    return op_internal("unsupported signed binary op")
+}
+
+fn eval_unsigned_arith(op: ast.BinaryOp, ty: i64, x: u64, y: u64) -> OpResult {
+    let max_w = unsigned_max(ty)
+    if op == ast.BinaryOp.Add {
+        if x > max_w - y {
+            let name = int_type_name(ty)
+            return op_trap("E3021", "Integer overflow: the value does not fit in '{name}'.")
+        }
+        return op_ok(interp_val.val_uint(ty, x + y))
+    }
+    if op == ast.BinaryOp.Sub {
+        if x < y {
+            let name = int_type_name(ty)
+            return op_trap("E3021", "Integer overflow: unsigned underflow in '{name}'.")
+        }
+        return op_ok(interp_val.val_uint(ty, x - y))
+    }
+    if op == ast.BinaryOp.Mul {
+        if y != u64(0) and x > max_w / y {
+            let name = int_type_name(ty)
+            return op_trap("E3021", "Integer overflow: the value does not fit in '{name}'.")
+        }
+        return op_ok(interp_val.val_uint(ty, x * y))
+    }
+    if op == ast.BinaryOp.Div {
+        if y == u64(0) { return op_trap("E3020", "Integer division by zero.") }
+        return op_ok(interp_val.val_uint(ty, x / y))
+    }
+    if op == ast.BinaryOp.Mod {
+        if y == u64(0) { return op_trap("E3020", "Integer remainder by zero.") }
+        return op_ok(interp_val.val_uint(ty, x % y))
+    }
+    if op == ast.BinaryOp.BitAnd { return op_ok(interp_val.val_uint(ty, x & y)) }
+    if op == ast.BinaryOp.BitXor { return op_ok(interp_val.val_uint(ty, x ^ y)) }
+    if op == ast.BinaryOp.BitOr { return op_ok(interp_val.val_uint(ty, x | y)) }
+    return op_internal("unsupported unsigned binary op")
+}
+
+fn eval_shift(op: ast.BinaryOp, ty: i64, lhs: interp_val.Val, rhs: interp_val.Val) -> OpResult {
+    let w = int_width(ty)
+    let lname = int_type_name(ty)
+    let rname = int_type_name(rhs.ty)
+    let mut cnt: i64 = 0
+    if rhs.kind == interp_val.ValKind.Int {
+        if rhs.i < 0 or rhs.i >= w {
+            return op_trap("E3024", "Invalid shift count {rhs.i} ({rname}) for {lname} ({w}-bit integer).")
+        }
+        cnt = rhs.i
+    } else if rhs.kind == interp_val.ValKind.UInt {
+        if rhs.u >= u64(w) {
+            let rs = interp_val.val_format_default(interp_val.arena_new(), rhs)
+            return op_trap("E3024", "Invalid shift count {rs} ({rname}) for {lname} ({w}-bit integer).")
+        }
+        cnt = i64(rhs.u)
+    } else {
+        return op_internal("non-integer shift count")
+    }
+    if lhs.kind == interp_val.ValKind.Int {
+        if op == ast.BinaryOp.Shr {
+            return op_ok(interp_val.val_int(ty, lhs.i >> cnt))
+        }
+        let bits = signed_to_bits(lhs.i) << cnt
+        return op_ok(interp_val.val_int(ty, bits_to_signed(bits, w)))
+    }
+    if lhs.kind == interp_val.ValKind.UInt {
+        if op == ast.BinaryOp.Shr {
+            return op_ok(interp_val.val_uint(ty, lhs.u >> cnt))
+        }
+        let max_w = unsigned_max(ty)
+        return op_ok(interp_val.val_uint(ty, (lhs.u << cnt) & max_w))
+    }
+    return op_internal("non-integer shift operand")
+}
+
+pub fn eval_binary(a: mut interp_val.ValueArena, op: ast.BinaryOp, ty: i64, lhs: interp_val.Val, rhs: interp_val.Val) -> OpResult {
+    if op == ast.BinaryOp.Eq {
+        return op_ok(interp_val.val_bool(interp_val.val_eq(a, lhs, rhs)))
+    }
+    if op == ast.BinaryOp.Ne {
+        return op_ok(interp_val.val_bool(not interp_val.val_eq(a, lhs, rhs)))
+    }
+    if op == ast.BinaryOp.And {
+        return op_ok(interp_val.val_bool(lhs.i != 0 and rhs.i != 0))
+    }
+    if op == ast.BinaryOp.Or {
+        return op_ok(interp_val.val_bool(lhs.i != 0 or rhs.i != 0))
+    }
+    if op == ast.BinaryOp.Lt or op == ast.BinaryOp.Le or op == ast.BinaryOp.Gt or op == ast.BinaryOp.Ge {
+        if lhs.kind == interp_val.ValKind.Int and rhs.kind == interp_val.ValKind.Int {
+            let res = if op == ast.BinaryOp.Lt { lhs.i < rhs.i }
+                else if op == ast.BinaryOp.Le { lhs.i <= rhs.i }
+                else if op == ast.BinaryOp.Gt { lhs.i > rhs.i }
+                else { lhs.i >= rhs.i }
+            return op_ok(interp_val.val_bool(res))
+        }
+        if lhs.kind == interp_val.ValKind.UInt and rhs.kind == interp_val.ValKind.UInt {
+            let res = if op == ast.BinaryOp.Lt { lhs.u < rhs.u }
+                else if op == ast.BinaryOp.Le { lhs.u <= rhs.u }
+                else if op == ast.BinaryOp.Gt { lhs.u > rhs.u }
+                else { lhs.u >= rhs.u }
+            return op_ok(interp_val.val_bool(res))
+        }
+        if lhs.kind == interp_val.ValKind.Str and rhs.kind == interp_val.ValKind.Str {
+            let sx = a.strings[lhs.ref_id]
+            let sy = a.strings[rhs.ref_id]
+            let res = if op == ast.BinaryOp.Lt { sx < sy }
+                else if op == ast.BinaryOp.Le { sx <= sy }
+                else if op == ast.BinaryOp.Gt { sx > sy }
+                else { sx >= sy }
+            return op_ok(interp_val.val_bool(res))
+        }
+        if lhs.kind == interp_val.ValKind.Float and rhs.kind == interp_val.ValKind.Float {
+            let is32 = lhs.ty == types.TY_F32
+            let res = if op == ast.BinaryOp.Lt { if is32 { ieee754.f32_lt(lhs.u, rhs.u) } else { ieee754.f64_lt(lhs.u, rhs.u) } }
+                else if op == ast.BinaryOp.Le { if is32 { ieee754.f32_le(lhs.u, rhs.u) } else { ieee754.f64_le(lhs.u, rhs.u) } }
+                else if op == ast.BinaryOp.Gt { if is32 { ieee754.f32_gt(lhs.u, rhs.u) } else { ieee754.f64_gt(lhs.u, rhs.u) } }
+                else { if is32 { ieee754.f32_ge(lhs.u, rhs.u) } else { ieee754.f64_ge(lhs.u, rhs.u) } }
+            return op_ok(interp_val.val_bool(res))
+        }
+        return op_internal("ordered comparison on unsupported type")
+    }
+    if op == ast.BinaryOp.Add and lhs.kind == interp_val.ValKind.Str and rhs.kind == interp_val.ValKind.Str {
+        let joined = a.strings[lhs.ref_id] + a.strings[rhs.ref_id]
+        return op_ok(interp_val.arena_new_str(a, joined))
+    }
+    if op == ast.BinaryOp.Shl or op == ast.BinaryOp.Shr {
+        return eval_shift(op, ty, lhs, rhs)
+    }
+    if lhs.kind == interp_val.ValKind.Int and rhs.kind == interp_val.ValKind.Int {
+        return eval_signed_arith(op, ty, lhs.i, rhs.i)
+    }
+    if lhs.kind == interp_val.ValKind.UInt and rhs.kind == interp_val.ValKind.UInt {
+        return eval_unsigned_arith(op, ty, lhs.u, rhs.u)
+    }
+    if lhs.kind == interp_val.ValKind.Float and rhs.kind == interp_val.ValKind.Float {
+        let is32 = ty == types.TY_F32
+        if op == ast.BinaryOp.Add {
+            return op_ok(interp_val.val_float(ty, if is32 { ieee754.f32_add(lhs.u, rhs.u) } else { ieee754.f64_add(lhs.u, rhs.u) }))
+        }
+        if op == ast.BinaryOp.Sub {
+            return op_ok(interp_val.val_float(ty, if is32 { ieee754.f32_sub(lhs.u, rhs.u) } else { ieee754.f64_sub(lhs.u, rhs.u) }))
+        }
+        if op == ast.BinaryOp.Mul {
+            return op_ok(interp_val.val_float(ty, if is32 { ieee754.f32_mul(lhs.u, rhs.u) } else { ieee754.f64_mul(lhs.u, rhs.u) }))
+        }
+        if op == ast.BinaryOp.Div {
+            return op_ok(interp_val.val_float(ty, if is32 { ieee754.f32_div(lhs.u, rhs.u) } else { ieee754.f64_div(lhs.u, rhs.u) }))
+        }
+        return op_internal("unsupported float binary op")
+    }
+    return op_internal("binary operation on unsupported operand kinds")
+}
+
+// --- Checked numeric casts ---
+
+pub fn eval_cast(a: mut interp_val.ValueArena, dst_ty: i64, v: interp_val.Val) -> OpResult {
+    if types.type_is_signed_int(dst_ty) {
+        if v.kind == interp_val.ValKind.Int {
+            return check_signed_range(dst_ty, v.i)
+        }
+        if v.kind == interp_val.ValKind.UInt {
+            let max_d = u64(signed_max(dst_ty))
+            if v.u > max_d {
+                let name = int_type_name(dst_ty)
+                return op_trap("E3021", "Integer overflow: the value does not fit in '{name}'.")
+            }
+            return op_ok(interp_val.val_int(dst_ty, i64(v.u)))
+        }
+        if v.kind == interp_val.ValKind.Float {
+            let sat = if v.ty == types.TY_F32 { ieee754.f32_to_i64_sat(v.u) } else { ieee754.f64_to_i64_sat(v.u) }
+            if dst_ty == types.TY_I64 { return op_ok(interp_val.val_int(dst_ty, sat)) }
+            return check_signed_range(dst_ty, sat)
+        }
+    }
+    if types.type_is_unsigned_int(dst_ty) {
+        if v.kind == interp_val.ValKind.Int {
+            if v.i < 0 {
+                let name = int_type_name(dst_ty)
+                return op_trap("E3021", "Integer overflow: negative value does not fit in '{name}'.")
+            }
+            let uv = u64(v.i)
+            if uv > unsigned_max(dst_ty) {
+                let name = int_type_name(dst_ty)
+                return op_trap("E3021", "Integer overflow: the value does not fit in '{name}'.")
+            }
+            return op_ok(interp_val.val_uint(dst_ty, uv))
+        }
+        if v.kind == interp_val.ValKind.UInt {
+            if v.u > unsigned_max(dst_ty) {
+                let name = int_type_name(dst_ty)
+                return op_trap("E3021", "Integer overflow: the value does not fit in '{name}'.")
+            }
+            return op_ok(interp_val.val_uint(dst_ty, v.u))
+        }
+        if v.kind == interp_val.ValKind.Float {
+            if dst_ty == types.TY_U64 {
+                let (ok, uv) = if v.ty == types.TY_F32 { ieee754.f32_to_u64_checked(v.u) } else { ieee754.f64_to_u64_checked(v.u) }
+                if not ok {
+                    return op_trap("E3021", "Integer overflow: the value does not fit in 'u64'.")
+                }
+                return op_ok(interp_val.val_uint(dst_ty, uv))
+            }
+            let sat = if v.ty == types.TY_F32 { ieee754.f32_to_i64_sat(v.u) } else { ieee754.f64_to_i64_sat(v.u) }
+            if sat < 0 {
+                let name = int_type_name(dst_ty)
+                return op_trap("E3021", "Integer overflow: negative value does not fit in '{name}'.")
+            }
+            let uv = u64(sat)
+            if uv > unsigned_max(dst_ty) {
+                let name = int_type_name(dst_ty)
+                return op_trap("E3021", "Integer overflow: the value does not fit in '{name}'.")
+            }
+            return op_ok(interp_val.val_uint(dst_ty, uv))
+        }
+    }
+    if dst_ty == types.TY_F64 {
+        if v.kind == interp_val.ValKind.Float {
+            if v.ty == types.TY_F64 { return op_ok(v) }
+            return op_ok(interp_val.val_float(types.TY_F64, ieee754.f32_to_f64(v.u)))
+        }
+        if v.kind == interp_val.ValKind.Int {
+            return op_ok(interp_val.val_float(types.TY_F64, ieee754.i64_to_f64(v.i)))
+        }
+        if v.kind == interp_val.ValKind.UInt {
+            return op_ok(interp_val.val_float(types.TY_F64, ieee754.u64_to_f64(v.u)))
+        }
+    }
+    if dst_ty == types.TY_F32 {
+        if v.kind == interp_val.ValKind.Float {
+            if v.ty == types.TY_F32 { return op_ok(v) }
+            return op_ok(interp_val.val_float(types.TY_F32, ieee754.f64_to_f32(v.u)))
+        }
+        if v.kind == interp_val.ValKind.Int {
+            return op_ok(interp_val.val_float(types.TY_F32, ieee754.i64_to_f32(v.i)))
+        }
+        if v.kind == interp_val.ValKind.UInt {
+            return op_ok(interp_val.val_float(types.TY_F32, ieee754.u64_to_f32(v.u)))
+        }
+    }
+    return op_internal("unsupported cast between numeric types")
+}
+
+test "checked integer arithmetic traps on width overflow and div by zero" {
+    let mut a = interp_val.arena_new()
+    // i8 overflow: 127 + 1 -> E3021
+    let r1 = eval_binary(a, ast.BinaryOp.Add, types.TY_I8, interp_val.val_int(types.TY_I8, 127), interp_val.val_int(types.TY_I8, 1))
+    assert not r1.ok and r1.trap_code == "E3021"
+    // i64::MIN / -1 -> E3021, i64::MIN % -1 -> 0
+    let min64 = interp_val.val_int(types.TY_I64, -9223372036854775808)
+    let neg1 = interp_val.val_int(types.TY_I64, -1)
+    let r2 = eval_binary(a, ast.BinaryOp.Div, types.TY_I64, min64, neg1)
+    assert not r2.ok and r2.trap_code == "E3021"
+    let r3 = eval_binary(a, ast.BinaryOp.Mod, types.TY_I64, min64, neg1)
+    assert r3.ok and r3.val.i == 0
+    // Div by 0 -> E3020
+    let r4 = eval_binary(a, ast.BinaryOp.Div, types.TY_I64, interp_val.val_int(types.TY_I64, 5), interp_val.val_int(types.TY_I64, 0))
+    assert not r4.ok and r4.trap_code == "E3020"
+    // u8 underflow: 0 - 1 -> E3021
+    let r5 = eval_binary(a, ast.BinaryOp.Sub, types.TY_U8, interp_val.val_uint(types.TY_U8, u64(0)), interp_val.val_uint(types.TY_U8, u64(1)))
+    assert not r5.ok and r5.trap_code == "E3021"
+}
+
+test "shifts truncate at declared width and reject invalid counts with E3024" {
+    let mut a = interp_val.arena_new()
+    let r1 = eval_binary(a, ast.BinaryOp.Shl, types.TY_I8, interp_val.val_int(types.TY_I8, 1), interp_val.val_int(types.TY_I64, 7))
+    assert r1.ok and r1.val.i == -128
+    let r2 = eval_binary(a, ast.BinaryOp.Shl, types.TY_U8, interp_val.val_uint(types.TY_U8, u64(128)), interp_val.val_int(types.TY_I64, 1))
+    assert r2.ok and r2.val.u == u64(0)
+    let r3 = eval_binary(a, ast.BinaryOp.Shr, types.TY_I8, interp_val.val_int(types.TY_I8, -1), interp_val.val_int(types.TY_I64, 1))
+    assert r3.ok and r3.val.i == -1
+    let r4 = eval_binary(a, ast.BinaryOp.Shl, types.TY_I32, interp_val.val_int(types.TY_I32, 1), interp_val.val_int(types.TY_I64, 32))
+    assert not r4.ok and r4.trap_code == "E3024"
+    let r5 = eval_binary(a, ast.BinaryOp.Shr, types.TY_I64, interp_val.val_int(types.TY_I64, 1), interp_val.val_int(types.TY_I64, -1))
+    assert not r5.ok and r5.trap_code == "E3024"
+}
+
+test "parse_int_constant and checked casts cover i64 min and u64 max" {
+    let mut a = interp_val.arena_new()
+    let pmin = parse_int_constant(types.TY_I64, "-9223372036854775808")
+    assert pmin.ok and pmin.val.i == -9223372036854775808
+    let pumax = parse_int_constant(types.TY_U64, "18446744073709551615")
+    assert pumax.ok and pumax.val.u == U64_MAX
+    let cbad = eval_cast(a, types.TY_U64, interp_val.val_int(types.TY_I64, -1))
+    assert not cbad.ok and cbad.trap_code == "E3021"
+    let cbad2 = eval_cast(a, types.TY_I64, pumax.val)
+    assert not cbad2.ok and cbad2.trap_code == "E3021"
+    let cok = eval_cast(a, types.TY_U8, interp_val.val_int(types.TY_I64, 255))
+    assert cok.ok and cok.val.u == u64(255)
+}

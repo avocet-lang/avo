@@ -4,7 +4,7 @@
 - **작성일**: 2026-12-30
 - **작성자**: Claude
 - **관련 문서**: [RFC-0002](0002-value-layout.md), [호출과 패턴](../design/calls-and-patterns.md), [링크 노트](../design/link-notes.md)
-- **구현 상태**: 완료. `src/emit_c*.avo`가 만드는 C 코드가 이 규칙을 따르고 `scripts/test-abi.mjs`가 확인한다. Windows 호스트에서는 실행하지 못했다.
+- **구현 상태**: 완료. `src/codegen/emit_c*.avo`가 만드는 C 코드가 이 규칙을 따르고 `scripts/test-abi.mjs`가 확인한다. Windows 호스트에서는 실행하지 못했다.
 
 ## 문제와 배경
 
