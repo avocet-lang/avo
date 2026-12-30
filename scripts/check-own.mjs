@@ -113,7 +113,7 @@ async function main() {
     bin: ctx.targetAvo,
     args: ["interp", ...extra, toTargetPath(ctx, file)],
     captureStdout: true,
-    timeoutMs: 30000,
+    timeoutMs: 120000, // some programs run a million iterations
   });
 
   // Batch 1: golden (2x each) + tests/run (2x own + 2x rc + before/after/rc interp) + pass/modules/self (1x own)

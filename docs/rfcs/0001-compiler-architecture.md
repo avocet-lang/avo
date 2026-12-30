@@ -32,7 +32,7 @@ Windows x86-64와 Linux x86-64에서 소스부터 실행 파일까지의 경로�
 | `layout` | SC-04. 대상별 크기·정렬·필드 오프셋 |
 | `emit_c*` | L8. MIR → C11 |
 | `driver`, `main` | L9. 모듈 적재, 링크, CLI |
-| `runtime/avo_rt.h`, `runtime/avo_rt.c` | L10. 새로 작성하는 C11 런타임 |
+| `runtime/avo_rt.h`, `runtime/*.c` | L10. 새로 작성하는 C11 런타임. 계약은 [RFC-0003](0003-runtime-memory.md) |
 
 ### 컴파일 시간의 원칙
 

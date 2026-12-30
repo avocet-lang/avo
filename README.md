@@ -9,7 +9,7 @@ Avo는 Avocet 언어로 작성하는 Avocet 컴파일러 프로젝트입니다. 
 
 ## 현재 상태
 
-Phase 2(Week 08–10)를 완료하고 Phase 3의 Week 11 소유권 분석, Week 12 빌림·생명주기·스코프·해제 계획, Week 13 별칭 충돌(`E2041`)·공유 값 유일성 분석, Week 14 명시적 RC(`Dup`/`Drop`)·COW(`MakeUnique`) MIR 삽입·경로별 소유권 균형 검증·RC 검사 인터프리터까지 마쳤습니다. Week 15에서는 일급 클로저 캡처·간접 호출과 보수적 탈출 분류를 구현하고 태스크 실행은 미지원으로 거부합니다. Week 16에서는 두 x86-64 대상의 값 슬롯과 힙 객체 배치를 계산하고 C 컴파일러로 대조합니다([값 레이아웃 설계](docs/design/value-layout.md)). C 백엔드·런타임은 아직 없습니다. Week 07부터의 결과는 Linux에서만 검증했습니다. 현재 구현된 범위는 다음과 같습니다.
+Phase 2(Week 08–10)를 완료하고 Phase 3의 Week 11 소유권 분석, Week 12 빌림·생명주기·스코프·해제 계획, Week 13 별칭 충돌(`E2041`)·공유 값 유일성 분석, Week 14 명시적 RC(`Dup`/`Drop`)·COW(`MakeUnique`) MIR 삽입·경로별 소유권 균형 검증·RC 검사 인터프리터까지 마쳤습니다. Week 15에서는 일급 클로저 캡처·간접 호출과 보수적 탈출 분류를 구현하고 태스크 실행은 미지원으로 거부합니다. Week 16에서는 두 x86-64 대상의 값 슬롯과 힙 객체 배치를 계산하고 C 컴파일러로 대조합니다([값 레이아웃 설계](docs/design/value-layout.md)). Week 17부터 새 C11 런타임(`runtime/`)을 만들고 있으며 C 백엔드는 아직 없습니다. Week 07부터의 결과는 Linux에서만 검증했습니다. 현재 구현된 범위는 다음과 같습니다.
 
 - `src/source.avo`, `src/diag.avo`: 바이트 오프셋 기반 소스 위치, 줄·열(1-based Unicode scalar) 매핑, 진단 구조와 결정적 텍스트 출력
 - `src/token.avo`, `src/lexer.avo`: Avocet 전체 어휘 문법(식별자·키워드·수치 리터럴·이스케이프·삼중 문자열·보간 중첩·중첩 블록/문서 주석·shebang·연산자·어휘 진단)을 처리하는 선형 시간 렉서
@@ -22,6 +22,7 @@ Phase 2(Week 08–10)를 완료하고 Phase 3의 Week 11 소유권 분석, Week 
 - `src/interp_val.avo`, `src/interp_ops.avo`, `src/interp_builtins.avo`, `src/interp.avo`: 세대 번호(`gen`)와 활성 객체 수(`live_objects`)를 추적하는 COW 평탄 아레나, 8종 정수 폭(`u64` 전 범위 포함)과 IEEE 754 `f32`/`f64` 연산·변환·형식화, 구조적 동등성(NaN 비반사성), 전체 내장 메서드, 트랩(`E3020`/`E3021`/`E3023`/`E3024`/`E3025`/`E3099`, 종료 코드 `101`), 단계·호출 깊이 제한(100,000 프레임) 및 명시적 RC 검사 모드(`--rc`: 누수·이중 해제·해제 후 사용·공유 객체 제자리 변경 검출)를 갖춘 MIR 참조 인터프리터
 - `src/own.avo`, `src/own_alias.avo`, `src/own_borrow.avo`, `src/own_rc.avo`, `src/own_rc_verify.avo`, `src/own_escape.avo`, `src/own_test.avo`: 타입별 소유권 분류, 희소 CFG 생존 분석과 MIR `Copy`/`Move`/`Borrow` 표시, 이동 상태 불변식 검사, 공유 CFG(`MirCfg`)·메모화 상수 본문 평가(`ConstBodyCache`) 기반 MIR `E2041` 경로 충돌 분석, 비트 병렬 공유·유일성 분석 및 변경 지점 COW 분류(`MutationSite`), 호출·재빌림·반복 빌림 영역 분석, 해제 계획(`ReleasePlan`), 명시적 `Dup`/`Drop`/`MakeUnique` 삽입 패스(`own_rc.insert_rc`, 공유 종료 정리 및 비대칭 임계 간선 분할), 보수적 탈출 분류와 변환 후 모든 CFG 경로의 소유권 균형·유일성·스코프 검증기(`own_rc_verify.verify_rc_program`)
 - `src/layout.avo`: 두 x86-64 대상의 값 슬롯·객체·필드·태그·리스트 stride·맵 엔트리·클로저 캡처 레이아웃 계산
+- `runtime/avo_rt.h`, `runtime/*.c`: 할당, 객체 저장, 메모리 부족·트랩·종료를 맡는 C11 런타임([RFC-0003](docs/rfcs/0003-runtime-memory.md))
 - `src/main.avo`: `avo lex|parse|check|hir|mir|own|rc|escape|layout|interp [--own|--rc] [--test] <file>` CLI
 
 `match`, `?`, 맵/문자열 `for`, 사용자 `impl` 메서드·트레이트·`std.math.sqrt` 외 표준 라이브러리, `Pool<T>`/`Id<T>` 런타임, 계약, `defer`, 비동기, FFI는 MIR/인터프리터에서 `E4017`로 거부합니다. 네이티브 실행 파일 빌드와 C11 코드 생성·런타임(Phase 4/6), 셀프 호스팅은 미구현입니다. `Avocet.toml`의 패키지 버전은 컴파일러 기능의 완성을 뜻하지 않습니다.
@@ -57,6 +58,7 @@ node scripts/check-mir.mjs --no-build         # MIR 덤프·검증 회귀 확인
 node scripts/compare-run.mjs --no-build       # 기준 컴파일러와 RC 검사 모드 실행·트랩 대조
 node scripts/check-scale.mjs --no-build       # 컴파일 시간 증가율(97축) 검증
 node scripts/check-layout.mjs --no-build      # GCC·clang(Windows 대상 포함) C11 정적 크기·정렬·오프셋 검증
+node scripts/test-runtime.mjs --no-build      # C 런타임 시험(GCC·clang, 검사 빌드, ASan/UBSan)
 node scripts/check-layout.mjs --no-build --sanitize # Linux ASan/UBSan 실행 (LSan 제외)
 ```
 

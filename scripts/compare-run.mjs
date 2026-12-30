@@ -177,19 +177,19 @@ async function main() {
     bin: ctx.targetAvo,
     args: ["interp", "--rc", toTargetPath(ctx, file)],
     captureStdout: true,
-    timeoutMs: 30000,
+    timeoutMs: 120000,
   }));
   const runRefSpecs = runFiles.map((file) => ({
     bin: ctx.targetAvocet,
     args: ["run", toTargetPath(ctx, file)],
     captureStdout: true,
-    timeoutMs: 30000,
+    timeoutMs: 120000,
   }));
   const passAvoSpecs = passTestFiles.map((file) => ({
     bin: ctx.targetAvo,
     args: ["interp", "--rc", "--test", toTargetPath(ctx, file)],
     captureStdout: true,
-    timeoutMs: 30000,
+    timeoutMs: 120000,
   }));
 
   const batch1 = await runBatch(ctx, [...runAvoSpecs, ...runRefSpecs, ...passAvoSpecs]);

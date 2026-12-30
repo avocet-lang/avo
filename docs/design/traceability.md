@@ -35,5 +35,20 @@
 | O-04 | [탈출과 스레드 경계](escape-and-threads.md), [소유권 단계 보고](ownership-phase-report.md) | `src/check_safety.avo`, `src/hir.avo`, `src/lower.avo`, `src/mir.avo`, `src/own_escape.avo`, `src/interp.avo` (캡처, 간접 호출과 보수적 탈출 분류) | `own_escape` 인라인 테스트, `tests/check/closure_capture_boundaries.avo`, `tests/check/nested_mut_capture.avo`, `tests/run/104_closure_snapshots.avo`, `tests/run/107_closure_map_fold.avo`, `scripts/check-scale.mjs` |
 | O-05 | [탈출과 스레드 경계](escape-and-threads.md), [명세 §3·§6](../spec.md) | `src/check_expr.avo`, `src/check_safety.avo` (태스크 콜백 캡처, `E2044`·`E4001`·`E4003`·`E4018`·`E4029` 검사 및 태스크 실행 `E4017`) | `tests/check/scope_bound_and_attrs.avo`, `tests/check/scope_bound_function_types.avo`, `tests/check/nested_scope_same_line.avo`, `check_test` 인라인 테스트, `scripts/compare-check.mjs` |
 | LAYOUT-01 | [RFC-0002](../rfcs/0002-value-layout.md), [값 레이아웃 설계](value-layout.md) | `src/layout.avo`, `src/main.avo` (슬롯·객체·필드·태그·리스트 stride·맵 엔트리·클로저 캡처, 대상 검사와 `avo layout`) | `layout` 인라인 테스트 8개, `tests/layout/*.avo`, `tests/run/108_layout_boundary_values.avo`, `scripts/check-layout.mjs`, `scripts/check-scale.mjs`(`layout_*` 6축) |
+| RT-MEM | [RFC-0003](../rfcs/0003-runtime-memory.md) | `runtime/avo_rt.h`, `runtime/avo_mem.c` (할당·저장·객체 해제, 메모리 부족과 트랩, 종료) | `runtime/tests/memory.c`, `scripts/test-runtime.mjs` |
 
 소유권·스코프·별칭·공유·해제 계획·RC 변환·RC 검증은 단계별 CFG, 64비트 워드 배치와 RPO 희소 작업 목록을 사용한다. 규모 검사는 `scripts/check-scale.mjs`에서 수행한다. `match`/`?`/사용자 메서드 lowering, C11 백엔드·런타임과 FFI/태스크 실행은 후속 단계 대상이다. Windows 환경은 미검증이다.
+
+## 런타임의 ABI 가정과 플랫폼 차이
+
+| 가정 | Linux x86-64 | Windows x86-64 (MinGW GCC) | 확인 방법 |
+| --- | --- | --- | --- |
+| 포인터·`size_t` 8바이트, 코드 포인터도 8바이트 | LP64 | LLP64. `long`은 4바이트이므로 고정 폭 타입만 쓴다. | `avo_mem.c`의 `_Static_assert` |
+| 객체와 `Id`의 배치가 RFC-0002와 같다. | 같음 | 같음 | `_Static_assert`, `scripts/check-layout.mjs` |
+| `calloc`의 정렬이 16바이트 이상이다. | 16 | 16 | `memory_is_zeroed_and_aligned` |
+| 표준 입출력이 바이트를 그대로 전달한다. | 기본 동작 | 기본이 텍스트 모드라 `avo_rt_start`가 이진 모드로 바꾼다. | Windows 미검증 |
+| 종료 코드 101을 그대로 전달한다. | 0–255 | 32비트 | `test-runtime`의 종료 사례(Linux) |
+| 메모리 부족이 할당 실패로 나타난다. | 기본 설정에서는 큰 요청만 실패한다. 커널이 메모리를 초과 배정하면 쓰는 시점에 프로세스를 강제 종료할 수 있다. | 커밋 한도를 넘으면 실패한다. | 실패 주입으로 경로를 확인 |
+| ASan·UBSan | 사용 | MinGW에 없어 `AVO_RT_CHECK` 빌드로 대신한다. | `test-runtime`의 구성 |
+
+Windows 열은 문서와 도구의 규칙에 근거하며 이 호스트에서 실행하지 못했다.
