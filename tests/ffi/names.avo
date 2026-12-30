@@ -1,0 +1,36 @@
+// Names of a header that are also names inside the wrappers, and less usual declarations.
+use c "names.h" as n
+
+struct Deep {
+    mark: n.mark
+    again: [n.mark]
+}
+
+fn show(m: n.mark) -> str { return "{m.way} {m.tone} {m.fixed} {m.letter} {m.byte} {m.name == none}" }
+
+fn generic<T>(x: T, f: fn(T) -> i32) -> i32 { return n.result(f(x)) }
+
+fn in_places(x: i32) -> i32 {
+    defer { let _ = n.a0(x) }
+    let later = |y: i32| n.a0(y) + n.result(x)
+    let all = [1, 2].map(|i| n.result(i32(i)))
+    return match n.result(x) {
+        3 => later(n.a0(0)) + all[1]
+        _ => if n.a0(x) > 5 { n.UP } else { n.DOWN }
+    }
+}
+
+fn main() {
+    println("{n.result(1)} {n.a0(1)} {n.f(|p| p * 2)}")
+    let mut out: i32 = 5
+    println("{n.t1(ffi.addr_of(out))} {n.t1(none)} {n.code(ffi.addr_of(out))} {out} {n.data}")
+    println("{n.twice(21)} {n.odd_order(-3)} {n.total([1, 2, 3], 3)} {n.no_prototype()} {n.constant_result()}")
+    let mut two = [4, 2]
+    println("{n.first_two(two)} {n.volatile_target(ffi.addr_of(out))} {n.deref(ffi.addr_of(out))} {n.visit(|v| v * 10)}")
+    let m = n.mark { way: n.UP, tone: n.RED, fixed: 1, letter: 65, byte: 200, name: none }
+    println("{show(m)} | {show(n.turn(m))}")
+    let d = Deep { mark: n.turn(m), again: [m, n.turn(n.turn(m))] }
+    println("{d.mark.fixed} {d.again[1].fixed} {d.again.len}")
+    println("{n.each_direction(|a, b| a * 100 + b)} {n.ask(|| n.BLUE)}")
+    println("{generic("abc", |s| i32(s.len))} {in_places(2)} {in_places(9)} {in_places(3)}")
+}

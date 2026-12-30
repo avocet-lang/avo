@@ -1,0 +1,31 @@
+// A pinned list that C writes into. C gets the pinned buffer and not a copy that could go away while C still uses it.
+use c "shelf.h" as s
+
+fn written() {
+    let mut xs = [4, 5]
+    let guard = ffi.pin(xs)
+    defer guard.release()
+    s.keep(guard, 2)
+    s.add_i64(xs, 2, 1)
+    println("{s.kept_sum()} {xs[0]}")
+    let other = xs
+    s.add_i64(xs, 2, 1) // `other` shares the buffer, so this is a copy
+    println("{s.kept_sum()} {xs[0]} {other[0]}")
+}
+
+fn twice() {
+    let mut xs = [1]
+    let a = ffi.pin(xs)
+    let b = ffi.pin(xs)
+    s.keep(xs, 1)
+    a.release()
+    a.release()
+    xs = []
+    println(s.kept_sum())
+    b.release()
+}
+
+fn main() {
+    written()
+    twice()
+}

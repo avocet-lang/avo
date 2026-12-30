@@ -30,6 +30,7 @@ Windows x86-64와 Linux x86-64에서 소스부터 실행 파일까지의 경로�
 | `base` | `ieee754` | `f32`·`f64`의 정수 기반 연산과 형식화 |
 | `syntax` | `token`, `lexer` | L1. 소스 → 토큰 목록과 어휘 진단 |
 | `syntax` | `ast*`, `parser*`, `loader` | L2. 토큰 → AST와 구문 진단, 모듈 적재 |
+| `syntax` | `c_tokens`, `c_header` | C 헤더의 전처리와 선언 읽기. 규칙은 [RFC-0008](0008-ffi.md) |
 | `sema` | `types` | SC-01. 타입 표의 유일한 정의. 동일성·분류·호환성·변환 |
 | `sema` | `check*`, `hir` | L3·L4. 이름·타입 분석과 타입이 확정된 HIR |
 | `ir` | `std_ops` | 표준 라이브러리 연산의 이름과 번호의 유일한 표 |

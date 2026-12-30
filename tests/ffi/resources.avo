@@ -1,0 +1,99 @@
+// Handles of C: opened, checked for NULL, passed around, released on every way out, and errors turned into `Result`.
+use c "shelf.h" as s
+
+enum ShelfError {
+    NoRoom(i32)
+    Refused(str)
+}
+
+struct Kept {
+    handle: ffi.Ptr<s.shelf>
+    spare: ffi.Ptr<s.shelf>?
+    title: str
+}
+
+fn check(status: i32) -> Result<(), ShelfError> {
+    let text = s.shelf_error(status) ?? return Ok(())
+    return Err(ShelfError.Refused(ffi.c_str_view(text).to_owned()))
+}
+
+fn fill(room: i32, names: [str]) -> Result<f64, ShelfError> {
+    let shelf = ffi { s.shelf_open(room) } ?? return Err(ShelfError.NoRoom(room))
+    defer ffi { s.shelf_close(shelf) }
+    for name in names {
+        check(s.shelf_put(shelf, name.as_c_str(), f64(name.len)))?
+    }
+    return Ok(s.shelf_weight(shelf))
+}
+
+fn show(r: Result<f64, ShelfError>) -> str {
+    return match r {
+        Ok(w) => "ok {w}"
+        Err(ShelfError.NoRoom(n)) => "no room for {n}"
+        Err(ShelfError.Refused(why)) => "refused: {why}"
+    }
+}
+
+fn into(room: i32) -> str {
+    let mut out: ffi.Ptr<s.shelf>? = none
+    let status = ffi { s.shelf_open_into(room, ffi.addr_of(out)) }
+    let shelf = out ?? return "status {status}"
+    defer ffi { s.shelf_close(shelf) }
+    let _ = s.shelf_put(shelf, "it".as_c_str(), 0.5)
+    let first = s.shelf_name(shelf, 0) ?? return "nothing"
+    return "{ffi.c_str_view(first).to_owned()} {s.shelf_name(shelf, 1) == none} live {s.shelf_live()}"
+}
+
+fn borrowed(k: Kept) -> str {
+    let _ = s.shelf_put(k.handle, k.title.as_c_str(), 1.25)
+    let at = s.shelf_name(k.handle, 0) ?? return "?"
+    let spare = k.spare ?? k.handle
+    return "{ffi.c_str_view(at).to_owned()} {s.shelf_weight(spare)}"
+}
+
+fn stored() {
+    let a = s.shelf_open(2) ?? return
+    defer s.shelf_close(a)
+    println(borrowed(Kept { handle: a, spare: none, title: "books {1 + 1}" }))
+    let all = [a, a]
+    println("{all.len} {all[0] == a} {ffi.is_null(all[1])}")
+    println(s.shelf_same(s.shelf_raw(a), a))
+    let slots: {str: ffi.Ptr<s.shelf>?} = {"a": a, "b": none}
+    match slots["a"] {
+        Some(p) => println(s.shelf_weight(p))
+        none => println("empty")
+    }
+    println(slots["b"] == none)
+}
+
+fn first_open<T>(rooms: [i32], extra: T) -> (i32, T) {
+    for room in rooms {
+        match s.shelf_open(room) {
+            Some(p) => {
+                defer s.shelf_close(p)
+                return (room, extra)
+            }
+            none => {}
+        }
+    }
+    return (-1, extra)
+}
+
+fn main() {
+    println(show(fill(3, ["a", "bcd"])))
+    println(show(fill(0, ["a"])))
+    println(show(fill(1, ["a", "b"])))
+    println(show(fill(4, ["a", ""])))
+    println(into(2))
+    println(into(-2))
+    stored()
+    let (room, extra) = first_open([0, -1, 5, 6], "text")
+    println("{room} {extra}")
+    for i in 0..3 {
+        let p = s.shelf_open(1) ?? return
+        defer s.shelf_close(p)
+        print("{s.shelf_live()} ")
+    }
+    println("live {s.shelf_live()}")
+    println(s.shelf_put(none, "x".as_c_str(), 1.0) == s.SHELF_CLOSED)
+}

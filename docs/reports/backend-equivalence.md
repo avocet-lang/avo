@@ -1,6 +1,6 @@
 # 백엔드 비교: C11 백엔드와 기준 구현
 
-- **기록일**: 2026-12-30 (Week 27)
+- **기록일**: 2026-12-30 (Week 28)
 - **기준**: avocet 0.1.7, 커밋 `40cfdff`
 - **대상**: Linux x86-64 ([환경](environment-linux.md)). Windows는 [대상별 상태](#대상별-상태)에 있다.
 - **관련 문서**: [백엔드 인터페이스](../design/backend-interface.md)
@@ -11,7 +11,8 @@
 
 | 스크립트 | 비교한 것 | 결과 |
 | --- | --- | --- |
-| `compare-programs.mjs` | 기준 저장소에서 `tests/ui`를 뺀 시험, 예제, 벤치마크 파일 282개 | 시험 파일 102개와 프로그램 173개가 같다. 34개는 두 구현이 모두 거부한다. 59개는 Avo가 `E4017`로 거부한다. |
+| `compare-programs.mjs` | 기준 저장소에서 `tests/ui`를 뺀 시험, 예제, 벤치마크 파일 274개. C 라이브러리가 있어야 하는 8개는 `test-ffi.mjs`가 다룬다. | 시험 파일 103개와 프로그램 174개가 같다. 33개는 두 구현이 모두 거부한다. 44개는 Avo가 `E4017`로 거부한다. |
+| `test-ffi.mjs` | C 라이브러리를 부르는 프로그램 17개, 진단 14개 파일, 위와 같은 C 컴파일러 설정 | [정해 둔 차이](../rfcs/0008-ffi.md#호환성과-영향-범위)를 빼고 같다. |
 | `compare-native.mjs` | 이 저장소의 시험과 `tests/ui`의 프로그램 382개, C 컴파일러 설정 네 가지(GCC `-O0`·`-O2`·ASan, clang `-O2`) | 인터프리터와 1,292회, 기준 구현과 236회 비교해 모두 같다. |
 | `compare-codec.mjs` | JSON·URL·MIME의 무작위 입력 25,600개 | [알려진 차이](../design/json-and-url.md#알려진-차이) 4건을 빼고 같다. |
 | `compare-check.mjs` | `tests/ui`의 정적 진단 345개 파일 | 325개가 같다. 16개는 미지원 구문, 4개는 기록한 차이다. |
@@ -27,6 +28,7 @@
 | `defer` 안에서 `return`한 뒤의 나머지 `defer` | 명세 §6.1. `tests/run/expected-differences.json` |
 | `Duration` 계산의 넘침은 트랩한다. | [클로저와 외부 효과](../design/closures-and-effects.md#시간) |
 | 맵에서 키를 지운 뒤의 순회 순서 | 명세가 정하지 않았다. |
+| 고정한 리스트를 C의 `mut` 인자로 넘기면 고정된 버퍼에 쓴다. | [RFC-0008](../rfcs/0008-ffi.md#값과-메모리) |
 | JSON·URL의 경계 사례 | [JSON과 URL](../design/json-and-url.md#알려진-차이) |
 | 메모리 부족과 스택 넘침의 문구, 넘치는 깊이 | [오류와 정리](../design/errors-and-cleanup.md) |
 
@@ -38,7 +40,9 @@
 
 | 구문 | `compare-programs`에서 거부한 수 | 다룰 곳 |
 | --- | --- | --- |
-| 외부 `use`와 `ffi.pin` | 26 | Week 28 |
+| `use py` | 9 | 정하지 않음 |
+| 헤더를 찾을 수 없는 `use c` | 2 | `-I`로 폴더를 준다. SQLite 예제는 그렇게 실행해 확인했다. |
+| C가 보관하는 콜백 | 0 | Phase 8 |
 | `std.par` | 11 | Phase 8 |
 | `std.http`, `std.net`, `std.db` | 10 | Phase 8 이후 |
 | `task.*`, `async` 블록 | 7 | Phase 8 |
@@ -65,7 +69,7 @@
 | 대상 | 상태 |
 | --- | --- |
 | Linux x86-64 | 위의 결과 전부 |
-| Windows x86-64 (MinGW) | Windows용으로 만든 명령을 Linux에서 실행해 프로그램 158개가 인터프리터와, 2개가 기준 구현과 같다. 링크와 운영체제 계층은 실행하지 못했다([RFC-0007](../rfcs/0007-runtime-abi.md#검증-계획과-결과)). |
+| Windows x86-64 (MinGW) | Windows용으로 만든 명령을 Linux에서 실행해 프로그램 158개가 인터프리터와, 12개가 기준 구현이나 정해 둔 결과와 같다. 링크와 운영체제 계층은 실행하지 못했다([RFC-0007](../rfcs/0007-runtime-abi.md#검증-계획과-결과)). |
 | Windows x86-64 (MSVC) | 지원하지 않는다. |
 
 ## 미결 사항

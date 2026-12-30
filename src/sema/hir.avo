@@ -3,6 +3,7 @@
 use base.source
 use sema.types
 use syntax.ast
+use syntax.c_header
 
 pub const NO_ID: i64 = -1
 
@@ -388,7 +389,48 @@ pub struct HirExpr {
     pub span: source.Span
 }
 
+// A struct whose C declaration is a record of a header; -1 if the header does not say what it is.
+pub struct HirForeignStruct {
+    pub header: i64
+    pub record: i64
+}
+
+// How an argument of a C call crosses.
+pub enum ForeignMode {
+    Value // scalars, pointers, structs, and the bytes of strings and lists
+    MutList // the elements of a local list, unique before the call
+    Address // `ffi.addr_of(local)`: C may read and write the local
+    Callback // a function value; the wrapper adds the user data
+    Null // `none` for a pointer or a callback
+}
+
+pub struct HirForeignArg {
+    pub param: i64 // position in the C prototype
+    pub mode: ForeignMode
+    pub user_data: i64 // Callback: position of the user data in the callback's C parameters
+}
+
+pub enum ForeignKind {
+    Call
+    Field // read through a pointer
+}
+
+// A use of a C declaration that the back end turns into C text.
+pub struct HirForeign {
+    pub kind: ForeignKind
+    pub header: i64
+    pub item: i64 // function, or record of the field
+    pub field: i64
+    pub args_start: i64
+    pub args_len: i64
+}
+
 pub struct HirProgram {
+    pub headers: [c_header.CHeader]
+    pub foreign_structs: [HirForeignStruct]
+    pub foreign_struct_ids: {i64: i64} // struct -> index of `foreign_structs`
+    pub foreign: [HirForeign]
+    pub foreign_args: [HirForeignArg]
     pub sources: [source.SourceFile]
     pub types: types.TypeTable
     pub modules: [HirModule]
@@ -425,6 +467,11 @@ pub struct HirProgram {
 
 pub fn hir_program_new(sources: [source.SourceFile], tt: types.TypeTable) -> HirProgram {
     return HirProgram {
+        headers: [],
+        foreign_structs: [],
+        foreign_struct_ids: {:},
+        foreign: [],
+        foreign_args: [],
         sources: sources,
         types: tt,
         modules: [],

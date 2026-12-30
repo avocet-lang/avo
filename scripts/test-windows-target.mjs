@@ -4,18 +4,18 @@
 // below avo_os.h is that of the host.
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { collectAvoFiles, createContext, differenceFromInterpreter, differenceFromPinned, normLf, parseCommonArgs, repoRoot, runBatch, toTargetPath } from "./lib.mjs";
+import { collectAvoFiles, collectFfiPrograms, createContext, differenceFromInterpreter, differenceFromPinned, normLf, parseCommonArgs, repoRoot, runBatch, toTargetPath } from "./lib.mjs";
 import { createWindowsTarget, hostBridge } from "./windows-target.mjs";
 
 const FLAGS = ["-std=c11", "-ffp-contract=off", "-fno-strict-aliasing", "-Wall", "-Wextra", "-Werror", "-Wno-array-bounds"];
 // Paths follow the rules of the host, whose file system the programs use.
 const TARGET = [...FLAGS, "-O2", "-U_WIN32", "-Dmain=target_main"];
 const PORTABLE = [
-  "avo_json.c", "avo_list.c", "avo_map.c", "avo_mem.c", "avo_num.c", "avo_pool.c", "avo_str.c", "avo_sys.c", "avo_url.c",
-  "avo_value.c",
+  "avo_ffi.c", "avo_json.c", "avo_list.c", "avo_map.c", "avo_mem.c", "avo_num.c", "avo_pool.c", "avo_str.c", "avo_sys.c",
+  "avo_url.c", "avo_value.c",
 ];
 // system.c tests the operating system layer with functions of POSIX.
-const SUITES = ["collections", "memory", "numbers", "pool", "strings", "value"];
+const SUITES = ["collections", "ffi", "memory", "numbers", "pool", "strings", "value"];
 
 async function main() {
   const start = Date.now();
@@ -44,9 +44,12 @@ async function main() {
     writeFileSync(at("start.c"), "__attribute__((ms_abi)) int target_main(int count, char **args);\nint main(int count, char **args) { return target_main(count, args); }\n");
     const include = `-I${runtime}`;
 
+    const ffi = path.join(repoRoot, "tests", "ffi");
     const programs = [
       ...collectAvoFiles(path.join(repoRoot, "tests", "run")).map((file) => ({ file, mode: [] })),
       ...[path.join(repoRoot, "tests", "traps"), path.join(ctx.testsRoot, "fail_runtime")].flatMap((d) => collectAvoFiles(d)).map((file) => ({ file, mode: ["--test"] })),
+      // The programs that call C, with their library as code for Windows as well.
+      ...collectFfiPrograms().map((p) => ({ ...p, mode: p.isTest ? ["--test"] : [], isFfi: true })),
     ].map((p, i) => ({ ...p, name: `p${i}`, label: path.relative(repoRoot, p.file) }));
     const target = createWindowsTarget(dir, at);
     const [ran, problem] = await Promise.all([
@@ -55,11 +58,13 @@ async function main() {
         { bin: "gcc", args: ["-std=c11", "-O1", "-w", include, "-c", at("bridge.c"), "-o", at("bridge.o")] },
         { bin: "gcc", args: ["-std=c11", "-O1", "-c", at("start.c"), "-o", at("start.o")] },
         { bin: "gcc", args: ["-std=c11", "-O1", "-w", include, ...hidden.map((n) => `-D${n}=host_${n}`), "-c", path.join(runtime, "avo_os_posix.c"), "-o", at("system.o")] },
+        { bin: "gcc", args: ["-std=c11", "-shared", "-fPIC", path.join(ffi, "shelf.c"), "-o", at("libshelf.so")] },
       ]),
       target.compile(ctx, [
         ...PORTABLE.map((f) => ({ source: path.join(runtime, f), object: `run-${f}`, flags: [...TARGET, include, "-DAVO_RT_CHECK"] })),
         ...PORTABLE.map((f) => ({ source: path.join(runtime, f), object: `suite-${f}`, flags: [...TARGET, include, "-DAVO_RT_TEST"] })),
         ...SUITES.map((f) => ({ source: path.join(runtime, "tests", `${f}.c`), object: f, flags: [...TARGET, include, "-DAVO_RT_TEST"] })),
+        { source: path.join(ffi, "shelf.c"), object: "shelf", flags: TARGET },
       ], bridge.names),
     ]);
     const native = ran.splice(programs.length);
@@ -68,8 +73,9 @@ async function main() {
     if (failures.length) return;
 
     programs.forEach((p, i) => { p.expected = ran[i]; p.byPinned = /MIR interpreter does not support/.test(ran[i].stderr); });
-    const direct = programs.filter((p) => p.byPinned);
-    const pinned = await runBatch(ctx, direct.map((p) => ({ bin: ctx.targetAvocet, args: [p.mode.length ? "test" : "run", p.file], timeoutMs: 120000 })));
+    for (const p of programs) if (p.output !== undefined) { p.byPinned = true; p.expected = { code: 0, stdout: p.output, stderr: "" }; }
+    const direct = programs.filter((p) => p.byPinned && p.output === undefined);
+    const pinned = await runBatch(ctx, direct.map((p) => ({ bin: ctx.targetAvocet, args: [p.mode.length ? "test" : "run", p.file, ...(p.isFfi ? ["-L", dir] : [])], timeoutMs: 120000 })));
     direct.forEach((p, i) => { p.expected = pinned[i]; });
     const emitted = await runBatch(ctx, programs.map((p) => ({ bin: ctx.targetAvo, args: ["build", ...p.mode, p.file, "--emit-c", at(`${p.name}.c`)], timeoutMs: 60000 })));
     emitted.forEach((r, i) => { if (r.code !== 0) failures.push(`${programs[i].label}: not translated: ${r.stderr.slice(0, 300)}`); });
@@ -78,7 +84,7 @@ async function main() {
     if (bad) { failures.push(`a program does not compile for Windows: ${bad.slice(0, 1500)}`); return; }
 
     const host = [at("start.o"), at("bridge.o"), at("system.o"), "-lm", "-no-pie", "-z", "noexecstack"];
-    const link = (name, variant) => ({ bin: "gcc", args: [at(`${name}.o`), ...PORTABLE.map((f) => at(`${variant}-${f}.o`)), ...host, "-o", at(name)], timeoutMs: 60000 });
+    const link = (name, variant) => ({ bin: "gcc", args: [at(`${name}.o`), at("shelf.o"), ...PORTABLE.map((f) => at(`${variant}-${f}.o`)), ...host, "-o", at(name)], timeoutMs: 60000 });
     const linked = await runBatch(ctx, [...programs.map((p) => link(p.name, "run")), ...SUITES.map((f) => link(f, "suite"))]);
     linked.forEach((r, i) => { if (r.code !== 0) failures.push(`${i < programs.length ? programs[i].label : SUITES[i - programs.length]}: does not link: ${r.stderr.slice(0, 600)}`); });
     if (failures.length) return;

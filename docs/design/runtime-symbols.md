@@ -2,8 +2,8 @@
 
 > 이 문서는 `node scripts/check-runtime-abi.mjs --write`가 `runtime/avo_rt.h`에서 만든다. 손으로 고치지 않는다. 표시의 뜻과 버전 규칙은 [RFC-0007](../rfcs/0007-runtime-abi.md)이 정한다.
 
-- **버전**: 2
-- **지문**: `b5ecd8b5a1a7e481`
+- **버전**: 3
+- **지문**: `6b0fe713d3c13d9a`
 
 인자 열에는 객체와 값의 자리만 적는다. 정수, 문자열 상수, 기술자 번호는 값으로 넘긴다.
 
@@ -217,3 +217,23 @@
 | `avo_json_decode` | `text` 빌림 | 소유 | `avo_json.c` |
 | `avo_url_parse` | `input` 빌림 | 소유 | `avo_url.c` |
 | `avo_mime_from_extension` | `extension` 빌림 | 소유 | `avo_url.c` |
+
+## Calls to C
+
+| 함수 | 객체 인자 | 결과 | 정의 |
+| --- | --- | --- | --- |
+| `avo_ffi_pin` | `object` 빌림 | 소유 | `avo_ffi.c` |
+| `avo_ffi_release` | `guard` 변경 |  | `avo_ffi.c` |
+| `avo_ffi_bytes` | `object` 빌림 | 인자의 내부 | `avo_ffi.c` |
+| `avo_ffi_unique` | `object` 옮김 | 소유 | `avo_ffi.c` |
+| `avo_ffi_pointer` |  | 소유 | `avo_ffi.c` |
+| `avo_ffi_raw` | `optional` 빌림 | 소유 | `avo_ffi.c` |
+| `avo_ffi_is_null` |  | `_Bool` | 헤더 |
+| `avo_ffi_c_str_view` |  | 소유 | 헤더 |
+| `avo_ffi_to_owned` |  | 소유 | `avo_ffi.c` |
+| `avo_ffi_view_len` |  | `int64_t` | `avo_ffi.c` |
+| `avo_ffi_run` |  |  | `avo_mem.c` |
+| `avo_ffi_failed` |  | 돌아오지 않음 | `avo_mem.c` |
+| `avo_ffi_returned` |  |  | 헤더 |
+| `avo_ffi_code` |  | `avo_code` | 헤더 |
+| `avo_ffi_captures` |  | 인자의 내부 | 헤더 |

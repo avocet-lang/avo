@@ -95,7 +95,7 @@ fn slot_kind(t: types.TypeTable, id: i64) -> i64 {
         types.TypeTag.Error => SLOT_NONE
         types.TypeTag.Never => SLOT_NONE
         types.TypeTag.TypeParam => SLOT_NONE
-        types.TypeTag.Struct => if e.name == "std.arena.Id" { SLOT_ID } else if e.name == "ffi.Ptr" { SLOT_PTR } else if types.type_is_time(t, id) { SLOT_I64 } else { SLOT_OBJ }
+        types.TypeTag.Struct => if e.name == "std.arena.Id" { SLOT_ID } else if e.name == "ffi.Ptr" or e.name == "ffi.View" { SLOT_PTR } else if types.type_is_time(t, id) { SLOT_I64 } else { SLOT_OBJ }
         _ => SLOT_OBJ
     }
 }

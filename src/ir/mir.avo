@@ -6,7 +6,7 @@ use sema.hir
 
 pub const NO_ID: i64 = -1
 
-// Built-in callable IDs for CalleeKind.Builtin.
+// Built-in callable IDs for CalleeKind.Builtin. The ID of a CalleeKind.Foreign is an index of `HirProgram.foreign`.
 pub const BUILTIN_PRINT: i64 = 0
 pub const BUILTIN_PRINTLN: i64 = 1
 
@@ -141,7 +141,7 @@ pub struct MirVariantDef {
 }
 
 pub enum ConstantKind { Int Float Bool String Unit None Function ConstRef }
-pub enum CalleeKind { DirectBody DirectInstance Builtin Std Indirect }
+pub enum CalleeKind { DirectBody DirectInstance Builtin Foreign Indirect }
 pub enum CallArgumentKind { Value MutPlace }
 
 pub enum LocalOrigin {
@@ -556,7 +556,7 @@ fn callee_name(k: CalleeKind) -> str {
         CalleeKind.DirectBody => return "body"
         CalleeKind.DirectInstance => return "instance"
         CalleeKind.Builtin => return "builtin"
-        CalleeKind.Std => return "std"
+        CalleeKind.Foreign => return "foreign"
         CalleeKind.Indirect => return "indirect"
     }
 }
@@ -660,7 +660,7 @@ pub fn mir_dump(p: MirProgram) -> str {
                         else { args.push("mut {format_place(p, arg.id)}") }
                     }
                     let joined = args.join(", ")
-                    let callee = if call.callee_kind == CalleeKind.Builtin or call.callee_kind == CalleeKind.Std { p.callable_defs[call.callee].id } else { call.callee }
+                    let callee = if call.callee_kind == CalleeKind.Builtin or call.callee_kind == CalleeKind.Foreign { p.callable_defs[call.callee].id } else { call.callee }
                     lines.push("    call {dest} = {callee_name(call.callee_kind)}#{callee}({joined})")
                 } else if st.kind == StatementKind.Dup and st.value >= 0 {
                     lines.push("    dup {format_place(p, st.place)} = {format_place(p, st.value)}")

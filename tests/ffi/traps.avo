@@ -1,0 +1,26 @@
+// Traps on both sides of a C call. A trap in a callback ends the test after C has returned, and the next test still runs.
+use c "shelf.h" as s
+
+fn at(xs: [i64], i: i64) -> i64 { return s.echo_i64(xs[i]) }
+
+test "a trap in an argument stops before the call" {
+    let _ = at([1], 3)
+}
+
+test "a trap in a callback" {
+    let xs = [1, 2, 0, 4]
+    println(s.each_i64(xs, 4, |x| 12 / x))
+}
+
+test "C finished its loop, but no callback ran after the trap" {
+    assert s.callbacks_run() == 4
+}
+
+test "a trap in a nested callback" {
+    println(s.each_i64([5], 1, |x| s.each_i64([1], 1, |y| x / (y - 1))))
+}
+
+test "calls still work" {
+    assert s.each_i64([5], 1, |x| x * 2) == 10
+    assert s.shelf_live() == 0
+}

@@ -811,7 +811,7 @@ fn is_unconditional_mut_builtin_id(bid: i64) -> bool {
 }
 
 fn is_fresh_alloc_builtin_id(bid: i64) -> bool {
-    return std_ops.is_std(bid)
+    return (std_ops.is_std(bid) and bid != std_ops.FFI_PIN)
         or bid == mir.BUILTIN_NUM_TO_STR
         or bid == mir.BUILTIN_FLOAT_TO_FIXED
         or (bid >= mir.BUILTIN_STR_TRIM and bid <= mir.BUILTIN_STR_SLICE)
@@ -830,7 +830,7 @@ fn is_fresh_alloc_builtin_id(bid: i64) -> bool {
 // Builtins that allocate a new outer collection/string or only inspect inputs without sharing
 // the borrowed container header itself into the return value.
 fn is_non_escaping_builtin_id(bid: i64) -> bool {
-    return std_ops.is_std(bid)
+    return (std_ops.is_std(bid) and bid != std_ops.FFI_PIN)
         or bid == mir.BUILTIN_PRINT
         or bid == mir.BUILTIN_PRINTLN
         or (bid >= mir.BUILTIN_NUM_TO_STR and bid <= mir.BUILTIN_FLOAT_SQRT)

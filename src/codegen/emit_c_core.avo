@@ -9,7 +9,7 @@ use codegen.release
 use base.ieee754
 
 // AVO_ABI_VERSION of the runtime that this compiler writes programs for.
-pub const RUNTIME_ABI: i64 = 2
+pub const RUNTIME_ABI: i64 = 3
 
 pub struct Emitter {
     pub sources: [source.SourceFile]
@@ -33,6 +33,10 @@ pub struct Emitter {
     pub files: {i64: bool} // files that occur in positions
     pub strings: {str: i64}
     pub declared: {str: bool} // names of static objects
+    pub h: hir.HirProgram // for its headers
+    pub wrapper_ids: {str: i64} // uses of C by what the wrapper depends on
+    pub wrappers: [str]
+    pub used_headers: {i64: bool}
     pub errors: [str]
 }
 
@@ -42,14 +46,14 @@ pub struct Expr {
     pub traps: bool
 }
 
-pub fn emitter_new(sources: [source.SourceFile], p: mir.MirProgram, r: release.ReleaseProgram) -> Emitter {
+pub fn emitter_new(h: hir.HirProgram, p: mir.MirProgram, r: release.ReleaseProgram) -> Emitter {
     let mut flags: [bool] = []
     for _ in p.locals { flags.push(false) }
     let mut bodies: [bool] = []
     for _ in p.bodies { bodies.push(false) }
     return Emitter {
-        sources: sources, p: p, r: r, statics: [], functions: [], prototypes: [], closures: [], lines: [], pre: [], temps: 0, locals_start: 0,
-        used: flags, read: flags, by_pointer: flags, can_recurse: bodies, wanted: [], is_wanted: bodies, constants: [], files: {:}, strings: {:}, declared: {:}, errors: [],
+        sources: h.sources, p: p, r: r, statics: [], functions: [], prototypes: [], closures: [], lines: [], pre: [], temps: 0, locals_start: 0,
+        used: flags, read: flags, by_pointer: flags, can_recurse: bodies, wanted: [], is_wanted: bodies, constants: [], files: {:}, strings: {:}, declared: {:}, h: h, wrapper_ids: {:}, wrappers: [], used_headers: {:}, errors: [],
     }
 }
 

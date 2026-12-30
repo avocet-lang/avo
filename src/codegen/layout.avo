@@ -503,7 +503,7 @@ fn index_nominals(r: mut LayoutResult, h: hir.HirProgram) -> NominalIndex {
         // Library records with declared fields are ordinary records; the other built-ins are opaque.
         if def.module_id >= 0 or (def.fields_len > 0 and def.canonical_name != "std.arena.Id") {
             index.structs[def.canonical_name] = def.id
-        } else if def.canonical_name != "std.arena.Id" and def.canonical_name != "std.arena.Pool" and def.canonical_name != "ffi.Ptr"
+        } else if def.canonical_name != "std.arena.Id" and def.canonical_name != "std.arena.Pool" and not is_foreign_pointer(def.canonical_name)
             and not def.canonical_name.starts_with("std.time.") {
             r.unsupported_names[def.canonical_name] = true
         }
@@ -511,6 +511,8 @@ fn index_nominals(r: mut LayoutResult, h: hir.HirProgram) -> NominalIndex {
     for def in h.enums { index.enums[def.canonical_name] = def.id }
     return index
 }
+
+fn is_foreign_pointer(name: str) -> bool { return name == "ffi.Ptr" or name == "ffi.View" }
 
 fn is_nominal(entry: types.TypeEntry) -> bool {
     return (entry.tag == types.TypeTag.Struct and entry.name != "std.arena.Pool" and not entry.name.starts_with("std.time.")) or entry.tag == types.TypeTag.Enum
@@ -525,7 +527,7 @@ fn add_type(r: mut LayoutResult, h: hir.HirProgram, index: NominalIndex, id: i64
         push_field(r, "pool_id", types.TY_U64, 0, 8, 8, -1)
         push_field(r, "index", types.TY_U32, 8, 4, 4, -1)
         push_field(r, "generation", types.TY_U32, 12, 4, 4, -1)
-    } else if (entry.name == "ffi.Ptr" and entry.tag == types.TypeTag.Struct) or types.type_is_time(r.types, id) {
+    } else if (is_foreign_pointer(entry.name) and entry.tag == types.TypeTag.Struct) or types.type_is_time(r.types, id) {
         l.object_size = 0
     } else if object {
         add_object(r, l, h, index)

@@ -1,0 +1,38 @@
+// Lists that C cannot read, and lists that it would write into without a variable that owns them.
+use c "../shelf.h" as s
+
+struct Holder {
+    items: [i64]
+}
+
+fn elements() {
+    let words = ["a", "b"]
+    println(s.sum_i64(words, 2))
+    let small: [i32] = [1, 2]
+    println(s.sum_i64(small, 2))
+    println(s.sum_f32([1, 2], 2))
+    println(s.sum_bytes(["a"], 1))
+}
+
+fn targets(given: [i64]) {
+    let fixed = [1, 2]
+    s.add_i64(fixed, 2, 1)
+    s.add_i64(given, 2, 1)
+    s.add_i64([1, 2], 2, 1)
+    let mut h = Holder { items: [1] }
+    s.add_i64(h.items, 1, 1)
+    let mut xs = [1]
+    s.add_i64(xs, xs.len, 1)
+}
+
+fn texts() {
+    s.text_write("abc".as_c_str(), 3, 1)
+    let at = s.text_empty() ?? return
+    println("{at}")
+}
+
+fn main() {
+    elements()
+    targets([1])
+    texts()
+}

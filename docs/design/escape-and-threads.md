@@ -125,7 +125,7 @@ Phase 3(Week 15) 기준 다음 기능은 구현 범위 밖이며, 조용히 통�
 - `async { ... }` 블록과 태스크 핸들의 `await`. `async fn`의 직접 호출은 [실행 순서](execution-order.md#async-fn의-호출)를 따른다.
 - `task.scope`, `s.spawn`, `task.timeout`, `task.sleep_ms`, `task.is_cancelled`의 런타임·MIR 실행(`check` 단계에서 `E2044` 스코프 탈출 검사를 수행한 뒤 실행 미지원으로 `E4017` 보고).
 - `std.par` 데이터 병렬 커널(`E5010` GPU 커널 검사 포함)과 원자적 RC 승격 런타임.
-- `ffi { ... }` 블록, `ffi.View`/`ffi.PinGuard`/`ffi.Callback` 런타임 핀닝, `py.*` 런타임.
+- `ffi.Callback` 런타임, `py.*` 런타임. 호출하는 동안만 쓰는 콜백과 고정은 [RFC-0008](../rfcs/0008-ffi.md)에서 구현했다.
 - `std.url`·`std.mime`·`std.json`, 비동기 파일 함수의 MIR 변환.
 
 

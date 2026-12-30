@@ -5,14 +5,14 @@
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { collectAvoFiles, createContext, normLf, parseCommonArgs, repoRoot, runBatch, toTargetPath } from "./lib.mjs";
+import { collectAvoFiles, collectFfiPrograms, createContext, normLf, parseCommonArgs, repoRoot, runBatch, toTargetPath } from "./lib.mjs";
 
 const MARKS = ["AVO_MOVES", "AVO_CHANGES", "AVO_SHARES", "AVO_WITHIN"];
 const FLAGS = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-Wstrict-prototypes", "-Wmissing-prototypes"];
 const DOCUMENT = path.join(repoRoot, "docs", "design", "runtime-symbols.md");
 const OBJECTS = /^avo_(obj|str|list|map|pool|closure|tagged)$/;
 // Parameters of the type `void *` that name plain memory and not a value of the program.
-const PLAIN_MEMORY = /^(bytes|old|p|sum)$/;
+const PLAIN_MEMORY = /^(bytes|frame|old|p|pointer|sum|text)$/;
 
 // --- Reading the headers ---
 
@@ -184,7 +184,7 @@ async function main() {
     writeFileSync(path.join(dir, "public.c"), '#include "avo_ops.h"\n');
     writeFileSync(path.join(dir, "private.c"), '#include "avo_internal.h"\n#include "avo_os.h"\n');
     const preprocess = (file, ...more) => ({ bin: "gcc", args: ["-std=c11", "-E", ...more, `-I${at("marked")}`, at(file)] });
-    const programs = [...collectAvoFiles(path.join(repoRoot, "tests", "run")).map((f) => ({ f, mode: [] })), ...collectAvoFiles(path.join(ctx.testsRoot, "pass")).map((f) => ({ f, mode: ["--test"] }))];
+    const programs = [...collectAvoFiles(path.join(repoRoot, "tests", "run")).map((f) => ({ f, mode: [] })), ...collectAvoFiles(path.join(ctx.testsRoot, "pass")).map((f) => ({ f, mode: ["--test"] })), ...collectFfiPrograms().map((p) => ({ f: p.file, mode: p.isTest ? ["--test"] : [] }))];
     const [publicText, macroText, privateText, ...rest] = await runBatch(ctx, [
       preprocess("public.c", "-P"), preprocess("public.c", "-dM"), preprocess("private.c", "-P"),
       ...sources.map((f) => ({ bin: "gcc", args: [...FLAGS, "-O1", "-c", toTargetPath(ctx, path.join(runtime, f)), "-o", at(`${f}.o`)], timeoutMs: 60000 })),
@@ -229,7 +229,8 @@ async function main() {
       if (rest[sources.length + i].code !== 0) return;
       translated++;
       for (const name of namesIn(readFileSync(path.join(dir, `p${i}.c`), "utf8"))) {
-        used.add(name);
+        // The compiler names its wrappers of C functions avo_c<n>.
+        if (!/^avo_c\d/.test(name)) used.add(name);
       }
     });
     if (translated < 200) failures.push(`only ${translated} programs were translated`);

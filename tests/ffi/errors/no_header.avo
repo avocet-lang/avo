@@ -1,0 +1,9 @@
+// The header is missing: every use of it is reported and nothing else.
+// Pinned avocet reports only the binding, as code that it cannot generate.
+// expect: 7:13 E4017, 8:14 E4017, 8:22 E4017
+use c "nowhere.h" as n
+
+fn main() {
+    println(n.some(1))
+    let p: n.thing = n.other()
+}

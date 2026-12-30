@@ -1,0 +1,110 @@
+// Strings and lists cross without a copy. C writes only into a list that its variable owns alone.
+use c "shelf.h" as s
+
+struct Record {
+    items: [i64]
+}
+
+fn lengths(tail: str) {
+    let made = "héllo {tail}"
+    let parts = made.split(" ")
+    println("{s.text_length(made.as_c_str())} {s.text_length("".as_c_str())} {s.text_length("x".as_c_str())}")
+    println("{s.text_length(parts[1].as_c_str())} {s.text_length(made.slice(0, 3).as_c_str())} {s.text_length((made + tail).as_c_str())}")
+    // The byte behind every string is zero, also for strings of one byte.
+    for c in "abc~".chars() { print("{s.text_length(c.as_c_str())}:{s.text_last(c.as_c_str())} ") }
+    println("")
+    println("{s.text_length(tail.to_upper().repeat(3).as_c_str())} {s.text_length(["a", tail].join(",").as_c_str())} {s.text_length("{12.5}".as_c_str())}")
+}
+
+fn views() {
+    let broken = s.text_broken() ?? return
+    let view: ffi.View<str> = ffi.c_str_view(broken)
+    println("{view.to_owned()} {view.len()} {view.to_owned().len}")
+    println(ffi.c_str_view(s.text_bytes() ?? return).to_owned())
+    let empty = s.text_empty() ?? return
+    println("[{ffi.c_str_view(empty).to_owned()}] {ffi.c_str_view(empty).len()}")
+}
+
+fn written() {
+    let mut text: [u8] = [0, 0, 0, 0, 0]
+    println(s.text_write(text, u64(text.len), 3))
+    println("{text[0]} {text[2]} {text[3]}")
+    let mut flags = [true, false, true]
+    s.negate_bool(flags, 2)
+    println("{flags[0]} {flags[1]} {flags[2]}")
+    let mut a: [u16] = [1, 65535]
+    let mut b: [u16] = [7, 8]
+    s.swap_u16(a, b, 2)
+    println("{a[0]} {a[1]} {b[0]} {b[1]}")
+}
+
+fn shared() {
+    let mut xs = [1, 2, 3]
+    let before = xs
+    let holder = Record { items: xs }
+    s.add_i64(xs, u64(xs.len), 10)
+    println("{xs[0]} {xs[2]} {before[0]} {holder.items[2]}")
+    s.add_i64(xs, 1, 10)
+    println("{xs[0]} {xs[1]} {s.sum_i64(before, 3)}")
+    // The value argument keeps what the list was before the call.
+    println(s.sum_i64(xs, {
+        xs = [100]
+        2
+    }))
+    println(xs[0])
+}
+
+fn grown() {
+    let mut xs: [i64] = []
+    println(s.sum_i64(xs, 0))
+    for i in 0..100 {
+        xs.push(i)
+        s.add_i64(xs, u64(xs.len), 1)
+    }
+    println("{xs[0]} {xs[99]} {s.sum_i64(xs, u64(xs.len))}")
+}
+
+fn any() {
+    let bytes: [u8] = [1, 2, 250]
+    let words: [u16] = [1, 256]
+    println("{s.sum_bytes(bytes, 3)} {s.sum_u8(bytes, 2)} {s.sum_bytes(words, 4)} {s.sum_bytes("ab".as_c_str(), 2)}")
+    println(s.sum_f32([0.5, 0.25], 2))
+    let mut raw = [5, 6]
+    s.clear_bytes(raw, 8)
+    println("{raw[0]} {raw[1]}")
+}
+
+fn addresses() {
+    let mut whole: i64 = 0
+    let mut rest = 0.0
+    s.split(12.75, ffi.addr_of(whole), ffi.addr_of(rest))
+    println("{whole} {rest}")
+    s.split(-3.5, ffi.addr_of(whole), none)
+    println("{whole} {rest}")
+    let mut n: i32 = 0
+    while n < 5 { s.count_up(ffi.addr_of(n)) }
+    println(n)
+}
+
+fn pinned() {
+    let mut xs = [1, 2, 3]
+    let guard = ffi.pin(xs)
+    defer guard.release()
+    s.keep(xs, 3)
+    s.kept_add(1) // C still owns the only other view of this buffer
+    println("{xs[0]} {s.kept_sum()}")
+    xs[0] = 50 // moves `xs` to a new buffer
+    s.kept_add(1)
+    println("{xs[0]} {xs[1]} {s.kept_sum()}")
+}
+
+fn main() {
+    lengths("wörld")
+    views()
+    written()
+    shared()
+    grown()
+    any()
+    addresses()
+    pinned()
+}

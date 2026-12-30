@@ -537,6 +537,7 @@ pub fn builtin(e: mut emit_c_core.Emitter, call: mir.MirCall, ret_ty: i64) -> st
         e.pre.push("avo_print({text}, {newline});")
         return "avo_drop({text})"
     }
+    if id == std_ops.FFI_IS_NULL and types.type_is_option(e.p.types, e.p.operands[first[call.args[0]].id].ty) { args[0] = "avo_ffi_raw({args[0]})" }
     let mut stored = ""
     let mut i: i64 = 1
     while i < args.len {

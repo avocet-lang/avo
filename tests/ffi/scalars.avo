@@ -1,0 +1,46 @@
+// Every C scalar crosses in both directions with all its bits, whatever register or stack slot carries it.
+use c "shelf.h" as s
+
+fn integers() {
+    println("{s.echo_i8(-128)} {s.echo_i8(127)} {s.echo_i16(-32768)} {s.echo_i16(32767)}")
+    println("{s.echo_i32(-2147483648)} {s.echo_i32(2147483647)}")
+    println("{s.echo_i64(-9223372036854775808)} {s.echo_i64(9223372036854775807)}")
+    println("{s.echo_u8(255)} {s.echo_u16(65535)} {s.echo_u32(4294967295)} {s.echo_u64(18446744073709551615)}")
+    println("{s.echo_char(-7)} {s.echo_short(-300)} {s.echo_longlong(-5000000000)} {s.echo_unsigned(4000000000)}")
+    println("{s.echo_long(-70000)} {s.echo_ulong(70000)} {s.echo_size(12)}")
+}
+
+fn floats() {
+    println("{s.echo_f32(0.1)} {s.echo_f64(0.1)} {s.echo_f64(-0.0)} {s.echo_f64(1e300)}")
+    let big = 1e300 * 1e300
+    println("{s.echo_f64(big)} {s.echo_f64(big - big)}")
+}
+
+fn logic() {
+    println("{s.echo_bool(true)} {s.echo_bool(false)} {s.is_odd(7)} {s.is_odd(-8)}")
+    if s.echo_bool(s.is_odd(3) == 1) { println("odd") }
+}
+
+fn constants() {
+    println("{s.SHELF_VERSION} {s.SHELF_LIMIT} {s.SHELF_HUGE} {s.SHELF_LOWEST} {s.SHELF_LETTER}")
+    println("{s.SHELF_OK} {s.SHELF_FULL} {s.SHELF_CLOSED} {s.SHELF_BAD}")
+    println("{s.flip_size(s.SMALL) == s.LARGE} {s.flip_size(2)}")
+}
+
+fn converted(n: i64) -> i64 {
+    return i64(s.echo_i32(i32(n))) + s.echo_i64(n)
+}
+
+fn main() {
+    integers()
+    floats()
+    logic()
+    constants()
+    println(converted(21))
+    println(ffi { s.mix(-1, 0.5, 60000, 0.25, -4, true, 4000000000, 2.0, -9, 1.5) })
+    let block = ffi {
+        let first = s.echo_i32(20)
+        first + s.echo_i32(22)
+    }
+    println(block)
+}

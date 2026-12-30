@@ -9,7 +9,7 @@ Avo는 Avocet 언어로 작성하는 Avocet 컴파일러 프로젝트입니다. 
 
 ## 현재 상태
 
-Avo는 소스를 C11로 옮기고 외부 C 컴파일러로 실행 파일을 만듭니다. FFI, 태스크, 네트워크 등 표준 라이브러리의 일부는 아직 지원하지 않습니다. Avo 자신을 컴파일한 결과는 아직 검증하지 않았습니다. 주차별 진행은 [개발 일정](docs/schedule.md#진행-현황)에 있습니다. Week 07부터의 결과는 Linux에서만 검증했습니다. 구현된 부분은 다음과 같습니다.
+Avo는 소스를 C11로 옮기고 외부 C 컴파일러로 실행 파일을 만듭니다. C 라이브러리도 헤더를 가져와 쓸 수 있습니다. Python FFI, 태스크, 네트워크 등 표준 라이브러리의 일부는 아직 지원하지 않습니다. Avo 자신을 컴파일한 결과는 아직 검증하지 않았습니다. 주차별 진행은 [개발 일정](docs/schedule.md#진행-현황)에 있습니다. Week 07부터의 결과는 Linux에서만 검증했습니다. 구현된 부분은 다음과 같습니다.
 
 - `src/base/source.avo`, `src/base/diag.avo`: 바이트 오프셋 기반 소스 위치, 줄·열(1-based Unicode scalar) 매핑, 진단 구조와 결정적 텍스트 출력
 - `src/syntax/token.avo`, `src/syntax/lexer.avo`: Avocet 전체 어휘 문법(식별자·키워드·수치 리터럴·이스케이프·삼중 문자열·보간 중첩·중첩 블록/문서 주석·shebang·연산자·어휘 진단)을 처리하는 선형 시간 렉서
@@ -29,9 +29,10 @@ Avo는 소스를 C11로 옮기고 외부 C 컴파일러로 실행 파일을 만�
 - `src/build.avo`: 생성한 C 코드와 런타임을 C 컴파일러로 빌드하고 실행([링크 노트](docs/design/link-notes.md))
 - `src/ir/std_ops.avo`, `src/interpreter/interp_std.avo`, `runtime/avo_sys.c`, `runtime/avo_os_*.c`: `std.fs`(비동기 함수 제외)·`path`·`env`·`io`·`process`·`time`([클로저와 외부 효과](docs/design/closures-and-effects.md))
 - `runtime/avo_json.c`, `runtime/avo_url.c`: `std.json`·`url`·`mime`([JSON과 URL](docs/design/json-and-url.md))
+- `src/syntax/c_tokens.avo`, `src/syntax/c_header.avo`, `src/sema/check_ffi.avo`, `src/codegen/emit_c_ffi.avo`, `runtime/avo_ffi.c`: C 헤더 읽기와 C 라이브러리 호출([RFC-0008](docs/rfcs/0008-ffi.md))
 - `src/driver.avo`, `src/main.avo`: 컴파일 단계의 실행, 진단 출력, CLI
 
-비동기 파일 함수, `std.par`·`tensor`·`net`·`http`·`db`, 트레이트 메서드 선언의 계약 절, 태스크와 `async` 블록, FFI는 `E4017`로 거부합니다. `Avocet.toml`의 패키지 버전은 컴파일러 기능의 완성을 뜻하지 않습니다.
+비동기 파일 함수, `std.par`·`tensor`·`net`·`http`·`db`, 트레이트 메서드 선언의 계약 절, 태스크와 `async` 블록, Python FFI와 C가 보관하는 콜백은 `E4017`로 거부합니다. `Avocet.toml`의 패키지 버전은 컴파일러 기능의 완성을 뜻하지 않습니다.
 
 ## 시작하기
 
@@ -49,6 +50,8 @@ timeout 180 "$AVOCET_BIN" build -o target-linux/debug/avo # avo 실행 파일 �
 ./target-linux/debug/avo build <file> -o <program> # 실행 파일 빌드 (GCC나 clang 필요)
 ./target-linux/debug/avo run <file>      # 빌드해서 실행
 ./target-linux/debug/avo test <file>     # 인라인 test를 빌드해서 실행
+./target-linux/debug/avo run <file> -I <헤더 폴더> -L <라이브러리 폴더> -l <이름> # C 라이브러리와 함께 실행
+./target-linux/debug/avo header <file.h>  # C 헤더에서 읽은 선언과 상수를 C 코드로 출력
 ./target-linux/debug/avo check <file>    # 이름·타입·상수·정적 경계·HIR 검사
 ./target-linux/debug/avo mir <file>      # MIR 변환·검증 및 덤프 출력
 ./target-linux/debug/avo own <file>      # 소유권·빌림·별칭·공유·해제 계획 분석 및 MIR 덤프
@@ -73,6 +76,7 @@ node scripts/compare-codec.mjs --no-build     # JSON·URL·MIME의 무작위 입
 node scripts/test-abi.mjs --no-build          # 따로 컴파일한 C 코드와의 호출 규약 대조(Linux·Windows)
 node scripts/check-runtime-abi.mjs --no-build # 런타임 기호·소유권 표시·버전 검사 (--write: 기호 목록 갱신)
 node scripts/test-windows-target.mjs --no-build # Windows x64용 코드를 Linux에서 실행해 인터프리터와 대조
+node scripts/test-ffi.mjs --no-build          # C 라이브러리를 부르는 프로그램과 헤더 읽기 대조
 node scripts/test-build.mjs --no-build        # avo build·run·test 명령 검사
 node scripts/check-modules.mjs                # src/의 폴더와 import 방향 검사
 node scripts/check-scale.mjs --no-build       # 컴파일 시간 증가율 검증
@@ -113,6 +117,7 @@ avo/
 ├── runtime/                     # C11 런타임과 시험
 ├── tests/
 │   ├── check/                   # 타입·가변성(E2042)·별칭(E2041)·초기화·상수·정적 경계 진단 비교 테스트
+│   ├── ffi/                     # C 라이브러리와 그것을 부르는 프로그램, FFI 진단
 │   ├── mir/                     # MIR 기대 덤프와 E4017 위치 테스트
 │   ├── own/                     # 소유권·빌림·공유(mutation-site)·해제 계획 골든 덤프 테스트
 │   ├── run/                     # `avo interp` vs 기준 구현, 네이티브 실행·트랩 비교 테스트

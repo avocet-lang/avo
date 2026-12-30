@@ -1,0 +1,8 @@
+// Without a test around it, a trap in a callback ends the program at once.
+use c "shelf.h" as s
+
+fn main() {
+    println("start")
+    println(s.each_i64([1, 0], 2, |x| 10 / x))
+    println("never")
+}

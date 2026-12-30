@@ -19,6 +19,9 @@ void avo_sb_json_float(avo_sb *b, double value, bool single);
 /* Writes a character as UTF-8 unless `out` is NULL, and returns the number of its bytes. */
 uint64_t avo_put_char(uint8_t *out, uint32_t c);
 
+/* A string of bytes in which U+FFFD replaces what is not UTF-8. */
+avo_str *avo_lossy_str(const uint8_t *bytes, uint64_t length);
+
 /* Bytes of a value slot, by avo_slot. */
 extern const uint8_t avo_slot_size[];
 

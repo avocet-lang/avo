@@ -6,12 +6,15 @@ use base.source
 use base.diag
 use syntax.ast
 use syntax.parser
+use syntax.c_tokens
+use syntax.c_header
 
 pub struct LoadedImport {
     pub mod_path: str
     pub alias: str
     pub is_std: bool
     pub is_foreign: bool
+    pub header: i64 // of a C import, or NO_HEADER
     pub target_mod_id: i64
     pub missing_rel_path: str
     pub path_span: source.Span
@@ -29,7 +32,17 @@ pub struct LoadedModule {
     pub parse_diags: [diag.Diagnostic]
 }
 
+pub const NO_HEADER: i64 = -1
+
+// How C headers are found and read.
+pub struct LoadOptions {
+    pub include_dirs: [str]
+    pub windows: bool // the target
+}
+
 pub struct LoadedProgram {
+    pub options: LoadOptions
+    pub headers: [c_header.CHeader]
     pub root_dir: str
     pub modules: [LoadedModule]
     pub imports: [LoadedImport]
@@ -122,11 +135,13 @@ fn load_module_recursive(
         if item.kind == ast.ItemKind.Use {
             let u = a.use_decls[item.decl_idx]
             if u.foreign_lang != ast.ForeignLang.NoneLang {
+                let is_c = u.foreign_lang == ast.ForeignLang.C
                 pending.push(LoadedImport {
-                    mod_path: "",
+                    mod_path: if is_c { "c:" + u.foreign_source } else { "" },
                     alias: if u.has_alias { u.alias.name } else { "" },
                     is_std: false,
                     is_foreign: true,
+                    header: if is_c and allow_disk { load_header(prog, u.foreign_source, entry_parent_dir(file_path)) } else { NO_HEADER },
                     target_mod_id: -1,
                     missing_rel_path: "",
                     path_span: u.foreign_span,
@@ -147,6 +162,7 @@ fn load_module_recursive(
                         alias: alias_name,
                         is_std: true,
                         is_foreign: false,
+                        header: NO_HEADER,
                         target_mod_id: -1,
                         missing_rel_path: "",
                         path_span: pnode.span,
@@ -182,6 +198,7 @@ fn load_module_recursive(
                         alias: alias_name,
                         is_std: false,
                         is_foreign: false,
+                        header: NO_HEADER,
                         target_mod_id: target_id,
                         missing_rel_path: rel,
                         path_span: pnode.span,
@@ -204,8 +221,29 @@ fn load_module_recursive(
     return mod_id
 }
 
+// The generated C code names headers from another folder, so their paths must not depend on the current one.
+pub fn absolute_path(file: str) -> str {
+    if path.is_absolute(file) { return file }
+    return match fs.current_dir() {
+        Ok(dir) => path.normalize(path.join(dir, file))
+        Err(_) => file
+    }
+}
+
+// Reads a header once, whatever number of modules import it.
+fn load_header(prog: mut LoadedProgram, name: str, from_dir: str) -> i64 {
+    let file = absolute_path(c_tokens.find_header(name, from_dir, prog.options.include_dirs) ?? return NO_HEADER)
+    for i in 0..prog.headers.len { if prog.headers[i].file == file { return i } }
+    let mut h = c_header.load_header(file, prog.options.include_dirs, prog.options.windows)
+    h.name = name
+    prog.headers.push(h)
+    return prog.headers.len - 1
+}
+
 pub fn load_single_source(src: source.SourceFile) -> LoadedProgram {
     let mut prog = LoadedProgram {
+        options: LoadOptions { include_dirs: [], windows: false },
+        headers: [],
         root_dir: "",
         modules: [],
         imports: [],
@@ -215,7 +253,7 @@ pub fn load_single_source(src: source.SourceFile) -> LoadedProgram {
     return prog
 }
 
-pub fn load_entry_file(entry_path: str) -> Result<LoadedProgram, str> {
+pub fn load_entry_file(entry_path: str, options: LoadOptions) -> Result<LoadedProgram, str> {
     let norm_entry = normalize_slashes(entry_path)
     let text = match fs.read_text(entry_path) {
         Ok(t) => t
@@ -223,6 +261,8 @@ pub fn load_entry_file(entry_path: str) -> Result<LoadedProgram, str> {
     }
     let root_dir = entry_parent_dir(norm_entry)
     let mut prog = LoadedProgram {
+        options: options,
+        headers: [],
         root_dir: root_dir,
         modules: [],
         imports: [],

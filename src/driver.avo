@@ -1,11 +1,16 @@
 // L9: runs the compiler stages in order and reports their diagnostics on stderr.
+use std.env
 use std.io
+use std.path
 use base.source
 use base.diag
 use sema.types
 use sema.hir
 use ir.mir
 use sema.check
+use sema.check_env
+use syntax.loader
+use codegen.layout
 use ir.lower
 use ir.verify
 use ownership.own
@@ -45,11 +50,54 @@ fn report_internal(stage: str, errors: [str]) -> bool {
     return not errors.is_empty()
 }
 
-pub fn compile(path: str, stage: Stage) -> Compiled {
-    let checked = match check.check_file(path) {
+// What the command line says about C libraries (docs/rfcs/0008-ffi.md).
+pub struct Native {
+    pub include_dirs: [str] // -I
+    pub library_dirs: [str] // -L
+    pub libraries: [str] // -l; replaces the libraries that follow from the headers
+}
+
+pub fn no_native() -> Native { return Native { include_dirs: [], library_dirs: [], libraries: [] } }
+
+// Takes the options for C libraries out of the arguments of a command, or reports an option without a value.
+pub fn take_native(args: [str]) -> ([str], Native)? {
+    let mut rest: [str] = []
+    let mut n = no_native()
+    let mut i: i64 = 0
+    while i < args.len {
+        let a = args[i]
+        let flag = if a.starts_with("-I") or a == "--include-dir" { 1 } else if a.starts_with("-L") or a == "--lib-dir" { 2 } else if a.starts_with("-l") or a == "--link" { 3 } else { 0 }
+        let is_joined = flag > 0 and not a.starts_with("--") and a.len > 2
+        let value = if is_joined { a.slice(2, a.len) } else if flag > 0 and i + 1 < args.len { args[i + 1] } else { "" }
+        if flag > 0 and value.is_empty() {
+            io.eprintln("error: the option '{a}' needs a value")
+            return none
+        }
+        if flag == 0 {
+            rest.push(a)
+        } else {
+            if flag == 1 { n.include_dirs.push(value) } else if flag == 2 { n.library_dirs.push(value) } else { n.libraries.push(value) }
+            if not is_joined { i += 1 }
+        }
+        i += 1
+    }
+    return Some((rest, n))
+}
+
+pub fn load_options(native: Native) -> loader.LoadOptions {
+    let mut dirs = native.include_dirs
+    let separator = if path.separator() == "\\" { ";" } else { ":" }
+    for dir in (env.var("AVOCET_C_INCLUDE_PATH") ?? "").split(separator) { if not dir.is_empty() { dirs.push(dir) } }
+    return loader.LoadOptions { include_dirs: dirs, windows: layout.host_target().name == "x86_64-windows" }
+}
+
+pub fn check_source(file: str, native: Native) -> Result<check_env.CheckResult, str> { return check.check_file(file, load_options(native)) }
+
+pub fn compile(file: str, native: Native, stage: Stage) -> Compiled {
+    let checked = match check_source(file, native) {
         Ok(r) => r
         Err(err) => {
-            io.eprintln("error: failed to read '{path}': {err}")
+            io.eprintln("error: failed to read '{file}': {err}")
             return failed(hir.hir_program_new([], types.type_table_new()), 2)
         }
     }
@@ -81,4 +129,17 @@ pub fn compile(path: str, stage: Stage) -> Compiled {
     if report_internal("MIR RC verification", own_rc_verify.verify_rc_program(counted)) { return failed(h, 1) }
     own_escape.classify_program(counted)
     return Compiled { code: 0, hir: h, mir: counted, borrow: none }
+}
+
+test "options for C libraries stand anywhere, joined or apart" {
+    let (rest, n) = take_native(["avo", "run", "-Iinc", "a.avo", "-L", "lib", "--include-dir", "more", "-lz", "--link", "m", "--lib-dir", "x", "--test"]) ?? ([], no_native())
+    assert rest.join(" ") == "avo run a.avo --test"
+    assert n.include_dirs.join(" ") == "inc more"
+    assert n.library_dirs.join(" ") == "lib x"
+    assert n.libraries.join(" ") == "z m"
+}
+
+test "an option for C libraries needs a value" {
+    assert take_native(["avo", "run", "a.avo", "-l"]) == none
+    assert take_native(["avo", "run", "a.avo", "--lib-dir", ""]) == none
 }

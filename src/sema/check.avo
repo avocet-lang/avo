@@ -14,6 +14,7 @@ use sema.check_gen
 use sema.check_safety
 use sema.check_expr
 use sema.check_contract
+use sema.check_ffi
 
 // --- Public signature privacy check (E4028) ---
 
@@ -280,13 +281,16 @@ fn register_module_imports(c: mut check_env.Checker, mod_id: i64) {
     while i < m.imports_len {
         let imp = c.prog.imports[m.imports_start + i]
         if imp.is_foreign {
-            check_env.emit_unsupported(c, "Foreign FFI 'use' import", imp.decl_span)
-            imps[imp.alias] = check_env.ImportBinding { mod_path: imp.mod_path, is_std: false, target_mod_id: -2 }
+            // The first use of a C header that was not found reports it.
+            let is_c = imp.mod_path.starts_with("c:")
+            if not is_c { check_env.emit_unsupported(c, "Python FFI 'use' import", imp.decl_span) }
+            imps[imp.alias] = check_env.ImportBinding { mod_path: imp.mod_path, is_std: false, target_mod_id: if is_c { check_env.FOREIGN_MODULE } else { -2 }, header: imp.header }
         } else if imp.is_std {
             imps[imp.alias] = check_env.ImportBinding {
                 mod_path: imp.mod_path,
                 is_std: true,
                 target_mod_id: -1,
+                header: loader.NO_HEADER,
             }
         } else if imp.target_mod_id == -2 {
             check_env.emit_error(
@@ -300,12 +304,14 @@ fn register_module_imports(c: mut check_env.Checker, mod_id: i64) {
                 mod_path: imp.mod_path,
                 is_std: false,
                 target_mod_id: -2,
+                header: loader.NO_HEADER,
             }
         } else {
             imps[imp.alias] = check_env.ImportBinding {
                 mod_path: imp.mod_path,
                 is_std: false,
                 target_mod_id: imp.target_mod_id,
+                header: loader.NO_HEADER,
             }
         }
         i += 1
@@ -453,7 +459,8 @@ fn collect_module_signatures(c: mut check_env.Checker, mod_id: i64) {
                 smeta.bounds_len = bl
                 c.struct_gen_meta[st_id] = smeta
 
-                let f_start = c.hir.struct_fields.len
+                // Resolving a type can register a struct of C with fields of its own, so the fields are added afterwards.
+                let mut fields: [hir.HirStructField] = []
                 let mut seen_fields: {str: bool} = {:}
                 let mut fi: i64 = 0
                 while fi < d.fields_len {
@@ -469,16 +476,20 @@ fn collect_module_signatures(c: mut check_env.Checker, mod_id: i64) {
                     if not types.type_contains_param(c.hir.types, fty) {
                         check_safety.check_scope_bound_field(c, fty, "Field '{d.name.name}.{f.name.name}'", f.span)
                     }
-                    c.hir.struct_fields.push(hir.HirStructField {
+                    fields.push(hir.HirStructField {
                         name: f.name.name,
                         ty: fty,
                         is_pub: f.is_pub,
                         default_expr: hir.NO_ID,
                         span: f.span,
                     })
-                    c.struct_field_ast_default.push(f.default_expr)
-                    c.struct_field_decl_mod.push(mod_id)
                     fi += 1
+                }
+                let f_start = c.hir.struct_fields.len
+                for i in 0..fields.len {
+                    c.hir.struct_fields.push(fields[i])
+                    c.struct_field_ast_default.push(a.struct_fields[d.fields_start + i].default_expr)
+                    c.struct_field_decl_mod.push(mod_id)
                 }
                 let mut st = c.hir.structs[st_id]
                 st.fields_start = f_start
@@ -1198,6 +1209,7 @@ fn check_module_bodies(c: mut check_env.Checker, mod_id: i64) {
             let loc_start = c.hir.locals.len
             let body_blk = check_expr.check_block(c, d.body_block, -1)
             check_env.check_unresolved_open_locals(c)
+            check_ffi.report_missing_releases(c, body_blk)
             let loc_len = c.hir.locals.len - loc_start
             let tid = c.hir.tests.len
             c.hir.tests.push(hir.HirTest {
@@ -1332,6 +1344,7 @@ fn check_hir_fn_body(c: mut check_env.Checker, fn_id: i64, fn_ast_idx: i64, self
     }
 
     check_env.check_unresolved_open_locals(c)
+    check_ffi.report_missing_releases(c, body_blk)
     check_env.pop_scope(c)
 
     let loc_len = c.hir.locals.len - loc_start
@@ -1629,8 +1642,8 @@ pub fn check_source(src: source.SourceFile) -> check_env.CheckResult {
     return check_loaded_program(loaded)
 }
 
-pub fn check_file(entry_path: str) -> Result<check_env.CheckResult, str> {
-    match loader.load_entry_file(entry_path) {
+pub fn check_file(entry_path: str, options: loader.LoadOptions) -> Result<check_env.CheckResult, str> {
+    match loader.load_entry_file(entry_path, options) {
         Ok(loaded) => return Ok(check_loaded_program(loaded))
         Err(err) => return Err(err)
     }

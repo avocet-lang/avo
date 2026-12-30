@@ -1,0 +1,18 @@
+// Struct literals and fields that the header does not have.
+use c "../shelf.h" as s
+
+fn main() {
+    println(s.point { x: 1.0 }.x)
+    println(s.point { x: 1.0, y: 2.0, z: 3.0 }.x)
+    println(s.point { x: 1, y: 2.0 }.x)
+    let p = s.point { x: 1.0, y: 2.0 }
+    println(p.z)
+    println(s.box_area(p))
+    println(s.wide { count: 1 }.count)
+    println(s.shelf { room: 1 }.room)
+    println(p == p)
+    let w = s.wide_shared()
+    println(w.count)
+    let v = w ?? return
+    println(v.v)
+}

@@ -1,0 +1,57 @@
+// C calls functions and closures of Avocet before it returns. The user data stays invisible.
+use c "shelf.h" as s
+
+
+fn square(x: i64) -> i64 { return x * x }
+
+fn longer(a: ffi.Ptr<u8>?, x: ffi.Ptr<i8>?) -> ffi.Ptr<i8>? {
+    println(a == none)
+    return x
+}
+
+fn nothing(a: ffi.Ptr<u8>?, x: ffi.Ptr<i8>?) -> ffi.Ptr<i8>? { return none }
+
+fn say(w: ffi.Ptr<i8>?, last: bool) {
+    let p = w ?? return
+    print("{ffi.c_str_view(p).to_owned().to_upper()}{if last { "\n" } else { "-" }}")
+}
+
+fn sorted(xs: [i64], down: bool) -> str {
+    let mut out = xs
+    s.sort_i64(out, u64(out.len), |a, b| if (a < b) == down { 1 } else { -1 })
+    let mut text = ""
+    for x in out { text = "{text}{x} " }
+    return text
+}
+
+// The callback of one call starts another one.
+fn nested(depth: i64) -> i64 {
+    return s.each_i64([1, 2], 2, |x| if depth == 0 { x } else { x * nested(depth - 1) })
+}
+
+fn weighted(weights: [f64], label: str) -> f64 {
+    return s.fold_f64(|acc, i| acc + weights[i64(i)] * f64(label.len), i32(weights.len))
+}
+
+fn through(f: fn(i64) -> i64) -> i64 {
+    let xs = [1, 2, 3]
+    return s.each_i64(xs, 3, f)
+}
+
+fn main() {
+    println(s.each_i64([1, 2, 3], 3, square))
+    println(through(|x| x + 1))
+    println(weighted([0.5, 1.5], "abcd"))
+    s.words("one two  three".as_c_str(), say)
+    println(sorted([3, 1, 2], false))
+    println(sorted([3, 1, 2], true))
+    println(nested(5))
+    let n: i32 = 41
+    println("{s.maybe_call(|| n + 1)} {s.maybe_call(none)}")
+    let text = "kept"
+    let same = s.pick(ffi.callback(longer, user_data: 2), text.as_c_str()) ?? return
+    println(ffi.c_str_view(same).to_owned())
+    println(s.pick(ffi.callback(nothing, user_data: 2), text.as_c_str()) == none)
+    let before = s.callbacks_run()
+    println(s.each_i64([], 0, square) + i64(s.callbacks_run() - before))
+}

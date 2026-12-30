@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Translates every program of the pinned repository outside tests/ui, which compare-native.mjs covers, and compares output,
+// Translates every program of the pinned repository outside tests/ui, which compare-native.mjs covers, and the ones with a C
+// library, which test-ffi.mjs covers, and compares output,
 // exit code and test results with pinned avocet. Every program is translated twice, because the same input must give the
 // same C text. The flags are those of `avo build`, but the runtime is compiled only once.
 // usage: compare-programs.mjs [--no-build] [--linux] [--jobs n] [--list]
@@ -25,7 +26,7 @@ async function main() {
   try {
     const cases = [];
     for (const file of [...collectAvoFiles(path.join(root, "tests")), ...collectAvoFiles(path.join(root, "examples"))]) {
-      if (file.startsWith(ctx.testsRoot + path.sep)) continue;
+      if (file.startsWith(ctx.testsRoot + path.sep) || /^ffi_(data|callbacks)$/.test(path.basename(path.dirname(file)))) continue;
       const text = readFileSync(file, "utf8");
       const label = path.relative(root, file);
       count.files++;

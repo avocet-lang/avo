@@ -1,0 +1,307 @@
+// C backend: uses of C headers (docs/rfcs/0008-ffi.md). Every distinct use gets one wrapper with the C types of Avo in its
+// signature. The wrappers stand at the end of the program behind the `#include` of the headers, so the C compiler checks each
+// call against the real declaration and no name of a header reaches the code of the program. Every name that a wrapper
+// declares starts with `avoc_`, because a header can define a function or a macro of any other name.
+use sema.types
+use sema.hir
+use ir.mir
+use syntax.c_header
+use codegen.release
+use codegen.emit_c_core
+
+struct Wrapper {
+    header: i64
+    name: str
+    before: [str] // statements in front of the use
+    after: [str]
+    temps: i64
+}
+
+fn temp(w: mut Wrapper) -> str {
+    w.temps += 1
+    return "avoc_t{w.temps}"
+}
+
+fn text_of(e: emit_c_core.Emitter, header: i64, ty: i64) -> str { return c_header.declare(e.h.headers[header], ty, "") }
+
+fn record_text(r: c_header.CRecord) -> str {
+    return if not r.is_tagged { r.name } else if r.is_union { "union " + r.name } else { "struct " + r.name }
+}
+
+fn is_option(e: emit_c_core.Emitter, ty: i64) -> bool { return types.type_is_option(e.p.types, ty) }
+
+// A foreign pointer or view, which is a plain pointer in the program too.
+fn is_pointer_slot(e: mut emit_c_core.Emitter, ty: i64) -> bool { return emit_c_core.slot_of(e, ty) == release.SLOT_PTR }
+
+// --- Values to C ---
+
+fn to_c(e: mut emit_c_core.Emitter, w: mut Wrapper, cty: i64, ty: i64, value: str) -> str {
+    let t = e.h.headers[w.header].types[cty]
+    if t.kind == c_header.CKind.Record {
+        let name = temp(w)
+        w.before.push("{c_header.declare(e.h.headers[w.header], cty, name)};")
+        w.before.push("memset(&{name}, 0, sizeof({name}));")
+        fields_to_c(e, w, t.record, ty, value, name)
+        return name
+    }
+    let cast = "({text_of(e, w.header, cty)})"
+    if t.kind != c_header.CKind.Pointer or is_pointer_slot(e, ty) { return cast + value }
+    return if is_option(e, ty) { "{cast}avo_ffi_raw({value})" } else { "{cast}avo_ffi_bytes({value})" }
+}
+
+fn fields_to_c(e: mut emit_c_core.Emitter, w: mut Wrapper, record: i64, ty: i64, object: str, target: str) {
+    let r = e.h.headers[w.header].records[record]
+    for i in 0..r.fields_len {
+        let f = e.h.headers[w.header].fields[r.fields_start + i]
+        let (slot, fty) = field_slot(e, ty, i, object)
+        if e.h.headers[w.header].types[f.ty].kind == c_header.CKind.Record {
+            fields_to_c(e, w, e.h.headers[w.header].types[f.ty].record, fty, slot, "{target}.{f.name}")
+        } else {
+            // The field itself may be declared `const`.
+            if e.h.headers[w.header].types[f.ty].kind == c_header.CKind.Pointer {
+                w.before.push("*(void **)&{target}.{f.name} = {if is_pointer_slot(e, fty) { slot } else { "avo_ffi_raw({slot})" }};")
+            } else {
+                let value = to_c(e, w, f.ty, fty, slot)
+                w.before.push("*({unqualified(text_of(e, w.header, f.ty))} *)&{target}.{f.name} = {value};")
+            }
+        }
+    }
+}
+
+fn unqualified(text: str) -> str { return if text.starts_with("const ") { text.slice(6, text.len) } else { text } }
+
+fn field_slot(e: mut emit_c_core.Emitter, ty: i64, index: i64, object: str) -> (str, i64) {
+    let d = e.r.descs[emit_c_core.desc_of(e, ty)]
+    if index >= d.fields_len {
+        e.errors.push("'{d.name}' has no field {index}")
+        return ("0", types.TY_UNIT)
+    }
+    let f = e.r.fields[d.fields_start + index]
+    let fty = e.r.descs[f.desc].ty
+    return ("AVO_AT({emit_c_core.c_type(e, fty)}, {object}, {f.offset})", fty)
+}
+
+// --- Values from C ---
+
+// The result owns what it allocated.
+fn from_c(e: mut emit_c_core.Emitter, header: i64, cty: i64, ty: i64, value: str, lines: mut [str], prefix: str) -> str {
+    let t = e.h.headers[header].types[cty]
+    if t.kind == c_header.CKind.Record {
+        let d = e.r.descs[emit_c_core.desc_of(e, ty)]
+        lines.push("void *{prefix} = avo_obj_new({emit_c_core.desc_of(e, ty)}, AVO_C_RECORD, {d.size});")
+        let r = e.h.headers[header].records[t.record]
+        for i in 0..r.fields_len {
+            let f = e.h.headers[header].fields[r.fields_start + i]
+            let (slot, fty) = field_slot(e, ty, i, prefix)
+            let part = from_c(e, header, f.ty, fty, "{value}.{f.name}", lines, "{prefix}_{i}")
+            lines.push("{slot} = {part};")
+        }
+        return prefix
+    }
+    if t.kind == c_header.CKind.Pointer {
+        return if is_option(e, ty) { "avo_ffi_pointer((void *){value}, {emit_c_core.desc_of(e, ty)})" } else { "(void *){value}" }
+    }
+    return "({emit_c_core.c_type(e, ty)}){value}"
+}
+
+// --- Callbacks ---
+
+// Two functions stand between C and a function value: one with the type that C expects, and one that the runtime runs so
+// that a trap does not leave C's own frames behind.
+fn callback(e: mut emit_c_core.Emitter, w: mut Wrapper, function: i64, user_data: i64, fn_ty: i64, index: i64) -> str {
+    let h = e.h.headers[w.header]
+    let t = h.types[function]
+    let name = "{w.name}_{index}"
+    let returns = h.types[t.inner].kind != c_header.CKind.Void
+    let entry = e.p.types.entries[fn_ty]
+    let ret_ty = entry.arg0
+
+    let mut members: [str] = ["avo_callback *avoc_data;"]
+    let mut params: [str] = []
+    let mut inits: [str] = [".avoc_data = avoc_p{user_data}"]
+    let mut lines: [str] = []
+    let mut args: [str] = []
+    let mut arg_types: [str] = []
+    let mut owned: [str] = []
+    let mut next: i64 = 0
+    for i in 0..t.params_len {
+        let cty = h.params[t.params_start + i].ty
+        params.push(c_header.declare(h, cty, "avoc_p{i}"))
+        if i != user_data {
+            members.push("{c_header.declare(h, cty, "avoc_p{i}")};")
+            inits.push(".avoc_p{i} = avoc_p{i}")
+            let ty = e.p.types.type_args[entry.args_start + next]
+            next += 1
+            let value = from_c(e, w.header, cty, ty, "avoc_f->avoc_p{i}", lines, "avoc_o{i}")
+            if emit_c_core.is_counted(e, ty) {
+                lines.push("void *avoc_a{i} = {value};")
+                args.push("avoc_a{i}")
+                owned.push("avo_drop(avoc_a{i});")
+            } else { args.push(value) }
+            arg_types.push(emit_c_core.c_type(e, ty))
+        }
+    }
+    if returns { members.push("{c_header.declare(h, t.inner, "avoc_result")};") }
+    args.push("avo_ffi_captures(avoc_f->avoc_data)")
+    arg_types.push("void *")
+    let call = "(({emit_c_core.c_type(e, ret_ty)} (*)({arg_types.join(", ")}))avo_ffi_code(avoc_f->avoc_data))({args.join(", ")})"
+    if returns {
+        let result = emit_c_core.declare(e, ret_ty, "avoc_result")
+        lines.push("{result} = {call};")
+        let mut inner = Wrapper { header: w.header, name: name, before: [], after: [], temps: 0 }
+        let value = to_c(e, inner, t.inner, ret_ty, "avoc_result")
+        lines.push("avoc_f->avoc_result = {value};")
+        if emit_c_core.is_counted(e, ret_ty) { lines.push("avo_drop(avoc_result);") }
+    } else { lines.push(call + ";") }
+
+    e.wrappers.push("struct {name} \{ {members.join(" ")} \};")
+    e.wrappers.push("static void {name}_run(void *avoc_frame) \{\n    struct {name} *avoc_f = avoc_frame;")
+    for line in lines.concat(owned) { e.wrappers.push("    " + line) }
+    e.wrappers.push("\}\n")
+    e.wrappers.push("static {c_header.declare(h, t.inner, "{name}_call({params.join(", ")})")} \{")
+    e.wrappers.push("    struct {name} avoc_f = \{{inits.join(", ")}\};")
+    e.wrappers.push("    avo_ffi_run(avoc_f.avoc_data, {name}_run, &avoc_f);\n{if returns { "    return avoc_f.avoc_result;\n" } else { "" }}\}\n")
+    return name + "_call"
+}
+
+// --- Wrappers ---
+
+// Elements that Avo and C must see alike. The C compiler knows the sizes of the target.
+fn check_size(e: mut emit_c_core.Emitter, w: mut Wrapper, cty: i64, slot: str) {
+    let inner = e.h.headers[w.header].types[e.h.headers[w.header].types[cty].inner]
+    if inner.kind != c_header.CKind.Void and inner.kind != c_header.CKind.Record {
+        w.before.push("_Static_assert(sizeof(*({text_of(e, w.header, cty)})0) == sizeof({slot}), \"C type of another size\");")
+    }
+}
+
+fn write_call(e: mut emit_c_core.Emitter, w: mut Wrapper, f: hir.HirForeign, tys: [i64], ret_ty: i64) -> str {
+    let fun = e.h.headers[w.header].functions[f.item]
+    let t = e.h.headers[w.header].types[fun.ty]
+    let mut args: [str] = []
+    for _ in 0..t.params_len { args.push("0") }
+    let mut next: i64 = 0
+    for i in 0..f.args_len {
+        let a = e.h.foreign_args[f.args_start + i]
+        let cty = e.h.headers[w.header].params[t.params_start + a.param].ty
+        if a.mode != hir.ForeignMode.Null {
+            let ty = tys[next]
+            let name = "avoc_a{next}"
+            next += 1
+            if a.mode == hir.ForeignMode.Value {
+                let elem = types.type_unwrap_list(e.p.types, ty) ?? -1
+                if elem >= 0 { check_size(e, w, cty, emit_c_core.c_type(e, elem)) }
+                args[a.param] = to_c(e, w, cty, ty, name)
+            } else if a.mode == hir.ForeignMode.MutList {
+                check_size(e, w, cty, emit_c_core.c_type(e, types.type_unwrap_list(e.p.types, ty) ?? ty))
+                w.before.push("*{name} = avo_ffi_unique(*{name});")
+                args[a.param] = "({text_of(e, w.header, cty)})avo_ffi_bytes(*{name})"
+            } else if a.mode == hir.ForeignMode.Address and is_option(e, ty) {
+                let raw = temp(w)
+                w.before.push("void *{raw} = avo_ffi_raw(*{name});")
+                w.after.push("avo_store({name}, avo_ffi_pointer({raw}, {emit_c_core.desc_of(e, ty)}));")
+                args[a.param] = "({text_of(e, w.header, cty)})&{raw}"
+            } else if a.mode == hir.ForeignMode.Address {
+                check_size(e, w, cty, emit_c_core.c_type(e, ty))
+                args[a.param] = "({text_of(e, w.header, cty)}){name}"
+            } else {
+                let data = temp(w)
+                w.before.push("avo_callback {data} = \{{name}, 0\};")
+                w.after.push("avo_ffi_returned(&{data});")
+                args[a.param] = callback(e, w, c_header.callback_type(e.h.headers[w.header], cty), a.user_data, ty, a.param)
+                args[user_data_of(e, w.header, t, a.param)] = "&{data}"
+            }
+        }
+    }
+    return "{fun.name}({args.join(", ")})"
+}
+
+fn user_data_of(e: emit_c_core.Emitter, header: i64, t: c_header.CType, param: i64) -> i64 {
+    let h = e.h.headers[header]
+    return if param + 1 < t.params_len and c_header.is_void_pointer(h, h.params[t.params_start + param + 1].ty) { param + 1 } else { param - 1 }
+}
+
+fn write_wrapper(e: mut emit_c_core.Emitter, name: str, f: hir.HirForeign, call: mir.MirCall, tys: [i64], ret_ty: i64) {
+    e.used_headers[f.header] = true
+    let mut w = Wrapper { header: f.header, name: name, before: [], after: [], temps: 0 }
+    let mut params: [str] = []
+    for i in 0..tys.len {
+        let is_place = e.p.call_arguments[call.args[i]].kind == mir.CallArgumentKind.MutPlace
+        params.push(emit_c_core.declare(e, tys[i], if is_place { "*avoc_a{i}" } else { "avoc_a{i}" }))
+    }
+    let mut use_text = ""
+    let mut result_type: i64 = -1
+    if f.kind == hir.ForeignKind.Field {
+        let field = e.h.headers[f.header].fields[f.field]
+        use_text = "((const {record_text(e.h.headers[f.header].records[f.item])} *)avoc_a0)->{field.name}"
+        result_type = field.ty
+    } else {
+        use_text = write_call(e, w, f, tys, ret_ty)
+        result_type = e.h.headers[f.header].types[e.h.headers[f.header].functions[f.item].ty].inner
+    }
+    let head = "static " + emit_c_core.declare(e, ret_ty, "{name}({if params.is_empty() { "void" } else { params.join(", ") }})")
+    e.prototypes.push(head + ";")
+    e.wrappers.push(head + " \{")
+    for line in w.before { e.wrappers.push("    " + line) }
+    if e.h.headers[f.header].types[result_type].kind == c_header.CKind.Void {
+        e.wrappers.push("    {use_text};")
+        for line in w.after { e.wrappers.push("    " + line) }
+        e.wrappers.push("    return 0;\n\}\n")
+        return
+    }
+    e.wrappers.push("    {result_declaration(e, f.header, result_type)} = {use_text};")
+    for line in w.after { e.wrappers.push("    " + line) }
+    let mut lines: [str] = []
+    let value = from_c(e, f.header, result_type, ret_ty, "avoc_result", lines, "avoc_o")
+    for line in lines { e.wrappers.push("    " + line) }
+    e.wrappers.push("    return {value};\n\}\n")
+}
+
+fn result_declaration(e: emit_c_core.Emitter, header: i64, cty: i64) -> str { return c_header.declare(e.h.headers[header], cty, "avoc_result") }
+
+// The call of the wrapper for a use of C.
+pub fn call(e: mut emit_c_core.Emitter, call: mir.MirCall, ret_ty: i64, args: [str]) -> str {
+    let f = e.h.foreign[e.p.callable_defs[call.callee].id]
+    let mut tys: [i64] = []
+    for id in call.args {
+        let a = e.p.call_arguments[id]
+        tys.push(if a.kind == mir.CallArgumentKind.MutPlace { e.p.places[a.id].ty } else { e.p.operands[a.id].ty })
+    }
+    let mut key = "{f.header} {f.item} {f.field} {ret_ty}:"
+    for ty in tys { key = "{key} {ty}" }
+    for i in 0..f.args_len {
+        let a = e.h.foreign_args[f.args_start + i]
+        let mode = match a.mode {
+            hir.ForeignMode.Value => "v"
+            hir.ForeignMode.MutList => "m"
+            hir.ForeignMode.Address => "a"
+            hir.ForeignMode.Callback => "c{a.user_data}"
+            hir.ForeignMode.Null => "n"
+        }
+        key = "{key} {mode}"
+    }
+    let known = e.wrapper_ids.get(key) ?? -1
+    let id = if known >= 0 { known } else { e.wrapper_ids.len }
+    let name = "avo_c{id}"
+    if known < 0 {
+        e.wrapper_ids[key] = id
+        write_wrapper(e, name, f, call, tys, ret_ty)
+    }
+    return "{name}({args.join(", ")})"
+}
+
+// Whether C can call a function value during this call.
+pub fn runs_callbacks(h: hir.HirProgram, foreign: i64) -> bool {
+    let f = h.foreign[foreign]
+    for i in 0..f.args_len { if h.foreign_args[f.args_start + i].mode == hir.ForeignMode.Callback { return true } }
+    return false
+}
+
+// The end of the program: the headers in the order of the program, then the wrappers.
+pub fn epilogue(e: emit_c_core.Emitter) -> [str] {
+    let mut out: [str] = []
+    if e.wrappers.is_empty() { return out }
+    for file in e.files.keys() { out.push("#undef F{file}") }
+    for i in 0..e.h.headers.len { if e.used_headers.contains(i) { out.push("#include \"{e.h.headers[i].file}\"") } }
+    out.push("")
+    return out.concat(e.wrappers)
+}

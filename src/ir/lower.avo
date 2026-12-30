@@ -1160,7 +1160,41 @@ fn lower_builtin_args(c: mut Lowerer, start: i64, len: i64, param_tys: mut [i64]
     return true
 }
 
+// A use of C. C sees the arguments as they are when the call starts, so a value that a later argument could still change is
+// taken out of its variable first.
+fn lower_foreign(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
+    let f = c.h.foreign[e.extra_id]
+    let mut param_tys: [i64] = []
+    let mut mut_modes: [bool] = []
+    let mut args: [i64] = []
+    let mut next: i64 = 0
+    for i in 0..f.args_len {
+        let mode = c.h.foreign_args[f.args_start + i].mode
+        if mode != hir.ForeignMode.Null {
+            let child = c.h.id_pool[e.list0_start + next]
+            next += 1
+            let is_place = mode == hir.ForeignMode.MutList or mode == hir.ForeignMode.Address
+            let mut id = if is_place { lower_place(c, child) } else { lower_expr(c, child) }
+            if not is_place and next < e.list0_len and not c.ended { id = materialize_operand(c, id, c.h.exprs[child].span) }
+            if c.ended or id < 0 {
+                while next < e.list0_len { scan_expr(c, c.h.id_pool[e.list0_start + next]) next += 1 }
+                return -1
+            }
+            param_tys.push(if is_place { c.p.places[id].ty } else { c.p.operands[id].ty })
+            mut_modes.push(is_place)
+            args.push(mir.add_call_argument(c.p, mir.MirCallArgument { kind: if is_place { mir.CallArgumentKind.MutPlace } else { mir.CallArgumentKind.Value }, id: id, span: c.h.exprs[child].span }))
+        }
+    }
+    let sig = mir.add_signature(c.p, mir.MirSignature { ty: types.type_fn(c.p.types, param_tys, ty), mut_params: mut_modes })
+    let callee = mir.add_callable_def(c.p, mir.MirCallableDef { kind: mir.CalleeKind.Foreign, id: e.extra_id, signature: sig })
+    let call = mir.add_call(c.p, mir.MirCall { signature: sig, callee_kind: mir.CalleeKind.Foreign, callee: callee, args: args, span: e.span })
+    let dest = temp(c, ty, e.span)
+    emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.Call, place: dest, value: -1, call: call, span: e.span })
+    return operand_place(c, dest, e.span)
+}
+
 fn lower_std_call(c: mut Lowerer, id: i64, e: hir.HirExpr, ty: i64) -> i64 {
+    if e.extra_id >= 0 and e.text == "std.ffi.call" { return lower_foreign(c, e, ty) }
     let builtin = std_call_id(c, e.text)
     if builtin < 0 {
         scan_expr(c, id)
@@ -1639,7 +1673,7 @@ fn lower_apply_callback(c: mut Lowerer, cb_expr_id: i64, cb_op: i64, arg_ops: [i
 }
 
 fn lookup_regular_builtin_id(c: Lowerer, recv_ty: i64, method: str) -> (i64, bool) {
-    if types.type_is_time(c.p.types, recv_ty) { return (std_ops.method_id(c.p.types.entries[recv_ty].name, method), false) }
+    if types.type_is_time(c.p.types, recv_ty) or types.type_scope_bound_kind(c.p.types, recv_ty) == 2 { return (std_ops.method_id(c.p.types.entries[recv_ty].name, method), false) }
     if recv_ty == types.TY_STR {
         if method == "is_empty" { return (mir.BUILTIN_STR_IS_EMPTY, false) }
         if method == "contains" { return (mir.BUILTIN_STR_CONTAINS, false) }
@@ -3037,7 +3071,7 @@ fn scan_expr(c: mut Lowerer, id: i64) {
     if k == hir.HirExprKind.Lambda and e.extra_id == 1 {
         unsupported(c, "task scope callback", e.span)
     }
-    if k == hir.HirExprKind.CallStd and std_call_id(c, e.text) < 0 {
+    if k == hir.HirExprKind.CallStd and e.text != "std.ffi.call" and std_call_id(c, e.text) < 0 {
         unsupported(c, "standard library call", e.span)
     }
     if k == hir.HirExprKind.FnRef and not e.flag and has_mut_param(c.h, e.extra_id) {

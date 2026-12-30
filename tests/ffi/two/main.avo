@@ -1,0 +1,9 @@
+// Two modules use the same header: its types are the same types.
+use c "../shelf.h" as lib
+use helper
+
+fn main() {
+    let p = helper.origin()
+    let q: lib.point = lib.point_mid(p, lib.point { x: 2.0, y: 2.0 })
+    println("{q.x} {helper.sum(q)} {lib.SHELF_FULL + helper.full()}")
+}

@@ -1,7 +1,7 @@
 // Shared execution, WSL/Linux mode, batching, and diagnostic helpers for scripts/*.mjs.
 
 import { execFile, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -554,4 +554,20 @@ export function differenceFromPinned(native, pinned, isTest) {
   if (isTest) return compareTestCase(native, pinned);
   if (native.code !== pinned.code) return `exit ${native.code}, pinned ${pinned.code}: ${native.stderr.slice(0, 300)}`;
   return normLf(native.stdout) === normLf(pinned.stdout) ? "" : "stdout differs from pinned";
+}
+
+// The programs of tests/ffi that call C. `output` stands for programs that pinned avocet treats differently:
+// - pins.avo: Avo hands a pinned buffer to a `mut` parameter, pinned avocet a copy that nothing pins
+// - names.avo: only the wrappers of Avo can call `static inline` functions, which have no symbol
+export function collectFfiPrograms() {
+  const output = {
+    "pins.avo": "11 5\n11 6 5\n1\n",
+    "names.avo": "2 3 6\n5 -1 78 77 77\n42 -3 6 9 4\n42 6 6 30\n0 0 1 65 200 true | 4 9 2 65 200 true\n2 3 2\n409 9\n4 10 0 4\n",
+  };
+  return collectAvoFiles(path.join(repoRoot, "tests", "ffi")).flatMap((file) => {
+    const text = readFileSync(file, "utf8");
+    const isTest = /^test\s+"/m.test(text);
+    if (file.includes(`${path.sep}errors${path.sep}`) || (!isTest && !/^fn\s+main\b/m.test(text))) return [];
+    return [{ file, isTest, output: output[path.basename(file)] }];
+  });
 }

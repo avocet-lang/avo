@@ -53,7 +53,7 @@ fn resolve_enum_variant_in_pat(
         let s2 = c.cur_ast.ident_pool[pnode.segs_start + 2]
         match check_env.lookup_import(c, s0.name) {
             Some(imp) => {
-                if imp.target_mod_id == -2 {
+                if imp.target_mod_id == -2 or imp.target_mod_id == check_env.FOREIGN_MODULE {
                     return (-1, -1, "", s2.span)
                 }
                 if imp.target_mod_id >= 0 {

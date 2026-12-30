@@ -24,7 +24,7 @@ pub const INSTANT_PLUS: i64 = 118
 
 // Library functions whose name in the runtime follows from their name in Avocet.
 pub const FIRST_FUNCTION: i64 = 120
-pub const END: i64 = 176
+pub const END: i64 = 182
 
 pub const PROCESS_EXIT: i64 = 129
 pub const PROCESS_RUN: i64 = 130
@@ -32,6 +32,11 @@ pub const PROCESS_RUN: i64 = 130
 // These two depend on the type of a value.
 pub const JSON_ENCODE: i64 = 172
 pub const JSON_DECODE: i64 = 173
+
+// Values of C (docs/rfcs/0008-ffi.md).
+pub const FFI_PIN: i64 = 176
+pub const FFI_RELEASE: i64 = 177
+pub const FFI_IS_NULL: i64 = 179
 
 // The name without `std.`, or "" for an ID that no operation has.
 pub fn name_of(id: i64) -> str {
@@ -102,6 +107,12 @@ pub fn name_of(id: i64) -> str {
         173 => "json.decode"
         174 => "url.parse"
         175 => "mime.from_extension"
+        176 => "ffi.pin"
+        177 => "ffi.release"
+        178 => "ffi.c_str_view"
+        179 => "ffi.is_null"
+        180 => "ffi.to_owned"
+        181 => "ffi.view_len"
         _ => ""
     }
 }
@@ -118,8 +129,10 @@ pub fn ids() -> {str: i64} {
 
 pub fn is_std(id: i64) -> bool { return id >= TIME_SEC and id < END }
 
-// The operation that a method call on Duration or Instant means, or -1.
+// The operation that a method call on a time value, a foreign view or a pin guard means, or -1.
 pub fn method_id(receiver: str, method: str) -> i64 {
+    if receiver == "ffi.View" { return if method == "to_owned" { 180 } else if method == "len" { 181 } else { -1 } }
+    if receiver == "ffi.PinGuard" { return if method == "release" { FFI_RELEASE } else { -1 } }
     if receiver != "std.time.Duration" and receiver != "std.time.Instant" { return -1 }
     let name = "{receiver.slice(9, receiver.len)}.{method}"
     for id in DURATION_AS_NANOS..INSTANT_PLUS + 1 {
@@ -138,7 +151,7 @@ test "every operation has one ID" {
             assert is_std(id) and all["std." + name] == id
         }
     }
-    assert count == all.keys().len and count == 66
+    assert count == all.keys().len and count == 72
     assert all["std.process.exit"] == PROCESS_EXIT and all["std.process.run"] == PROCESS_RUN and all["std.time.now"] == FIRST_FUNCTION
     assert all["std.json.encode"] == JSON_ENCODE and all["std.json.decode"] == JSON_DECODE
 }

@@ -1,0 +1,7 @@
+use c "../shelf.h" as s
+
+pub fn origin() -> s.point { return s.point { x: 0.0, y: 4.0 } }
+
+pub fn sum(p: s.point) -> f64 { return p.x + p.y }
+
+pub fn full() -> i32 { return s.SHELF_FULL }

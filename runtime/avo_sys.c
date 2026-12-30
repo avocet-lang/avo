@@ -93,7 +93,7 @@ static bool is_utf8(const uint8_t *p, uint64_t length) {
     return true;
 }
 
-static avo_str *lossy_str(const uint8_t *p, uint64_t length) {
+avo_str *avo_lossy_str(const uint8_t *p, uint64_t length) {
     if (is_utf8(p, length)) return avo_str_new(p, length);
     avo_bytes out = {0};
     for (uint64_t at = 0; at < length;) {
@@ -164,7 +164,7 @@ static avo_list *str_list(uint32_t kind, avo_bytes *b) {
     avo_list *l = new_list(kind, 0);
     for (uint64_t at = 0; at < b->length;) {
         uint64_t length = strlen((const char *)b->data + at);
-        push_str(l, lossy_str(b->data + at, length));
+        push_str(l, avo_lossy_str(b->data + at, length));
         at += length + 1;
     }
     avo_bytes_free(b);
@@ -583,7 +583,7 @@ static avo_str *folder_str(avo_bytes *b) {
     if (ON_WINDOWS) for (uint64_t i = 0; i < b->length; i++) if (b->data[i] == '\\') b->data[i] = '/';
     uint64_t n = trim_slashes((part){(const char *)b->data, b->length}, 0);
     if (n == 0 || b->data[n - 1] == ':') n = b->length;
-    avo_str *s = lossy_str(b->data, n);
+    avo_str *s = avo_lossy_str(b->data, n);
     avo_bytes_free(b);
     return s;
 }

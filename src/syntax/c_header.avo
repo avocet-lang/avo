@@ -1,0 +1,758 @@
+// Declarations of C headers for `use c "header.h"` (docs/rfcs/0008-ffi.md): functions, types, structs and integer constants.
+// Types and structs are referred to by their index in the header.
+
+use syntax.c_tokens
+
+pub const NO_TYPE: i64 = -1
+
+pub enum CKind {
+    Void
+    Bool
+    Int // also `char` and enums
+    Float
+    Double
+    Pointer
+    Record // struct or union
+    Function
+    Array
+    Other // a type that this reader does not know, by name
+}
+
+pub struct CType {
+    pub kind: CKind
+    pub is_const: bool
+    pub is_volatile: bool
+    pub bits: i64
+    pub is_signed: bool
+    pub is_plain_char: bool
+    pub inner: i64 // what a pointer points to, the element or the result
+    pub record: i64
+    pub params_start: i64
+    pub params_len: i64
+    pub is_variadic: bool
+    pub name: str // how C writes the type; empty for pointers, functions, arrays and enums without a name
+}
+
+pub struct CParam {
+    pub name: str
+    pub ty: i64
+}
+
+pub struct CField {
+    pub name: str
+    pub ty: i64
+    pub is_bitfield: bool
+}
+
+pub struct CRecord {
+    pub name: str // the tag, or the first typedef of a struct without one
+    pub is_tagged: bool
+    pub is_union: bool
+    pub is_complete: bool
+    pub fields_start: i64
+    pub fields_len: i64
+}
+
+pub struct CFunction {
+    pub name: str
+    pub ty: i64
+    pub cpp_reason: str // not empty if only C++ can call it
+}
+
+pub struct CHeader {
+    pub name: str // as the program imports it
+    pub file: str
+    pub types: [CType]
+    pub params: [CParam]
+    pub records: [CRecord]
+    pub fields: [CField]
+    pub functions: [CFunction]
+    pub function_ids: {str: i64}
+    pub typedefs: {str: i64}
+    pub tags: {str: i64}
+    pub enumerators: {str: i64}
+    pub macros: {str: c_tokens.Macro}
+    pub long_bits: i64
+}
+
+struct Parser {
+    toks: [c_tokens.Tok]
+    at: i64
+    h: CHeader
+    blocks: [str] // open `extern` and `namespace` blocks: why their functions need C++, or ""
+    depth: i64
+    has_reference: bool // the current declaration uses `&`
+}
+
+// A declarator: the declared name and its type.
+struct Declared {
+    name: str
+    ty: i64
+}
+
+// --- Types ---
+
+fn plain(kind: CKind, name: str) -> CType {
+    return CType { kind: kind, is_const: false, is_volatile: false, bits: 0, is_signed: false, is_plain_char: false, inner: NO_TYPE, record: -1, params_start: 0, params_len: 0, is_variadic: false, name: name }
+}
+
+fn add_type(h: mut CHeader, t: CType) -> i64 {
+    h.types.push(t)
+    return h.types.len - 1
+}
+
+fn add_int(h: mut CHeader, bits: i64, is_signed: bool, name: str) -> i64 {
+    let mut t = plain(CKind.Int, name)
+    t.bits = bits
+    t.is_signed = is_signed
+    return add_type(h, t)
+}
+
+fn add_derived(h: mut CHeader, kind: CKind, inner: i64) -> i64 {
+    let mut t = plain(kind, "")
+    t.inner = inner
+    return add_type(h, t)
+}
+
+fn qualified(h: mut CHeader, ty: i64, is_const: bool, is_volatile: bool) -> i64 {
+    let mut t = h.types[ty]
+    if (t.is_const or not is_const) and (t.is_volatile or not is_volatile) { return ty }
+    t.is_const = t.is_const or is_const
+    t.is_volatile = t.is_volatile or is_volatile
+    return add_type(h, t)
+}
+
+fn is_const_word(w: str) -> bool { return w == "const" or w == "__const" }
+
+fn is_volatile_word(w: str) -> bool { return w == "volatile" or w == "__volatile__" or w == "__volatile" }
+
+// Names that headers use without a file that defines them being read.
+fn header_new(file: str, r: c_tokens.Reader) -> CHeader {
+    let mut h = CHeader { name: file, file: file, types: [], params: [], records: [], fields: [], functions: [], function_ids: {:}, typedefs: {:}, tags: {:}, enumerators: {:}, macros: r.macros, long_bits: r.long_bits }
+    for bits in [8, 16, 32, 64] {
+        for name in ["int{bits}_t", "int_least{bits}_t"] { h.typedefs[name] = add_int(h, bits, true, name) }
+        for name in ["uint{bits}_t", "uint_least{bits}_t"] { h.typedefs[name] = add_int(h, bits, false, name) }
+    }
+    for name in ["intptr_t", "ptrdiff_t", "ssize_t", "intmax_t"] { h.typedefs[name] = add_int(h, 64, true, name) }
+    for name in ["size_t", "uintptr_t", "uintmax_t"] { h.typedefs[name] = add_int(h, 64, false, name) }
+    for name in ["off_t", "time_t"] { h.typedefs[name] = add_int(h, if name == "time_t" { 64 } else { r.long_bits }, true, name) }
+    h.typedefs["wchar_t"] = add_int(h, if r.long_bits == 64 { 32 } else { 16 }, r.long_bits == 64, "wchar_t")
+    h.typedefs["bool"] = add_type(h, plain(CKind.Bool, "bool"))
+    h.typedefs["va_list"] = add_type(h, plain(CKind.Other, "va_list"))
+    return h
+}
+
+// --- Token helpers ---
+
+fn current(p: Parser) -> c_tokens.Tok { return c_tokens.tok_at(p.toks, p.at) }
+
+fn at_punct(p: Parser, text: str) -> bool { return c_tokens.is_punct(current(p), text) }
+
+fn eat(p: mut Parser, text: str) -> bool {
+    if not at_punct(p, text) { return false }
+    p.at += 1
+    return true
+}
+
+fn is_noise(w: str) -> bool {
+    return match w {
+        "extern" => true
+        "static" => true
+        "inline" => true
+        "__inline" => true
+        "__inline__" => true
+        "__forceinline" => true
+        "__extension__" => true
+        "_Noreturn" => true
+        "register" => true
+        "restrict" => true
+        "__restrict" => true
+        "__restrict__" => true
+        "_Thread_local" => true
+        "__thread" => true
+        "__cdecl" => true
+        "_cdecl" => true
+        "_Nonnull" => true
+        "_Nullable" => true
+        "typename" => true
+        _ => false
+    }
+}
+
+fn has_arguments(w: str) -> bool {
+    return w == "__attribute__" or w == "__attribute" or w == "__declspec" or w == "__asm__" or w == "__asm" or w == "asm" or w == "_Alignas" or w == "alignas"
+}
+
+// Skips words that do not change the type as far as calls are concerned.
+fn skip_noise(p: mut Parser) {
+    let mut going = true
+    while going {
+        let t = current(p)
+        if t.kind == c_tokens.CTok.Word and is_noise(t.text) { p.at += 1 }
+        else if t.kind == c_tokens.CTok.Word and has_arguments(t.text) {
+            p.at += 1
+            if at_punct(p, "(") { p.at = c_tokens.skip_group(p.toks, p.at) }
+        } else if at_punct(p, "[") and c_tokens.is_punct(c_tokens.tok_at(p.toks, p.at + 1), "[") { p.at = c_tokens.skip_group(p.toks, p.at) }
+        else { going = false }
+    }
+}
+
+// Leaves the current declaration: behind its `;` or behind the body of a function.
+fn skip_declaration(p: mut Parser) {
+    let mut going = true
+    while going and p.at < p.toks.len {
+        if at_punct(p, ";") {
+            p.at += 1
+            going = false
+        } else if at_punct(p, "\}") {
+            going = false
+        } else if at_punct(p, "\{") {
+            p.at = c_tokens.skip_group(p.toks, p.at)
+            if not at_punct(p, ";") and not at_punct(p, ",") and current(p).kind != c_tokens.CTok.Word { going = false }
+            else if current(p).kind == c_tokens.CTok.Word { going = false }
+        } else if at_punct(p, "(") or at_punct(p, "[") {
+            p.at = c_tokens.skip_group(p.toks, p.at)
+        } else {
+            p.at += 1
+        }
+    }
+}
+
+// --- Specifiers ---
+
+fn lookup_record(p: mut Parser, tag: str, is_union: bool) -> i64 {
+    match p.h.tags.get(tag) {
+        Some(id) => return id
+        none => {}
+    }
+    let id = p.h.records.len
+    p.h.records.push(CRecord { name: tag, is_tagged: true, is_union: is_union, is_complete: false, fields_start: 0, fields_len: 0 })
+    p.h.tags[tag] = id
+    return id
+}
+
+fn record_fields(p: mut Parser, id: i64) {
+    let mut fields: [CField] = []
+    let _ = eat(p, "\{")
+    while p.at < p.toks.len and not at_punct(p, "\}") {
+        let base = specifiers(p)
+        let mut more = base >= 0
+        if more and at_punct(p, ";") {
+            // A member without a name; C11 lets its members be used directly.
+            if p.h.types[base].kind == CKind.Record { fields.push(CField { name: "", ty: base, is_bitfield: false }) }
+        }
+        while more and not at_punct(p, ";") {
+            let d = declarator(p, base)
+            let is_bitfield = eat(p, ":")
+            while is_bitfield and p.at < p.toks.len and not at_punct(p, ",") and not at_punct(p, ";") { p.at += 1 }
+            skip_noise(p)
+            fields.push(CField { name: d.name, ty: d.ty, is_bitfield: is_bitfield })
+            more = eat(p, ",")
+        }
+        let before = p.at
+        skip_declaration(p)
+        if p.at == before and not at_punct(p, "\}") { p.at += 1 }
+    }
+    let _ = eat(p, "\}")
+    let mut r = p.h.records[id]
+    r.is_complete = true
+    r.fields_start = p.h.fields.len
+    r.fields_len = fields.len
+    for f in fields { p.h.fields.push(f) }
+    p.h.records[id] = r
+}
+
+fn record_type(p: mut Parser, is_union: bool) -> i64 {
+    skip_noise(p)
+    let mut id: i64 = -1
+    if current(p).kind == c_tokens.CTok.Word {
+        id = lookup_record(p, current(p).text, is_union)
+        p.at += 1
+        skip_noise(p)
+    }
+    if at_punct(p, "\{") {
+        if id < 0 {
+            id = p.h.records.len
+            p.h.records.push(CRecord { name: "", is_tagged: false, is_union: is_union, is_complete: false, fields_start: 0, fields_len: 0 })
+        }
+        p.depth += 1
+        if p.depth > 64 { p.at = c_tokens.skip_group(p.toks, p.at) } else { record_fields(p, id) }
+        p.depth -= 1
+    }
+    if id < 0 { return NO_TYPE }
+    let mut t = plain(CKind.Record, "{if is_union { "union" } else { "struct" }} {p.h.records[id].name}")
+    t.record = id
+    return add_type(p.h, t)
+}
+
+fn enum_type(p: mut Parser) -> i64 {
+    skip_noise(p)
+    let mut name = "" // an enum without a tag takes the name of its first typedef
+    if current(p).kind == c_tokens.CTok.Word {
+        name = "enum {current(p).text}"
+        p.at += 1
+    }
+    while p.at < p.toks.len and at_punct(p, ":") or (current(p).kind == c_tokens.CTok.Word and c_tokens.is_punct(c_tokens.tok_at(p.toks, p.at - 1), ":")) { p.at += 1 }
+    if eat(p, "\{") {
+        let mut next: i64 = 0
+        let mut known = true
+        while p.at < p.toks.len and not at_punct(p, "\}") {
+            let label = current(p).text
+            p.at += 1
+            skip_noise(p)
+            if eat(p, "=") {
+                let start = p.at
+                while p.at < p.toks.len and not at_punct(p, ",") and not at_punct(p, "\}") {
+                    p.at = if at_punct(p, "(") { c_tokens.skip_group(p.toks, p.at) } else { p.at + 1 }
+                }
+                let v = c_tokens.evaluate(p.toks.slice(start, p.at), p.h.enumerators, {:}, p.h.long_bits, false)
+                known = v.ok
+                next = v.value
+            }
+            if known { p.h.enumerators[label] = next }
+            next += 1
+            let _ = eat(p, ",")
+        }
+        let _ = eat(p, "\}")
+    }
+    return add_int(p.h, 32, true, name)
+}
+
+// The type before the declarators, or NO_TYPE if this is not a declaration.
+fn specifiers(p: mut Parser) -> i64 {
+    let mut words: [str] = []
+    let mut out = NO_TYPE
+    let mut is_const = false
+    let mut is_volatile = false
+    let mut going = true
+    while going {
+        skip_noise(p)
+        let t = current(p)
+        let next = c_tokens.tok_at(p.toks, p.at + 1)
+        let after = c_tokens.tok_at(p.toks, p.at + 2)
+        if t.kind != c_tokens.CTok.Word {
+            going = false
+        } else if is_const_word(t.text) or is_volatile_word(t.text) {
+            is_const = is_const or is_const_word(t.text)
+            is_volatile = is_volatile or is_volatile_word(t.text)
+            p.at += 1
+        } else if t.text == "__signed__" or t.text == "__signed" {
+            words.push("signed")
+            p.at += 1
+        } else if out != NO_TYPE {
+            going = false
+        } else if c_tokens.is_integer_word(t.text) or (t.text == "double" and not words.is_empty()) {
+            words.push(t.text)
+            p.at += 1
+        } else if not words.is_empty() {
+            going = false
+        } else if t.text == "struct" or t.text == "union" or t.text == "class" {
+            p.at += 1
+            out = record_type(p, t.text == "union")
+            if out == NO_TYPE { return NO_TYPE }
+        } else if t.text == "enum" {
+            p.at += 1
+            out = enum_type(p)
+        } else if t.text == "void" or t.text == "float" or t.text == "double" or t.text == "_Bool" {
+            p.at += 1
+            out = add_type(p.h, plain(match t.text {
+                "void" => CKind.Void
+                "float" => CKind.Float
+                "double" => CKind.Double
+                _ => CKind.Bool
+            }, t.text))
+        } else if p.h.typedefs.contains(t.text) {
+            p.at += 1
+            out = p.h.typedefs[t.text]
+        } else if next.kind == c_tokens.CTok.Word and t.text == t.text.to_upper() and (after.kind == c_tokens.CTok.Word or c_tokens.is_punct(after, "*")) {
+            // An export macro whose definition was not found.
+            p.at += 1
+        } else {
+            p.at += 1
+            out = add_type(p.h, plain(CKind.Other, t.text))
+        }
+    }
+    if not words.is_empty() {
+        let bits = c_tokens.integer_type(words, p.h.long_bits)
+        if bits == 0 {
+            out = add_type(p.h, plain(CKind.Other, words.join(" ")))
+        } else {
+            let mut t = plain(CKind.Int, words.join(" "))
+            t.bits = bits.abs()
+            t.is_signed = bits < 0
+            t.is_plain_char = words.len == 1 and words[0] == "char"
+            out = add_type(p.h, t)
+        }
+    }
+    return if out != NO_TYPE { qualified(p.h, out, is_const, is_volatile) } else { out }
+}
+
+// --- Declarators ---
+
+// The parameters of a function whose parenthesis is behind the current position. Arrays and functions are pointers here.
+fn function_type(p: mut Parser, result: i64) -> i64 {
+    let mut params: [CParam] = []
+    let mut is_variadic = false
+    let _ = eat(p, "(")
+    let mut going = not at_punct(p, ")")
+    while going and p.at < p.toks.len {
+        if eat(p, "...") { is_variadic = true }
+        else {
+            let base = specifiers(p)
+            if base == NO_TYPE { p.at += 1 } else {
+                let d = declarator(p, base)
+                let kind = p.h.types[d.ty].kind
+                let ty = if kind == CKind.Array { add_derived(p.h, CKind.Pointer, p.h.types[d.ty].inner) }
+                    else if kind == CKind.Function { add_derived(p.h, CKind.Pointer, d.ty) }
+                    else { d.ty }
+                params.push(CParam { name: d.name, ty: ty })
+                skip_noise(p)
+                if at_punct(p, "=") { while p.at < p.toks.len and not at_punct(p, ",") and not at_punct(p, ")") { p.at = c_tokens.skip_group(p.toks, p.at) } }
+            }
+        }
+        going = eat(p, ",")
+    }
+    let _ = eat(p, ")")
+    if params.len == 1 and p.h.types[params[0].ty].kind == CKind.Void { params = [] }
+    let mut t = plain(CKind.Function, "")
+    t.inner = result
+    t.params_start = p.h.params.len
+    t.params_len = params.len
+    t.is_variadic = is_variadic
+    for param in params { p.h.params.push(param) }
+    return add_type(p.h, t)
+}
+
+fn suffixes(p: mut Parser, base: i64) -> i64 {
+    skip_noise(p)
+    if at_punct(p, "(") { return function_type(p, base) }
+    if not at_punct(p, "[") { return base }
+    p.at = c_tokens.skip_group(p.toks, p.at)
+    let elem = suffixes(p, base)
+    return add_derived(p.h, CKind.Array, elem)
+}
+
+// Whether the parenthesis at the current position holds an inner declarator and not parameters.
+fn opens_declarator(p: Parser) -> bool {
+    let mut i = p.at + 1
+    while c_tokens.tok_at(p.toks, i).kind == c_tokens.CTok.Word and is_noise(p.toks[i].text) { i += 1 }
+    let t = c_tokens.tok_at(p.toks, i)
+    if c_tokens.is_punct(t, "*") or c_tokens.is_punct(t, "^") or c_tokens.is_punct(t, "(") { return true }
+    return t.kind == c_tokens.CTok.Word and c_tokens.is_punct(c_tokens.tok_at(p.toks, i + 1), ")") and not p.h.typedefs.contains(t.text)
+        and not c_tokens.is_integer_word(t.text) and t.text != "void" and t.text != "float" and t.text != "double"
+}
+
+fn declarator(p: mut Parser, base: i64) -> Declared {
+    let mut ty = base
+    skip_noise(p)
+    while at_punct(p, "*") or at_punct(p, "^") or at_punct(p, "&") or at_punct(p, "&&") {
+        if at_punct(p, "&") or at_punct(p, "&&") { p.has_reference = true }
+        p.at += 1
+        ty = add_derived(p.h, CKind.Pointer, ty)
+        skip_noise(p)
+        while is_const_word(current(p).text) or is_volatile_word(current(p).text) {
+            ty = qualified(p.h, ty, is_const_word(current(p).text), is_volatile_word(current(p).text))
+            p.at += 1
+            skip_noise(p)
+        }
+    }
+    p.depth += 1
+    let mut out = Declared { name: "", ty: ty }
+    if p.depth > 64 {
+        skip_declaration(p)
+    } else if at_punct(p, "(") and opens_declarator(p) {
+        // What stands inside applies to the type that the part behind the parentheses forms.
+        let inside = p.at + 1
+        p.at = c_tokens.skip_group(p.toks, p.at)
+        let outer = suffixes(p, ty)
+        let end = p.at
+        p.at = inside
+        out = declarator(p, outer)
+        p.at = end
+    } else {
+        if current(p).kind == c_tokens.CTok.Word {
+            out.name = current(p).text
+            p.at += 1
+            while at_punct(p, "::") {
+                p.at += 2
+                p.has_reference = true
+            }
+        }
+        out.ty = suffixes(p, ty)
+    }
+    p.depth -= 1
+    return out
+}
+
+// --- Declarations ---
+
+fn cpp_reason(p: Parser) -> str {
+    for reason in p.blocks { if not reason.is_empty() { return reason } }
+    return ""
+}
+
+fn add_function(p: mut Parser, d: Declared, reason: str) {
+    if p.h.function_ids.contains(d.name) { return }
+    p.h.function_ids[d.name] = p.h.functions.len
+    p.h.functions.push(CFunction { name: d.name, ty: d.ty, cpp_reason: reason })
+}
+
+// A struct or an enum without a tag takes the name of its first typedef.
+fn add_typedef(p: mut Parser, d: Declared) {
+    let t = p.h.types[d.ty]
+    if t.kind == CKind.Record {
+        let mut r = p.h.records[t.record]
+        if r.name.is_empty() {
+            r.name = d.name
+            p.h.records[t.record] = r
+        }
+        if not r.is_tagged {
+            let mut named = t
+            named.name = r.name
+            p.h.types[d.ty] = named
+        }
+    } else if t.kind == CKind.Int and t.name.is_empty() {
+        let mut named = t
+        named.name = d.name
+        p.h.types[d.ty] = named
+    }
+    p.h.typedefs[d.name] = d.ty
+}
+
+fn declaration(p: mut Parser) {
+    if eat(p, ";") { return }
+    if eat(p, "\}") {
+        let _ = p.blocks.pop()
+        return
+    }
+    let first = current(p)
+    let second = c_tokens.tok_at(p.toks, p.at + 1)
+    if first.text == "extern" and second.kind == c_tokens.CTok.Text {
+        let reason = if second.text == "C++" { "it is declared 'extern \"C++\"'" } else { "" }
+        p.at += 2
+        if eat(p, "\{") { p.blocks.push(reason) }
+        return
+    }
+    if first.text == "namespace" or (first.text == "inline" and second.text == "namespace") {
+        while p.at < p.toks.len and not at_punct(p, "\{") and not at_punct(p, ";") { p.at += 1 }
+        if eat(p, "\{") { p.blocks.push("it is declared in a namespace") }
+        return
+    }
+    if first.kind != c_tokens.CTok.Word or first.text == "using" or first.text == "_Static_assert" or first.text == "static_assert" {
+        p.at += 1
+        skip_declaration(p)
+        return
+    }
+    let mut reason = cpp_reason(p)
+    if first.text == "template" {
+        reason = "it is a template"
+        while p.at < p.toks.len and not at_punct(p, ">") and not at_punct(p, ";") { p.at += 1 }
+        p.at += 1
+    }
+    let is_typedef = c_tokens.is_word(current(p), "typedef")
+    if is_typedef { p.at += 1 }
+    let base = specifiers(p)
+    let mut more = base != NO_TYPE and not at_punct(p, ";")
+    while more {
+        p.has_reference = false
+        let d = declarator(p, base)
+        if not d.name.is_empty() {
+            if is_typedef { add_typedef(p, d) }
+            else if p.h.types[d.ty].kind == CKind.Function { add_function(p, d, if reason.is_empty() and p.has_reference { "it has a reference parameter or result" } else { reason }) }
+        }
+        skip_noise(p)
+        more = eat(p, ",")
+    }
+    skip_declaration(p)
+}
+
+// Reads the text that `r` collected.
+pub fn parse_header(file: str, r: c_tokens.Reader) -> CHeader {
+    let mut p = Parser { toks: r.tokens, at: 0, h: header_new(file, r), blocks: [], depth: 0, has_reference: false }
+    while p.at < p.toks.len {
+        let before = p.at
+        declaration(p)
+        if p.at == before { p.at += 1 }
+    }
+    return p.h
+}
+
+pub fn load_header(file: str, dirs: [str], windows: bool) -> CHeader {
+    let mut r = c_tokens.reader_new(dirs, windows)
+    c_tokens.read_file(r, file, 0)
+    return parse_header(file, r)
+}
+
+// --- Questions ---
+
+// The value of an enumerator or of a `#define` without parameters, if it is an integer that fits in i64.
+pub fn constant(h: CHeader, name: str) -> i64? {
+    match h.enumerators.get(name) {
+        Some(v) => return v
+        none => {}
+    }
+    let m = h.macros.get(name) ?? return none
+    if m.is_function or m.body.is_empty() { return none }
+    let mut casts: {str: i64} = {:}
+    let toks = c_tokens.expand_all(h.macros, m.body)
+    for t in toks {
+        match h.typedefs.get(t.text) {
+            Some(ty) => {
+                let known = h.types[ty]
+                if known.kind == CKind.Int { casts[t.text] = if known.is_signed { -known.bits } else { known.bits } }
+            }
+            none => {}
+        }
+    }
+    let v = c_tokens.evaluate(toks, h.enumerators, casts, h.long_bits, false)
+    return if v.ok { Some(v.value) } else { none }
+}
+
+// Declares `name` with a type, as C writes it.
+pub fn declare(h: CHeader, ty: i64, name: str) -> str {
+    let t = h.types[ty]
+    if t.kind == CKind.Pointer {
+        let star = "*{if t.is_const { "const " } else { "" }}{if t.is_volatile { "volatile " } else { "" }}"
+        let kind = h.types[t.inner].kind
+        return declare(h, t.inner, if kind == CKind.Function or kind == CKind.Array { "({star}{name})" } else { star + name })
+    }
+    if t.kind == CKind.Array { return declare(h, t.inner, name + "[]") }
+    if t.kind == CKind.Function {
+        let mut params: [str] = []
+        for i in 0..t.params_len { params.push(declare(h, h.params[t.params_start + i].ty, h.params[t.params_start + i].name)) }
+        if t.is_variadic { params.push("...") }
+        return declare(h, t.inner, "{name}({if params.is_empty() { "void" } else { params.join(", ") }})")
+    }
+    let base = "{if t.is_const { "const " } else { "" }}{if t.is_volatile { "volatile " } else { "" }}{if t.name.is_empty() { "int" } else { t.name }}"
+    return if name.is_empty() { base } else { "{base} {name}" }
+}
+
+// A struct whose fields all have a place that C can name: complete, no union and no bitfield.
+pub fn has_layout(h: CHeader, record: i64) -> bool {
+    let r = h.records[record]
+    if r.is_union or not r.is_complete { return false }
+    for i in 0..r.fields_len {
+        let f = h.fields[r.fields_start + i]
+        let t = h.types[f.ty]
+        if f.is_bitfield or f.name.is_empty() or (t.kind == CKind.Record and h.records[t.record].is_union) { return false }
+    }
+    return true
+}
+
+// Why a struct cannot be passed by value, or "".
+pub fn value_problem(h: CHeader, record: i64) -> str {
+    let r = h.records[record]
+    let what = if r.is_union { "union" } else { "struct" }
+    if not r.is_complete { return "C {what} '{r.name}' is opaque" }
+    if r.is_union { return "C union '{r.name}' has no single value" }
+    if r.name.is_empty() { return "the C struct has no name" }
+    for i in 0..r.fields_len {
+        let f = h.fields[r.fields_start + i]
+        let t = h.types[f.ty]
+        if f.is_bitfield { return "field '{f.name}' of '{r.name}' is a bitfield" }
+        if f.name.is_empty() { return "'{r.name}' has a member without a name" }
+        if t.kind == CKind.Array { return "field '{f.name}' of '{r.name}' is a fixed-length array" }
+        if t.kind == CKind.Pointer and h.types[t.inner].kind == CKind.Function { return "field '{f.name}' of '{r.name}' is a function pointer" }
+        if t.kind == CKind.Other or t.kind == CKind.Void { return "field '{f.name}' of '{r.name}' has the unknown type '{t.name}'" }
+        if t.kind == CKind.Record {
+            let inner = h.records[t.record]
+            if inner.is_union { return "field '{f.name}' of '{r.name}' is a union" }
+            let problem = if t.record == record { "it contains itself" } else { value_problem(h, t.record) }
+            if not problem.is_empty() { return "field '{f.name}' of '{r.name}': {problem}" }
+        }
+    }
+    return if r.fields_len == 0 { "'{r.name}' has no fields" } else { "" }
+}
+
+pub fn is_void_pointer(h: CHeader, ty: i64) -> bool {
+    let t = h.types[ty]
+    return t.kind == CKind.Pointer and h.types[t.inner].kind == CKind.Void
+}
+
+// The function type behind a function pointer, or NO_TYPE.
+pub fn callback_type(h: CHeader, ty: i64) -> i64 {
+    let t = h.types[ty]
+    return if t.kind == CKind.Pointer and h.types[t.inner].kind == CKind.Function { t.inner } else { NO_TYPE }
+}
+
+// The library that programs with this header need, by the name of the header. The C library is always there.
+pub fn default_library(source_name: str) -> str {
+    let parts = source_name.replace("\\", "/").split("/")
+    let file = parts[parts.len - 1]
+    let stem = file.slice(0, file.find(".") ?? file.len)
+    let system = ["assert", "ctype", "errno", "fcntl", "float", "inttypes", "limits", "locale", "math", "setjmp", "signal", "stdarg", "stdbool", "stddef", "stdint",
+        "stdio", "stdlib", "string", "strings", "time", "unistd", "wchar", "wctype", "pthread", "dlfcn", "windows", "io", "process", "malloc", "memory"]
+    if system.contains(stem) or stem.starts_with("avocet_demo_") { return "" }
+    return if stem == "zlib" { "z" } else { stem }
+}
+
+// --- Tests ---
+
+fn read(text: str) -> CHeader {
+    let mut r = c_tokens.reader_new([], false)
+    c_tokens.read_text(r, text, "", 0)
+    return parse_header("t.h", r)
+}
+
+fn shown(h: CHeader, name: str) -> str {
+    let id = h.function_ids.get(name) ?? return "none"
+    return declare(h, h.functions[id].ty, name)
+}
+
+test "prototypes keep their C types" {
+    let h = read("API const char *name(void);\nunsigned long long big(unsigned a, long b, char const * const *c), other();\nint32_t each(const int32_t *xs, size_t n, int32_t (*visit)(void *ud, int32_t x), void *ud);\nint (*get(int a))(double);\nvoid arr(int xs[4], float (*m)[3]);\n")
+    assert shown(h, "name") == "const char *name(void)"
+    assert shown(h, "big") == "unsigned long long big(unsigned a, long b, const char *const *c)" and shown(h, "other") == "unsigned long long other(void)"
+    assert shown(h, "each") == "int32_t each(const int32_t *xs, size_t n, int32_t (*visit)(void *ud, int32_t x), void *ud)"
+    assert shown(h, "get") == "int (*get(int a))(double)"
+    assert shown(h, "arr") == "void arr(int *xs, float (*m)[])"
+}
+
+test "typedefs, structs and enums" {
+    let h = read("typedef struct db db;\ntypedef struct \{ int x, y; \} V;\ntypedef struct R \{ V min; const char *name; struct R *next; \} R;\ntypedef void (*handler)(void *ud, int e);\nenum Color \{ RED, GREEN = 5, BLUE \};\ntypedef enum \{ ON = 1, OFF \} Switch;\nvoid set(handler h, void *ud);\nV add(V a, struct R r, db *d, enum Color c);\nSwitch turn(const Switch *all, enum \{ X \} x);")
+    assert shown(h, "turn") == "Switch turn(const Switch *all, int x)"
+    assert shown(h, "add") == "V add(V a, struct R r, struct db *d, enum Color c)"
+    assert shown(h, "set") == "void set(void (*h)(void *ud, int e), void *ud)"
+    assert constant(h, "BLUE") == Some(6) and constant(h, "RED") == Some(0) and constant(h, "NONE") == none
+    let r = h.records[h.tags["R"]]
+    assert r.is_complete and r.fields_len == 3 and h.fields[r.fields_start + 2].name == "next"
+    assert value_problem(h, h.tags["R"]) == "" and value_problem(h, h.tags["db"]) == "C struct 'db' is opaque" and not has_layout(h, h.tags["db"])
+}
+
+test "structs that cannot be passed by value say why" {
+    let h = read("struct B \{ unsigned a : 3, b : 5; \};\nstruct A \{ int xs[4]; \};\nstruct U \{ union \{ int i; float f; \} u; \};\nstruct F \{ void (*f)(void); \};\nstruct N \{ int k; struct A a; \};")
+    assert value_problem(h, h.tags["B"]) == "field 'a' of 'B' is a bitfield" and not has_layout(h, h.tags["B"])
+    assert value_problem(h, h.tags["A"]) == "field 'xs' of 'A' is a fixed-length array" and has_layout(h, h.tags["A"])
+    assert value_problem(h, h.tags["U"]) == "field 'u' of 'U' is a union" and not has_layout(h, h.tags["U"])
+    assert value_problem(h, h.tags["F"]) == "field 'f' of 'F' is a function pointer"
+    assert value_problem(h, h.tags["N"]) == "field 'a' of 'N': field 'xs' of 'A' is a fixed-length array"
+}
+
+test "C++ declarations and unknown text do not stop the reader" {
+    let h = read("int ref(int &x);\nnamespace n \{ int in(int x); \}\nextern \"C\" \{ int c1(void); \}\ntemplate <typename T> T tmpl(T x);\nstatic inline int body(int a) \{ return a; \}\n@ ? ;\nint printf(const char *f, ...) __attribute__((format(printf, 1, 2)));\nint last(void);")
+    assert h.functions[h.function_ids["ref"]].cpp_reason.contains("reference") and h.functions[h.function_ids["in"]].cpp_reason.contains("namespace")
+    assert h.functions[h.function_ids["tmpl"]].cpp_reason.contains("template") and h.functions[h.function_ids["c1"]].cpp_reason == ""
+    assert shown(h, "body") == "int body(int a)" and shown(h, "last") == "int last(void)"
+    assert shown(h, "printf") == "int printf(const char *f, ...)"
+}
+
+test "constants use the types of the header" {
+    let h = read("typedef unsigned char byte;\n#define N ((byte)257)\n#define M (N + K)\nenum \{ K = 1 << 3 \};\n#define EMPTY\n#define G(x) x\n#define P ((void *)0)\n")
+    assert constant(h, "N") == Some(1) and constant(h, "M") == Some(9)
+    assert constant(h, "EMPTY") == none and constant(h, "G") == none and constant(h, "P") == none
+}
+
+test "the library follows from the header" {
+    assert default_library("sqlite3.h") == "sqlite3" and default_library("winsqlite/winsqlite3.h") == "winsqlite3"
+    assert default_library("zlib.h") == "z" and default_library("stdio.h") == "" and default_library("avocet_demo_libc.h") == ""
+}
+
+test "long has the size of the target" {
+    for (windows, bits) in [(false, 64), (true, 32)] {
+        let mut r = c_tokens.reader_new([], windows)
+        c_tokens.read_text(r, "long f(unsigned long x);\nsize_t g(long long y);", "", 0)
+        let h = parse_header("t.h", r)
+        assert h.types[h.types[h.functions[h.function_ids["f"]].ty].inner].bits == bits
+        assert h.types[h.types[h.functions[h.function_ids["g"]].ty].inner].bits == 64
+    }
+}

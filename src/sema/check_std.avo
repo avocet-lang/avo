@@ -415,14 +415,6 @@ fn constraint_err_sig(code: str, msg: str) -> MethodSig {
     }
 }
 
-pub fn is_unsupported_ffi_method(c: check_env.Checker, recv_ty: i64, method: str) -> bool {
-    if recv_ty < 0 or recv_ty >= c.hir.types.entries.len { return false }
-    let entry = c.hir.types.entries[recv_ty]
-    if entry.tag != types.TypeTag.Struct { return false }
-    return (entry.name == "ffi.View" and method == "to_owned")
-        or (entry.name == "ffi.PinGuard" and method == "release")
-}
-
 pub fn lookup_builtin_method(c: mut check_env.Checker, recv_ty: i64, method: str) -> MethodSig {
     if recv_ty == types.TY_ERROR or recv_ty == types.TY_NEVER {
         return reg_method([], types.TY_ERROR, false)
@@ -600,6 +592,9 @@ pub fn lookup_builtin_method(c: mut check_env.Checker, recv_ty: i64, method: str
         if e.name == "std.arena.Id" {
             return unknown_method_sig()
         }
+        if e.name == "ffi.View" and method == "to_owned" { return reg_method([], types.TY_STR, false) }
+        if e.name == "ffi.View" and method == "len" { return reg_method([], types.TY_I64, false) }
+        if e.name == "ffi.PinGuard" and method == "release" { return reg_method([], types.TY_UNIT, false) }
         if e.name == "std.time.Duration" {
             let dur = recv_ty
             if method == "as_nanos" or method == "as_micros" or method == "as_millis" or method == "as_secs" {

@@ -1,0 +1,48 @@
+// Views and pins stay in the function that made them, and what C hands out is released.
+// Pinned avocet also reads a struct that it does not know as text.
+// expect: 17:16 E6010, 18:22 E6010, 23:17 W6030, 24:17 W6030, 39:28 E4001, 41:28 E6022, 7:5 E6010, 10:4 E6010
+use c "../shelf.h" as s
+
+struct Cache {
+    view: ffi.View<str>
+}
+
+fn leak() -> ffi.View<str> {
+    let p = s.text_empty() ?? return ffi.c_str_view(s.text_broken() ?? return leak())
+    return ffi.c_str_view(p)
+}
+
+fn wrapped() -> i64 {
+    let p = s.text_empty() ?? return 0
+    let all = [ffi.c_str_view(p)]
+    let maybe = Some(ffi.c_str_view(p))
+    return all.len
+}
+
+fn no_release(xs: [i64]) -> f64 {
+    let guard = ffi.pin(xs)
+    let shelf = s.shelf_open(1) ?? return 0.0
+    return s.shelf_weight(shelf)
+}
+
+fn released(xs: [i64]) -> f64 {
+    let guard = ffi.pin(xs)
+    defer guard.release()
+    let shelf = s.shelf_open(1) ?? return 0.0
+    defer s.shelf_close(shelf)
+    return s.shelf_weight(shelf)
+}
+
+fn not_text() {
+    let shelf = s.shelf_open(1) ?? return
+    defer s.shelf_close(shelf)
+    println(ffi.c_str_view(shelf).len())
+    let maybe = s.text_bytes()
+    println(ffi.c_str_view(maybe).len())
+}
+
+fn main() {
+    println(leak().len())
+    println(wrapped())
+    println(no_release([1]) + released([1]))
+}

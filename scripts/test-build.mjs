@@ -61,6 +61,13 @@ test "the program is the source file" {
 }
 `;
 
+// A program with a library of C. The header is in a folder of its own, and `twice` is in the library of that name.
+const TWICE_C = '#include "twice.h"\nint twice(int x) { return 2 * x; }\n';
+const TWICE = `use c "twice.h" as t
+fn main() { println(t.twice(21)) }
+test "twice" { assert t.twice(2) == 4 }
+`;
+
 async function main() {
   const start = Date.now();
   const ctx = await createContext(parseCommonArgs(process.argv));
@@ -102,6 +109,14 @@ async function main() {
     writeFileSync(file("library.avo"), "fn helper() -> i64 { return 1 }\n");
     writeFileSync(file("app folder", "src", "main.avo"), "use part\nfn main() { println(part.text()) }\n");
     writeFileSync(file("app folder", "src", "part.avo"), 'pub fn text() -> str { return "from a folder" }\n');
+    for (const d of ["headers", "libs"]) mkdirSync(file(d));
+    writeFileSync(file("headers", "twice.h"), "int twice(int x);\n");
+    writeFileSync(file("twice.c"), TWICE_C);
+    writeFileSync(file("twice.avo"), TWICE);
+    const library = ctx.targetLinux ? "libtwice.so" : "twice.dll";
+    const renamed = ctx.targetLinux ? "libother.so" : "other.dll";
+    await Promise.all([library, renamed].map((name) => run("gcc", ["-shared", ...(ctx.targetLinux ? ["-fPIC"] : []), `-I${target("headers")}`, target("twice.c"), "-o", target("libs", name)])));
+    const search = ctx.targetLinux ? {} : { PATH: `${file("libs")}${path.delimiter}${process.env.PATH}` };
     const lonely = `elsewhere/bin/avo${exe}`;
     copyFileSync(ctx.avoHost, file(lonely));
 
@@ -145,6 +160,17 @@ async function main() {
       (async () => check("an executable without a runtime", await run(target(lonely), ["run", target("hello.avo")]), 1, "", /runtime was not found/))(),
       (async () => check("no C compiler", await avo(["run", target("hello.avo")], { AVO_CC: "no-such-compiler" }), 1, "", /no C compiler was found.*no-such-compiler.*AVO_CC/))(),
       (async () => check("a failing C compiler", await avo(["run", target("hello.avo")], { AVO_CFLAGS: "-include no-such-header.h" }), 1, "", /the C compiler '.*' failed/))(),
+      (async () => check("run with a C library", await avo(["run", target("twice.avo"), "-I", target("headers"), "-L", target("libs")], search), 0, "42\n", ""))(),
+      (async () => check("the options may come first and have long names", await avo(["test", "--include-dir", target("headers"), "--lib-dir", target("libs"), target("twice.avo")], search), 0, /1 passed; 0 failed/, ""))(),
+      (async () => check("a library with another name", await avo(["run", target("twice.avo"), `-I${target("headers")}`, "-L", target("libs"), "-l", "other"], search), 0, "42\n", ""))(),
+      (async () => check("headers from the environment", await avo(["run", target("twice.avo"), "-L", target("libs")], { ...search, AVOCET_C_INCLUDE_PATH: target("headers") }), 0, "42\n", ""))(),
+      (async () => {
+        check("build with a C library", await avo(["build", target("twice.avo"), "-I", target("headers"), "-L", target("libs"), "-o", target(`twice${exe}`)]), 0, "", "");
+        check("the program with a C library", await run(target(`twice${exe}`), [], ctx.targetLinux ? { LD_LIBRARY_PATH: target("libs") } : search), 0, "42\n", "");
+      })(),
+      (async () => check("a missing header", await avo(["build", target("twice.avo"), "-L", target("libs"), "--emit-c", target("twice-a.c")]), 1, "", /^error\[E4017\]: The C header 'twice\.h'/))(),
+      (async () => check("a missing library", await avo(["build", target("twice.avo"), "-I", target("headers"), "-o", target(`twice-b${exe}`)]), 1, "", /ltwice[^]*the C compiler '.*' failed/))(),
+      (async () => check("an option without a value", await avo(["run", target("twice.avo"), "-L"]), 2, "", /the option '-L' needs a value/))(),
       (async () => check("usage", await avo(["build"]), 2, "", /usage: avo build/))(),
     ]);
     checks++;

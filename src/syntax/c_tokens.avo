@@ -1,0 +1,758 @@
+// Tokens of C headers, the preprocessor and integer constant expressions (docs/rfcs/0008-ffi.md).
+// The reader only has to find declarations: what it does not understand is skipped, and the C compiler has the last word.
+
+use std.fs
+use std.path
+
+pub enum CTok { End Line Word Number Char Text Punct }
+
+pub struct Tok {
+    pub kind: CTok
+    pub text: str
+}
+
+pub struct Macro {
+    pub is_function: bool
+    pub params: [str]
+    pub body: [Tok]
+}
+
+// The state of one import: the header and everything that it includes.
+pub struct Reader {
+    pub dirs: [str]
+    pub long_bits: i64
+    pub macros: {str: Macro}
+    pub tokens: [Tok] // after the preprocessor
+    pub files: [str] // every file once
+    seen: {str: bool}
+    pending: [Tok] // lines that are not expanded yet
+    budget: i64 // tokens that macros may still produce
+}
+
+const MAX_DEPTH: i64 = 200 // of `#include`, as in GCC
+const MAX_EXPANSION: i64 = 2000000
+
+pub fn no_token() -> Tok { return Tok { kind: CTok.End, text: "" } }
+
+pub fn tok_at(toks: [Tok], i: i64) -> Tok { return if i >= 0 and i < toks.len { toks[i] } else { no_token() } }
+
+pub fn is_punct(t: Tok, text: str) -> bool { return t.kind == CTok.Punct and t.text == text }
+
+pub fn is_word(t: Tok, text: str) -> bool { return t.kind == CTok.Word and t.text == text }
+
+fn is_digit(ch: str) -> bool { return ch.len == 1 and "0" <= ch and ch <= "9" }
+
+fn is_word_char(ch: str) -> bool {
+    return ("a" <= ch and ch <= "z") or ("A" <= ch and ch <= "Z") or ch == "_" or ch == "$" or is_digit(ch) or ch > "\x7F"
+}
+
+// --- Tokens ---
+
+fn long_punct(ch: str, next: str, after: str) -> str {
+    let two = ch + next
+    if two == ".." and after == "." { return "..." }
+    return match two {
+        "<<" => two
+        ">>" => two
+        "<=" => two
+        ">=" => two
+        "==" => two
+        "!=" => two
+        "&&" => two
+        "||" => two
+        "##" => two
+        "::" => two
+        "->" => two
+        _ => ch
+    }
+}
+
+// The end of the comment that starts at `i`, or `i` if none does.
+fn skip_comment(chars: [str], i: i64) -> i64 {
+    if chars[i] != "/" or i + 1 >= chars.len { return i }
+    let mut j = i + 2
+    if chars[i + 1] == "/" {
+        while j < chars.len and chars[j] != "\n" { j += 1 }
+        return j
+    }
+    if chars[i + 1] != "*" { return i }
+    while j + 1 < chars.len and not (chars[j] == "*" and chars[j + 1] == "/") { j += 1 }
+    return j + 2
+}
+
+// The end of a literal that starts with a quote at `i`.
+fn skip_literal(chars: [str], i: i64) -> i64 {
+    let mut j = i + 1
+    while j < chars.len and chars[j] != chars[i] and chars[j] != "\n" { j += if chars[j] == "\\" { 2 } else { 1 } }
+    return j + 1
+}
+
+// One token `Line` stands for the end of every line that holds a token.
+pub fn tokenize(text: str) -> [Tok] {
+    let chars = text.chars()
+    let mut out: [Tok] = []
+    let mut i: i64 = 0
+    while i < chars.len {
+        let ch = chars[i]
+        let start = i
+        if ch == "\n" {
+            if not out.is_empty() and out[out.len - 1].kind != CTok.Line { out.push(Tok { kind: CTok.Line, text: "" }) }
+            i += 1
+        } else if ch == " " or ch == "\t" or ch == "\r" or ch == "\x0B" or ch == "\x0C" {
+            i += 1
+        } else if ch == "\\" {
+            // A continued line.
+            i += 1
+            if i < chars.len and chars[i] == "\r" { i += 1 }
+            if i < chars.len and chars[i] == "\n" { i += 1 }
+        } else if skip_comment(chars, i) > i {
+            i = skip_comment(chars, i)
+        } else if is_digit(ch) or (ch == "." and i + 1 < chars.len and is_digit(chars[i + 1])) {
+            i += 1
+            while i < chars.len and (is_word_char(chars[i]) or chars[i] == "." or ((chars[i] == "+" or chars[i] == "-") and "eEpP".contains(chars[i - 1]) and not chars[start + 1].starts_with("x"))) { i += 1 }
+            out.push(Tok { kind: CTok.Number, text: chars.slice(start, i).join("") })
+        } else if is_word_char(ch) {
+            while i < chars.len and is_word_char(chars[i]) { i += 1 }
+            out.push(Tok { kind: CTok.Word, text: chars.slice(start, i).join("") })
+        } else if ch == "\"" or ch == "'" {
+            i = skip_literal(chars, i).min(chars.len)
+            let end = if i - 1 > start { i - 1 } else { i }
+            out.push(Tok { kind: if ch == "'" { CTok.Char } else { CTok.Text }, text: chars.slice(start + 1, end.max(start + 1)).join("") })
+        } else {
+            let next = if i + 1 < chars.len { chars[i + 1] } else { "" }
+            let mark = long_punct(ch, next, if i + 2 < chars.len { chars[i + 2] } else { "" })
+            out.push(Tok { kind: CTok.Punct, text: mark })
+            i += mark.len
+        }
+    }
+    out.push(Tok { kind: CTok.Line, text: "" })
+    return out
+}
+
+// The position behind the group that opens at `i`, whatever kind of bracket it is.
+pub fn skip_group(toks: [Tok], i: i64) -> i64 {
+    let mut depth: i64 = 0
+    let mut j = i
+    while j < toks.len {
+        let t = toks[j]
+        if is_punct(t, "(") or is_punct(t, "[") or is_punct(t, "\{") { depth += 1 }
+        if is_punct(t, ")") or is_punct(t, "]") or is_punct(t, "\}") { depth -= 1 }
+        j += 1
+        if depth <= 0 { return j }
+    }
+    return j
+}
+
+// --- Macros ---
+
+// The tokens between the parentheses that open at `at`, split at the commas outside of inner groups.
+fn macro_arguments(toks: [Tok], at: i64) -> ([[Tok]], i64) {
+    let end = skip_group(toks, at)
+    let mut out: [[Tok]] = []
+    let mut one: [Tok] = []
+    let mut i = at + 1
+    while i < end - 1 {
+        if is_punct(toks[i], ",") {
+            out.push(one)
+            one = []
+            i += 1
+        } else {
+            let next = if is_punct(toks[i], "(") { skip_group(toks, i) } else { i + 1 }
+            while i < next.min(end - 1) {
+                one.push(toks[i])
+                i += 1
+            }
+        }
+    }
+    out.push(one)
+    return (out, end)
+}
+
+fn argument_of(m: Macro, args: [[Tok]], name: str) -> [Tok]? {
+    let index = m.params.index_of(name) ?? return none
+    if name == "__VA_ARGS__" {
+        let mut out: [Tok] = []
+        for i in index..args.len {
+            if i > index { out.push(Tok { kind: CTok.Punct, text: "," }) }
+            for t in args[i] { out.push(t) }
+        }
+        return out
+    }
+    let missing: [Tok] = []
+    return if index < args.len { args[index] } else { missing }
+}
+
+fn substitute(m: Macro, args: [[Tok]]) -> [Tok] {
+    let mut out: [Tok] = []
+    let mut paste = false
+    let mut i: i64 = 0
+    while i < m.body.len {
+        let t = m.body[i]
+        if is_punct(t, "##") {
+            paste = true
+        } else if m.is_function and is_punct(t, "#") {
+            out.push(Tok { kind: CTok.Text, text: "" })
+            i += 1
+        } else {
+            let part = if t.kind == CTok.Word and m.is_function { argument_of(m, args, t.text) ?? [t] } else { [t] }
+            let mut first: i64 = 0
+            if paste and not part.is_empty() and not out.is_empty() {
+                let left = out[out.len - 1]
+                out[out.len - 1] = Tok { kind: left.kind, text: left.text + part[0].text }
+                first = 1
+            }
+            for k in first..part.len { out.push(part[k]) }
+            paste = false
+        }
+        i += 1
+    }
+    return out
+}
+
+// Writes `toks` with all macros replaced. `active` holds the macros that are being replaced; C does not replace these again.
+fn expand(macros: {str: Macro}, toks: [Tok], active: [str], budget: mut i64, out: mut [Tok]) {
+    let mut i: i64 = 0
+    while i < toks.len {
+        let t = toks[i]
+        i += 1
+        let known = t.kind == CTok.Word and budget > 0 and active.len < MAX_DEPTH and macros.contains(t.text) and not active.contains(t.text)
+        if not known {
+            out.push(t)
+            budget -= 1
+        } else {
+            let mut name = t.text
+            let mut m = macros[name]
+            // A macro that only names another one, which takes the arguments behind it.
+            let mut steps: i64 = 0
+            while not m.is_function and m.body.len == 1 and m.body[0].kind == CTok.Word and macros.contains(m.body[0].text) and m.body[0].text != name and steps < MAX_DEPTH {
+                name = m.body[0].text
+                m = macros[name]
+                steps += 1
+            }
+            let inner = active.concat([t.text, name])
+            if not m.is_function {
+                expand(macros, substitute(m, []), inner, budget, out)
+            } else if is_punct(tok_at(toks, i), "(") {
+                let (args, end) = macro_arguments(toks, i)
+                i = end
+                let mut ready: [[Tok]] = []
+                for arg in args {
+                    let mut one: [Tok] = []
+                    expand(macros, arg, active, budget, one)
+                    ready.push(one)
+                }
+                expand(macros, substitute(m, ready), inner, budget, out)
+            } else {
+                out.push(t)
+            }
+        }
+    }
+}
+
+pub fn expand_all(macros: {str: Macro}, toks: [Tok]) -> [Tok] {
+    let mut out: [Tok] = []
+    let mut budget = MAX_EXPANSION
+    expand(macros, toks, [], budget, out)
+    return out
+}
+
+fn object_macro(text: str) -> Macro {
+    let mut body = tokenize(text)
+    let _ = body.pop()
+    return Macro { is_function: false, params: [], body: body }
+}
+
+pub fn reader_new(dirs: [str], windows: bool) -> Reader {
+    let mut macros: {str: Macro} = {:}
+    let mut known = ["__STDC__", "__STDC_HOSTED__", "__x86_64__", "__x86_64", "__amd64__"]
+    known = known.concat(if windows { ["_WIN32", "_WIN64", "__MINGW32__", "__MINGW64__"] } else { ["__linux__", "__linux", "__unix__", "__unix", "__LP64__", "_LP64", "__ELF__"] })
+    for name in known { macros[name] = object_macro("1") }
+    macros["__STDC_VERSION__"] = object_macro("201112L")
+    macros["__CHAR_BIT__"] = object_macro("8")
+    macros["__BYTE_ORDER__"] = object_macro("1234")
+    macros["__ORDER_LITTLE_ENDIAN__"] = object_macro("1234")
+    macros["__ORDER_BIG_ENDIAN__"] = object_macro("4321")
+    return Reader { dirs: dirs, long_bits: if windows { 32 } else { 64 }, macros: macros, tokens: [], files: [], seen: {:}, pending: [], budget: MAX_EXPANSION }
+}
+
+// --- Files and directives ---
+
+// The first file with this name: next to the including file, then in the folders in their order.
+pub fn find_header(name: str, from_dir: str, dirs: [str]) -> str? {
+    if name.is_empty() { return none }
+    if path.is_absolute(name) { return if fs.is_file(name) { Some(name) } else { none } }
+    for dir in [from_dir].concat(dirs) {
+        let file = path.normalize(if dir.is_empty() { name } else { path.join(dir, name) })
+        if fs.is_file(file) { return Some(file) }
+    }
+    return none
+}
+
+struct Branch {
+    parent: bool // the text around the `#if` is read
+    taken: bool // a branch was chosen already
+    active: bool
+}
+
+fn flush(r: mut Reader) {
+    let toks = r.pending
+    r.pending = []
+    let macros = r.macros
+    let mut budget = r.budget
+    let mut out = r.tokens
+    r.tokens = []
+    expand(macros, toks, [], budget, out)
+    r.tokens = out
+    r.budget = budget
+}
+
+// `defined` and `__has_include` see names, not values.
+fn condition(r: Reader, line: [Tok]) -> bool {
+    let one = Tok { kind: CTok.Number, text: "1" }
+    let zero = Tok { kind: CTok.Number, text: "0" }
+    let mut toks: [Tok] = []
+    let mut i: i64 = 0
+    while i < line.len {
+        let t = line[i]
+        i += 1
+        if is_word(t, "defined") {
+            let in_group = is_punct(tok_at(line, i), "(")
+            let name = tok_at(line, if in_group { i + 1 } else { i }).text
+            toks.push(if r.macros.contains(name) { one } else { zero })
+            i += if in_group { 3 } else { 1 }
+        } else if t.kind == CTok.Word and t.text.starts_with("__has_") {
+            toks.push(zero)
+            if is_punct(tok_at(line, i), "(") { i = skip_group(line, i) }
+        } else {
+            toks.push(t)
+        }
+    }
+    let v = evaluate(expand_all(r.macros, toks), {:}, {:}, r.long_bits, true)
+    return v.ok and v.value != 0
+}
+
+fn define(r: mut Reader, line: [Tok], glued: bool) {
+    let name = tok_at(line, 0)
+    if name.kind != CTok.Word { return }
+    let mut params: [str] = []
+    let mut at: i64 = 1
+    if glued {
+        let end = skip_group(line, 1)
+        for i in 2..end - 1 {
+            if line[i].kind == CTok.Word { params.push(line[i].text) }
+            if is_punct(line[i], "...") { params.push("__VA_ARGS__") }
+        }
+        at = end
+    }
+    r.macros[name.text] = Macro { is_function: glued, params: params, body: line.slice(at.min(line.len), line.len) }
+}
+
+fn include(r: mut Reader, line: [Tok], from_dir: str, depth: i64) {
+    let mut toks = line
+    if toks.len > 0 and toks[0].kind == CTok.Word { toks = expand_all(r.macros, toks) }
+    if toks.is_empty() { return }
+    let quoted = toks[0].kind == CTok.Text
+    let mut parts: [str] = []
+    for i in 1..toks.len { if not is_punct(toks[i], ">") { parts.push(toks[i].text) } }
+    let name = if quoted { toks[0].text } else { parts.join("") }
+    match find_header(name, if quoted { from_dir } else { "" }, r.dirs) {
+        Some(file) => read_file(r, file, depth + 1)
+        none => {} // the C compiler finds or reports it
+    }
+}
+
+// Whether the parenthesis of `#define name(` follows the name without a space.
+fn has_parameters(text: str, name: str) -> bool {
+    return text.contains("{name}(")
+}
+
+pub fn read_file(r: mut Reader, file: str, depth: i64) {
+    if depth > MAX_DEPTH or r.seen.contains(file) { return }
+    r.seen[file] = true
+    match fs.read_text(file) {
+        Ok(text) => {
+            r.files.push(file)
+            read_text(r, text, path.parent(file) ?? "", depth)
+        }
+        Err(_) => {}
+    }
+}
+
+pub fn read_text(r: mut Reader, text: str, dir: str, depth: i64) {
+    let toks = tokenize(text)
+    let glued = parameter_macros(text)
+    let mut branches: [Branch] = []
+    let mut i: i64 = 0
+    while i < toks.len {
+        let start = i
+        while toks[i].kind != CTok.Line { i += 1 }
+        let line = toks.slice(start, i)
+        i += 1
+        let active = branches.is_empty() or branches[branches.len - 1].active
+        if not is_punct(tok_at(line, 0), "#") {
+            if active { for t in line { r.pending.push(t) } }
+        } else {
+            let word = tok_at(line, 1).text
+            let rest = line.slice(line.len.min(2), line.len)
+            if word == "if" or word == "ifdef" or word == "ifndef" {
+                let chosen = if not active { false }
+                    else if word == "if" { condition(r, rest) }
+                    else { r.macros.contains(tok_at(rest, 0).text) == (word == "ifdef") }
+                branches.push(Branch { parent: active, taken: chosen, active: chosen })
+            } else if (word == "elif" or word == "else") and not branches.is_empty() {
+                let mut b = branches[branches.len - 1]
+                b.active = b.parent and not b.taken and (word == "else" or condition(r, rest))
+                b.taken = b.taken or b.active
+                branches[branches.len - 1] = b
+            } else if word == "endif" {
+                let _ = branches.pop()
+            } else if active and word == "define" {
+                flush(r)
+                define(r, rest, glued.contains(tok_at(rest, 0).text) and is_punct(tok_at(rest, 1), "("))
+            } else if active and word == "undef" {
+                flush(r)
+                let _ = r.macros.remove(tok_at(rest, 0).text)
+            } else if active and word == "include" {
+                flush(r)
+                include(r, rest, dir, depth)
+            }
+        }
+    }
+    flush(r)
+}
+
+// Names that a `#define` follows with a parenthesis at once, which makes it take parameters. Tokens do not show spaces.
+fn parameter_macros(text: str) -> {str: bool} {
+    let mut out: {str: bool} = {:}
+    for part in text.split("define").slice(1, 9223372036854775807) {
+        let line = part.slice(0, part.find("\n") ?? part.len).trim_start()
+        match line.find("(") {
+            Some(at) => {
+                let name = line.slice(0, at)
+                if not name.contains(" ") and not name.contains("\t") { out[name] = true }
+            }
+            none => {}
+        }
+    }
+    return out
+}
+
+// --- Integer constant expressions ---
+
+pub struct Value {
+    pub ok: bool
+    pub value: i64
+    pub is_unsigned: bool
+    pub is_wide: bool // 64 bits
+}
+
+struct Eval {
+    toks: [Tok]
+    at: i64
+    names: {str: i64}
+    types: {str: i64} // names of integer types with their bits, negative if signed
+    long_bits: i64
+    lenient: bool // in `#if`, unknown names are 0
+    depth: i64
+}
+
+fn invalid() -> Value { return Value { ok: false, value: 0, is_unsigned: false, is_wide: false } }
+
+const MASK32: i64 = 4294967295
+const MAX64: i64 = 9223372036854775807
+
+// The value in its C type. Signed overflow and values above the largest i64 have no result.
+fn fit(value: i64, is_unsigned: bool, is_wide: bool) -> Value {
+    if not is_wide and is_unsigned { return Value { ok: true, value: value & MASK32, is_unsigned: true, is_wide: false } }
+    let ok = if is_wide { not is_unsigned or value >= 0 } else { value >= -2147483648 and value <= 2147483647 }
+    return Value { ok: ok, value: value, is_unsigned: is_unsigned, is_wide: is_wide }
+}
+
+fn truth(v: bool) -> Value { return fit(if v { 1 } else { 0 }, false, false) }
+
+// Keeps the low bits of a value; negative `bits` mean a signed type.
+fn convert(v: Value, bits: i64) -> Value {
+    if not v.ok or bits == 0 { return invalid() }
+    let width = bits.abs()
+    if width == 64 { return fit(v.value, bits > 0, true) }
+    let low = v.value & ((1 << width) - 1)
+    let value = if bits < 0 and low >= (1 << (width - 1)) { low - (1 << width) } else { low }
+    return fit(value, bits == 32, false)
+}
+
+fn number(text: str, long_bits: i64) -> Value {
+    let mut digits = text.to_lower().replace("'", "")
+    let mut longs: i64 = 0
+    let mut is_unsigned = false
+    let is_hex = digits.starts_with("0x")
+    while digits.ends_with("u") or digits.ends_with("l") {
+        if digits.ends_with("u") { is_unsigned = true } else { longs += 1 }
+        digits = digits.slice(0, digits.len - 1)
+    }
+    let is_bin = digits.starts_with("0b")
+    let is_octal = not is_hex and not is_bin and digits.starts_with("0")
+    let base: i64 = if is_hex { 16 } else if is_bin { 2 } else if is_octal { 8 } else { 10 }
+    let mut value: i64 = 0
+    for ch in digits.slice(if is_hex or is_bin { 2 } else { 0 }, digits.len).chars() {
+        let digit = "0123456789abcdef".find(ch) ?? 16
+        if digit >= base or value > (MAX64 - digit) / base { return invalid() }
+        value = value * base + digit
+    }
+    let mut is_wide = longs >= 2 or (longs == 1 and long_bits == 64)
+    if not is_wide and value > 2147483647 {
+        if base != 10 and value <= MASK32 { is_unsigned = true }
+        else if not (is_unsigned and value <= MASK32) { is_wide = true }
+    }
+    return fit(value, is_unsigned, is_wide)
+}
+
+fn character(text: str) -> Value {
+    let code = match text {
+        "\\n" => 10
+        "\\t" => 9
+        "\\r" => 13
+        "\\0" => 0
+        "\\\\" => 92
+        "\\'" => 39
+        "\\\"" => 34
+        "\\a" => 7
+        "\\b" => 8
+        "\\f" => 12
+        "\\v" => 11
+        _ => {
+            let table = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz\{|\}~"
+            if text.len == 1 { (table.find(text) ?? -33) + 32 } else { -1 }
+        }
+    }
+    return if code < 0 { invalid() } else { fit(code, false, false) }
+}
+
+fn precedence(op: str) -> i64 {
+    return match op {
+        "||" => 1
+        "&&" => 2
+        "|" => 3
+        "^" => 4
+        "&" => 5
+        "==" => 6
+        "!=" => 6
+        "<" => 7
+        ">" => 7
+        "<=" => 7
+        ">=" => 7
+        "<<" => 8
+        ">>" => 8
+        "+" => 9
+        "-" => 9
+        "*" => 10
+        "/" => 10
+        "%" => 10
+        _ => 0
+    }
+}
+
+fn shift(op: str, a: Value, count: i64) -> Value {
+    if count < 0 or count >= (if a.is_wide { 64 } else { 32 }) { return invalid() }
+    if op == ">>" { return fit(a.value >> count, a.is_unsigned, a.is_wide) }
+    let moved = a.value << count
+    if a.is_wide { return if (moved >> count) == a.value { fit(moved, a.is_unsigned, true) } else { invalid() } }
+    let low = moved & MASK32
+    return fit(if not a.is_unsigned and low > 2147483647 { low - MASK32 - 1 } else { low }, a.is_unsigned, false)
+}
+
+fn product_fits(a: i64, b: i64) -> bool {
+    if a == 0 or b == 0 { return true }
+    return a > -MAX64 and b > -MAX64 and a.abs() <= MAX64 / b.abs()
+}
+
+fn binary(op: str, a: Value, b: Value) -> Value {
+    if op == "||" and a.ok and a.value != 0 { return truth(true) }
+    if op == "&&" and a.ok and a.value == 0 { return truth(false) }
+    if not a.ok or not b.ok { return invalid() }
+    if op == "||" or op == "&&" { return truth(b.value != 0) }
+    if op == "<<" or op == ">>" { return shift(op, a, b.value) }
+    let is_wide = a.is_wide or b.is_wide
+    let is_unsigned = (a.is_unsigned and a.is_wide == is_wide) or (b.is_unsigned and b.is_wide == is_wide)
+    let (left, right) = (fit(a.value, is_unsigned, is_wide), fit(b.value, is_unsigned, is_wide))
+    if not left.ok or not right.ok { return invalid() }
+    let (x, y) = (left.value, right.value)
+    if op == "==" { return truth(x == y) }
+    if op == "!=" { return truth(x != y) }
+    if op == "<" { return truth(x < y) }
+    if op == ">" { return truth(x > y) }
+    if op == "<=" { return truth(x <= y) }
+    if op == ">=" { return truth(x >= y) }
+    if op == "|" { return fit(x | y, is_unsigned, is_wide) }
+    if op == "&" { return fit(x & y, is_unsigned, is_wide) }
+    if op == "^" { return fit(x ^ y, is_unsigned, is_wide) }
+    if op == "*" { return if product_fits(x, y) { fit(x * y, is_unsigned, is_wide) } else { invalid() } }
+    if op == "/" or op == "%" {
+        if y == 0 or (y == -1 and x < -MAX64) { return invalid() }
+        return fit(if op == "/" { x / y } else { x % y }, is_unsigned, is_wide)
+    }
+    if op == "-" and y < -MAX64 { return invalid() }
+    let add = if op == "-" { -y } else { y }
+    if (add > 0 and x > MAX64 - add) or (add < 0 and x < -MAX64 - add) { return invalid() }
+    return fit(x + add, is_unsigned, is_wide)
+}
+
+// The integer type that these words name, as bits (negative if signed), or 0.
+pub fn integer_type(words: [str], long_bits: i64) -> i64 {
+    let mut bits: i64 = 0
+    let mut longs: i64 = 0
+    let mut sign: i64 = -1
+    for w in words {
+        if w == "unsigned" { sign = 1 }
+        else if w == "long" { longs += 1 }
+        else if w == "char" { bits = 8 }
+        else if w == "short" { bits = 16 }
+        else if w == "__int64" { bits = 64 }
+        else if w != "int" and w != "signed" { return 0 }
+    }
+    if longs == 1 { bits = long_bits } else if longs > 1 { bits = 64 } else if bits == 0 { bits = 32 }
+    return sign * bits
+}
+
+pub fn is_integer_word(w: str) -> bool {
+    return w == "int" or w == "unsigned" or w == "signed" or w == "long" or w == "short" or w == "char" or w == "__int64"
+}
+
+// The type of a cast whose parenthesis opens at the current position, or 0.
+fn cast_type(e: Eval) -> i64 {
+    let mut words: [str] = []
+    let mut i = e.at + 1
+    while tok_at(e.toks, i).kind == CTok.Word {
+        if e.toks[i].text != "const" { words.push(e.toks[i].text) }
+        i += 1
+    }
+    if words.is_empty() or not is_punct(tok_at(e.toks, i), ")") { return 0 }
+    if words.len == 1 and e.types.contains(words[0]) { return e.types[words[0]] }
+    return integer_type(words, e.long_bits)
+}
+
+fn primary(e: mut Eval) -> Value {
+    let t = tok_at(e.toks, e.at)
+    e.depth += 1
+    if e.depth > 200 { return invalid() }
+    let mut out = invalid()
+    if t.kind == CTok.Number {
+        e.at += 1
+        out = number(t.text, e.long_bits)
+    } else if t.kind == CTok.Char {
+        e.at += 1
+        out = character(t.text)
+    } else if t.kind == CTok.Word {
+        e.at += 1
+        match e.names.get(t.text) {
+            Some(v) => { out = fit(v, false, v < -2147483648 or v > 2147483647) }
+            none => {
+                if e.lenient {
+                    out = truth(false)
+                    if is_punct(tok_at(e.toks, e.at), "(") { e.at = skip_group(e.toks, e.at) }
+                }
+            }
+        }
+    } else if is_punct(t, "(") {
+        let bits = cast_type(e)
+        if bits != 0 {
+            e.at = skip_group(e.toks, e.at)
+            out = convert(primary(e), bits)
+        } else {
+            e.at += 1
+            out = conditional(e)
+            if not is_punct(tok_at(e.toks, e.at), ")") { out = invalid() }
+            e.at += 1
+        }
+    } else if is_punct(t, "-") or is_punct(t, "+") or is_punct(t, "~") or is_punct(t, "!") {
+        e.at += 1
+        let v = primary(e)
+        if not v.ok { out = v }
+        else if t.text == "!" { out = truth(v.value == 0) }
+        else if t.text == "+" { out = v }
+        else if t.text == "~" { out = fit(-1 - v.value, v.is_unsigned, v.is_wide) }
+        else if v.value >= -MAX64 { out = fit(-v.value, v.is_unsigned, v.is_wide) }
+    } else {
+        e.at += 1
+    }
+    e.depth -= 1
+    return out
+}
+
+fn operators(e: mut Eval, lowest: i64) -> Value {
+    let mut left = primary(e)
+    let mut op = tok_at(e.toks, e.at)
+    while op.kind == CTok.Punct and precedence(op.text) >= lowest {
+        e.at += 1
+        let right = operators(e, precedence(op.text) + 1)
+        left = binary(op.text, left, right)
+        op = tok_at(e.toks, e.at)
+    }
+    return left
+}
+
+fn conditional(e: mut Eval) -> Value {
+    let test_value = operators(e, 1)
+    if not is_punct(tok_at(e.toks, e.at), "?") { return test_value }
+    e.at += 1
+    let yes = conditional(e)
+    if not is_punct(tok_at(e.toks, e.at), ":") { return invalid() }
+    e.at += 1
+    let no = conditional(e)
+    if not test_value.ok { return test_value }
+    return if test_value.value != 0 { yes } else { no }
+}
+
+// The value of an expression that consists of all these tokens. Its macros are replaced already.
+pub fn evaluate(toks: [Tok], names: {str: i64}, types: {str: i64}, long_bits: i64, lenient: bool) -> Value {
+    let mut e = Eval { toks: toks, at: 0, names: names, types: types, long_bits: long_bits, lenient: lenient, depth: 0 }
+    let out = conditional(e)
+    return if e.at == toks.len { out } else { invalid() }
+}
+
+// --- Tests ---
+
+fn read(text: str) -> Reader {
+    let mut r = reader_new([], false)
+    read_text(r, text, "", 0)
+    return r
+}
+
+fn joined(toks: [Tok]) -> str {
+    let mut parts: [str] = []
+    for t in toks { parts.push(t.text) }
+    return parts.join(" ")
+}
+
+fn value_of(text: str) -> str {
+    let r = read("#define X {text}\n")
+    let v = evaluate(expand_all(r.macros, [Tok { kind: CTok.Word, text: "X" }]), {:}, {:}, r.long_bits, false)
+    return if v.ok { v.value.to_str() } else { "none" }
+}
+
+test "tokens skip comments and continued lines" {
+    assert joined(tokenize("int a; // x\n/* b\n c */ d->e \\\n f...'\\n' \"q\\\"\"")) == "int a ;  d -> e f ... \\n q\\\" "
+    assert joined(tokenize("1.5e+3f 0x1F 1-2")) == "1.5e+3f 0x1F 1 - 2 "
+}
+
+test "conditions select the text" {
+    assert joined(read("#if defined(__linux__) && !defined _WIN32\nyes\n#else\nno\n#endif\n").tokens) == "yes"
+    assert joined(read("#ifdef __cplusplus\nextern\n#elif UNKNOWN(1) || __has_include(<a.h>)\nb\n#elif 1\nc\n#else\nd\n#endif\ne").tokens) == "c e"
+    assert joined(read("#if 0\n#if 1\na\n#else\nb\n#endif\n#endif\n#define V 3\n#if V >= 3 && (V * 2 == 6)\nc\n#endif").tokens) == "c"
+}
+
+test "macros are replaced as in C" {
+    assert joined(read("#define API\n#define P(x) x\nAPI int f P((int a, long b));").tokens) == "int f ( int a , long b ) ;"
+    assert joined(read("#define CAT(a, b) a ## b\n#define NAME CAT\nCAT(x, 1) NAME(y, 2) NAME").tokens) == "x1 y2 NAME"
+    assert joined(read("#define A B A\n#define B A\nA").tokens) == "B A A" or joined(read("#define A A b\nA").tokens) == "A b"
+    assert joined(read("#define S (1)\n#define V(...) g(__VA_ARGS__)\nS V(1, 2)\n#undef S\nS").tokens) == "( 1 ) g ( 1 , 2 ) S"
+}
+
+test "constants have the value of their C type" {
+    assert value_of("(1 << 4 | 0x3)") == "19" and value_of("(40 + 2)") == "42" and value_of("010") == "8"
+    assert value_of("~0u") == "4294967295" and value_of("-1") == "-1" and value_of("(1 << 31)") == "-2147483648"
+    assert value_of("0x80000000") == "2147483648" and value_of("3000000000") == "3000000000" and value_of("-1 < 0u") == "0"
+    assert value_of("(unsigned char)300") == "44" and value_of("(signed char)200") == "-56" and value_of("'A' + 1") == "66"
+    assert value_of("1 ? 2 : 1 / 0") == "2" and value_of("7 % 4 * 2") == "6" and value_of("1 || 1 / 0") == "1"
+    assert value_of("2147483647 + 1") == "none" and value_of("~0ull") == "none" and value_of("1 / 0") == "none"
+    assert value_of("\"text\"") == "none" and value_of("f(1)") == "none" and value_of("1.5") == "none" and value_of("(1") == "none"
+}

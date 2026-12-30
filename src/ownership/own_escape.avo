@@ -155,7 +155,7 @@ fn stored_argument(bid: i64) -> i64 {
 }
 
 fn builtin_is_non_escaping_observer(bid: i64) -> bool {
-    return std_ops.is_std(bid)
+    return (std_ops.is_std(bid) and bid != std_ops.FFI_PIN)
         or bid == mir.BUILTIN_PRINT
         or bid == mir.BUILTIN_PRINTLN
         or bid == mir.BUILTIN_NUM_TO_STR

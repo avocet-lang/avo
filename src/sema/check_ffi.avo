@@ -1,0 +1,436 @@
+// Rules for calls to C (docs/rfcs/0008-ffi.md): which arguments a prototype takes, what crosses the boundary, and which
+// native resources are never released (W6030). `check_expr` checks the argument expressions themselves.
+
+use base.source
+use sema.types
+use syntax.ast
+use syntax.c_header
+use sema.hir
+use sema.check_env
+use sema.check_safety
+
+// --- Prototypes ---
+
+fn prototype(h: c_header.CHeader, function: i64) -> c_header.CType { return h.types[h.functions[function].ty] }
+
+pub fn c_type_text(h: c_header.CHeader, ty: i64) -> str { return c_header.declare(h, ty, "") }
+
+// The function `name` of a header if Avo can call it, or -1 after an error.
+pub fn find_function(c: mut check_env.Checker, header: i64, name: str, span: source.Span) -> i64 {
+    let file = c.hir.headers[header].name
+    let id = c.hir.headers[header].function_ids.get(name) ?? -1
+    if id < 0 {
+        check_env.emit_error(c, "E4002", "Undefined C function '{name}' in header '{file}'.", span, "'{file}' declares no function '{name}'")
+        return -1
+    }
+    let f = c.hir.headers[header].functions[id]
+    if not f.cpp_reason.is_empty() {
+        check_env.emit_error(c, "E4001", "'{name}' in '{file}' is a C++ declaration ({f.cpp_reason}); call it through an 'extern \"C\"' wrapper.", span, "only C++ can call it")
+        return -1
+    }
+    if prototype(c.hir.headers[header], id).is_variadic {
+        check_env.emit_error(c, "E4001", "C function '{name}' is variadic, which Avocet cannot call; use a wrapper with fixed parameters.", span, "variadic")
+        return -1
+    }
+    return id
+}
+
+// The parameters that the caller passes: all but the user data of callbacks. Each entry is a position in the prototype.
+pub fn visible_params(h: c_header.CHeader, function: i64) -> [i64] {
+    let t = prototype(h, function)
+    let mut hidden: {i64: bool} = {:}
+    for i in 0..t.params_len {
+        let data = user_data_param(h, function, i)
+        if data >= 0 { hidden[data] = true }
+    }
+    let mut out: [i64] = []
+    for i in 0..t.params_len { if not hidden.contains(i) { out.push(i) } }
+    return out
+}
+
+pub fn param_type(h: c_header.CHeader, function: i64, param: i64) -> i64 { return h.params[prototype(h, function).params_start + param].ty }
+
+// Where the user data of the callback parameter `param` goes: right after it, otherwise right before it. -1 without one.
+pub fn user_data_param(h: c_header.CHeader, function: i64, param: i64) -> i64 {
+    let t = prototype(h, function)
+    if c_header.callback_type(h, param_type(h, function, param)) < 0 { return -1 }
+    if param + 1 < t.params_len and c_header.is_void_pointer(h, param_type(h, function, param + 1)) { return param + 1 }
+    // The user data before this callback may belong to the callback in front of it.
+    if param > 0 and c_header.is_void_pointer(h, param_type(h, function, param - 1)) and (param < 2 or user_data_param(h, function, param - 2) != param - 1) { return param - 1 }
+    return -1
+}
+
+// --- Callbacks ---
+
+pub struct CallbackShape {
+    pub problem: str
+    pub fn_ty: i64
+    pub user_data: i64 // position in the parameters of the callback
+}
+
+fn no_callback(problem: str) -> CallbackShape { return CallbackShape { problem: problem, fn_ty: types.TY_ERROR, user_data: -1 } }
+
+// The Avo function that a callback parameter takes. `explicit` is the position that `ffi.callback` gives, or -1.
+pub fn callback_shape(c: mut check_env.Checker, header: i64, function: i64, param: i64, explicit: i64) -> CallbackShape {
+    let name = c.hir.headers[header].functions[function].name
+    if user_data_param(c.hir.headers[header], function, param) < 0 { return no_callback("The callback of C function '{name}' has no 'void *' user data next to it, so it cannot carry an Avocet function.") }
+    let t = c.hir.headers[header].types[c_header.callback_type(c.hir.headers[header], param_type(c.hir.headers[header], function, param))]
+    if t.is_variadic { return no_callback("The callback of C function '{name}' is variadic.") }
+    let mut user_data = explicit
+    if explicit < 0 {
+        let first = t.params_len > 0 and c_header.is_void_pointer(c.hir.headers[header], c.hir.headers[header].params[t.params_start].ty)
+        let last = t.params_len > 0 and c_header.is_void_pointer(c.hir.headers[header], c.hir.headers[header].params[t.params_start + t.params_len - 1].ty)
+        if first and last and t.params_len > 1 {
+            return no_callback("The callback of C function '{name}' takes 'void *' first and last; name the user data with 'ffi.callback(f, user_data: N)'.")
+        }
+        if not first and not last { return no_callback("The callback of C function '{name}' takes no 'void *' first or last, so it does not receive the user data.") }
+        user_data = if first { 0 } else { t.params_len - 1 }
+    } else if explicit >= t.params_len or not c_header.is_void_pointer(c.hir.headers[header], c.hir.headers[header].params[t.params_start + explicit].ty) {
+        return no_callback("Parameter {explicit} of the callback of C function '{name}' is not a 'void *' user data.")
+    }
+    let mut params: [i64] = []
+    for i in 0..t.params_len {
+        if i == user_data { } else {
+            let pt = c.hir.headers[header].params[t.params_start + i].ty
+            let ty = callback_value(c, header, pt)
+            if ty < 0 { return no_callback("Parameter {i} of the callback of C function '{name}' has type '{c_type_text(c.hir.headers[header], pt)}', which cannot cross into an Avocet function.") }
+            params.push(ty)
+        }
+    }
+    let returns_nothing = c.hir.headers[header].types[t.inner].kind == c_header.CKind.Void
+    let ret = if returns_nothing { types.TY_UNIT } else { callback_value(c, header, t.inner) }
+    if ret < 0 { return no_callback("The callback of C function '{name}' returns '{c_type_text(c.hir.headers[header], t.inner)}', which an Avocet function cannot return to C.") }
+    return CallbackShape { problem: "", fn_ty: types.type_fn(c.hir.types, params, ret), user_data: user_data }
+}
+
+fn callback_value(c: mut check_env.Checker, header: i64, ty: i64) -> i64 {
+    let kind = c.hir.headers[header].types[ty].kind
+    if kind == c_header.CKind.Record or kind == c_header.CKind.Other or kind == c_header.CKind.Void { return -1 }
+    let projected = check_env.project_c_type(c, header, ty, true)
+    return if projected == types.TY_U64 { -1 } else { projected }
+}
+
+// --- Arguments ---
+
+fn is_builtin(c: check_env.Checker, ty: i64, name: str) -> bool {
+    let entry = types.type_entry(c.hir.types, ty)
+    return entry.tag == types.TypeTag.Struct and entry.name == name
+}
+
+fn is_c_scalar(ty: i64) -> bool { return types.type_is_numeric(ty) or ty == types.TY_BOOL }
+
+// The element types that a list for a pointer parameter may have; empty if the parameter takes no list.
+fn list_elements(c: mut check_env.Checker, header: i64, pointee: i64) -> [i64] {
+    let t = c.hir.headers[header].types[pointee]
+    if t.is_plain_char { return [types.TY_I8, types.TY_U8] }
+    if t.kind == c_header.CKind.Bool or t.kind == c_header.CKind.Int or t.kind == c_header.CKind.Float or t.kind == c_header.CKind.Double {
+        return [check_env.project_c_type(c, header, pointee, false)]
+    }
+    return []
+}
+
+// What to expect of the argument for a pointer parameter, so that a list literal gets the element type of C. -1 if open.
+pub fn argument_hint(c: mut check_env.Checker, header: i64, ty: i64) -> i64 {
+    let t = c.hir.headers[header].types[ty]
+    if t.kind != c_header.CKind.Pointer { return check_env.project_c_type(c, header, ty, true) }
+    let elems = list_elements(c, header, t.inner)
+    return if elems.len == 1 { types.type_list(c.hir.types, elems[0]) } else { -1 }
+}
+
+// How a checked value crosses as a pointer argument. An error reports the first reason why it does not.
+pub fn pointer_argument(c: mut check_env.Checker, header: i64, function: i64, position: i64, ty: i64, arg: i64, span: source.Span) -> hir.ForeignMode {
+    let actual = c.hir.exprs[arg].ty
+    if actual == types.TY_ERROR or actual == types.TY_NEVER or check_env.pointee(c, actual) >= 0 or is_builtin(c, actual, "ffi.View") { return hir.ForeignMode.Value }
+    let inner = c.hir.headers[header].types[ty].inner
+    let is_void = c.hir.headers[header].types[inner].kind == c_header.CKind.Void
+    let what = "Argument {position} to C function '{c.hir.headers[header].functions[function].name}'"
+    let c_text = c_type_text(c.hir.headers[header], ty)
+    let found = types.type_display(c.hir.types, actual)
+
+    if is_builtin(c, actual, "ffi.PinGuard") {
+        let pinned = types.type_args_of(c.hir.types, actual)[0]
+        let elem = types.type_unwrap_list(c.hir.types, pinned) ?? types.TY_ERROR
+        if pinned != types.TY_STR and not is_c_scalar(elem) {
+            check_env.emit_error(c, "E4001", "{what} ('{c_text}') cannot be '{found}': only the bytes of strings and lists of C scalars are exposed to C.", span, "has no bytes for C")
+        }
+        return hir.ForeignMode.Value
+    }
+    match types.type_unwrap_list(c.hir.types, actual) {
+        Some(elem) => {
+            let elems = list_elements(c, header, inner)
+            let fits = if is_void { is_c_scalar(elem) } else { elems.contains(elem) }
+            if not is_void and elems.is_empty() {
+                check_env.emit_error(c, "E4001", "{what} cannot be a list: '{c_text}' does not point to C scalars.", span, "only pointers to C scalar elements take an Avocet list")
+                return hir.ForeignMode.Value
+            }
+            if not fits {
+                let mut names: [str] = []
+                for x in elems { names.push("[{types.type_display(c.hir.types, x)}]") }
+                let wanted = if is_void { "a list of C scalars" } else { names.join(" or ") }
+                check_env.emit_error(c, "E4001", "{what} ('{c_text}') takes {wanted}, found '{found}'.", span, "list elements must match the C element type exactly")
+            }
+            if c.hir.headers[header].types[inner].is_const { return hir.ForeignMode.Value }
+            let _ = check_safety.check_hir_place_mutable(c, arg, span)
+            if c.hir.exprs[arg].kind != hir.HirExprKind.Local { check_env.emit_unsupported(c, "A 'mut' list argument of a C call that is not a local variable", span) }
+            return hir.ForeignMode.MutList
+        }
+        none => {}
+    }
+    let hint = if actual == types.TY_STR { "pass 's.as_c_str()'" } else { "expected a pointer" }
+    check_env.emit_error(c, "E4001", "{what} must be a pointer ('{c_text}'), found '{found}'.", span, hint)
+    return hir.ForeignMode.Value
+}
+
+// `ffi.addr_of(local)`: C may write one value of what the parameter points to, so the local must have that size and kind.
+pub fn check_address(c: mut check_env.Checker, header: i64, ty: i64, arg: i64, span: source.Span, call_span: source.Span) {
+    let actual = c.hir.exprs[arg].ty
+    if actual == types.TY_ERROR { return }
+    let is_mutable = check_safety.check_hir_place_mutable(c, arg, span)
+    if c.hir.exprs[arg].kind != hir.HirExprKind.Local {
+        check_env.emit_unsupported(c, "'ffi.addr_of' of a value that is not a local variable", span)
+        return
+    }
+    if not is_mutable { return }
+    let is_pointer = check_env.pointee(c, actual) >= 0
+    if not is_pointer and not is_c_scalar(actual) {
+        check_env.emit_unsupported(c, "'ffi.addr_of' of a '{types.type_display(c.hir.types, actual)}'", call_span)
+        return
+    }
+    let inner = c.hir.headers[header].types[ty].inner
+    if c.hir.headers[header].types[inner].kind == c_header.CKind.Void { return }
+    let wanted = check_env.project_c_type(c, header, inner, true)
+    let fits = if check_env.pointee(c, wanted) >= 0 { is_pointer } else { actual == wanted or (types.type_is_int(actual) and types.type_is_int(wanted) and types.type_bit_width(actual) == types.type_bit_width(wanted)) }
+    // The local that C fills may stay empty, so its type must say so.
+    if fits and is_pointer and not types.type_is_option(c.hir.types, actual) {
+        check_env.emit_error(c, "E6022", "C may write NULL into '{types.type_display(c.hir.types, actual)}'; declare the variable as '{types.type_display(c.hir.types, actual)}?'.", span, "not a nullable pointer")
+        return
+    }
+    if not fits {
+        let text = if wanted < 0 { c_type_text(c.hir.headers[header], inner) } else { types.type_display(c.hir.types, wanted) }
+        check_env.emit_error(c, "E4001", "'ffi.addr_of' of a '{types.type_display(c.hir.types, actual)}' does not fit '{c_type_text(c.hir.headers[header], ty)}', where C writes a '{text}'.", span, "expected a variable of type '{text}'")
+    }
+}
+
+// --- Fields through pointers ---
+
+// Finds the field for `p.name`: (record, field), or (-1, -1) after an error.
+pub fn find_field(c: mut check_env.Checker, base_ty: i64, name: str, base_span: source.Span, name_span: source.Span) -> (i64, i64) {
+    let shown = types.type_display(c.hir.types, base_ty)
+    if types.type_is_option(c.hir.types, base_ty) {
+        check_env.emit_error(c, "E4001", "Cannot read field '{name}' through nullable C pointer '{shown}'.", base_span, "unwrap it with '?' or '??' first")
+        return (-1, -1)
+    }
+    let known = check_env.foreign_struct_of(c, check_env.pointee(c, base_ty))
+    if known < 0 {
+        check_env.emit_error(c, "E4008", "Type '{shown}' has no field '{name}'.", name_span, "not a pointer to a C struct")
+        return (-1, -1)
+    }
+    let at = c.hir.foreign_structs[known]
+    if at.record < 0 or not c_header.has_layout(c.hir.headers[at.header], at.record) {
+        let what = types.type_display(c.hir.types, check_env.pointee(c, base_ty))
+        check_env.emit_error(c, "E4008", "C type '{what}' is opaque; its fields cannot be read.", name_span, "opaque C type")
+        return (-1, -1)
+    }
+    let r = c.hir.headers[at.header].records[at.record]
+    for i in 0..r.fields_len {
+        let f = c.hir.headers[at.header].fields[r.fields_start + i]
+        if f.name == name {
+            let kind = c.hir.headers[at.header].types[f.ty].kind
+            if kind == c_header.CKind.Record or check_env.project_c_type(c, at.header, f.ty, true) < 0 {
+                check_env.emit_error(c, "E4001", "Field '{name}' of C struct '{r.name}' has aggregate type '{c_type_text(c.hir.headers[at.header], f.ty)}', which cannot be read by value.", name_span, "not a scalar or a pointer")
+                return (-1, -1)
+            }
+            return (known, r.fields_start + i)
+        }
+    }
+    check_env.emit_error(c, "E4008", "Unknown field '{name}' on C struct '{r.name}'.", name_span, "unknown field")
+    return (-1, -1)
+}
+
+// Adds a use of C and the HIR call that stands for it.
+pub fn add_foreign(c: mut check_env.Checker, kind: hir.ForeignKind, header: i64, item: i64, field: i64, modes: [hir.HirForeignArg], args: [i64], ret: i64, span: source.Span) -> i64 {
+    let start = c.hir.foreign_args.len
+    for m in modes { c.hir.foreign_args.push(m) }
+    let id = c.hir.foreign.len
+    c.hir.foreign.push(hir.HirForeign { kind: kind, header: header, item: item, field: field, args_start: start, args_len: modes.len })
+    let (ls, ll) = hir.hir_push_ids(c.hir, args)
+    let mut he = hir.hir_make_expr(hir.HirExprKind.CallStd, ret, span)
+    he.text = "std.ffi.call"
+    he.extra_id = id
+    he.list0_start = ls
+    he.list0_len = ll
+    let expr = hir.hir_add_expr(c.hir, he)
+    if kind == hir.ForeignKind.Call { check_env.note_native_use(c, expr) }
+    return expr
+}
+
+// Why a struct cannot be built or passed by value, or "".
+pub fn struct_problem(c: check_env.Checker, foreign_struct: i64) -> str {
+    let at = c.hir.foreign_structs[foreign_struct]
+    if at.record < 0 { return "the header does not declare it" }
+    return c_header.value_problem(c.hir.headers[at.header], at.record)
+}
+
+// --- Resources that are never released (W6030) ---
+
+// The names of C functions tell what they create and release: `db_open` and `db_close`. Pairs of the C library whose names
+// share nothing are listed.
+const CREATORS: str = " open create new alloc "
+const RELEASERS: str = " close destroy free release delete finalize dispose unref "
+
+struct Role {
+    creates: str // what the function belongs to, or ""
+    releases: str
+}
+
+fn role_of(name: str) -> Role {
+    let library = match name {
+        "malloc" => "memory"
+        "calloc" => "memory"
+        "realloc" => "memory"
+        "strdup" => "memory"
+        "strndup" => "memory"
+        "fopen" => "file"
+        "fdopen" => "file"
+        "tmpfile" => "file"
+        "opendir" => "directory"
+        "popen" => "pipe"
+        "dlopen" => "library"
+        _ => ""
+    }
+    if not library.is_empty() { return Role { creates: library, releases: "" } }
+    let released = match name {
+        "free" => "memory"
+        "fclose" => "file"
+        "closedir" => "directory"
+        "pclose" => "pipe"
+        "dlclose" => "library"
+        _ => ""
+    }
+    if not released.is_empty() { return Role { creates: "", releases: released } }
+    let parts = name.split("_")
+    let mut role = Role { creates: "", releases: "" }
+    for i in 1..parts.len {
+        let owner = "{parts.slice(0, i).join("_")}_"
+        if CREATORS.contains(" {parts[i]} ") { role = Role { creates: owner, releases: "" } }
+        if RELEASERS.contains(" {parts[i]} ") { role = Role { creates: "", releases: owner } }
+    }
+    return role
+}
+
+// The usual counterpart of a function that creates something, for the message.
+fn releaser_name(name: str) -> str {
+    return match name {
+        "malloc" => "free"
+        "calloc" => "free"
+        "realloc" => "free"
+        "strdup" => "free"
+        "strndup" => "free"
+        "fopen" => "fclose"
+        "fdopen" => "fclose"
+        "tmpfile" => "fclose"
+        "opendir" => "closedir"
+        "popen" => "pclose"
+        "dlopen" => "dlclose"
+        _ => if name.contains("_open") { role_of(name).creates + "close" } else if name.contains("_create") { role_of(name).creates + "destroy" } else { role_of(name).creates + "free" }
+    }
+}
+
+fn called_function(c: check_env.Checker, e: hir.HirExpr) -> str {
+    if e.kind != hir.HirExprKind.CallStd or e.text != "std.ffi.call" { return "" }
+    let f = c.hir.foreign[e.extra_id]
+    return c.hir.headers[f.header].functions[f.item].name
+}
+
+// Marks the expressions whose value `id` is.
+fn mark_value(c: check_env.Checker, id: i64, marked: mut {i64: bool}) {
+    let mut at = id
+    while at >= 0 {
+        marked[at] = true
+        let e = c.hir.exprs[at]
+        let k = e.kind
+        if k == hir.HirExprKind.If {
+            mark_value(c, c.hir.blocks[e.node1].tail_expr, marked)
+            at = e.node2
+        } else if k == hir.HirExprKind.Block {
+            at = c.hir.blocks[e.node0].tail_expr
+        } else if k == hir.HirExprKind.Coalesce or k == hir.HirExprKind.Try or k == hir.HirExprKind.Some or k == hir.HirExprKind.Ok or k == hir.HirExprKind.CoerceSome {
+            at = e.node0
+        } else { at = -1 }
+    }
+}
+
+// The values that leave the function: results, and fields of structs, which somebody else releases.
+fn handed_over(c: check_env.Checker, body: i64) -> {i64: bool} {
+    let mut out: {i64: bool} = {:}
+    mark_value(c, c.hir.blocks[body].tail_expr, out)
+    for i in c.fn_first_stmt..c.hir.stmts.len {
+        let s = c.hir.stmts[i]
+        if s.kind == hir.HirStmtKind.Return { mark_value(c, s.node0, out) }
+    }
+    for i in c.fn_first_expr..c.hir.exprs.len {
+        let e = c.hir.exprs[i]
+        if e.kind == hir.HirExprKind.Return or e.kind == hir.HirExprKind.Lambda { mark_value(c, e.node0, out) }
+        if e.kind == hir.HirExprKind.StructLit { for k in 0..e.list0_len { mark_value(c, c.hir.struct_inits[e.list0_start + k].val_expr, out) } }
+    }
+    return out
+}
+
+// Warns at the end of a function about what C calls and `ffi.pin` acquired in it and no `defer` releases.
+pub fn report_missing_releases(c: mut check_env.Checker, body: i64) {
+    if c.native_uses.is_empty() { return }
+    let uses = c.native_uses
+    c.native_uses = []
+    let mut released: {str: bool} = {:}
+    let mut given_to_c: {i64: bool} = {:}
+    let mut kept: {i64: bool} = {:} // locals of guards that somebody releases
+    for u in uses {
+        let e = c.hir.exprs[u.expr]
+        let role = role_of(called_function(c, e))
+        if u.is_deferred and not role.releases.is_empty() { released[role.releases] = true }
+        if e.kind == hir.HirExprKind.CallMethod {
+            if u.is_deferred and c.hir.exprs[e.node0].kind == hir.HirExprKind.Local { kept[c.hir.exprs[e.node0].sym_id] = true }
+        } else if e.text == "std.ffi.call" {
+            for k in 0..e.list0_len { mark_value(c, c.hir.id_pool[e.list0_start + k], given_to_c) }
+        }
+    }
+    let gone = handed_over(c, body)
+    for table in [gone, given_to_c] {
+        for id in table.keys() { if c.hir.exprs[id].kind == hir.HirExprKind.Local { kept[c.hir.exprs[id].sym_id] = true } }
+    }
+    let mut bound: {i64: i64} = {:} // value -> the variable that `let` gives it to
+    for i in c.fn_first_stmt..c.hir.stmts.len {
+        let s = c.hir.stmts[i]
+        if s.kind == hir.HirStmtKind.Let and s.node1 >= 0 and c.hir.pats[s.node0].kind == hir.HirPatKind.Binding {
+            let mut values: {i64: bool} = {:}
+            mark_value(c, s.node1, values)
+            for id in values.keys() { bound[id] = c.hir.pats[s.node0].local_id }
+        }
+    }
+    let mut seen: {i64: bool} = {:}
+    for u in uses {
+        let e = c.hir.exprs[u.expr]
+        if e.kind == hir.HirExprKind.CallStd and not gone.contains(u.expr) and not seen.contains(e.span.start) {
+            seen[e.span.start] = true
+            let name = called_function(c, e)
+            let created = role_of(name).creates
+            if e.text == "std.ffi.pin" {
+                let local = bound.get(u.expr) ?? -1
+                if local < 0 {
+                    check_env.emit_warning(c, "W6030", "Pin guard from 'ffi.pin' is discarded without 'release()'; the buffer stays pinned forever.", e.span, "acquires a pin")
+                } else if not kept.contains(local) {
+                    check_env.emit_warning(c, "W6030", "Pin guard '{c.hir.locals[local].name}' from 'ffi.pin' is never released with 'defer'; the buffer stays pinned until 'release()' runs.", e.span, "write 'defer {c.hir.locals[local].name}.release()'")
+                }
+            } else if not created.is_empty() and not u.is_deferred and not given_to_c.contains(u.expr) and not released.contains(created) {
+                check_env.emit_warning(c, "W6030", "C resource acquired by '{name}' is not released with 'defer'; pair it with a deferred call of '{releaser_name(name)}'.", e.span, "acquired here")
+            }
+        }
+    }
+}
+
+test "the names of C functions pair creators with releasers" {
+    assert role_of("sqlite3_open").creates == role_of("sqlite3_close").releases and role_of("t_new_other").creates == role_of("t_unref").releases
+    assert role_of("malloc").creates == role_of("free").releases and role_of("thing_alloc").creates != role_of("free").releases
+    assert role_of("tnew").creates == "" and role_of("open").creates == "" and role_of("use_file").creates == ""
+    assert releaser_name("db_open_v2") == "db_close" and releaser_name("popen") == "pclose" and releaser_name("ctx_create") == "ctx_destroy"
+}

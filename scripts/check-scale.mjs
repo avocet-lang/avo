@@ -150,6 +150,27 @@ const AXES = {
   type_errors: [2000, (n) => `fn g() {\n${rep(n, (i) => ` let a${i}: str = ${i}`)}\n}` + MAIN],
   name_errors: [3000, (n) => `fn g() {\n${rep(n, (i) => ` undefined${i}()`)}\n}` + MAIN],
   syntax_errors: [2000, (n) => rep(n, (i) => `fn e${i}( { }`) + MAIN],
+  emit_ffi_header: [2000, (n) => ({
+    "big.h": rep(n, (i) => `/* function ${i} */\ntypedef struct { int a; double b; } s${i};\nenum e${i} { X${i} = ${i}, Y${i} };\n#define N${i} (X${i} + ${i})\nint f${i}(s${i} *p, const char *text, enum e${i} e);`),
+    "main.avo": 'use c "big.h" as c\nfn main() { println(c.f1(none, "a".as_c_str(), c.N2)) }\n' })],
+  emit_ffi_calls: [500, (n) => ({
+    "many.h": rep(n, (i) => `int f${i}(int a, const char *b);`),
+    "main.avo": `use c "many.h" as c\nfn main() {\n${rep(n, (i) => ` println(c.f${i}(${i}, "a".as_c_str()))`)}\n}\n` })],
+  emit_ffi_same_call: [1500, (n) => ({
+    "one.h": "void f(long long *xs, int n);",
+    "main.avo": `use c "one.h" as c\nfn main() {\n let mut xs = [1]\n${rep(n, (i) => ` c.f(xs, ${i})`)}\n}\n` })],
+  emit_ffi_callbacks: [300, (n) => ({
+    "back.h": rep(n, (i) => `int f${i}(int (*g)(int x, void *ctx), void *ctx);`),
+    "main.avo": `use c "back.h" as c\nfn main() {\n${rep(n, (i) => ` println(c.f${i}(|x| x + ${i}))`)}\n}\n` })],
+  emit_ffi_structs: [300, (n) => ({
+    "wide.h": rep(n, (i) => `typedef struct { ${i ? `s${i - 1} *` : "int "}a; double b; const char *c; } s${i};\ns${i} f${i}(s${i} v);`),
+    "main.avo": `use c "wide.h" as c\nfn main() {\n${rep(n, (i) => ` println(c.f${i}(c.s${i} { a: ${i ? "none" : "1"}, b: 1.0, c: none }).b)`)}\n}\n` })],
+  ffi_macros: [1000, (n) => ({
+    "macros.h": `#define ONE 1\n#define ADD(a, b) ((a) + (b))\n${rep(n, (i) => `#define M${i} ADD(ONE, ${i})`)}`,
+    "main.avo": `use c "macros.h" as c\nfn main() {\n${rep(n, (i) => ` println(c.M${i})`)}\n}\n` })],
+  ffi_includes: [48, (n) => ({
+    ...Object.fromEntries(Array.from({ length: n }, (_, i) => [`h${i}.h`, `#ifndef H${i}\n#define H${i}\n${i ? `#include "h${i - 1}.h"\n` : ""}${i > 1 ? `#include "h${i - 2}.h"\n` : ""}int f${i}(int x);\n#endif\n`])),
+    "main.avo": `use c "h${n - 1}.h" as c\nfn main() { println(c.f0(1)) }\n` })],
   module_chain: [50, (n) => Object.fromEntries([
     ...Array.from({ length: n }, (_, i) => [`m${i}.avo`, (i ? `use m${i - 1}\n` : "") + rep(40, (j) => `pub fn f${j}(a: i64) -> i64 { return ${i ? `m${i - 1}.f${j}(a)` : "a"} }`)]),
     ["main.avo", `use m${n - 1}\nfn main() { let x = m${n - 1}.f0(1) }\n`]])],

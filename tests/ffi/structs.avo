@@ -1,0 +1,71 @@
+// Structs of C by value: built, passed, returned, nested and stored like records of Avocet; and read through pointers.
+use c "shelf.h" as s
+
+struct Named {
+    at: s.point
+    name: str
+}
+
+fn show(p: s.point) -> str { return "({p.x}, {p.y})" }
+
+fn values() {
+    let a = s.point { x: 1.0, y: -2.0 }
+    let m = s.point_mid(a, s.point { y: 4.0, x: 3.0 })
+    println("{show(a)} {show(m)}")
+    let mut b = m
+    b.x = 100.0
+    println("{show(m)} {show(b)}")
+    let n = Named { at: b, name: "end" }
+    let all = [a, m, n.at]
+    println("{all.len} {show(all[2])} {n.name}")
+    let maybe: s.point? = Some(a)
+    println(show(maybe ?? m))
+}
+
+fn boxes() {
+    let plain = s.box_around(s.point { x: 0.0, y: 0.0 }, 2.0, none)
+    println("{show(plain.low)} {show(plain.high)} {plain.solid} {plain.label == none} {s.box_area(plain)}")
+}
+
+fn labelled(shelf: ffi.Ptr<s.shelf>) {
+    let name = s.shelf_name(shelf, 0)
+    let b = s.box_around(s.point { x: 1.0, y: 1.0 }, 0.5, name)
+    let label = b.label ?? return
+    println("{ffi.c_str_view(label).to_owned()} {b.solid} {s.box_area(b)}")
+    println(s.box_area(s.box { low: b.low, high: b.high, label: none, solid: true }))
+}
+
+fn small() {
+    println(s.one_next(s.one { a: 126 }).a)
+    let c = s.color_mix(s.color { r: 0.5, g: 0.25, b: 0.125, a: 0.5 }, s.color { r: 1.0, g: 2.0, b: 3.0, a: 0.5 })
+    println("{c.r} {c.g} {c.b} {c.a}")
+}
+
+fn chain() {
+    let mut head: ffi.Ptr<s.node>? = none
+    for i in 0..4 { head = s.node_push(head, i32(i * i)) }
+    defer s.node_free(head)
+    let mut at = head
+    let mut total: i32 = 0
+    while at != none {
+        let n = at ?? return
+        total += n.value
+        print("{n.value} ")
+        at = n.next
+    }
+    println("= {total}")
+    let w = s.wide_shared() ?? return
+    println(w.count)
+}
+
+fn main() {
+    values()
+    boxes()
+    small()
+    chain()
+    let shelf = s.shelf_open(1) ?? return
+    defer s.shelf_close(shelf)
+    let _ = s.shelf_put(shelf, "tag".as_c_str(), 0.0)
+    labelled(shelf)
+    println(s.shelf_live())
+}

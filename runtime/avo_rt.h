@@ -10,7 +10,7 @@
 
 /* Changes with every incompatible change of this header or of avo_ops.h. The compiler writes the version that it was
    made for into every program. scripts/check-runtime-abi.mjs notices a change without a new version. */
-#define AVO_ABI_VERSION 2
+#define AVO_ABI_VERSION 3
 
 /* Ownership of the objects in arguments and results. Without a mark, an argument is borrowed for the time of the call
    and a returned object is a reference that the caller owns. The marks have no effect on the C code. */
@@ -32,7 +32,7 @@ typedef struct avo_obj {
 typedef enum avo_class {
     AVO_C_RECORD = 1, /* struct, tuple: fields after the header */
     AVO_C_TAGGED = 2, /* enum, Optional, Result: u32 tag and payload */
-    AVO_C_STR = 3,    /* bytes stored directly behind the object */
+    AVO_C_STR = 3,    /* bytes stored directly behind the object, followed by a zero byte */
     AVO_C_LIST = 4,   /* owns the buffer `data` */
     AVO_C_MAP = 5,    /* owns the buffer `entries` */
     AVO_C_CLOSURE = 6, /* owns the buffer `captures` */
@@ -43,12 +43,13 @@ typedef enum avo_class {
 /* The checked build fills freed memory with 0xdd, which reads as a dead object. */
 #define AVO_F_DEAD 0x100u     /* the last reference is gone, the object waits for its release */
 #define AVO_F_IMMORTAL 0x200u /* static object: never counted, changed in place or freed */
+#define AVO_PIN 0x400u        /* every pin adds this, so the bits from here on count the pins of the object */
 
 typedef struct avo_str {
     avo_obj h;
     uint64_t length;
     uint64_t capacity;
-    const uint8_t *data;
+    const uint8_t *data; /* data[length] is 0, so that C can read the string */
 } avo_str;
 
 typedef struct avo_list {
@@ -446,6 +447,47 @@ avo_str *avo_json_encode(const void *value, uint32_t desc);
 avo_tagged *avo_json_decode(const avo_str *text, uint32_t kind, const char *where);
 avo_tagged *avo_url_parse(const avo_str *input, uint32_t kind);
 avo_tagged *avo_mime_from_extension(const avo_str *extension, uint32_t opt);
+
+/* --- Calls to C -------------------------------------------------------------------------------- */
+
+/* The contract is in docs/rfcs/0008-ffi.md. A foreign pointer is a value without an owner. */
+
+/* A guard that keeps an object, and the bytes that C got from it, until its release. A guard that is dropped before keeps
+   them for good. `kind` is the descriptor of the guard. */
+void *avo_ffi_pin(const void *object, uint32_t kind);
+void avo_ffi_release(AVO_CHANGES void *guard); /* does nothing the second time */
+
+/* The bytes of a string or a list, also through a guard; never NULL unless the guard is released. */
+AVO_WITHIN const void *avo_ffi_bytes(const void *object);
+
+/* Like avo_unique, but pins do not count as other owners: C then writes into the buffer that is pinned. */
+void *avo_ffi_unique(AVO_MOVES void *object);
+
+/* Between a foreign pointer that may be NULL and an optional of the type `opt`. */
+avo_tagged *avo_ffi_pointer(void *pointer, uint32_t opt);
+void *avo_ffi_raw(const avo_tagged *optional);
+static inline bool avo_ffi_is_null(const void *pointer) { return !pointer; }
+
+/* Text that ends with a zero byte. Bytes that are not UTF-8 become U+FFFD in the copy. */
+static inline void *avo_ffi_c_str_view(void *text) { return text; }
+avo_str *avo_ffi_to_owned(const void *text);
+int64_t avo_ffi_view_len(const void *text);
+
+/* The user data of a function value while C runs. `failed` is set when a trap ended a call of it; under test the C code
+   goes on without a result and the caller of the C function ends the test with avo_ffi_failed. */
+typedef struct avo_callback {
+    const avo_closure *function;
+    bool failed;
+} avo_callback;
+
+/* Runs `body(frame)`, unless an earlier call of the callback failed. */
+void avo_ffi_run(avo_callback *callback, void (*body)(void *frame), void *frame);
+_Noreturn void avo_ffi_failed(void);
+static inline void avo_ffi_returned(const avo_callback *callback) {
+    if (callback->failed) avo_ffi_failed();
+}
+static inline avo_code avo_ffi_code(const avo_callback *callback) { return callback->function->code; }
+AVO_WITHIN static inline void *avo_ffi_captures(const avo_callback *callback) { return callback->function->captures; }
 
 /* --- Test build ------------------------------------------------------------------------------ */
 

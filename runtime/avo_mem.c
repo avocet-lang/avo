@@ -72,23 +72,44 @@ _Noreturn void avo_exit(int code) {
 
 /* --- Tests --- */
 
-static jmp_buf test_exit;
-static bool in_test;
+static jmp_buf *test_exit; /* where a trap goes; NULL if it ends the process */
 static uint64_t passed, failed;
 
 void avo_run_test(const char *name, void (*body)(void)) {
-    if (setjmp(test_exit) == 0) {
-        in_test = true;
+    jmp_buf here;
+    if (setjmp(here) == 0) {
+        test_exit = &here;
         body();
-        in_test = false;
+        test_exit = NULL;
         passed++;
         printf("test \"%s\" ... ok\n", name);
     } else {
-        in_test = false;
+        test_exit = NULL;
         failed++;
         printf("test \"%s\" ... FAILED\n", name);
     }
 }
+
+/* A trap must not leave the frames of C code behind, so it only goes back to this function. */
+void avo_ffi_run(avo_callback *callback, void (*body)(void *frame), void *frame) {
+    if (callback->failed) return;
+    if (!test_exit) {
+        body(frame);
+        return;
+    }
+    jmp_buf *outer = test_exit;
+    jmp_buf here;
+    if (setjmp(here) == 0) {
+        test_exit = &here;
+        body(frame);
+    } else {
+        callback->failed = true;
+    }
+    test_exit = outer;
+}
+
+/* The trap has printed its message already. */
+_Noreturn void avo_ffi_failed(void) { longjmp(*test_exit, 1); }
 
 _Noreturn void avo_finish_tests(void) {
     printf("test result: %s. %" PRIu64 " passed; %" PRIu64 " failed\n", failed ? "FAILED" : "ok", passed, failed);
@@ -112,7 +133,7 @@ _Noreturn void avo_trap(const char *code, const char *message, const char *where
     fflush(stdout);
     fprintf(stderr, "error[%s]: %s\n", code, message);
     if (where) fprintf(stderr, " --> %s\n", where);
-    if (in_test) longjmp(test_exit, 1);
+    if (test_exit) longjmp(*test_exit, 1);
     exit(AVO_EXIT_TRAP);
 }
 
@@ -120,7 +141,7 @@ _Noreturn void avo_stack_overflow(const char *function, const char *where) {
     TEST_TRAP("stack");
     fflush(stdout);
     fprintf(stderr, "error: stack overflow: '%s' was called too deeply\n --> %s\n", function, where);
-    if (in_test) longjmp(test_exit, 1);
+    if (test_exit) longjmp(*test_exit, 1);
     exit(AVO_EXIT_TRAP);
 }
 
@@ -128,7 +149,7 @@ _Noreturn void avo_out_of_memory(uint64_t count, uint64_t size) {
     TEST_TRAP("memory");
     fflush(stdout);
     fprintf(stderr, "error: out of memory: cannot allocate %" PRIu64 " x %" PRIu64 " bytes\n", count, size);
-    if (in_test) longjmp(test_exit, 1);
+    if (test_exit) longjmp(*test_exit, 1);
     exit(AVO_EXIT_TRAP);
 }
 
@@ -261,8 +282,8 @@ void *avo_obj_new(uint32_t kind, avo_class cls, uint64_t size) {
 }
 
 avo_str *avo_str_uninit(uint64_t length, uint8_t **bytes) {
-    if (length > MAX_BYTES - sizeof(avo_str)) avo_out_of_memory(1, length);
-    avo_str *s = avo_obj_new(AVO_T_STR, AVO_C_STR, sizeof(avo_str) + length);
+    if (length >= MAX_BYTES - sizeof(avo_str)) avo_out_of_memory(1, length);
+    avo_str *s = avo_obj_new(AVO_T_STR, AVO_C_STR, sizeof(avo_str) + length + 1);
     uint8_t *data = (uint8_t *)(s + 1);
     s->length = length;
     s->capacity = length;
@@ -273,12 +294,12 @@ avo_str *avo_str_uninit(uint64_t length, uint8_t **bytes) {
 
 /* Every one-byte string and the empty one exist once. Splitting text into characters produces many of them. */
 static avo_str one_byte[129];
-static uint8_t one_byte_data[129];
+static uint8_t one_byte_data[129][2];
 
 static void prepare_strings(void) {
     for (uint32_t c = 0; c < 129; c++) {
-        one_byte_data[c] = (uint8_t)(c & 0x7f);
-        one_byte[c] = (avo_str){{1, AVO_T_STR, AVO_C_STR | AVO_F_IMMORTAL}, c < 128, c < 128, &one_byte_data[c]};
+        one_byte_data[c][0] = (uint8_t)(c & 0x7f);
+        one_byte[c] = (avo_str){{1, AVO_T_STR, AVO_C_STR | AVO_F_IMMORTAL}, c < 128, c < 128, one_byte_data[c]};
     }
 }
 

@@ -1,0 +1,22 @@
+// Functions that C cannot call with the types of the header.
+// Pinned avocet reports the body of the last lambda at its start, and not the parameter without a type.
+// expect: 15:32 E4001, 16:32 E4001, 17:32 E4001, 18:32 E4001, 19:32 E4001, 19:36 E4001, 20:36 E4001, 21:20 E4001
+use c "../shelf.h" as s
+
+fn narrow(x: i32) -> i64 { return i64(x) }
+
+fn two(x: i64, y: i64) -> i64 { return x + y }
+
+fn text(x: i64) -> str { return "{x}" }
+
+fn any(a: ffi.Ptr<u8>?, x: ffi.Ptr<i8>?) -> ffi.Ptr<i8>? { return x }
+
+fn main() {
+    println(s.each_i64([1], 1, narrow))
+    println(s.each_i64([1], 1, two))
+    println(s.each_i64([1], 1, text))
+    println(s.each_i64([1], 1, 5))
+    println(s.each_i64([1], 1, |x, y| x))
+    println(s.each_i64([1], 1, |x| "a"))
+    let p = s.pick(any, "a".as_c_str())
+}

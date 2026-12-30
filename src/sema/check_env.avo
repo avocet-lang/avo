@@ -7,8 +7,12 @@ use sema.types
 use syntax.ast
 use sema.hir
 use syntax.loader
+use syntax.c_header
 
 pub const NO_SYM: i64 = -1
+
+// `ImportBinding.target_mod_id` of a C header.
+pub const FOREIGN_MODULE: i64 = -3
 
 pub enum SymbolKind {
     Fn
@@ -39,6 +43,7 @@ pub struct ImportBinding {
     pub mod_path: str
     pub is_std: bool
     pub target_mod_id: i64
+    pub header: i64 // of a C import; loader.NO_HEADER if the file was not found
 }
 
 pub struct ConstIntVal {
@@ -187,7 +192,17 @@ pub struct CheckResult {
     pub verify_errors: [str]
 }
 
+// A C call, a new pin guard or its release in the function that is checked.
+pub struct NativeUse {
+    pub expr: i64
+    pub is_deferred: bool
+}
+
 pub struct Checker {
+    pub native_uses: [NativeUse]
+    pub defer_depth: i64
+    pub fn_first_expr: i64 // the expressions and statements of the function start here
+    pub fn_first_stmt: i64
     pub prog: loader.LoadedProgram
     pub hir: hir.HirProgram
     pub cur_mod_id: i64
@@ -328,6 +343,22 @@ pub fn record_api_use_key(c: mut Checker, key: str, span: source.Span) {
     }
 }
 
+fn push_builtin_fields(c: mut Checker, fields: [(str, i64)]) -> i64 {
+    let start = c.hir.struct_fields.len
+    for (fname, fty) in fields {
+        c.hir.struct_fields.push(hir.HirStructField {
+            name: fname,
+            ty: fty,
+            is_pub: true,
+            default_expr: hir.NO_ID,
+            span: source.span_point(0, 0),
+        })
+        c.struct_field_ast_default.push(ast.NO_NODE)
+        c.struct_field_decl_mod.push(-1)
+    }
+    return start
+}
+
 fn register_builtin_struct(
     c: mut Checker,
     canonical_name: str,
@@ -343,18 +374,7 @@ fn register_builtin_struct(
     }
     let ty = types.type_struct(c.hir.types, canonical_name, gp_tys)
     let st_id = c.hir.structs.len
-    let f_start = c.hir.struct_fields.len
-    for (fname, fty) in fields {
-        c.hir.struct_fields.push(hir.HirStructField {
-            name: fname,
-            ty: fty,
-            is_pub: true,
-            default_expr: hir.NO_ID,
-            span: sp,
-        })
-        c.struct_field_ast_default.push(ast.NO_NODE)
-        c.struct_field_decl_mod.push(-1)
-    }
+    let f_start = push_builtin_fields(c, fields)
     c.hir.structs.push(hir.HirStruct {
         id: st_id,
         module_id: -1,
@@ -407,10 +427,15 @@ pub fn checker_new(loaded: loader.LoadedProgram) -> Checker {
         mod_imports.push({:})
     }
     let tt = types.type_table_new()
-    let h = hir.hir_program_new(sources, tt)
+    let mut h = hir.hir_program_new(sources, tt)
+    h.headers = loaded.headers
     let first_ast = if loaded.modules.len > 0 { loaded.modules[0].ast } else { ast.ast_new(0) }
 
     let mut c = Checker {
+        native_uses: [],
+        defer_depth: 0,
+        fn_first_expr: 0,
+        fn_first_stmt: 0,
         prog: loaded,
         hir: h,
         cur_mod_id: 0,
@@ -522,8 +547,10 @@ pub fn checker_new(loaded: loader.LoadedProgram) -> Checker {
     let _ = register_builtin_struct(c, "TaskHandle", ["T"], [])
     let _ = register_builtin_struct(c, "TaskScope", [], [])
     let _ = register_builtin_struct(c, "ffi.View", ["T"], [])
-    let _ = register_builtin_struct(c, "ffi.PinGuard", ["T"], [])
     let _ = register_builtin_struct(c, "ffi.Ptr", ["T"], [])
+    // No program can name this field. It is a pointer, so dropping a guard does not release what it pins.
+    let pinned = types.type_param(c.hir.types, 0, "T")
+    let _ = register_builtin_struct(c, "ffi.PinGuard", ["T"], [("(pinned)", types.type_struct(c.hir.types, "ffi.Ptr", [pinned]))])
 
     // Built-in marker traits for std.json.
     let _ = register_builtin_trait(c, "std.json.Serialize", "Serialize")
@@ -581,7 +608,12 @@ pub fn reset_fn_open_state(c: mut Checker) {
     c.open_slot_by_sym = {:}
     c.open_slot_by_local = {:}
     c.had_error_in_fn = false
+    c.native_uses = []
+    c.fn_first_expr = c.hir.exprs.len
+    c.fn_first_stmt = c.hir.stmts.len
 }
+
+pub fn note_native_use(c: mut Checker, expr: i64) { c.native_uses.push(NativeUse { expr: expr, is_deferred: c.defer_depth > 0 }) }
 
 pub fn define_symbol(
     c: mut Checker,
@@ -1127,6 +1159,9 @@ pub fn resolve_type_expr(c: mut Checker, ty_node_id: i64) -> i64 {
                             emit_error(c, "E4002", "Undefined type '{s1.name}' in module '{imp.mod_path}'.", s1.span, "unknown type")
                             return types.TY_ERROR
                         }
+                        if imp.target_mod_id == FOREIGN_MODULE {
+                            return foreign_type(c, imp, s1.name, s1.span)
+                        }
                         if imp.target_mod_id == -2 {
                             return types.TY_ERROR
                         }
@@ -1158,7 +1193,7 @@ pub fn resolve_type_expr(c: mut Checker, ty_node_id: i64) -> i64 {
                     none => {}
                 }
             }
-            if full.starts_with("ffi.") or full.starts_with("py.") {
+            if full.starts_with("ffi.Callback") or full.starts_with("ffi.CStr") or full.starts_with("py.") {
                 emit_unsupported(c, "FFI type '{full}'", tn.span)
                 return types.TY_ERROR
             }
@@ -1213,6 +1248,115 @@ pub fn resolve_type_expr(c: mut Checker, ty_node_id: i64) -> i64 {
     }
 }
 
+// --- Types of C headers (docs/rfcs/0008-ffi.md) ---
+
+pub fn emit_missing_header(c: mut Checker, imp: ImportBinding, span: source.Span) {
+    let name = imp.mod_path.slice(2, imp.mod_path.len)
+    emit_unsupported(c, "The C header '{name}', which is not next to the file nor in a folder of '-I' or AVOCET_C_INCLUDE_PATH,", span)
+}
+
+pub fn pointer_type(c: mut Checker, inner: i64) -> i64 { return types.type_struct(c.hir.types, "ffi.Ptr", [inner]) }
+
+// What `ffi.Ptr<T>` or `ffi.Ptr<T>?` points to, or -1.
+pub fn pointee(c: Checker, ty: i64) -> i64 {
+    let inner = types.type_unwrap_option(c.hir.types, ty) ?? ty
+    if types.type_tag(c.hir.types, inner) != types.TypeTag.Struct or types.type_entry(c.hir.types, inner).name != "ffi.Ptr" { return -1 }
+    return types.type_args_of(c.hir.types, inner)[0]
+}
+
+fn foreign_struct(c: mut Checker, header: i64, record: i64, name: str) -> i64 {
+    let canonical = "c:{c.hir.headers[header].name}.{name}"
+    match c.struct_by_name.get(canonical) {
+        Some(id) => return c.hir.structs[id].ty
+        none => {}
+    }
+    let ty = register_builtin_struct(c, canonical, [], [])
+    let id = c.hir.structs.len - 1
+    c.hir.foreign_struct_ids[id] = c.hir.foreign_structs.len
+    c.hir.foreign_structs.push(hir.HirForeignStruct { header: header, record: record })
+    if record < 0 or not c_header.value_problem(c.hir.headers[header], record).is_empty() { return ty }
+
+    // The struct is known by now, so its fields can point back to it.
+    let r = c.hir.headers[header].records[record]
+    let mut fields: [(str, i64)] = []
+    for i in 0..r.fields_len {
+        let f = c.hir.headers[header].fields[r.fields_start + i]
+        fields.push((f.name, project_c_type(c, header, f.ty, true)))
+    }
+    let start = push_builtin_fields(c, fields)
+    let mut st = c.hir.structs[id]
+    st.fields_start = start
+    st.fields_len = fields.len
+    c.hir.structs[id] = st
+    return ty
+}
+
+// The Avo type of a C type, or -1 if no value of Avo can hold it. `is_nullable` tells whether a pointer may be NULL.
+pub fn project_c_type(c: mut Checker, header: i64, ty: i64, is_nullable: bool) -> i64 {
+    let t = c.hir.headers[header].types[ty]
+    return match t.kind {
+        c_header.CKind.Void => types.TY_UNIT
+        c_header.CKind.Bool => types.TY_BOOL
+        c_header.CKind.Float => types.TY_F32
+        c_header.CKind.Double => types.TY_F64
+        c_header.CKind.Int => integer_of_bits(t.bits, t.is_signed)
+        c_header.CKind.Record => {
+            let r = c.hir.headers[header].records[t.record]
+            foreign_struct(c, header, t.record, if r.name.is_empty() { "struct {t.record}" } else { r.name })
+        }
+        c_header.CKind.Pointer => {
+            let is_void = c.hir.headers[header].types[t.inner].kind == c_header.CKind.Void
+            let inner = if is_void { types.TY_U8 } else { project_c_type(c, header, t.inner, false) }
+            if inner < 0 {
+                -1
+            } else {
+                let p = pointer_type(c, inner)
+                if is_nullable { types.type_option(c.hir.types, p) } else { p }
+            }
+        }
+        c_header.CKind.Other => foreign_struct(c, header, -1, t.name)
+        _ => -1
+    }
+}
+
+fn integer_of_bits(bits: i64, is_signed: bool) -> i64 {
+    return match bits {
+        8 => if is_signed { types.TY_I8 } else { types.TY_U8 }
+        16 => if is_signed { types.TY_I16 } else { types.TY_U16 }
+        32 => if is_signed { types.TY_I32 } else { types.TY_U32 }
+        64 => if is_signed { types.TY_I64 } else { types.TY_U64 }
+        _ => -1
+    }
+}
+
+pub fn foreign_type(c: mut Checker, imp: ImportBinding, name: str, span: source.Span) -> i64 {
+    if imp.header == loader.NO_HEADER {
+        emit_missing_header(c, imp, span)
+        return types.TY_ERROR
+    }
+    return foreign_type_named(c, imp.header, name)
+}
+
+// `alias.Name` as a type. A name that the header does not declare is a type without known contents.
+fn foreign_type_named(c: mut Checker, header: i64, name: str) -> i64 {
+    match c.hir.headers[header].typedefs.get(name) {
+        Some(ty) => {
+            let projected = project_c_type(c, header, ty, false)
+            if projected >= 0 and projected != types.TY_UNIT { return projected }
+        }
+        none => {}
+    }
+    let record = c.hir.headers[header].tags.get(name) ?? -1
+    return foreign_struct(c, header, record, if record >= 0 { c.hir.headers[header].records[record].name } else { name })
+}
+
+// The C struct that a type names, or -1. The result is an index of `HirProgram.foreign_structs`.
+pub fn foreign_struct_of(c: Checker, ty: i64) -> i64 {
+    if ty < 0 or types.type_tag(c.hir.types, ty) != types.TypeTag.Struct { return -1 }
+    let id = c.struct_by_name.get(types.type_entry(c.hir.types, ty).name) ?? return -1
+    return c.hir.foreign_struct_ids.get(id) ?? -1
+}
+
 // --- Compatibility and explicit CoerceSome insertion ---
 
 pub fn coerce_if_needed(c: mut Checker, expected: i64, hir_expr_id: i64) -> i64 {
@@ -1238,6 +1382,10 @@ pub fn coerce_if_needed(c: mut Checker, expected: i64, hir_expr_id: i64) -> i64 
     return hir_expr_id
 }
 
+fn is_foreign_view(c: Checker, ty: i64) -> bool {
+    return types.type_tag(c.hir.types, ty) == types.TypeTag.Struct and types.type_entry(c.hir.types, ty).name == "ffi.View"
+}
+
 pub fn expect_compatible(
     c: mut Checker,
     expected: i64,
@@ -1256,6 +1404,15 @@ pub fn expect_compatible(
     }
     let exp_s = types.type_display(c.hir.types, expected)
     let act_s = types.type_display(c.hir.types, actual)
+    if types.type_is_option(c.hir.types, actual) and not types.type_is_option(c.hir.types, expected) and pointee(c, actual) >= 0 and pointee(c, expected) >= 0 {
+        emit_error(c, "E6022", "C pointer '{act_s}' may be NULL and is used as '{exp_s}' in {context}; unwrap it with '?' or '?? <default>'.", span, "not checked for NULL")
+        return (false, hir_expr_id)
+    }
+    if (context == "return value" or context == "return statement" or context == "struct field" or context.ends_with("payload")) and is_foreign_view(c, actual) {
+        let value_span = c.hir.exprs[hir_expr_id].span
+        emit_error(c, "E6010", "Foreign view '{act_s}' cannot stand as {context}: it borrows C memory. Copy it with '.to_owned()'.", value_span, "borrows C memory")
+        return (false, hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, value_span)))
+    }
     emit_error(
         c,
         "E4001",

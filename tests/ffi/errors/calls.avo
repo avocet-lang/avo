@@ -1,0 +1,48 @@
+// Calls that do not match the header.
+use c "../shelf.h" as s
+
+
+fn names() {
+    println(s.shelf_fly(1))
+    println(s.NOT_THERE)
+    let f = s.is_odd
+    let z: s.Nope = 1
+    let c: ffi.Foo = 1
+    ffi.zap(1)
+}
+
+fn counts() {
+    println(s.is_odd())
+    println(s.is_odd(1, 2))
+    println(s.mix(1, 2.0))
+    println(s.is_odd(v: 3))
+}
+
+fn kinds(n: i64, wide: f64) {
+    println(s.is_odd(n))
+    println(s.echo_f32(wide))
+    println(s.echo_bool(1))
+    println(s.text_length("abc"))
+    println(s.text_length(n))
+    println(s.shelf_weight("abc".as_c_str()))
+}
+
+fn results() -> str {
+    let text = s.text_broken()
+    println(s.count_up(none))
+    return ffi.c_str_view(text)
+}
+
+fn main() {
+    names()
+    counts()
+    kinds(1, 2.0)
+    println(results())
+}
+
+fn repeated() {
+    // One report for each call, and none for the arguments that would be right in another one.
+    let mut n: i32 = 0
+    s.shelf_fly("a".as_c_str(), ffi.addr_of(n))
+    s.text_length("a".as_c_str(), "b".as_c_str())
+}

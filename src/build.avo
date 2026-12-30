@@ -14,6 +14,8 @@ use codegen.layout
 use codegen.release
 use interpreter.interp
 use driver
+use syntax.c_header
+use syntax.loader
 use codegen.emit_c
 use codegen.emit_c_core
 
@@ -30,17 +32,39 @@ const C_FLAGS: str = "-std=c11 -O2 -ffp-contract=off -fno-strict-aliasing -w"
 pub struct Translation {
     pub code: i32
     pub text: str
+    pub headers: [str] // of C, as the program names them
 }
 
-fn stopped(code: i32) -> Translation { return Translation { code: code, text: "" } }
+fn stopped(code: i32) -> Translation { return Translation { code: code, text: "", headers: [] } }
+
+// What the C compiler needs for the libraries of a program. Each header stands for a library unless `-l` names them.
+// With `is_temporary`, the program finds shared libraries in the folders of `-L` when it runs.
+fn native_args(native: driver.Native, headers: [str], is_temporary: bool) -> [str] {
+    if headers.is_empty() and native.libraries.is_empty() { return [] }
+    let mut out: [str] = []
+    for dir in driver.load_options(native).include_dirs { out.push("-I" + dir) }
+    for dir in native.library_dirs {
+        out.push("-L" + dir)
+        if is_temporary and path.separator() != "\\" { out.push("-Wl,-rpath," + loader.absolute_path(dir)) }
+    }
+    let mut libraries = native.libraries
+    if libraries.is_empty() {
+        for header in headers {
+            let name = c_header.default_library(header)
+            if not name.is_empty() and not libraries.contains(name) { libraries.push(name) }
+        }
+    }
+    for name in libraries { out.push("-l" + name) }
+    return out
+}
 
 // The entry file of a program that is named by its file or by its folder.
 pub fn entry_file(name: str) -> str {
     return if fs.is_dir(name) { path.join(path.join(name, "src"), "main.avo") } else { name }
 }
 
-pub fn translate(file: str, entry: emit_c.Entry) -> Translation {
-    let c = driver.compile(file, driver.Stage.Rc)
+pub fn translate(file: str, native: driver.Native, entry: emit_c.Entry) -> Translation {
+    let c = driver.compile(file, native, driver.Stage.Rc)
     if c.code != 0 { return stopped(c.code) }
     let mut roots: [i64] = []
     if entry == emit_c.Entry.Tests {
@@ -58,9 +82,11 @@ pub fn translate(file: str, entry: emit_c.Entry) -> Translation {
         io.eprintln(diag.diag_render_all_files(c.hir.sources, ds))
         return stopped(1)
     }
-    let out = emit_c.emit(c.hir.sources, c.mir, r, entry, roots)
+    let out = emit_c.emit(c.hir, c.mir, r, entry, roots)
+    let mut names: [str] = []
+    for h in c.hir.headers { names.push(h.name) }
     for error in out.errors { io.eprintln("internal compiler error: C backend: {error}") }
-    return if out.errors.is_empty() { Translation { code: 0, text: out.text } } else { stopped(1) }
+    return if out.errors.is_empty() { Translation { code: 0, text: out.text, headers: names } } else { stopped(1) }
 }
 
 fn failed(what: str, reason: str) -> i32 {
@@ -168,7 +194,7 @@ fn write_output(bytes: [u8], work: str, to_stderr: bool) {
 
 // --- Compiling ---
 
-async fn compile_c(source_file: str, output: str, work: str) -> i32 {
+async fn compile_c(source_file: str, output: str, work: str, libraries: [str]) -> i32 {
     let runtime = match find_runtime() {
         Some(dir) => dir
         none => return failed("the Avo runtime was not found", "set AVO_HOME to the folder that contains 'runtime'")
@@ -182,7 +208,8 @@ async fn compile_c(source_file: str, output: str, work: str) -> i32 {
     args.push("-I" + runtime)
     args.push(source_file)
     args = args.concat(c_sources(runtime))
-    args = args.concat(["-o", output, "-lm"])
+    args = args.concat(["-o", output]).concat(libraries)
+    args.push("-lm")
     // The linker of Windows stores the size of the stack in the program; Linux takes it from `ulimit -s`.
     if path.separator() == "\\" { args.push("-Wl,--stack,{STACK_BYTES}") }
     let chosen = env.var("AVO_CC") ?? ""
@@ -201,10 +228,10 @@ async fn compile_c(source_file: str, output: str, work: str) -> i32 {
     return failed("no C compiler was found", "tried '{names}'; set AVO_CC to the path of a C11 compiler")
 }
 
-async fn compile_text(text: str, output: str, work: str) -> i32 {
+async fn compile_text(text: str, output: str, work: str, libraries: [str]) -> i32 {
     let file = path.join(work, "program.c")
     match fs.write_text(file, text) {
-        Ok(_) => return await compile_c(file, output, work)
+        Ok(_) => return await compile_c(file, output, work, libraries)
         Err(e) => return failed("cannot write '{file}'", e)
     }
 }
@@ -215,13 +242,13 @@ fn default_output(file: str) -> str {
 }
 
 // `avo build`. With `Entry.Tests` the program runs the tests of the entry file. With `emit_path` the C code is kept there, and the program is only linked if `output` is given too.
-pub async fn build(name: str, entry: emit_c.Entry, output: str, emit_path: str) -> i32 {
+pub async fn build(name: str, native: driver.Native, entry: emit_c.Entry, output: str, emit_path: str) -> i32 {
     let file = entry_file(name)
     if file != name and output.is_empty() and emit_path.is_empty() {
         io.eprintln("error: a folder has no default output name; use '-o <file>'")
         return 2
     }
-    let t = translate(file, entry)
+    let t = translate(file, native, entry)
     if t.code != 0 { return t.code }
     if not emit_path.is_empty() {
         match fs.write_text(emit_path, t.text) {
@@ -234,21 +261,21 @@ pub async fn build(name: str, entry: emit_c.Entry, output: str, emit_path: str) 
         Ok(dir) => dir
         Err(e) => return failed("cannot create a temporary folder", e)
     }
-    let code = await compile_text(t.text, if output.is_empty() { default_output(file) } else { output }, work)
+    let code = await compile_text(t.text, if output.is_empty() { default_output(file) } else { output }, work, native_args(native, t.headers, false))
     remove_work_folder(work)
     return code
 }
 
 // `avo run` and `avo test`. The output of the program appears when it has ended, and it reads no input.
-pub async fn run(name: str, entry: emit_c.Entry) -> i32 {
-    let t = translate(entry_file(name), entry)
+pub async fn run(name: str, native: driver.Native, entry: emit_c.Entry) -> i32 {
+    let t = translate(entry_file(name), native, entry)
     if t.code != 0 { return t.code }
     let work = match make_work_folder() {
         Ok(dir) => dir
         Err(e) => return failed("cannot create a temporary folder", e)
     }
     let program = path.join(work, if path.separator() == "\\" { "program.exe" } else { "program" })
-    let mut code = await compile_text(t.text, program, work)
+    let mut code = await compile_text(t.text, program, work, native_args(native, t.headers, true))
     if code == 0 {
         match await process.run(program, [], none, RUN_MS, OUTPUT_BYTES) {
             Ok(out) => {

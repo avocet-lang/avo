@@ -14,6 +14,9 @@ use sema.check_gen
 use sema.check_resolve
 use sema.check_safety
 use sema.check_pat
+use sema.check_ffi
+use syntax.c_header
+use syntax.loader
 
 // --- Definite divergence / return analysis ---
 
@@ -1504,8 +1507,8 @@ fn check_method_call(
         check_discarded_args(c, args_start, args_len)
         if recv_ty != types.TY_ERROR {
             let ts = types.type_display(c.hir.types, recv_ty)
-            if check_std.is_unsupported_ffi_method(c, recv_ty, method_name) {
-                check_env.emit_unsupported(c, "FFI method '{ts}.{method_name}'", method_span)
+            if recv_ty == types.TY_STR and method_name == "as_c_str" {
+                check_env.emit_unsupported(c, "'as_c_str' outside the arguments of a C call", method_span)
             } else {
                 check_env.emit_error(c, "E4008", "Unknown method '{method_name}' on type '{ts}'.", method_span, "unknown method")
             }
@@ -1566,7 +1569,9 @@ fn check_method_call(
         he.text = method_name
         he.list0_start = ls
         he.list0_len = ll
-        return hir.hir_add_expr(c.hir, he)
+        let id = hir.hir_add_expr(c.hir, he)
+        if method_name == "release" { check_env.note_native_use(c, id) }
+        return id
     }
 
     return check_adapter_call(c, recv_hir, recv_ty, msig, method_name, method_span, args_start, args_len, call_span)
@@ -1857,6 +1862,255 @@ fn check_module_fn_call(c: mut check_env.Checker, e: ast.ExprNode, callee: ast.E
         return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
     }
     return check_user_fn_call(c, sym_id, sym.name, callee.span, e.list0_start, e.list0_len, e.list1_start, e.list1_len, expect_ty, e.span)
+}
+
+// --- C calls (docs/rfcs/0008-ffi.md) ---
+
+fn error_expr(c: mut check_env.Checker, span: source.Span) -> i64 { return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, span)) }
+
+// The call of `namespace.name(...)`, or `none` if the expression is something else.
+fn ffi_call_node(c: check_env.Checker, ast_id: i64, name: str) -> ast.ExprNode? {
+    let e = c.cur_ast.exprs[ast_id]
+    if e.kind != ast.ExprKind.Call { return none }
+    let callee = c.cur_ast.exprs[e.node0]
+    if callee.kind != ast.ExprKind.Field or callee.text != name { return none }
+    let base = c.cur_ast.exprs[callee.node0]
+    if base.kind != ast.ExprKind.Ident or base.text != "ffi" or check_env.lookup_local_only(c, "ffi") >= 0 { return none }
+    return Some(e)
+}
+
+// The text of `text.as_c_str()`, or -1 for any other expression.
+fn c_text_node(c: check_env.Checker, ast_id: i64) -> i64 {
+    let e = c.cur_ast.exprs[ast_id]
+    if e.kind != ast.ExprKind.Call or e.list1_len != 0 { return -1 }
+    let callee = c.cur_ast.exprs[e.node0]
+    let is_text = callee.kind == ast.ExprKind.Field and callee.text == "as_c_str" and check_resolve.resolve_user_module_expr(c, callee.node0) == -1
+    return if is_text { callee.node0 } else { -1 }
+}
+
+// Checks an argument of a C call that is already in error. The forms that only such an argument can have are fine here.
+fn check_discarded_foreign_arg(c: mut check_env.Checker, ast_id: i64) {
+    let mut inner = c_text_node(c, ast_id)
+    for name in ["addr_of", "callback"] {
+        match ffi_call_node(c, ast_id, name) {
+            Some(call) => { if call.list1_len > 0 { inner = c.cur_ast.id_pool[call.list1_start] } }
+            none => {}
+        }
+    }
+    let _ = check_expr(c, if inner >= 0 { inner } else { ast_id }, -1)
+}
+
+// `alias.NAME`: an integer constant of the header.
+fn check_foreign_constant(c: mut check_env.Checker, e: ast.ExprNode, imp: check_env.ImportBinding) -> i64 {
+    if imp.header == loader.NO_HEADER {
+        check_env.emit_missing_header(c, imp, e.span)
+        return error_expr(c, e.span)
+    }
+    match c_header.constant(c.hir.headers[imp.header], e.text) {
+        Some(v) => {
+            let ty = if v >= -2147483648 and v <= 2147483647 { types.TY_I32 } else { types.TY_I64 }
+            let mut he = hir.hir_make_expr(hir.HirExprKind.IntLit, ty, e.span)
+            he.text = v.to_str()
+            return hir.hir_add_expr(c.hir, he)
+        }
+        none => {}
+    }
+    let file = c.hir.headers[imp.header].name
+    check_env.emit_error(c, "E4002", "Undefined C constant '{e.text}' in header '{file}'.", e.ident_span, "'{file}' has no integer '#define' or enumerator '{e.text}'")
+    return error_expr(c, e.span)
+}
+
+// `alias.function(...)`
+fn check_foreign_call(c: mut check_env.Checker, e: ast.ExprNode, callee: ast.ExprNode, imp: check_env.ImportBinding) -> i64 {
+    let header = imp.header
+    if header == loader.NO_HEADER { check_env.emit_missing_header(c, imp, e.span) }
+    let function = if header == loader.NO_HEADER { -1 } else { check_ffi.find_function(c, header, callee.text, callee.ident_span) }
+    if function < 0 {
+        for k in 0..e.list1_len { check_discarded_foreign_arg(c, c.cur_ast.id_pool[e.list1_start + k]) }
+        return error_expr(c, e.span)
+    }
+    let params = check_ffi.visible_params(c.hir.headers[header], function)
+    if e.list1_len != params.len {
+        let declared = c_header.declare(c.hir.headers[header], c.hir.headers[header].functions[function].ty, callee.text)
+        check_env.emit_error(c, "E4003", "C function '{callee.text}' expects {params.len} argument(s), found {e.list1_len}.", e.span, "C prototype: {declared}")
+    }
+    let mut modes: [hir.HirForeignArg] = []
+    let mut args: [i64] = []
+    let mut writable: [i64] = []
+    let mut writable_spans: [source.Span] = []
+    for k in 0..e.list1_len {
+        let mut arg_ast = c.cur_ast.id_pool[e.list1_start + k]
+        let arg_node = c.cur_ast.exprs[arg_ast]
+        if arg_node.kind == ast.ExprKind.NamedArg {
+            check_env.emit_error(c, "E4003", "The argument '{arg_node.text}' of a C function cannot have a name; only 'ffi.callback(f, user_data: N)' takes one.", arg_node.span, "pass the argument by position")
+            arg_ast = arg_node.node0
+        }
+        if k >= params.len {
+            check_discarded_foreign_arg(c, arg_ast)
+        } else {
+            let (mode, arg) = check_foreign_arg(c, header, function, params[k], k + 1, arg_ast)
+            modes.push(mode)
+            if mode.mode != hir.ForeignMode.Null { args.push(arg) }
+            if mode.mode == hir.ForeignMode.MutList or mode.mode == hir.ForeignMode.Address {
+                writable.push(arg)
+                writable_spans.push(c.hir.exprs[arg].span)
+            }
+        }
+    }
+    check_safety.check_hir_call_mut_borrows(c, writable, writable_spans)
+    let result = c.hir.headers[header].types[c.hir.headers[header].functions[function].ty].inner
+    let problem = foreign_result_problem(c, header, result)
+    if not problem.is_empty() {
+        check_env.emit_error(c, "E4001", "C function '{callee.text}' returns a value that Avocet cannot hold: {problem}.", callee.ident_span, "unsupported result")
+        return error_expr(c, e.span)
+    }
+    let ret = check_env.project_c_type(c, header, result, true)
+    return check_ffi.add_foreign(c, hir.ForeignKind.Call, header, function, -1, modes, args, ret, e.span)
+}
+
+fn foreign_result_problem(c: mut check_env.Checker, header: i64, ty: i64) -> str {
+    let t = c.hir.headers[header].types[ty]
+    if t.kind == c_header.CKind.Record { return c_header.value_problem(c.hir.headers[header], t.record) }
+    if t.kind == c_header.CKind.Other or check_env.project_c_type(c, header, ty, true) < 0 { return "its type is '{check_ffi.c_type_text(c.hir.headers[header], ty)}'" }
+    return ""
+}
+
+fn foreign_mode(param: i64, mode: hir.ForeignMode) -> hir.HirForeignArg { return hir.HirForeignArg { param: param, mode: mode, user_data: -1 } }
+
+fn check_foreign_arg(c: mut check_env.Checker, header: i64, function: i64, param: i64, position: i64, arg_ast: i64) -> (hir.HirForeignArg, i64) {
+    let name = c.hir.headers[header].functions[function].name
+    let ty = check_ffi.param_type(c.hir.headers[header], function, param)
+    let t = c.hir.headers[header].types[ty]
+    let node = c.cur_ast.exprs[arg_ast]
+    if c_header.callback_type(c.hir.headers[header], ty) >= 0 { return check_foreign_callback(c, header, function, param, position, arg_ast) }
+
+    if t.kind == c_header.CKind.Pointer {
+        if node.kind == ast.ExprKind.NoneLit { return (foreign_mode(param, hir.ForeignMode.Null), -1) }
+        match ffi_call_node(c, arg_ast, "addr_of") {
+            Some(call) => {
+                if call.list1_len != 1 { return (foreign_mode(param, hir.ForeignMode.Null), check_expr(c, arg_ast, -1)) }
+                let place_ast = c.cur_ast.id_pool[call.list1_start]
+                let place = check_expr(c, place_ast, -1)
+                check_ffi.check_address(c, header, ty, place, c.cur_ast.exprs[place_ast].span, node.span)
+                return (foreign_mode(param, hir.ForeignMode.Address), place)
+            }
+            none => {}
+        }
+        let text_ast = c_text_node(c, arg_ast)
+        if text_ast >= 0 {
+            let text = check_expr(c, text_ast, types.TY_STR)
+            if c.hir.exprs[text].ty != types.TY_ERROR and c.hir.exprs[text].ty != types.TY_STR {
+                check_env.emit_error(c, "E4008", "Unknown method 'as_c_str' on type '{types.type_display(c.hir.types, c.hir.exprs[text].ty)}'.", c.cur_ast.exprs[node.node0].ident_span, "unknown method")
+            }
+            return (foreign_mode(param, hir.ForeignMode.Value), text)
+        }
+        let value = check_expr(c, arg_ast, check_ffi.argument_hint(c, header, ty))
+        return (foreign_mode(param, check_ffi.pointer_argument(c, header, function, position, ty, value, node.span)), value)
+    }
+
+    let problem = foreign_result_problem(c, header, ty)
+    if not problem.is_empty() {
+        let _ = check_expr(c, arg_ast, -1)
+        check_env.emit_error(c, "E4001", "Argument {position} to C function '{name}' cannot be passed by value: {problem}.", node.span, "cannot cross into C")
+        return (foreign_mode(param, hir.ForeignMode.Null), -1)
+    }
+    let wanted = check_env.project_c_type(c, header, ty, true)
+    let value = check_expr(c, arg_ast, wanted)
+    let (_, coerced) = check_env.expect_compatible(c, wanted, value, node.span, "argument {position} to C function '{name}'")
+    return (foreign_mode(param, hir.ForeignMode.Value), coerced)
+}
+
+// A function value, or `ffi.callback(f, user_data: N)`, for a callback that C calls before it returns.
+fn check_foreign_callback(c: mut check_env.Checker, header: i64, function: i64, param: i64, position: i64, arg_ast: i64) -> (hir.HirForeignArg, i64) {
+    let node = c.cur_ast.exprs[arg_ast]
+    if node.kind == ast.ExprKind.NoneLit { return (foreign_mode(param, hir.ForeignMode.Null), -1) }
+    let mut value_ast = arg_ast
+    let mut explicit: i64 = -1
+    match ffi_call_node(c, arg_ast, "callback") {
+        Some(call) => {
+            if call.list1_len == 0 or call.list1_len > 2 {
+                check_env.emit_error(c, "E4003", "'ffi.callback' expects a function and an optional 'user_data: N', found {call.list1_len} argument(s).", node.span, "expected 1 or 2 arguments")
+                return (foreign_mode(param, hir.ForeignMode.Null), -1)
+            }
+            value_ast = c.cur_ast.id_pool[call.list1_start]
+            if call.list1_len == 2 {
+                let mut second = c.cur_ast.exprs[c.cur_ast.id_pool[call.list1_start + 1]]
+                let is_named = second.kind == ast.ExprKind.NamedArg and second.text == "user_data"
+                if second.kind == ast.ExprKind.NamedArg { second = c.cur_ast.exprs[second.node0] }
+                let position_text = if is_named and second.kind == ast.ExprKind.IntLit { types.type_int_literal_decimal(second.text) } else { "" }
+                match position_text.parse_int() {
+                    Some(n) => { explicit = n }
+                    none => {
+                        check_env.emit_error(c, "E4001", "The second argument of 'ffi.callback' is 'user_data: N' with a literal position.", second.span, "expected 'user_data: N'")
+                        let _ = check_expr(c, value_ast, -1)
+                        return (foreign_mode(param, hir.ForeignMode.Null), -1)
+                    }
+                }
+            }
+        }
+        none => {}
+    }
+    let shape = check_ffi.callback_shape(c, header, function, param, explicit)
+    if not shape.problem.is_empty() {
+        check_env.emit_error(c, "E4001", shape.problem, node.span, "cannot pass a function here")
+        // A lambda without known parameter types would only repeat the problem.
+        if c.cur_ast.exprs[value_ast].kind != ast.ExprKind.Lambda { let _ = check_expr(c, value_ast, -1) }
+        return (foreign_mode(param, hir.ForeignMode.Null), -1)
+    }
+    let value = check_expr(c, value_ast, shape.fn_ty)
+    let (_, coerced) = check_env.expect_compatible(c, shape.fn_ty, value, c.cur_ast.exprs[value_ast].span, "argument {position} to C function '{c.hir.headers[header].functions[function].name}'")
+    return (hir.HirForeignArg { param: param, mode: hir.ForeignMode.Callback, user_data: shape.user_data }, coerced)
+}
+
+// `ffi.name(...)`
+fn check_ffi_function(c: mut check_env.Checker, e: ast.ExprNode, callee: ast.ExprNode) -> i64 {
+    let name = callee.text
+    let is_known = name == "pin" or name == "is_null" or name == "c_str_view"
+    let is_unsupported = name == "addr_of" or name == "callback" or name == "poll_callbacks"
+    if not is_known {
+        check_discarded_args(c, e.list1_start, e.list1_len)
+        if is_unsupported {
+            check_env.emit_unsupported(c, if name == "addr_of" { "'ffi.addr_of' outside the arguments of a C call" } else { "'ffi.{name}' for callbacks that C keeps" }, e.span)
+        } else {
+            check_env.emit_error(c, "E4008", "Unknown function 'ffi.{name}' in the built-in 'ffi' namespace.", callee.ident_span, "available: ffi.addr_of, ffi.c_str_view, ffi.pin, ffi.is_null, ffi.callback, ffi.poll_callbacks")
+        }
+        return error_expr(c, e.span)
+    }
+    if e.list1_len != 1 {
+        check_env.emit_error(c, "E4003", "'ffi.{name}' expects 1 argument(s), found {e.list1_len}.", e.span, "expected 1 argument(s)")
+        check_discarded_args(c, e.list1_start, e.list1_len)
+        return error_expr(c, e.span)
+    }
+    let arg_ast = c.cur_ast.id_pool[e.list1_start]
+    let arg_span = c.cur_ast.exprs[arg_ast].span
+    let mut arg = check_expr(c, arg_ast, -1)
+    let ty = c.hir.exprs[arg].ty
+    if ty == types.TY_ERROR or ty == types.TY_NEVER { return error_expr(c, e.span) }
+    let mut ret = types.TY_BOOL
+    if name == "c_str_view" {
+        // `char *`, or `unsigned char *` as many libraries write it.
+        let wanted = check_env.pointer_type(c, if check_env.pointee(c, ty) == types.TY_U8 { types.TY_U8 } else { types.TY_I8 })
+        let (ok, coerced) = check_env.expect_compatible(c, wanted, arg, arg_span, "argument to 'ffi.c_str_view'")
+        arg = if ok { coerced } else { error_expr(c, arg_span) }
+        ret = types.type_struct(c.hir.types, "ffi.View", [types.TY_STR])
+    } else if name == "pin" {
+        if not types.type_is_heap(c.hir.types, ty) {
+            check_env.emit_error(c, "E4001", "'ffi.pin' takes a value with an address, found '{types.type_display(c.hir.types, ty)}'.", arg_span, "a scalar has no buffer to pin")
+            return error_expr(c, e.span)
+        }
+        ret = types.type_struct(c.hir.types, "ffi.PinGuard", [ty])
+    } else if check_env.pointee(c, ty) < 0 {
+        check_env.emit_error(c, "E4001", "'ffi.is_null' takes a C pointer, found '{types.type_display(c.hir.types, ty)}'.", arg_span, "not a pointer")
+        return error_expr(c, e.span)
+    }
+    let (ls, ll) = hir.hir_push_ids(c.hir, [arg])
+    let mut he = hir.hir_make_expr(hir.HirExprKind.CallStd, ret, e.span)
+    he.text = "std.ffi." + name
+    he.list0_start = ls
+    he.list0_len = ll
+    let id = hir.hir_add_expr(c.hir, he)
+    if name == "pin" { check_env.note_native_use(c, id) }
+    return id
 }
 
 // Associated function of a struct or enum (`Type.assoc(...)`)
@@ -2178,8 +2432,9 @@ fn check_member_call(c: mut check_env.Checker, ast_id: i64, e: ast.ExprNode, cal
         if base_node.text == "task" {
             return check_task_namespace_call(c, ast_id, e, callee, expect_ty)
         }
-        if base_node.text == "ffi" or base_node.text == "py" {
-            check_env.emit_unsupported(c, "'{base_node.text}.{callee.text}'", e.span)
+        if base_node.text == "ffi" { return check_ffi_function(c, e, callee) }
+        if base_node.text == "py" {
+            check_env.emit_unsupported(c, "'py.{callee.text}'", e.span)
             return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
         }
     }
@@ -2200,6 +2455,12 @@ fn check_member_call(c: mut check_env.Checker, ast_id: i64, e: ast.ExprNode, cal
         return check_std_call(c, e, callee, std_mod)
     }
     let target_mod = check_resolve.resolve_user_module_expr(c, callee.node0)
+    if target_mod == check_env.FOREIGN_MODULE {
+        match check_env.lookup_import(c, base_node.text) {
+            Some(imp) => return check_foreign_call(c, e, callee, imp)
+            none => {}
+        }
+    }
     if target_mod == -2 {
         check_discarded_args(c, e.list1_start, e.list1_len)
         return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
@@ -2420,6 +2681,12 @@ fn check_field_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) 
     let e = c.cur_ast.exprs[ast_expr_id]
 
     let target_mod = check_resolve.resolve_user_module_expr(c, e.node0)
+    if target_mod == check_env.FOREIGN_MODULE {
+        match check_env.lookup_import(c, c.cur_ast.exprs[e.node0].text) {
+            Some(imp) => return check_foreign_constant(c, e, imp)
+            none => {}
+        }
+    }
     if target_mod == -2 {
         return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
     }
@@ -2464,6 +2731,15 @@ fn check_field_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) 
         he.node0 = base_hir
         he.extra_id = idx
         return hir.hir_add_expr(c.hir, he)
+    }
+
+    if check_env.pointee(c, bty) >= 0 {
+        let (known, field) = check_ffi.find_field(c, bty, e.text, c.hir.exprs[base_hir].span, e.ident_span)
+        if known < 0 { return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span)) }
+        let at = c.hir.foreign_structs[known]
+        let ty = check_env.project_c_type(c, at.header, c.hir.headers[at.header].fields[field].ty, true)
+        let mode = hir.HirForeignArg { param: 0, mode: hir.ForeignMode.Value, user_data: -1 }
+        return check_ffi.add_foreign(c, hir.ForeignKind.Field, at.header, at.record, field, [mode], [base_hir], ty, e.span)
     }
 
     if be.tag == types.TypeTag.Struct {
@@ -2524,6 +2800,22 @@ fn check_struct_lit_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: 
         let s1 = c.cur_ast.ident_pool[pnode.segs_start + 1]
         match check_env.lookup_import(c, s0.name) {
             Some(imp) => {
+                if imp.target_mod_id == check_env.FOREIGN_MODULE {
+                    let ty = check_env.foreign_type(c, imp, s1.name, s1.span)
+                    let known = check_env.foreign_struct_of(c, ty)
+                    if ty != types.TY_ERROR and known < 0 {
+                        check_env.emit_error(c, "E4002", "'{s1.name}' in '{imp.mod_path}' is not a C struct.", s1.span, "not a struct")
+                    }
+                    if known >= 0 {
+                        let problem = check_ffi.struct_problem(c, known)
+                        if problem.is_empty() {
+                            owner_name = types.type_entry(c.hir.types, ty).name
+                            st_id = c.struct_by_name.get(owner_name) ?? -1
+                        } else {
+                            check_env.emit_error(c, "E4002", "C struct '{s1.name}' cannot be constructed: {problem}.", s1.span, "no value of this struct in Avocet")
+                        }
+                    }
+                }
                 if imp.target_mod_id >= 0 {
                     owner_mod = imp.target_mod_id
                     let sym_id = check_env.lookup_module_global(c, imp.target_mod_id, s1.name)
@@ -3804,8 +4096,11 @@ pub fn check_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) ->
             hir.hir_add_expr(c.hir, he)
         }
         ast.ExprKind.FfiBlock => {
-            check_env.emit_unsupported(c, "'ffi' block", e.span)
-            hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
+            // The block marks where C runs; it computes like any other block.
+            let bid = check_block(c, e.node0, expect_ty)
+            let mut he = hir.hir_make_expr(hir.HirExprKind.Block, c.hir.blocks[bid].ty, e.span)
+            he.node0 = bid
+            hir.hir_add_expr(c.hir, he)
         }
     }
 }
@@ -4080,7 +4375,9 @@ fn check_stmt(c: mut check_env.Checker, stmt_id: i64) -> i64 {
         }
         ast.StmtKind.Defer => {
             // The body runs at scope exit but sees the names that are visible here.
+            c.defer_depth += 1
             let body = check_expr(c, s.node0, -1)
+            c.defer_depth -= 1
             let mut hs = hir.hir_make_stmt(hir.HirStmtKind.Defer, s.span)
             hs.node0 = body
             return hir.hir_add_stmt(c.hir, hs)

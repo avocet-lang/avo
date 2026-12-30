@@ -262,8 +262,8 @@ test "unsupported foreign imports do not produce alias cascades" {
     }
 }
 
-test "known unsupported FFI view method is not an unknown method" {
-    let src = source.source_new(0, "view.avo", "fn f(v: ffi.View<str>) \{ let x = v.to_owned() \}\n")
+test "known unsupported use of FFI is not an unknown method" {
+    let src = source.source_new(0, "view.avo", "fn f(s: str) \{ let x = s.as_c_str() \}\n")
     let res = check.check_source(src)
     assert has_diag_code(res.diagnostics, "E4017")
     assert not has_diag_code(res.diagnostics, "E4008")

@@ -390,7 +390,7 @@ pub fn type_storage_class(t: TypeTable, id: i64) -> StorageClass {
         TypeTag.F64 => StorageClass.Scalar
         TypeTag.TypeParam => StorageClass.Unresolved
         // Pool ids, foreign pointers and time values are plain bit patterns without a counted object behind them.
-        TypeTag.Struct => if e.name == "std.arena.Id" or e.name == "ffi.Ptr" or is_time_name(e.name) { StorageClass.Scalar } else { StorageClass.Heap }
+        TypeTag.Struct => if e.name == "std.arena.Id" or e.name == "ffi.Ptr" or e.name == "ffi.View" or is_time_name(e.name) { StorageClass.Scalar } else { StorageClass.Heap }
         _ => StorageClass.Heap
     }
 }
@@ -422,7 +422,8 @@ fn is_non_comparable_builtin_name(name: str) -> bool {
         "std.json.JsonError" => true
         "std.process.ProcessOutput" => true
         "std.url.Url" => true
-        _ => false
+        // Structs of C headers may have padding and pointers whose targets count.
+        _ => name.starts_with("c:")
     }
 }
 
