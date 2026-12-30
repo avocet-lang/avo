@@ -4,7 +4,7 @@
 - **작성일**: 2026-12-30
 - **작성자**: Claude
 - **관련 문서**: [RFC-0002](0002-value-layout.md), [RFC-0003](0003-runtime-memory.md), [RC와 COW](../design/rc-cow.md)
-- **구현 상태**: 구현됨 (`src/release.avo`, `runtime/avo_release.c`). 참조 추가, 복제, 비교는 같은 표를 써서 Week 19에서 구현한다.
+- **구현 상태**: 구현됨 (`src/release.avo`, `runtime/avo_value.c`). 복제와 비교도 같은 표를 쓴다. 계약은 [RC와 COW](../design/rc-cow.md)에 있다.
 
 ## 문제와 배경
 
@@ -87,14 +87,14 @@ MIR의 `Drop`은 "이 장소가 가진 참조 하나를 포기한다"는 뜻이�
 
 ## 구현 계획
 
-Week 19에서 참조 추가, 유일하지 않은 객체의 복제, 구조 비교가 같은 표를 사용한다. Week 22의 C 백엔드는 `emit_c`의 표를 그대로 출력에 넣고 `avo_rt_start`에 넘긴다.
+Week 22의 C 백엔드는 `emit_c`의 표를 그대로 출력에 넣고 `avo_rt_start`에 넘긴다.
 
 ## 검증 계획과 결과
 
 - `scripts/check-release.mjs`는 `tests/run`과 `tests/release`의 모든 프로그램에서 표를 뽑아 런타임과 함께 컴파일한다. `runtime/tests/generated/descriptors.c`는 표만 보고 타입마다 임의의 중첩 값을 만들어 공유하고 해제한다. 할당을 하나씩 실패시켜 부분 값도 해제한다. Linux에서는 ASan·UBSan·LSan으로 실행한다.
 - 이 시험은 표로 값을 만들므로 표에서 빠진 필드를 스스로 알 수 없다. 그래서 필드가 겹치거나 객체를 벗어나는지, 참조 하나가 들어갈 8바이트 이상의 빈틈이 있는지를 따로 검사한다. 태그 값에서 가장 긴 변형보다 짧은 변형의 끝부분 누락은 이 방법으로 찾지 못하며, `release`의 인라인 시험이 정확한 목록을 비교한다.
 - 표를 여섯 가지로 망가뜨려 모두 검출되는지 확인한다.
-- `runtime/tests/release.c`는 공유, 정적 객체, 백만 단계 사슬, 누락된 참조 추가, 잘못된 기술자를 다룬다.
+- `runtime/tests/value.c`는 공유, 정적 객체, 백만 단계 사슬, 누락된 참조 추가, 잘못된 기술자를 다룬다.
 
 ## 미결 사항
 

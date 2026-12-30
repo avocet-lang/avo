@@ -29,14 +29,20 @@ static void fill_fields(const avo_desc *d, uint32_t from, uint32_t to, void *bas
 
 static void no_code(void) {}
 
+/* The last value has empty slots. It can be copied and released, but not compared. */
+static bool truncated;
+
 /* Objects become reachable from `owner` before their parts exist, as in generated code. Recursive types end with
    empty slots, which is a valid state of a partially built value. */
 static void build(uint32_t desc, avo_obj **owner, int depth) {
     const avo_desc *d = &avo_descs[desc];
-    if (depth < 0) return;
+    if (depth < 0) {
+        truncated = true;
+        return;
+    }
     switch (d->cls) {
     case AVO_C_STR:
-        *owner = &avo_str_new("sample", rnd(7))->h;
+        *owner = &avo_str_new("sample", 2 + rnd(5))->h;
         break;
     case AVO_C_RECORD: {
         *owner = avo_obj_new(desc, AVO_C_RECORD, d->size);
@@ -60,11 +66,16 @@ static void build(uint32_t desc, avo_obj **owner, int depth) {
         break;
     }
     case AVO_C_MAP: {
-        avo_map *m = avo_obj_new(desc, AVO_C_MAP, sizeof(avo_map));
+        avo_map *m = avo_map_new(desc);
         *owner = &m->h;
-        uint32_t n = depth ? rnd(3) : 0;
-        if (n) m->entries = avo_mem_alloc(n, d->size);
-        for (m->capacity = n; n; n--) fill_fields(d, 0, 2, (char *)m->entries + m->length++ * d->size, depth);
+        for (uint32_t n = depth ? rnd(3) : 0; n; n--) {
+            /* The entry exists with an empty value before the value is built. */
+            const avo_str *text[] = {avo_str_new("a", 1), avo_str_new("b", 1), avo_str_new("c", 1)};
+            uint64_t key = n & 1, value[2] = {0, 0};
+            if (avo_descs[d->fields[0].desc].slot == AVO_S_OBJ) memcpy(&key, &text[n], sizeof(key));
+            avo_map_set(m, &key, value);
+            fill(d->fields[1].desc, avo_map_find(m, &key), depth - 1);
+        }
         break;
     }
     case AVO_C_CLOSURE: {
@@ -146,6 +157,38 @@ static void every_value_is_released_once(void) {
     }
 }
 
+/* Closures have no equality; the comparison reports that instead of answering. */
+static bool comparable(uint32_t desc, int depth) {
+    const avo_desc *d = &avo_descs[desc];
+    if (d->cls == AVO_C_CLOSURE) return false;
+    for (uint32_t i = 0; depth && i < d->field_count; i++) if (!comparable(d->fields[i].desc, depth - 1)) return false;
+    return true;
+}
+
+static void copies_are_equal_and_independent(void) {
+    if (avo_descs[current].cls == AVO_C_STR) return;
+    for (uint32_t seed = 0; seed < 6; seed++) {
+        avo_obj *value = NULL, *twin = NULL;
+        truncated = false;
+        rnd_state = seed * 104729 + current;
+        build(current, &value, 3);
+        rnd_state = seed * 104729 + current;
+        build(current, &twin, 3);
+        CHECK(avo_unique(value) == value);
+        avo_obj *copy = avo_unique(avo_dup(value));
+        CHECK(copy != value && value->rc == 1 && copy->rc == 1);
+        bool compare = !truncated && comparable(current, 6);
+        if (compare) {
+            CHECK(avo_equal(current, &value, &copy));
+            CHECK(avo_equal(current, &value, &twin));
+        }
+        avo_drop(value);
+        if (compare) CHECK(avo_equal(current, &copy, &twin));
+        avo_drop(copy);
+        avo_drop(twin);
+    }
+}
+
 static void every_partial_value_is_released(void) {
     for (volatile uint64_t nth = 0; nth < 60; nth++) {
         static avo_obj *value;
@@ -182,6 +225,7 @@ int main(void) {
             continue;
         }
         RUN(every_value_is_released_once);
+        RUN(copies_are_equal_and_independent);
         RUN(every_partial_value_is_released);
         if (test_failures != before) printf("in descriptor %u: %s\n", current, avo_descs[current].name);
     }

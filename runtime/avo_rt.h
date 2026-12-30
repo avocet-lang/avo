@@ -158,9 +158,105 @@ void avo_list_reserve(avo_list *l, uint64_t extra, uint64_t stride);
    out all values stored in it. */
 void avo_obj_free(avo_obj *o);
 
+/* --- Counting ---------------------------------------------------------------------------------- */
+
+/* The contract is in docs/design/rc-cow.md. In all functions below, an object argument is borrowed and a returned
+   object is owned by the caller, unless the comment says that a value is moved in. */
+
+/* Adds one reference. 2^64 references cannot exist, so the count cannot overflow. */
+static inline void *avo_dup(void *object) {
+    avo_obj *o = object;
+    if (o && !(o->flags & AVO_F_IMMORTAL)) o->rc++;
+    return object;
+}
+
 /* Gives up one reference. After the last one, the object and everything that only it owned are released
    without recursion and without allocating memory. NULL and static objects are ignored. */
 void avo_drop(void *object);
+
+/* A copy of the object itself. The values in it are shared: each gets one more reference. */
+void *avo_clone(const void *object);
+
+/* Returns an object with the same value that only the caller owns, and takes over the caller's reference. */
+static inline void *avo_unique(void *object) {
+    avo_obj *o = object;
+    if (o->rc == 1 && !(o->flags & AVO_F_IMMORTAL)) return object;
+    void *copy = avo_clone(object);
+    avo_drop(object);
+    return copy;
+}
+
+/* Structural equality of two slots of the type `desc`. Floats compare by IEEE 754, so a value that contains NaN is
+   not equal to itself. Needs no stack for deep values. */
+bool avo_equal(uint32_t desc, const void *a, const void *b);
+
+/* --- Tagged values --------------------------------------------------------------------------- */
+
+#define AVO_NONE 0u
+#define AVO_SOME 1u
+
+/* Optionals of the type `kind`. `value` points to a slot whose value is moved in. */
+avo_tagged *avo_none(uint32_t kind);
+avo_tagged *avo_some(uint32_t kind, const void *value);
+
+/* --- Lists ----------------------------------------------------------------------------------- */
+
+/* Elements are passed as pointers to slots. Functions that change a list need one that the caller owns alone.
+   `opt` and `kind` are the descriptors of the result type, `where` is the source position for a trap. */
+void avo_list_push(avo_list *l, const void *value);                                     /* moves the value in */
+void avo_list_insert(avo_list *l, int64_t index, const void *value, const char *where); /* moves the value in */
+avo_tagged *avo_list_pop(avo_list *l, uint32_t opt);
+avo_tagged *avo_list_remove(avo_list *l, int64_t index, uint32_t opt);
+void avo_list_clear(avo_list *l);
+avo_tagged *avo_list_get(const avo_list *l, int64_t index, uint32_t opt);
+bool avo_list_contains(const avo_list *l, const void *value);
+avo_tagged *avo_list_index_of(const avo_list *l, const void *value, uint32_t opt);
+avo_list *avo_list_slice(const avo_list *l, int64_t start, int64_t end);
+avo_list *avo_list_concat(const avo_list *a, const avo_list *b);
+avo_list *avo_list_reversed(const avo_list *l);
+avo_list *avo_list_sorted(const avo_list *l);
+void avo_list_sum(const avo_list *l, void *sum, const char *where);
+avo_tagged *avo_list_min(const avo_list *l, uint32_t opt);
+avo_tagged *avo_list_max(const avo_list *l, uint32_t opt);
+avo_str *avo_list_join(const avo_list *l, const avo_str *separator);
+avo_list *avo_list_enumerate(const avo_list *l, uint32_t kind);
+_Noreturn void avo_index_trap(int64_t index, uint64_t length, const char *where);
+
+/* --- Maps ------------------------------------------------------------------------------------ */
+
+/* Entries keep the order of insertion; removing one moves the last entry into its place. */
+avo_map *avo_map_new(uint32_t kind);
+/* The value slot of a key, or NULL. */
+void *avo_map_find(const avo_map *m, const void *key);
+/* Stores a value, which is moved in, under a borrowed key and drops the value that was there. */
+void avo_map_set(avo_map *m, const void *key, const void *value);
+avo_tagged *avo_map_get(const avo_map *m, const void *key, uint32_t opt);
+avo_tagged *avo_map_remove(avo_map *m, const void *key, uint32_t opt);
+avo_list *avo_map_keys(const avo_map *m, uint32_t kind);
+avo_list *avo_map_enumerate(const avo_map *m, uint32_t kind);
+
+/* --- Strings --------------------------------------------------------------------------------- */
+
+/* Strings are valid UTF-8 and never change. Offsets and lengths count bytes, widths count characters. */
+int avo_str_compare(const avo_str *a, const avo_str *b); /* -1, 0 or 1 */
+bool avo_str_equal(const avo_str *a, const avo_str *b);
+avo_str *avo_str_concat(const avo_str *a, const avo_str *b);
+bool avo_str_contains(const avo_str *s, const avo_str *part);
+bool avo_str_starts_with(const avo_str *s, const avo_str *part);
+bool avo_str_ends_with(const avo_str *s, const avo_str *part);
+avo_tagged *avo_str_find(const avo_str *s, const avo_str *part, uint32_t opt);
+avo_str *avo_str_trim(const avo_str *s, bool start, bool end);
+avo_str *avo_str_to_upper(const avo_str *s);
+avo_str *avo_str_to_lower(const avo_str *s);
+avo_str *avo_str_replace(const avo_str *s, const avo_str *from, const avo_str *to);
+avo_str *avo_str_repeat(const avo_str *s, int64_t times);
+avo_list *avo_str_split(const avo_str *s, const avo_str *separator, uint32_t kind);
+avo_list *avo_str_lines(const avo_str *s, uint32_t kind);
+avo_list *avo_str_chars(const avo_str *s, uint32_t kind);
+avo_str *avo_str_slice(const avo_str *s, int64_t start, int64_t end);
+avo_tagged *avo_str_parse_int(const avo_str *s, uint32_t opt);
+avo_str *avo_str_pad(const avo_str *s, int64_t width, const avo_str *fill, bool left);
+uint64_t avo_str_char_count(const uint8_t *bytes, uint64_t length);
 
 /* --- Test build ------------------------------------------------------------------------------ */
 

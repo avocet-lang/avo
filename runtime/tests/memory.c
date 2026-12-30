@@ -61,7 +61,7 @@ static void strings_own_their_bytes(void) {
     avo_str *empty = avo_str_new(NULL, 0);
     CHECK(empty->length == 0 && empty->data != NULL);
     avo_obj_free(&s->h);
-    avo_obj_free(&empty->h);
+    avo_drop(empty);
 }
 
 static void lists_grow_on_demand(void) {

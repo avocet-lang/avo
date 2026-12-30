@@ -23,7 +23,7 @@ Phase 2(Week 08–10)를 완료하고 Phase 3의 Week 11 소유권 분석, Week 
 - `src/own.avo`, `src/own_alias.avo`, `src/own_borrow.avo`, `src/own_rc.avo`, `src/own_rc_verify.avo`, `src/own_escape.avo`, `src/own_test.avo`: 타입별 소유권 분류, 희소 CFG 생존 분석과 MIR `Copy`/`Move`/`Borrow` 표시, 이동 상태 불변식 검사, 공유 CFG(`MirCfg`)·메모화 상수 본문 평가(`ConstBodyCache`) 기반 MIR `E2041` 경로 충돌 분석, 비트 병렬 공유·유일성 분석 및 변경 지점 COW 분류(`MutationSite`), 호출·재빌림·반복 빌림 영역 분석, 해제 계획(`ReleasePlan`), 명시적 `Dup`/`Drop`/`MakeUnique` 삽입 패스(`own_rc.insert_rc`, 공유 종료 정리 및 비대칭 임계 간선 분할), 보수적 탈출 분류와 변환 후 모든 CFG 경로의 소유권 균형·유일성·스코프 검증기(`own_rc_verify.verify_rc_program`)
 - `src/layout.avo`: 두 x86-64 대상의 값 슬롯·객체·필드·태그·리스트 stride·맵 엔트리·클로저 캡처 레이아웃 계산
 - `src/release.avo`: 타입별 값 기술자와 해제 지점 계산, C 표 출력([RFC-0004](docs/rfcs/0004-value-descriptors.md))
-- `runtime/avo_rt.h`, `runtime/*.c`: 할당, 객체 저장, 중첩 값의 해제, 메모리 부족·트랩·종료를 맡는 C11 런타임([RFC-0003](docs/rfcs/0003-runtime-memory.md))
+- `runtime/avo_rt.h`, `runtime/*.c`: 할당과 트랩([RFC-0003](docs/rfcs/0003-runtime-memory.md)), 참조 계수와 COW, 리스트·맵·문자열 연산([RC와 COW](docs/design/rc-cow.md#런타임-계약))을 맡는 C11 런타임
 - `src/main.avo`: `avo lex|parse|check|hir|mir|own|rc|escape|layout|release-plan|interp [--own|--rc] [--test] <file>` CLI
 - `src/driver.avo`: 컴파일 단계를 순서대로 실행하고 진단을 출력
 

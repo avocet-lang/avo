@@ -1,5 +1,5 @@
 /* Process control, memory and the storage of single objects (RFC-0003). */
-#include "avo_rt.h"
+#include "avo_internal.h"
 
 #include <inttypes.h>
 #include <stdio.h>
@@ -36,9 +36,12 @@ const char *avo_test_trap_text;
 const avo_desc *avo_rt_descs;
 uint32_t avo_rt_desc_count;
 
+static void prepare_strings(void);
+
 void avo_rt_start(const avo_desc *descs, uint32_t count) {
     avo_rt_descs = descs;
     avo_rt_desc_count = count;
+    prepare_strings();
 #ifdef _WIN32
     /* Text mode would turn "\n" into "\r\n" and stop reading at Ctrl-Z. */
     _setmode(0, _O_BINARY);
@@ -208,15 +211,27 @@ avo_str *avo_str_uninit(uint64_t length, uint8_t **bytes) {
     return s;
 }
 
+/* Every one-byte string and the empty one exist once. Splitting text into characters produces many of them. */
+static avo_str one_byte[129];
+static uint8_t one_byte_data[129];
+
+static void prepare_strings(void) {
+    for (uint32_t c = 0; c < 129; c++) {
+        one_byte_data[c] = (uint8_t)(c & 0x7f);
+        one_byte[c] = (avo_str){{1, AVO_T_STR, AVO_C_STR | AVO_F_IMMORTAL}, c < 128, c < 128, &one_byte_data[c]};
+    }
+}
+
 avo_str *avo_str_new(const void *bytes, uint64_t length) {
+    if (length == 0) return &one_byte[128];
+    if (length == 1 && *(const uint8_t *)bytes < 128) return &one_byte[*(const uint8_t *)bytes];
     uint8_t *data;
     avo_str *s = avo_str_uninit(length, &data);
-    if (length) memcpy(data, bytes, (size_t)length);
+    memcpy(data, bytes, (size_t)length);
     return s;
 }
 
-/* Allocates the buffer of a new object. On failure the object does not outlive the call. */
-static void *object_buffer(void *object, uint64_t count, uint64_t size) {
+void *avo_object_buffer(void *object, uint64_t count, uint64_t size) {
     if (count == 0 || size == 0) return NULL;
     void *p = try_alloc(count, size);
     if (p) return p;
@@ -226,7 +241,7 @@ static void *object_buffer(void *object, uint64_t count, uint64_t size) {
 
 avo_list *avo_list_new(uint32_t kind, uint64_t capacity, uint64_t stride) {
     avo_list *l = avo_obj_new(kind, AVO_C_LIST, sizeof(avo_list));
-    l->data = object_buffer(l, capacity, stride);
+    l->data = avo_object_buffer(l, capacity, stride);
     l->capacity = capacity;
     return l;
 }
@@ -244,7 +259,7 @@ void avo_list_reserve(avo_list *l, uint64_t extra, uint64_t stride) {
 
 avo_closure *avo_closure_new(uint32_t kind, avo_code code, uint64_t capture_count, uint64_t capture_size) {
     avo_closure *c = avo_obj_new(kind, AVO_C_CLOSURE, sizeof(avo_closure));
-    c->captures = object_buffer(c, 1, capture_size);
+    c->captures = avo_object_buffer(c, 1, capture_size);
     c->code = code;
     c->capture_count = capture_count;
     return c;
