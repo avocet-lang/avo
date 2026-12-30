@@ -1,0 +1,36 @@
+// Observable values must not depend on padding, tags, object identity or slot sizes.
+struct Padded { a: u8, b: i64, c: u8 }
+enum Shape { Empty, Dot(u8), Box { w: u8, h: i64 } }
+
+fn describe(v: (i64?)?) -> str {
+    if v == none { return "outer none" }
+    let inner = v ?? none
+    if inner == none { return "inner none" }
+    return "value {inner ?? 0}"
+}
+
+fn unit() {}
+
+fn main() {
+    println(describe(none))
+    println(describe(Some(none)))
+    println(describe(Some(Some(0))))
+    let p = Padded { a: 1, b: 2, c: 3 }
+    let mut q = p
+    println("{p == q}")
+    q.c = 4
+    println("{p == q} {p.c} {q.c}")
+    q.c = 3
+    println("{p == q}")
+    println("{Shape.Empty == Shape.Empty} {Shape.Dot(1) == Shape.Dot(1)} {Shape.Dot(1) == Shape.Box { w: 1, h: 0 }}")
+    println("{Shape.Box { w: 1, h: 7 } == Shape.Box { w: 1, h: 7 }}")
+    let units = [unit(), unit(), unit()]
+    println("{units.len()}")
+    let zero = 0.0
+    println("{[zero] == [-zero]} {[zero / zero] == [zero / zero]}")
+    let ok: Result<u8, u8> = Ok(5)
+    let err: Result<u8, u8> = Err(5)
+    println("{ok == err} {ok.unwrap_or(0)} {err.unwrap_or(0)}")
+    let bytes: [u8] = [255, 0, 1]
+    println("{bytes[0]} {bytes.len()} {bytes == [u8(255), u8(0), u8(1)]}")
+}

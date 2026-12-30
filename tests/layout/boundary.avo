@@ -1,0 +1,4 @@
+struct Packed { first: u8, mid: Id<i64>, tail: u16 }
+enum Packet { Empty, Pair(u8, i64), Row { a: u16, b: u8, c: i64 } }
+fn f(p: Packed, v: Packet, x: (u8?, i64)?, m: {bool: (u8, i64)}) -> i64 { return i64(p.tail) }
+fn main() {}

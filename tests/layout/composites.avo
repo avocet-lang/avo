@@ -1,0 +1,10 @@
+struct Small { a: u8, b: i64, c: u16 }
+struct Node { children: [Node], point: Small, pair: (u8, i64) }
+struct Typed<T> { pair: (T, u8), list: [T] }
+struct Generic<T> { first: u8, value: T }
+enum Choice { Empty, Tiny(u8), Pair { a: u8, b: i64 } }
+fn sizes(a: Generic<i64>, b: Generic<Small>, c: Choice, d: Result<u8, i64>, e: u8?, f: [i64], g: {str: Small}, cb: fn(i64) -> i64) -> (u8, i64) { return (a.first, a.value) }
+fn maps(a: {bool: u8}, b: {i64: Id<i64>}, c: {str: (u8, i64)}) {}
+fn typed(x: Typed<u64>) {}
+fn handle(id: Id<i64>, pool: Pool<i64>, wrapped: Id<i64>?, ids: [Id<i64>]) { let _ = id }
+fn main() { let a = Generic { first: u8(1), value: i64(2) } let b = Generic { first: u8(1), value: Small { a: 1, b: 2, c: 3 } } let cb = |x: i64| x + 1 let _ = sizes(a, b, Choice.Empty, Ok(u8(1)), none, [1], {"x": b.value}, cb) }

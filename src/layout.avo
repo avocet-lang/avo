@@ -1,0 +1,694 @@
+// SC-04: value slots and heap object layouts for the two x86-64 targets.
+use types
+use hir
+use ast
+use source
+use check
+
+pub struct Target {
+    pub name: str
+    pub pointer_size: i64
+    pub pointer_align: i64
+}
+
+pub struct LayoutField {
+    pub name: str
+    pub ty: i64
+    pub offset: i64
+    pub size: i64
+    pub align: i64
+    pub variant: i64
+}
+
+pub struct TypeLayout {
+    pub ty: i64
+    pub size: i64
+    pub align: i64
+    pub object_size: i64
+    pub object_align: i64
+    pub stride: i64
+    pub element_ty: i64
+    pub entry_size: i64
+    pub entry_align: i64
+    pub fields_start: i64
+    pub fields_len: i64
+    pub tag_offset: i64
+    pub payload_offset: i64
+}
+
+pub struct ClosureLayout {
+    pub expr_id: i64
+    pub instance_id: i64
+    pub size: i64
+    pub align: i64
+    pub fields_start: i64
+    pub fields_len: i64
+}
+
+pub struct LayoutResult {
+    pub target: Target
+    pub types: types.TypeTable
+    pub layouts: [TypeLayout]
+    pub closures: [ClosureLayout]
+    pub fields: [LayoutField]
+    pub errors: [str]
+    unsupported_names: {str: bool}
+}
+
+pub fn target_from_name(name: str) -> Target? {
+    if name == "x86_64-linux" or name == "x86_64-windows" {
+        return Some(Target { name: name, pointer_size: 8, pointer_align: 8 })
+    }
+    return none
+}
+
+// All arithmetic remains within signed i64, independent of host integer overflow.
+pub fn checked_add(a: i64, b: i64) -> i64? {
+    if a < 0 or b < 0 or a > 9223372036854775807 - b { return none }
+    return Some(a + b)
+}
+
+pub fn align_up(value: i64, align: i64) -> i64? {
+    if value < 0 or align <= 0 { return none }
+    let rem = value % align
+    if rem == 0 { return Some(value) }
+    return checked_add(value, align - rem)
+}
+
+fn slot(t: types.TypeTable, id: i64, target: Target) -> (i64, i64) {
+    if id < 0 or id >= t.entries.len { return (0, 0) }
+    let e = t.entries[id]
+    return match e.tag {
+        types.TypeTag.Unit => (1, 1)
+        types.TypeTag.Bool => (1, 1)
+        types.TypeTag.I8 => (1, 1)
+        types.TypeTag.U8 => (1, 1)
+        types.TypeTag.I16 => (2, 2)
+        types.TypeTag.U16 => (2, 2)
+        types.TypeTag.I32 => (4, 4)
+        types.TypeTag.U32 => (4, 4)
+        types.TypeTag.F32 => (4, 4)
+        types.TypeTag.I64 => (8, 8)
+        types.TypeTag.U64 => (8, 8)
+        types.TypeTag.F64 => (8, 8)
+        types.TypeTag.Str => (target.pointer_size, target.pointer_align)
+        types.TypeTag.List => (target.pointer_size, target.pointer_align)
+        types.TypeTag.Map => (target.pointer_size, target.pointer_align)
+        types.TypeTag.Tuple => (target.pointer_size, target.pointer_align)
+        types.TypeTag.Option => (target.pointer_size, target.pointer_align)
+        types.TypeTag.Result => (target.pointer_size, target.pointer_align)
+        types.TypeTag.Fn => (target.pointer_size, target.pointer_align)
+        types.TypeTag.Struct => if e.name == "std.arena.Id" { (16, 8) } else { (target.pointer_size, target.pointer_align) }
+        types.TypeTag.Enum => (target.pointer_size, target.pointer_align)
+        _ => (0, 0)
+    }
+}
+
+fn push_field(r: mut LayoutResult, name: str, ty: i64, offset: i64, size: i64, align: i64, variant: i64) {
+    r.fields.push(LayoutField { name: name, ty: ty, offset: offset, size: size, align: align, variant: variant })
+}
+
+// Places one value slot at the next aligned offset and returns its end, or -1 after reporting an error.
+fn append_typed_field(r: mut LayoutResult, name: str, ty: i64, pos: i64, variant: i64) -> i64 {
+    let (sz, al) = slot(r.types, ty, r.target)
+    if al == 0 or r.unsupported_names.contains(r.types.entries[ty].name) {
+        r.errors.push("Layout of field '{name}' with type '{types.type_display(r.types, ty)}' is not supported.")
+        return -1
+    }
+    let off = align_up(pos, al) ?? -1
+    let end = if off < 0 { -1 } else { checked_add(off, sz) ?? -1 }
+    if end < 0 {
+        r.errors.push("Layout size of field '{name}' overflows.")
+        return -1
+    }
+    push_field(r, name, ty, off, sz, al, variant)
+    return end
+}
+
+fn add_header(r: mut LayoutResult) {
+    push_field(r, "rc", types.TY_U64, 0, 8, 8, -1)
+    push_field(r, "kind", types.TY_U32, 8, 4, 4, -1)
+    push_field(r, "flags", types.TY_U32, 12, 4, 4, -1)
+}
+
+fn finalize_size(r: mut LayoutResult, pos: i64, alignment: i64) -> i64 {
+    if pos < 0 { return -1 }
+    let result = align_up(pos, alignment) ?? -1
+    if result < 0 { r.errors.push("Layout size overflows during alignment.") }
+    return result
+}
+
+fn substitute_field(r: mut LayoutResult, cache: mut {i64: i64}, raw: i64, args: [i64]) -> i64 {
+    if args.is_empty() { return raw }
+    match cache.get(raw) {
+        Some(id) => { return id }
+        none => {}
+    }
+    let id = types.type_substitute(r.types, raw, args)
+    cache[raw] = id
+    return id
+}
+
+// --- Types that the program uses ---
+
+struct RequiredTypes {
+    marked: {i64: bool}
+    work: [i64]
+    limit: i64
+}
+
+fn require_type(q: mut RequiredTypes, id: i64) {
+    if id >= 0 and id < q.limit and not q.marked.contains(id) {
+        q.marked[id] = true
+        q.work.push(id)
+    }
+}
+
+// Marks every type term that an expression, local, signature or user declaration refers to, with its parts.
+fn collect_required(h: hir.HirProgram) -> {i64: bool} {
+    let mut q = RequiredTypes { marked: {:}, work: [], limit: h.types.entries.len }
+    for e in h.exprs { require_type(q, e.ty) }
+    for local in h.locals { require_type(q, local.ty) }
+    for f in h.fns {
+        require_type(q, f.ret_ty)
+        let mut j: i64 = 0
+        while j < f.params_len {
+            require_type(q, h.fn_params[f.params_start + j].ty)
+            j += 1
+        }
+    }
+    for def in h.structs {
+        if def.module_id >= 0 {
+            require_type(q, def.ty)
+            let mut j: i64 = 0
+            while j < def.fields_len {
+                require_type(q, h.struct_fields[def.fields_start + j].ty)
+                j += 1
+            }
+        }
+    }
+    for def in h.enums { if def.module_id >= 0 { require_type(q, def.ty) } }
+    let mut wi: i64 = 0
+    while wi < q.work.len {
+        let entry = h.types.entries[q.work[wi]]
+        if entry.tag == types.TypeTag.List or entry.tag == types.TypeTag.Option or entry.tag == types.TypeTag.Map or entry.tag == types.TypeTag.Result or entry.tag == types.TypeTag.Fn {
+            require_type(q, entry.arg0)
+        }
+        if entry.tag == types.TypeTag.Map or entry.tag == types.TypeTag.Result { require_type(q, entry.arg1) }
+        let mut j: i64 = 0
+        while j < entry.args_len {
+            require_type(q, h.types.type_args[entry.args_start + j])
+            j += 1
+        }
+        wi += 1
+    }
+    return q.marked
+}
+
+// --- Closure capture storage ---
+
+fn add_closure_layout(r: mut LayoutResult, h: hir.HirProgram, expr_id: i64, instance_id: i64, args: [i64]) {
+    let e = h.exprs[expr_id]
+    let start = r.fields.len
+    let mut substitutions: {i64: i64} = {:}
+    let mut pos: i64 = 0
+    let mut max_align: i64 = 1
+    let mut i: i64 = 0
+    while i < e.captures_len and pos >= 0 {
+        let local = h.locals[h.id_pool[e.captures_start + i]]
+        let ty = substitute_field(r, substitutions, local.ty, args)
+        let (_, al) = slot(r.types, ty, r.target)
+        if al > max_align { max_align = al }
+        pos = append_typed_field(r, local.name, ty, pos, -1)
+        i += 1
+    }
+    let size = finalize_size(r, pos, max_align)
+    r.closures.push(ClosureLayout { expr_id: expr_id, instance_id: instance_id, size: size, align: max_align, fields_start: start, fields_len: r.fields.len - start })
+}
+
+// Computes the capture storage of every first-class lambda, once per concrete instance of its function.
+// Local owners and instance lists are indexed once, not searched per lambda.
+fn add_closure_layouts(r: mut LayoutResult, h: hir.HirProgram) {
+    let mut owner: [i64] = []
+    for _ in h.locals { owner.push(-1) }
+    let mut heads: [i64] = []
+    for f in h.fns {
+        heads.push(-1)
+        let mut j: i64 = 0
+        while j < f.locals_len {
+            owner[f.locals_start + j] = f.id
+            j += 1
+        }
+    }
+    let mut next: [i64] = []
+    for inst in h.mono_instances {
+        if inst.kind == hir.HirMonoKind.Fn and inst.def_id >= 0 and inst.def_id < heads.len {
+            let index = next.len
+            next.push(heads[inst.def_id])
+            heads[inst.def_id] = index
+        } else { next.push(-1) }
+    }
+    let mut expr_id: i64 = 0
+    while expr_id < h.exprs.len {
+        let e = h.exprs[expr_id]
+        if e.kind == hir.HirExprKind.Lambda and not e.flag and e.extra_id != 1 {
+            let mut generic = false
+            let mut j: i64 = 0
+            while j < e.captures_len {
+                if types.type_contains_param(r.types, h.locals[h.id_pool[e.captures_start + j]].ty) { generic = true }
+                j += 1
+            }
+            if generic {
+                let fn_id = owner[h.id_pool[e.captures_start]]
+                let mut instance = if fn_id >= 0 { heads[fn_id] } else { -1 }
+                while instance >= 0 {
+                    let inst = h.mono_instances[instance]
+                    let mut args: [i64] = []
+                    j = 0
+                    while j < inst.targs_len {
+                        args.push(h.id_pool[inst.targs_start + j])
+                        j += 1
+                    }
+                    add_closure_layout(r, h, expr_id, instance, args)
+                    instance = next[instance]
+                }
+            } else {
+                add_closure_layout(r, h, expr_id, -1, [])
+            }
+        }
+        expr_id += 1
+    }
+}
+
+// --- Heap objects ---
+
+struct NominalIndex {
+    structs: {str: i64}
+    enums: {str: i64}
+}
+
+struct PayloadField {
+    name: str
+    ty: i64
+    variant: i64
+}
+
+fn empty_layout(ty: i64, size: i64, align: i64, start: i64) -> TypeLayout {
+    return TypeLayout { ty: ty, size: size, align: align, object_size: 0, object_align: 0, stride: 0, element_ty: -1, entry_size: 0, entry_align: 0, fields_start: start, fields_len: 0, tag_offset: -1, payload_offset: -1 }
+}
+
+// Str, List and Map share one object shape. A map also describes the entries behind its pointer.
+fn buffer_object(r: mut LayoutResult, l: mut TypeLayout, entry: types.TypeEntry) {
+    push_field(r, "length", types.TY_U64, 16, 8, 8, -1)
+    push_field(r, "capacity", types.TY_U64, 24, 8, 8, -1)
+    push_field(r, if entry.tag == types.TypeTag.Map { "entries" } else { "data" }, -1, 32, 8, 8, -1)
+    l.object_size = 40
+    if entry.tag == types.TypeTag.List {
+        l.element_ty = entry.arg0
+        let (es, ea) = slot(r.types, entry.arg0, r.target)
+        if ea == 0 {
+            r.errors.push("Layout of list element type '{types.type_display(r.types, entry.arg0)}' is not supported.")
+        } else { l.stride = align_up(es, ea) ?? -1 }
+    }
+    if entry.tag == types.TypeTag.Map {
+        push_field(r, "hash", types.TY_U64, 0, 8, 8, -2)
+        push_field(r, "state", types.TY_U8, 8, 1, 1, -2)
+        let key_end = append_typed_field(r, "key", entry.arg0, 9, -2)
+        let value_end = if key_end >= 0 { append_typed_field(r, "value", entry.arg1, key_end, -2) } else { -1 }
+        l.entry_align = 8
+        l.entry_size = finalize_size(r, value_end, l.entry_align)
+    }
+}
+
+fn pointer_field(r: mut LayoutResult, name: str, offset: i64) {
+    push_field(r, name, -1, offset, r.target.pointer_size, r.target.pointer_align, -1)
+}
+
+fn record_object(r: mut LayoutResult, l: mut TypeLayout, h: hir.HirProgram, def: hir.HirStruct) {
+    let args = types.type_args_of(r.types, l.ty)
+    let mut substitutions: {i64: i64} = {:}
+    let mut pos: i64 = 16
+    let mut j: i64 = 0
+    while j < def.fields_len and pos >= 0 {
+        let field = h.struct_fields[def.fields_start + j]
+        let ty = substitute_field(r, substitutions, field.ty, args)
+        pos = append_typed_field(r, field.name, ty, pos, -1)
+        j += 1
+    }
+    l.object_size = finalize_size(r, pos, 8)
+}
+
+fn enum_payload(r: mut LayoutResult, h: hir.HirProgram, def: hir.HirEnum, args: [i64]) -> [PayloadField] {
+    let mut out: [PayloadField] = []
+    let mut substitutions: {i64: i64} = {:}
+    let mut vi: i64 = 0
+    while vi < def.variants_len {
+        let v = h.enum_variants[def.variants_start + vi]
+        let mut j: i64 = 0
+        if v.kind == ast.EnumVariantKind.Tuple {
+            while j < v.payload_len {
+                let ty = substitute_field(r, substitutions, h.variant_payload_tys[v.payload_start + j], args)
+                out.push(PayloadField { name: "field{j}", ty: ty, variant: vi })
+                j += 1
+            }
+        } else if v.kind == ast.EnumVariantKind.Struct {
+            while j < v.fields_len {
+                let field = h.variant_fields[v.fields_start + j]
+                let ty = substitute_field(r, substitutions, field.ty, args)
+                out.push(PayloadField { name: field.name, ty: ty, variant: vi })
+                j += 1
+            }
+        }
+        vi += 1
+    }
+    return out
+}
+
+// Enum, Optional and Result: u32 tag, then all variants from one offset aligned for the strictest field.
+fn tagged_object(r: mut LayoutResult, l: mut TypeLayout, payload: [PayloadField]) {
+    push_field(r, "tag", types.TY_U32, 16, 4, 4, -1)
+    l.tag_offset = 16
+    let mut payload_align: i64 = 1
+    for f in payload {
+        let (_, al) = slot(r.types, f.ty, r.target)
+        if al > payload_align { payload_align = al }
+    }
+    l.payload_offset = align_up(20, payload_align) ?? -1
+    let mut max_end = l.payload_offset
+    let mut variant: i64 = -1
+    let mut pos: i64 = 0
+    for f in payload {
+        if f.variant != variant {
+            variant = f.variant
+            pos = l.payload_offset
+        }
+        if pos >= 0 { pos = append_typed_field(r, f.name, f.ty, pos, variant) }
+        if pos > max_end { max_end = pos }
+    }
+    l.object_size = finalize_size(r, max_end, 8)
+}
+
+// Fills in the heap object behind a pointer slot. Scalars, Id and raw pointers have none.
+fn add_object(r: mut LayoutResult, l: mut TypeLayout, h: hir.HirProgram, index: NominalIndex) {
+    let entry = r.types.entries[l.ty]
+    match entry.tag {
+        types.TypeTag.Str => { add_header(r) buffer_object(r, l, entry) }
+        types.TypeTag.List => { add_header(r) buffer_object(r, l, entry) }
+        types.TypeTag.Map => { add_header(r) buffer_object(r, l, entry) }
+        types.TypeTag.Fn => {
+            add_header(r)
+            pointer_field(r, "code", 16)
+            push_field(r, "capture_count", types.TY_U64, 24, 8, 8, -1)
+            pointer_field(r, "captures", 32)
+            l.object_size = 40
+        }
+        types.TypeTag.Tuple => {
+            add_header(r)
+            let mut pos: i64 = 16
+            let mut j: i64 = 0
+            while j < entry.args_len and pos >= 0 {
+                pos = append_typed_field(r, "field{j}", r.types.type_args[entry.args_start + j], pos, -1)
+                j += 1
+            }
+            l.object_size = finalize_size(r, pos, 8)
+        }
+        types.TypeTag.Option => {
+            add_header(r)
+            tagged_object(r, l, [PayloadField { name: "some", ty: entry.arg0, variant: 1 }])
+        }
+        types.TypeTag.Result => {
+            add_header(r)
+            tagged_object(r, l, [PayloadField { name: "ok", ty: entry.arg0, variant: 0 }, PayloadField { name: "err", ty: entry.arg1, variant: 1 }])
+        }
+        types.TypeTag.Struct => {
+            if entry.name == "std.arena.Pool" {
+                add_header(r)
+                push_field(r, "pool_id", types.TY_U64, 16, 8, 8, -1)
+                push_field(r, "length", types.TY_U64, 24, 8, 8, -1)
+                push_field(r, "capacity", types.TY_U64, 32, 8, 8, -1)
+                pointer_field(r, "slots", 40)
+                l.object_size = 48
+            } else {
+                match index.structs.get(entry.name) {
+                    Some(sid) => { add_header(r) record_object(r, l, h, h.structs[sid]) }
+                    none => { r.errors.push("Record '{entry.name}' has no declaration to lay out.") }
+                }
+            }
+        }
+        types.TypeTag.Enum => {
+            match index.enums.get(entry.name) {
+                Some(eid) => {
+                    add_header(r)
+                    let payload = enum_payload(r, h, h.enums[eid], types.type_args_of(r.types, l.ty))
+                    tagged_object(r, l, payload)
+                }
+                none => { r.errors.push("Enum '{entry.name}' has no declaration to lay out.") }
+            }
+        }
+        _ => { return }
+    }
+    l.object_align = 8
+}
+
+pub fn compute(h: hir.HirProgram, target: Target) -> LayoutResult {
+    return compute_selected(h, target, [])
+}
+
+// Computes slots for all concrete types and objects for all types of the checked program. Nominal types that
+// appear only through substitution get an object when `selected` names them, so recursion stays finite.
+pub fn compute_selected(h: hir.HirProgram, target: Target, selected: [i64]) -> LayoutResult {
+    let mut r = LayoutResult { target: target, types: h.types, layouts: [], closures: [], fields: [], errors: [], unsupported_names: {:} }
+    if (target.name != "x86_64-linux" and target.name != "x86_64-windows") or target.pointer_size != 8 or target.pointer_align != 8 {
+        r.errors.push("Layout target '{target.name}' is not supported.")
+        return r
+    }
+    let mut index = NominalIndex { structs: {:}, enums: {:} }
+    for def in h.structs {
+        // Library records with declared fields are ordinary records; the other built-ins are opaque.
+        if def.module_id >= 0 or (def.fields_len > 0 and def.canonical_name != "std.arena.Id") {
+            index.structs[def.canonical_name] = def.id
+        } else if def.canonical_name != "std.arena.Id" and def.canonical_name != "std.arena.Pool" and def.canonical_name != "ffi.Ptr" {
+            r.unsupported_names[def.canonical_name] = true
+        }
+    }
+    for def in h.enums { index.enums[def.canonical_name] = def.id }
+    let required = collect_required(h)
+    let mut requested: {i64: bool} = {:}
+    for id in selected { requested[id] = false }
+    add_closure_layouts(r, h)
+    let roots = h.types.entries.len
+    let mut id: i64 = 0
+    // Substitution appends types while the loop runs; they are visited as well.
+    while id < r.types.entries.len {
+        let entry = r.types.entries[id]
+        let (size, alignment) = slot(r.types, id, target)
+        if r.unsupported_names.contains(entry.name) {
+            if required.contains(id) { r.errors.push("Layout of type '{types.type_display(r.types, id)}' is not supported.") }
+        } else if size > 0 and not types.type_contains_param(r.types, id) and not types.type_contains_error(r.types, id) {
+            let mut l = empty_layout(id, size, alignment, r.fields.len)
+            let nominal = (entry.tag == types.TypeTag.Struct and entry.name != "std.arena.Pool") or entry.tag == types.TypeTag.Enum
+            if entry.name == "std.arena.Id" and entry.tag == types.TypeTag.Struct {
+                push_field(r, "pool_id", types.TY_U64, 0, 8, 8, -1)
+                push_field(r, "index", types.TY_U32, 8, 4, 4, -1)
+                push_field(r, "generation", types.TY_U32, 12, 4, 4, -1)
+            } else if entry.name == "ffi.Ptr" and entry.tag == types.TypeTag.Struct {
+                l.object_size = 0
+            } else if nominal and id >= roots and not requested.contains(id) {
+                l.object_size = -1
+            } else {
+                add_object(r, l, h, index)
+            }
+            if requested.contains(id) { requested[id] = true }
+            l.fields_len = r.fields.len - l.fields_start
+            r.layouts.push(l)
+        }
+        id += 1
+    }
+    for wanted in selected {
+        if not (requested.get(wanted) ?? false) { r.errors.push("Requested type ID {wanted} has no concrete layout.") }
+    }
+    return r
+}
+
+pub fn dump(r: LayoutResult) -> str {
+    let mut lines: [str] = []
+    lines.push("target {r.target.name} pointer_size={r.target.pointer_size} pointer_align={r.target.pointer_align}")
+    for l in r.layouts {
+        let name = types.type_display(r.types, l.ty)
+        lines.push("type {l.ty} {name} size={l.size} align={l.align} object_size={l.object_size} object_align={l.object_align} stride={l.stride} element={l.element_ty} entry_size={l.entry_size} entry_align={l.entry_align} tag={l.tag_offset} payload={l.payload_offset}")
+        let mut i: i64 = 0
+        while i < l.fields_len {
+            let f = r.fields[l.fields_start + i]
+            lines.push("field {l.ty} {f.variant} {f.name} offset={f.offset} size={f.size} align={f.align} type={f.ty}")
+            i += 1
+        }
+    }
+    for c in r.closures {
+        lines.push("closure {c.expr_id} {c.instance_id} size={c.size} align={c.align} captures={c.fields_len}")
+        let mut i: i64 = 0
+        while i < c.fields_len {
+            let f = r.fields[c.fields_start + i]
+            lines.push("capture {c.expr_id} {c.instance_id} {i} {f.name} offset={f.offset} size={f.size} align={f.align} type={f.ty}")
+            i += 1
+        }
+    }
+    return lines.join("\n")
+}
+
+test "layout arithmetic detects invalid alignment and overflow" {
+    assert align_up(17, 8) == Some(24)
+    assert align_up(16, 8) == Some(16)
+    assert align_up(1, 0) == none
+    assert checked_add(9223372036854775807, 1) == none
+    assert align_up(9223372036854775807, 8) == none
+}
+
+
+fn test_layout_by_name(r: LayoutResult, name: str) -> TypeLayout? {
+    for item in r.layouts {
+        if types.type_display(r.types, item.ty) == name { return Some(item) }
+    }
+    return none
+}
+
+test "target slots records recursion tagged objects and generics" {
+    let src = "struct Box<T> \{ a: u8, b: T \}\n"
+        + "struct Node \{ next: [Node], value: i64 \}\n"
+        + "enum E \{ Empty, Byte(u8), Pair \{ a: u8, b: i64 \} \}\n"
+        + "fn use_types(x: Box<i64>, n: Node, e: E, a: u8?, b: Id<i64>, c: [Id<i64>]) \{\}\n"
+        + "fn main() \{\}\n"
+    let checked = check.check_source(source.source_new(0, "layout.avo", src))
+    assert checked.diagnostics.is_empty()
+    let linux = compute(checked.hir, target_from_name("x86_64-linux") ?? Target { name: "", pointer_size: 0, pointer_align: 0 })
+    let windows = compute(checked.hir, target_from_name("x86_64-windows") ?? Target { name: "", pointer_size: 0, pointer_align: 0 })
+    assert linux.errors.is_empty()
+    assert windows.errors.is_empty()
+    let b = test_layout_by_name(linux, "Box<i64>") ?? linux.layouts[0]
+    assert b.size == 8 and b.object_size == 32
+    let a = linux.fields[b.fields_start + 3]
+    let v = linux.fields[b.fields_start + 4]
+    assert a.offset == 16 and v.offset == 24
+    let n = test_layout_by_name(linux, "Node") ?? linux.layouts[0]
+    assert n.object_size == 32
+    let e = test_layout_by_name(linux, "E") ?? linux.layouts[0]
+    assert e.tag_offset == 16 and e.payload_offset == 24 and e.object_size == 40
+    let o = test_layout_by_name(linux, "u8?") ?? linux.layouts[0]
+    assert o.payload_offset == 20 and o.object_size == 24
+    let id = test_layout_by_name(linux, "std.arena.Id<i64>") ?? linux.layouts[0]
+    assert id.size == 16 and id.align == 8 and id.fields_len == 3
+    let ids = test_layout_by_name(linux, "[std.arena.Id<i64>]") ?? linux.layouts[0]
+    assert ids.stride == 16
+    let bw = test_layout_by_name(windows, "Box<i64>") ?? windows.layouts[0]
+    assert bw.object_size == b.object_size and bw.align == b.align
+    assert target_from_name("wasm32") == none
+    let invalid = compute(checked.hir, Target { name: "x86_64-linux", pointer_size: 4, pointer_align: 4 })
+    assert not invalid.errors.is_empty()
+}
+
+test "generic parameter indexes are not type graph edges" {
+    let src = "fn f<A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,P,Q,R,S,T>(x: T) \{\}\nfn main() \{\}\n"
+    let checked = check.check_source(source.source_new(0, "many_generics.avo", src))
+    assert checked.diagnostics.is_empty()
+    let target = target_from_name("x86_64-linux") ?? Target { name: "", pointer_size: 0, pointer_align: 0 }
+    let r = compute(checked.hir, target)
+    assert r.errors.is_empty()
+}
+
+test "synthetic recursive nominal layouts can be requested without infinite expansion" {
+    let src = "struct Grow<T> \{ children: [Grow<[T]>] \}\nfn f(x: Grow<i64>) \{\}\nfn main() \{\}\n"
+    let checked = check.check_source(source.source_new(0, "grow.avo", src))
+    assert checked.diagnostics.is_empty()
+    let target = target_from_name("x86_64-linux") ?? Target { name: "", pointer_size: 0, pointer_align: 0 }
+    let initial = compute(checked.hir, target)
+    assert initial.errors.is_empty()
+    let one = test_layout_by_name(initial, "Grow<[i64]>") ?? initial.layouts[0]
+    assert one.object_size == -1
+    let first = compute_selected(checked.hir, target, [one.ty])
+    assert first.errors.is_empty()
+    let realized = test_layout_by_name(first, "Grow<[i64]>") ?? first.layouts[0]
+    assert realized.object_size == 24
+    let two = test_layout_by_name(first, "Grow<[[i64]]>") ?? first.layouts[0]
+    assert two.object_size == -1
+    let second = compute_selected(checked.hir, target, [one.ty, two.ty])
+    assert second.errors.is_empty()
+    let realized_two = test_layout_by_name(second, "Grow<[[i64]]>") ?? second.layouts[0]
+    assert realized_two.object_size == 24
+    let bad = compute_selected(checked.hir, target, [999999])
+    assert not bad.errors.is_empty()
+}
+
+test "capture environment respects alignment and generic instantiation" {
+    let src = "fn make(a: u8, b: i64) -> fn() -> i64 \{ return || i64(a) + b \}\n"
+        + "fn generic<T>(x: T) -> fn() -> T \{ return || x \}\n"
+        + "fn main() \{ let a = generic(u8(4)) let b = generic(i64(6)) let c = make(u8(1), 2) \}\n"
+    let checked = check.check_source(source.source_new(0, "captures.avo", src))
+    assert checked.diagnostics.is_empty()
+    let target = target_from_name("x86_64-linux") ?? Target { name: "", pointer_size: 0, pointer_align: 0 }
+    let r = compute(checked.hir, target)
+    assert r.errors.is_empty()
+    let mut pair = false
+    let mut byte = false
+    let mut word = false
+    for c in r.closures {
+        if c.fields_len == 2 {
+            let a = r.fields[c.fields_start]
+            let b = r.fields[c.fields_start + 1]
+            if c.size == 16 and c.align == 8 and a.offset == 0 and b.offset == 8 { pair = true }
+        }
+        if c.instance_id >= 0 and c.fields_len == 1 {
+            if c.size == 1 and c.align == 1 { byte = true }
+            if c.size == 8 and c.align == 8 { word = true }
+        }
+    }
+    assert pair and byte and word
+}
+
+test "map entries include aligned key and value storage" {
+    let src = "fn f(a: \{bool: u8\}, b: \{i64: Id<i64>\}) \{\}\nfn main() \{\}\n"
+    let checked = check.check_source(source.source_new(0, "maps.avo", src))
+    assert checked.diagnostics.is_empty()
+    let target = target_from_name("x86_64-linux") ?? Target { name: "", pointer_size: 0, pointer_align: 0 }
+    let r = compute(checked.hir, target)
+    assert r.errors.is_empty()
+    let a = test_layout_by_name(r, "\{bool: u8\}") ?? r.layouts[0]
+    assert a.entry_size == 16 and a.entry_align == 8
+    let ak = r.fields[a.fields_start + 8]
+    let av = r.fields[a.fields_start + 9]
+    assert ak.name == "key" and ak.offset == 9
+    assert av.name == "value" and av.offset == 10
+    let b = test_layout_by_name(r, "\{i64: std.arena.Id<i64>\}") ?? r.layouts[0]
+    assert b.entry_size == 40 and b.entry_align == 8
+    let bv = r.fields[b.fields_start + 9]
+    assert bv.offset == 24 and bv.size == 16
+}
+
+test "library records use the record layout and opaque built-ins are named in the error" {
+    let target = target_from_name("x86_64-linux") ?? Target { name: "", pointer_size: 0, pointer_align: 0 }
+    let good = check.check_source(source.source_new(0, "std_records.avo", "fn f(e: Result<u8, IoError>) \{\}\nfn main() \{\}\n"))
+    assert good.diagnostics.is_empty()
+    let r = compute(good.hir, target)
+    assert r.errors.is_empty()
+    let io_error = test_layout_by_name(r, "std.io.IoError") ?? r.layouts[0]
+    assert io_error.object_size == 24
+    assert r.fields[io_error.fields_start + 3].name == "message"
+    let bad = check.check_source(source.source_new(0, "opaque.avo", "fn f(scope: TaskScope) \{\}\nfn main() \{\}\n"))
+    let rejected = compute(bad.hir, target)
+    assert rejected.errors.len == 1 and rejected.errors[0] == "Layout of type 'TaskScope' is not supported."
+}
+
+test "variant payloads start at the strictest alignment of all variants" {
+    let src = "enum P \{ Empty, Narrow(u8, u16), Wide \{ a: bool, b: Id<i64>, c: u8 \} \}\nfn f(p: P, u: ()?, n: (u16?)?) \{\}\nfn main() \{\}\n"
+    let checked = check.check_source(source.source_new(0, "payload.avo", src))
+    assert checked.diagnostics.is_empty()
+    let r = compute(checked.hir, target_from_name("x86_64-windows") ?? Target { name: "", pointer_size: 0, pointer_align: 0 })
+    assert r.errors.is_empty()
+    let p = test_layout_by_name(r, "P") ?? r.layouts[0]
+    // Fields after the header and tag: Narrow at 24 and 26, Wide at 24, 32 and 48.
+    assert p.tag_offset == 16 and p.payload_offset == 24 and p.object_size == 56
+    assert r.fields[p.fields_start + 5].offset == 26 and r.fields[p.fields_start + 5].variant == 1
+    assert r.fields[p.fields_start + 8].offset == 48 and r.fields[p.fields_start + 8].variant == 2
+    let u = test_layout_by_name(r, "()?") ?? r.layouts[0]
+    assert u.payload_offset == 20 and u.object_size == 24
+    let n = test_layout_by_name(r, "u16??") ?? r.layouts[0]
+    assert n.payload_offset == 24 and n.object_size == 32
+}

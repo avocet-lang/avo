@@ -21,7 +21,7 @@
 
 ## 진행 현황
 
-Week 04–14를 완료했고 Phase 1과 Phase 2, Phase 3의 소유권 분류·이동 분석(Week 11), 빌림·생명주기·스코프 마커·해제 계획(Week 12), 별칭 충돌(`E2041`)·공유 값 유일성 분석(Week 13), 명시적 RC(`Dup`/`Drop`)·COW(`MakeUnique`) MIR 삽입 패스·경로별 소유권 균형 검증기·RC 검사 인터프리터 모드(Week 14)를 마쳤습니다. 근거는 [개발 로그](logs/), [RC·COW 변환 계약 및 구현](design/rc-cow.md), [Phase 1 점검 보고서](design/type-phase-report.md), [Phase 2 점검 보고서](design/value-phase-report.md), [빌림과 생명주기](design/borrow-and-lifetime.md), [별칭과 공유](design/aliasing-and-sharing.md)에 있습니다. Week 15의 탈출·클로저·스레드 경계 작업과 잔여 검증 범위는 [탈출과 스레드 경계](design/escape-and-threads.md) 및 [소유권 단계 보고서](design/ownership-phase-report.md)에 정리했습니다. 검증 근거와 미완 사항은 [Week 15 개발 로그](logs/weeklog-15.md)에 기록했습니다. Week 07부터는 Linux 호스트에서 작업하므로 Windows 결과는 검증하지 못했으며, Windows에서 다시 실행해야 합니다. 이후 기간은 계속 재산정 상태로 둡니다.
+Week 04–14를 완료했고 Phase 1과 Phase 2, Phase 3의 소유권 분류·이동 분석(Week 11), 빌림·생명주기·스코프 마커·해제 계획(Week 12), 별칭 충돌(`E2041`)·공유 값 유일성 분석(Week 13), 명시적 RC(`Dup`/`Drop`)·COW(`MakeUnique`) MIR 삽입 패스·경로별 소유권 균형 검증기·RC 검사 인터프리터 모드(Week 14)를 마쳤습니다. 근거는 [개발 로그](logs/), [RC·COW 변환 계약 및 구현](design/rc-cow.md), [Phase 1 점검 보고서](design/type-phase-report.md), [Phase 2 점검 보고서](design/value-phase-report.md), [빌림과 생명주기](design/borrow-and-lifetime.md), [별칭과 공유](design/aliasing-and-sharing.md)에 있습니다. Week 15의 탈출·클로저·스레드 경계 작업과 잔여 검증 범위는 [탈출과 스레드 경계](design/escape-and-threads.md) 및 [소유권 단계 보고서](design/ownership-phase-report.md)에 정리했습니다. 검증 근거와 미완 사항은 [Week 15 개발 로그](logs/weeklog-15.md)에 기록했습니다. Week 16에서는 [RFC-0002](rfcs/0002-value-layout.md)의 대상별 값·객체 배치 계산과 C 정적 단언 검증을 마쳤습니다. 검증 범위는 [값 레이아웃 설계](design/value-layout.md)와 [Week 16 개발 로그](logs/weeklog-16.md)에 있습니다. Week 07부터는 Linux 호스트에서 작업하므로 Windows 결과는 검증하지 못했으며, Windows에서 다시 실행해야 합니다. 이후 기간은 계속 재산정 상태로 둡니다.
 
 ## 부트스트랩 마일스톤
 

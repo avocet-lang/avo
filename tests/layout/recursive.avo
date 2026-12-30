@@ -1,0 +1,3 @@
+struct Grow<T> { children: [Grow<[T]>] }
+fn f(x: Grow<i64>) {}
+fn main() {}

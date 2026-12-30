@@ -1,0 +1,2 @@
+fn f(scope: TaskScope) {}
+fn main() {}

@@ -1,0 +1,10 @@
+fn create(x: u8, y: i64) -> fn() -> i64 { return || i64(x) + y }
+fn generic<T>(x: T) -> fn() -> T { return || x }
+fn main() {
+    let f = create(u8(3), 100)
+    let a = generic(u8(4))
+    let b = generic(i64(6))
+    assert f() == 103
+    assert a() == u8(4)
+    assert b() == 6
+}

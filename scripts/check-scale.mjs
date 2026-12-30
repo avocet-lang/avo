@@ -74,6 +74,12 @@ const AXES = {
   own_branch_joins: [1000, (n) => `fn g(c: bool) -> str {\n    let mut acc = "init"\n${rep(n, (i) => `    let t${i} = "v${i}"\n    if c { acc = t${i} } else { acc = "alt" }`)}\n    return acc\n}${MAIN}`],
   own_loop_reinit: [500, (n) => `fn g(k: i64) -> str {\n    let mut s = "s"\n    let mut i: i64 = 0\n${rep(n, (i) => `    while i < ${i} { let t = s\n s = t + "x"\n i += 1 }`)}\n    return s\n}${MAIN}`],
   own_mut_params: [1500, (n) => `fn swap_in(dst: mut [str], src: [str]) -> i64 {\n    let prev = dst\n    dst = src\n    return prev.len\n}\nfn g() -> i64 {\n    let mut a = ["x"]\n    let mut total: i64 = 0\n${rep(n, (i) => `    total += swap_in(a, ["v${i}"])`)}\n    return total\n}${MAIN}`],
+  layout_map_entries: [500, (n) => rep(n, (i) => `struct M${i} { v: i64 }\nfn map${i}(x: {str: M${i}}) {}`) + MAIN],
+  layout_closure_envs: [500, (n) => rep(n, (i) => `fn cb${i}(s: str, x: i64) -> fn() -> i64 { return || s.len + x }`) + MAIN],
+  layout_generic_envs: [400, (n) => `fn cb<T>(x: T) -> fn() -> T { return || x }\n` + rep(n, (i) => `struct G${i} { v: i64 }\nfn f${i}(x: G${i}) { let y = cb(x) }`) + MAIN],
+  layout_records: [1000, (n) => rep(n, (i) => `struct S${i} { a: u8, b: i64, c: [i32] }`) + MAIN],
+  layout_generic: [500, (n) => `struct Box<T> { a: u8, pair: (T, i64) }\n` + rep(n, (i) => `struct T${i} { v: i64 }\nfn f${i}(x: Box<T${i}>) {}`) + MAIN],
+  layout_variants: [1000, (n) => `enum E {\n${rep(n, (i) => ` V${i}(u8, i64)`)}\n}` + MAIN],
   structs: [1500, (n) => rep(n, (i) => `struct S${i} { a: i64, b: str }\nfn m${i}() -> S${i} { return S${i} { a: 1, b: "x" } }`) + MAIN],
   struct_fields: [3000, (n) => `struct S {\n${rep(n, (i) => ` f${i}: i64,`)}\n}\nfn mk() -> S { return S { ${rep(n, (i) => `f${i}: ${i}`, ", ")} } }\n` +
     `fn g(s: S) {\n${rep(n, (i) => ` let v${i} = s.f${i}`)}\n}` + MAIN],
@@ -124,8 +130,14 @@ const AXES = {
 
 // Axes that must be rejected. The others must pass, or stop only at lowering that is not written yet.
 const REJECTED = { nested_scope_diagnostics: "E2044", nested_capture_reports: "E", scope_callable_instances: "E2044", scope_callable_fields: "E2044", task_capture_checks: "E4017", task_scope_checks: "E4017", recursive_type: "E4001", type_errors: "E4001", name_errors: "E4002", syntax_errors: "E102" };
-const MUST_SUCCEED = new Set(["many_nested_escape_stores", "nested_escape_stores", "closure_values", "escape_flow", "exit_cleanup_product", "nested_mut_reborrow", "nested_scopes", "early_returns", "nested_loop_returns", "call_borrow_regions", "many_borrowed_args", "disjoint_mut_borrows", "many_mut_places", "shared_mutations", "cross_block_move_share", "scope_release_edges", "loop_move_reassign", "loop_return_fixed_live", "loop_live_fixed_returns", "branch_chain_moves", "rc_dup_drop_chain", "rc_cow_mutations", "rc_branch_asymmetric_drops", "rc_loop_cow_snapshots"]);
+const MUST_SUCCEED = new Set(["layout_map_entries", "layout_closure_envs", "layout_generic_envs", "layout_records", "layout_generic", "layout_variants", "many_nested_escape_stores", "nested_escape_stores", "closure_values", "escape_flow", "exit_cleanup_product", "nested_mut_reborrow", "nested_scopes", "early_returns", "nested_loop_returns", "call_borrow_regions", "many_borrowed_args", "disjoint_mut_borrows", "many_mut_places", "shared_mutations", "cross_block_move_share", "scope_release_edges", "loop_move_reassign", "loop_return_fixed_live", "loop_live_fixed_returns", "branch_chain_moves", "rc_dup_drop_chain", "rc_cow_mutations", "rc_branch_asymmetric_drops", "rc_loop_cow_snapshots"]);
 const MULTI_COMMANDS = {
+  layout_map_entries: ["layout"],
+  layout_closure_envs: ["layout"],
+  layout_generic_envs: ["layout"],
+  layout_records: ["layout"],
+  layout_generic: ["layout"],
+  layout_variants: ["layout"],
   closure_values: ["rc", "escape"],
   escape_flow: ["escape"],
   exit_cleanup_product: ["mir", "own", "rc"],
@@ -150,7 +162,7 @@ function writeAxis(root, axis, n) {
 }
 
 function runOnce(ctx, file, command) {
-  const args = [command, toTargetPath(ctx, file)];
+  const args = command === "layout" ? [command, toTargetPath(ctx, file), "--target", "x86_64-linux"] : [command, toTargetPath(ctx, file)];
   const cmd = ctx.useWsl
     ? ["wsl.exe", ["-e", "bash", "-c", 'ulimit -v 8000000; exec "$@"', "_", ctx.targetAvo, ...args]]
     : ctx.targetLinux ? ["bash", ["-c", 'ulimit -v 8000000; exec "$@"', "_", ctx.targetAvo, ...args]] : [ctx.targetAvo, args];

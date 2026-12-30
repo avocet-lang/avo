@@ -20,6 +20,7 @@ use own_borrow
 use own_rc
 use own_rc_verify
 use own_escape
+use layout
 use own_test
 use interp
 use check
@@ -477,8 +478,36 @@ pub fn run_interp_file(path: str, run_tests: bool, run_own: bool, run_rc: bool) 
     return 0
 }
 
+pub fn run_layout_file(path: str, target_name: str, selected: [i64]) -> i32 {
+    let target = match layout.target_from_name(target_name) {
+        Some(t) => t
+        none => { io.eprintln("error: unsupported layout target '{target_name}'") return 2 }
+    }
+    let checked = match check.check_file(path) {
+        Ok(r) => r
+        Err(err) => { io.eprintln("error: failed to read '{path}': {err}") return 2 }
+    }
+    if not checked.diagnostics.is_empty() {
+        io.eprintln(diag.diag_render_all_files(checked.hir.sources, checked.diagnostics))
+    }
+    if diag.diag_has_errors(checked.diagnostics) { return 1 }
+    if not checked.verify_errors.is_empty() {
+        for error in checked.verify_errors { io.eprintln("hir-verify error: {error}") }
+        return 1
+    }
+    let result = layout.compute_selected(checked.hir, target, selected)
+    if not result.errors.is_empty() {
+        let mut ds: [diag.Diagnostic] = []
+        for error in result.errors { ds.push(diag.diag_error("E4017", error, source.span_point(0, 0), "unsupported layout")) }
+        io.eprintln(diag.diag_render_all_files(checked.hir.sources, ds))
+        return 1
+    }
+    println(layout.dump(result))
+    return 0
+}
+
 fn print_usage() {
-    io.eprintln("usage: avo <lex|parse|check|hir|mir|own|rc|escape|interp [--own|--rc] [--test]> <file>")
+    io.eprintln("usage: avo <lex|parse|check|hir|mir|own|rc|escape|layout|interp [--own|--rc] [--test]> <file>")
 }
 
 pub fn main() -> i32 {
@@ -531,6 +560,25 @@ pub fn main() -> i32 {
     if cmd == "escape" {
         if args.len != 3 { io.eprintln("usage: avo escape <file>") return 2 }
         return run_escape_file(args[2])
+    }
+    if cmd == "layout" {
+        if args.len < 5 or args[3] != "--target" {
+            io.eprintln("usage: avo layout <file> --target <x86_64-linux|x86_64-windows> [--type <id>]...")
+            return 2
+        }
+        let mut selected: [i64] = []
+        let mut i: i64 = 5
+        while i < args.len {
+            if args[i] != "--type" or i + 1 >= args.len { io.eprintln("error: expected --type <id>") return 2 }
+            let id = match args[i + 1].parse_int() {
+                Some(n) => n
+                none => { io.eprintln("error: invalid type id") return 2 }
+            }
+            if id < 0 { io.eprintln("error: invalid type id") return 2 }
+            selected.push(id)
+            i += 2
+        }
+        return run_layout_file(args[2], args[4], selected)
     }
     if cmd == "interp" {
         let mut run_tests = false

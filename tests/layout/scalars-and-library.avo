@@ -1,0 +1,14 @@
+struct Units { a: (), b: u8, c: (), d: i16 }
+struct Empty {}
+struct Box<T> { a: u8, b: T }
+enum Wide { A(u8, (), i64), B { x: bool, y: f32, z: u8 }, C, D(Id<Units>, u8) }
+fn inner<T>(x: T) -> i64 {
+    let b = Box { a: 1, b: x }
+    let o = Some(b)
+    return i64(b.a)
+}
+fn outer<U>(y: U) -> i64 { return inner((y, true)) }
+fn nested(a: (i64?)?, b: [()], c: Result<(), str>, d: {str: [Id<Units>]}, e: Wide, f: Empty, g: [[u8?]], h: Units) {}
+fn scalars(a: (bool, f32, u16, f64), b: Result<u8, i8>, c: {bool: i32}?) {}
+fn library(e: Result<u8, IoError>, p: ffi.Ptr<u8>?) {}
+fn main() { println("{inner(5)} {outer(u8(3))}") }
