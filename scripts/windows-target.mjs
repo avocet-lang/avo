@@ -180,12 +180,12 @@ export function createWindowsTarget(dir, at) {
       const translated = await runBatch(ctx, units.map((u) => ({
         bin: "clang",
         args: ["--target=x86_64-pc-windows-gnu", ...u.flags, "-ffreestanding", "-fno-asynchronous-unwind-tables", `-I${at("windows")}`, "-S", path.isAbsolute(u.source) ? u.source : at(u.source), "-o", at(`${u.object}.win.s`)],
-        timeoutMs: 120000,
+        timeoutMs: 300000,
       })));
       const bad = translated.find((r) => r.code !== 0);
       if (bad) return bad.stderr || "clang failed";
       for (const u of units) writeFileSync(path.join(dir, `${u.object}.s`), elfAssembly(readFileSync(path.join(dir, `${u.object}.win.s`), "utf8"), known));
-      const built = await runBatch(ctx, units.map((u) => ({ bin: "clang", args: ["-c", at(`${u.object}.s`), "-o", at(`${u.object}.o`)], timeoutMs: 60000 })));
+      const built = await runBatch(ctx, units.map((u) => ({ bin: "clang", args: ["-c", at(`${u.object}.s`), "-o", at(`${u.object}.o`)], timeoutMs: 300000 })));
       return (built.find((r) => r.code !== 0) || { stderr: "" }).stderr;
     },
   };

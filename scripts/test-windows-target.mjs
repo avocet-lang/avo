@@ -50,11 +50,13 @@ async function main() {
       ...[path.join(repoRoot, "tests", "traps"), path.join(ctx.testsRoot, "fail_runtime")].flatMap((d) => collectAvoFiles(d)).map((file) => ({ file, mode: ["--test"] })),
       // The programs that call C, with their library as code for Windows as well.
       ...collectFfiPrograms().map((p) => ({ ...p, mode: p.isTest ? ["--test"] : [], isFfi: true })),
-    ].map((p, i) => ({ ...p, name: `p${i}`, label: path.relative(repoRoot, p.file) }));
+      // Avo itself, with all its tests. Optimizing it takes a minute.
+      { file: repoRoot, mode: ["--test"], isFolder: true, flags: ["-O0"] },
+    ].map((p, i) => ({ ...p, name: `p${i}`, label: path.relative(repoRoot, p.file) || "Avo" }));
     const target = createWindowsTarget(dir, at);
     const [ran, problem] = await Promise.all([
       runBatch(ctx, [
-        ...programs.map((p) => ({ bin: ctx.targetAvo, args: ["interp", "--rc", ...p.mode, p.file], timeoutMs: 120000 })),
+        ...programs.map((p) => p.isFolder ? { bin: "true", args: [] } : ({ bin: ctx.targetAvo, args: ["interp", "--rc", ...p.mode, p.file], timeoutMs: 120000 })),
         { bin: "gcc", args: ["-std=c11", "-O1", "-w", include, "-c", at("bridge.c"), "-o", at("bridge.o")] },
         { bin: "gcc", args: ["-std=c11", "-O1", "-c", at("start.c"), "-o", at("start.o")] },
         { bin: "gcc", args: ["-std=c11", "-O1", "-w", include, ...hidden.map((n) => `-D${n}=host_${n}`), "-c", path.join(runtime, "avo_os_posix.c"), "-o", at("system.o")] },
@@ -72,7 +74,7 @@ async function main() {
     if (problem) failures.push(`the runtime does not compile for Windows: ${problem.slice(0, 1500)}`);
     if (failures.length) return;
 
-    programs.forEach((p, i) => { p.expected = ran[i]; p.byPinned = /MIR interpreter does not support/.test(ran[i].stderr); });
+    programs.forEach((p, i) => { p.expected = ran[i]; p.byPinned = p.isFolder || /MIR interpreter does not support/.test(ran[i].stderr); });
     for (const p of programs) if (p.output !== undefined) { p.byPinned = true; p.expected = { code: 0, stdout: p.output, stderr: "" }; }
     const direct = programs.filter((p) => p.byPinned && p.output === undefined);
     const pinned = await runBatch(ctx, direct.map((p) => ({ bin: ctx.targetAvocet, args: [p.mode.length ? "test" : "run", p.file, ...(p.isFfi ? ["-L", dir] : [])], timeoutMs: 120000 })));
@@ -80,7 +82,7 @@ async function main() {
     const emitted = await runBatch(ctx, programs.map((p) => ({ bin: ctx.targetAvo, args: ["build", ...p.mode, p.file, "--emit-c", at(`${p.name}.c`)], timeoutMs: 60000 })));
     emitted.forEach((r, i) => { if (r.code !== 0) failures.push(`${programs[i].label}: not translated: ${r.stderr.slice(0, 300)}`); });
     if (failures.length) return;
-    const bad = await target.compile(ctx, programs.map((p) => ({ source: `${p.name}.c`, object: p.name, flags: [...TARGET, include, "-DAVO_RT_CHECK"] })), bridge.names);
+    const bad = await target.compile(ctx, programs.map((p) => ({ source: `${p.name}.c`, object: p.name, flags: [...TARGET, include, "-DAVO_RT_CHECK", ...(p.flags || [])] })), bridge.names);
     if (bad) { failures.push(`a program does not compile for Windows: ${bad.slice(0, 1500)}`); return; }
 
     const host = [at("start.o"), at("bridge.o"), at("system.o"), "-lm", "-no-pie", "-z", "noexecstack"];

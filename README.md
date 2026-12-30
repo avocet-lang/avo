@@ -88,6 +88,7 @@ node scripts/test-runtime.mjs --no-build      # C 런타임 시험(GCC·clang, �
 node scripts/check-release.mjs --no-build     # 값 기술자 표를 런타임과 컴파일해 중첩·부분 값 해제 검증
 node scripts/check-layout.mjs --no-build --sanitize # Linux ASan/UBSan 실행 (LSan 제외)
 node scripts/env-info.mjs --no-build          # 도구와 입력의 버전·해시 출력 (--write: docs/reports/에 기록)
+node scripts/bootstrap.mjs                    # 기준 컴파일러로 Avo를 빌드하고 기준선 비교와 모든 시험을 실행, 결과 기록 (약 2분)
 node scripts/bootstrap-env.mjs --no-build     # 부트스트랩 입력이 고정한 것과 같은지 검사 (--write: docs/reports/에 기록)
 ```
 

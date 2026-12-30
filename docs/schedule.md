@@ -21,7 +21,7 @@
 
 ## 진행 현황
 
-Week 04–29의 작업을 Linux에서 마쳤습니다. Windows 호스트에서 확인해야 하는 W26-03, W28-03, W29-04는 열려 있습니다. 주차마다의 검증 결과와 미완 사항은 [개발 로그](logs/)에 있습니다.
+Week 04–30의 작업을 Linux에서 마쳤습니다. Windows 호스트에서 확인해야 하는 W26-03, W28-03, W29-04, W30-03은 열려 있습니다. 주차마다의 검증 결과와 미완 사항은 [개발 로그](logs/)에 있습니다.
 
 | 주차 | 결과 | 문서 |
 | --- | --- | --- |
@@ -38,6 +38,7 @@ Week 04–29의 작업을 Linux에서 마쳤습니다. Windows 호스트에서 �
 | 27 | 백엔드의 입력·출력·실패 규칙, `std.json`·`url`·`mime`, 기준 저장소의 프로그램 전체 비교 | [백엔드 인터페이스](design/backend-interface.md), [백엔드 비교](reports/backend-equivalence.md) |
 | 28 | C 헤더 읽기, C 함수·구조체·콜백·고정, 라이브러리 옵션 | [RFC-0008](rfcs/0008-ffi.md), [상호운용 단계 보고서](design/interop-phase-report.md) |
 | 29 | 자기 빌드에 필요한 기능 목록과 남은 격차, 폴더의 테스트 실행, 부트스트랩 환경과 재현 절차 | [자기 빌드 범위](design/bootstrap-scope.md), [부트스트랩 환경](reports/bootstrap-environment.md) |
+| 30 | 기준 컴파일러로 빌드한 Avo의 기록, 기준선 비교, 전체 시험을 묶은 `bootstrap.mjs` | [1세대 보고서](reports/bootstrap-stage1.md) |
 
 Phase 4는 Week 23의 파일과 프로세스 정리 시험으로, Phase 5는 Week 24로, Phase 6은 Week 28로 Linux에서 끝났습니다. Phase 7의 실행 시 계약 검사는 Week 24에서 앞당겨 구현했습니다. 계약의 상속과 정적 검증은 Week 33–35에 남아 있습니다. Week 07부터는 Linux에서 작업해 Windows 결과를 검증하지 못했습니다. Windows에서 다시 실행해야 합니다. 이후 기간은 재산정 상태로 둡니다.
 

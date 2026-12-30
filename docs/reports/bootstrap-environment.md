@@ -73,20 +73,16 @@ CARGO_TARGET_DIR="$P/target-linux-opt" CARGO_PROFILE_DEV_OPT_LEVEL=2 CARGO_INCRE
 export AVOCET_RT_DIR="$P/target-linux-opt/debug" AVOCET_BIN="$P/target-linux-opt/debug/avocet"
 node scripts/bootstrap-env.mjs --no-build
 
-# 4. 1세대를 빌드하고 시험한다.
-"$AVOCET_BIN" build -o target-linux/debug/avo
-"$AVOCET_BIN" test
+# 4. 1세대를 빌드하고 기준선과 비교한 뒤 모든 시험을 실행한다.
+node scripts/bootstrap.mjs
 
 # 5. 2세대를 빌드하고 시험한다.
 mkdir -p target-linux/bootstrap
 target-linux/debug/avo build . -o target-linux/bootstrap/avo2
 target-linux/bootstrap/avo2 test
-
-# 6. 비교 시험을 2세대로 실행한다. 나머지 스크립트도 같은 방법으로 실행한다.
-AVO_BIN="$PWD/target-linux/bootstrap/avo2" node scripts/compare-check.mjs --no-build
 ```
 
-2세대 실행 파일은 자신의 폴더와 그 위 두 폴더에서 `runtime/`을 찾으므로 `target-linux/bootstrap/`에 둔다. 다른 곳에 두면 `AVO_HOME`을 지정한다.
+2세대 실행 파일은 자신의 폴더와 그 위 두 폴더에서 `runtime/`을 찾으므로 `target-linux/bootstrap/`에 둔다. 다른 곳에 두면 `AVO_HOME`을 지정한다. 비교 스크립트를 2세대로 실행하려면 `AVO_BIN`에 그 경로를 적는다.
 
 ### Windows
 
@@ -111,18 +107,13 @@ $env:AVOCET_RT_DIR = "$P/target-windows/debug"
 $env:AVOCET_BIN = "$P/target-windows/debug/avocet.exe"
 node scripts/bootstrap-env.mjs --no-build --write
 
-# 4. 1세대를 빌드하고 시험한다.
-& $env:AVOCET_BIN build -o target-windows/debug/avo.exe
-& $env:AVOCET_BIN test
+# 4. 1세대를 빌드하고 기준선과 비교한 뒤 모든 시험을 실행한다.
+node scripts/bootstrap.mjs
 
 # 5. 2세대를 빌드하고 시험한다.
-New-Item -ItemType Directory -Force target-windows/bootstrap | Out-Null
-target-windows/debug/avo.exe build . -o target-windows/bootstrap/avo2.exe
-target-windows/bootstrap/avo2.exe test
-
-# 6. 비교 시험을 2세대로 실행한다.
-$env:AVO_BIN = "$PWD/target-windows/bootstrap/avo2.exe"
-node scripts/compare-check.mjs --no-build
+New-Item -ItemType Directory -Force target/bootstrap | Out-Null
+target/debug/avo.exe build . -o target/bootstrap/avo2.exe
+target/bootstrap/avo2.exe test
 ```
 
 MSVC의 `cl`은 쓸 수 없다. Windows에 달린 가정은 [링크 노트](../design/link-notes.md#플랫폼별-제약)에 있다.
