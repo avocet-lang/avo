@@ -1405,6 +1405,22 @@ fn check_duplicate_fn_body(c: mut check_env.Checker, fn_ast_idx: i64) {
     c.unreachable_bounds = saved_unreach
 }
 
+fn settle_types(c: mut check_env.Checker) {
+    if diag.diag_has_errors(c.diagnostics) {
+        return
+    }
+    let (locals, exprs) = hir.hir_settle_types(c.hir)
+    for id in locals {
+        let l = c.hir.locals[id]
+        check_env.emit_error(c, "E4001", "Cannot infer concrete type for '{l.name}'; add an explicit type annotation.", l.span, "type annotation needed")
+    }
+    if locals.is_empty() {
+        for id in exprs {
+            check_env.emit_error(c, "E4001", "Cannot infer the type of this expression; add an explicit type annotation.", c.hir.exprs[id].span, "type annotation needed")
+        }
+    }
+}
+
 // --- Public checker entry points ---
 
 pub fn check_loaded_program(loaded: loader.LoadedProgram) -> check_env.CheckResult {
@@ -1502,6 +1518,8 @@ pub fn check_loaded_program(loaded: loader.LoadedProgram) -> check_env.CheckResu
         c.hir.modules[mi] = hm
         mi += 1
     }
+
+    settle_types(c)
 
     // Pass 2c: closure capture analysis, escaping mut-param checks (E2043), and task scope escape checks (E2044).
     check_safety.analyze_program_captures_and_escapes(c)

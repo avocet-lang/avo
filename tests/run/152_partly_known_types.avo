@@ -1,0 +1,26 @@
+// Each operand of `==` can know the part of the type that the other leaves open, at any depth.
+fn main() {
+    let yes = true
+    println(Ok(1) == Ok(1))
+    println(Err("a") == Ok(1))
+    println((1, none) == (1, Some(2)))
+    println((none, Some(1)) == (Some("a"), none))
+    println([none] == [Some(1)])
+    println((1, []) == (1, [1]))
+    println(Ok([none]) == Ok([Some("a")]))
+    println([Ok(1)] == [Err("a")])
+    println((Ok(1), 1) == (Err("a"), 1))
+    println(Some([]) == Some([1]))
+    println([[]] == [[1]])
+    println((if yes { (none, 1) } else { (Some("x"), 1) }) == (none, 1))
+    println([(1, none), (2, Some(3))].len)
+    println(none == none)
+    println(Ok(1) ?? 3)
+    match [Ok(1)] {
+        _ => println("list")
+    }
+    match Ok(1) {
+        Ok(v) => println(v)
+        Err(_) => println("error")
+    }
+}

@@ -1,0 +1,18 @@
+fn inc(n: mut i64) {
+    n += 1
+}
+
+// Both references are reported, although a return comes before them.
+fn wait(n: i64) -> i64 {
+    match n {
+        0 => return n
+        _ => return n + 1
+    }
+    let f = inc
+    let g = [inc]
+    return 0
+}
+
+fn main() {
+    let _ = wait(1)
+}

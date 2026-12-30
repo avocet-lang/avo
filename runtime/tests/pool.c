@@ -17,11 +17,11 @@ static const avo_field f[] = {
     AT(slot_ptr, value, P_STR), AT(some_ptr, value, P_STR),
 };
 static const uint32_t option[] = {0, 0, 1};
-#define OPT(name, first, T, counted) {name, f + first, option, 1, 2, sizeof(T), AVO_S_OBJ, AVO_C_TAGGED, counted}
-#define POOL(name, first, T, counted) {name, f + first, option, 1, 0, sizeof(T), AVO_S_OBJ, AVO_C_POOL, counted}
+#define OPT(name, first, T, counted) {name, f + first, option, 1, 2, sizeof(T), AVO_S_OBJ, AVO_C_TAGGED, counted, 0}
+#define POOL(name, first, T, counted) {name, f + first, option, 1, 0, sizeof(T), AVO_S_OBJ, AVO_C_POOL, counted, 0}
 static const avo_desc table[TABLE_SIZE] = {
-    [U8] = {"u8", f, option, 0, 0, 0, AVO_S_U8, 0, 0}, [STR] = {"str", f, option, 0, 0, 0, AVO_S_OBJ, AVO_C_STR, 0},
-    [ID] = {"Id<str>", f, option, 0, 0, 0, AVO_S_ID, 0, 0},
+    [U8] = {"u8", f, option, 0, 0, 0, AVO_S_U8, 0, 0, 0}, [STR] = {"str", f, option, 0, 0, 0, AVO_S_OBJ, AVO_C_STR, 0, 0},
+    [ID] = {"Id<str>", f, option, 0, 0, 0, AVO_S_ID, 0, 0, 0},
     [O_STR] = OPT("str?", 0, some_ptr, 1), [O_U8] = OPT("u8?", 1, some_u8, 0), [O_ID] = OPT("Id<str>?", 2, some_id, 0),
     [P_STR] = POOL("Pool<str>", 3, slot_ptr, 1), [P_U8] = POOL("Pool<u8>", 4, slot_u8, 0), [P_ID] = POOL("Pool<Id<str>>", 5, slot_id, 0),
     [P_P_STR] = POOL("Pool<Pool<str>>", 6, slot_ptr, 1), [O_P_STR] = OPT("Pool<str>?", 7, some_ptr, 1),

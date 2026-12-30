@@ -879,19 +879,19 @@ fn lower_fn_ref(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
         unsupported(c, "unavailable function reference instance", e.span)
         return -1
     }
-    let b = c.p.bodies[body]
-    if b.signature >= 0 {
-        let sig = c.p.signatures[b.signature]
-        for is_m in sig.mut_params {
-            if is_m {
-                unsupported(c, "function reference with mut parameter", e.span)
-                return -1
-            }
-        }
+    if has_mut_param(c.h, e.extra_id) {
+        unsupported(c, "function reference with mut parameter", e.span)
+        return -1
     }
     let mut rv = make_value(mir.RvalueKind.Closure, ty, [], e.span)
     rv.definition = body
     return materialize(c, rv)
+}
+
+fn has_mut_param(h: hir.HirProgram, id: i64) -> bool {
+    let f = h.fns[id]
+    for i in 0..f.params_len { if h.fn_params[f.params_start + i].is_mut { return true } }
+    return false
 }
 
 fn lower_closure_lambda(c: mut Lowerer, id: i64, e: hir.HirExpr, fn_ty: i64) -> i64 {
@@ -2970,6 +2970,10 @@ pub fn lower(h: hir.HirProgram) -> LowerResult {
         if st.invariant_fn >= 0 { c.invariant_fns[st.canonical_name] = st.invariant_fn }
     }
     init_plans(c)
+    // `std.json.decode` makes structs without a type argument, whose bodies always exist.
+    for st in h.structs {
+        if st.invariant_fn >= 0 and st.gparams_count == 0 { c.p.invariants[st.ty] = c.fn_bodies[fn_key(st.invariant_fn, [])] }
+    }
     i = 0
     while i < c.plans.len { lower_plan(c, i) i += 1 }
     reject_const_cycles(c)
@@ -3035,6 +3039,9 @@ fn scan_expr(c: mut Lowerer, id: i64) {
     }
     if k == hir.HirExprKind.CallStd and std_call_id(c, e.text) < 0 {
         unsupported(c, "standard library call", e.span)
+    }
+    if k == hir.HirExprKind.FnRef and not e.flag and has_mut_param(c.h, e.extra_id) {
+        unsupported(c, "function reference with mut parameter", e.span)
     }
     if k == hir.HirExprKind.CallMethod and e.extra_id < 0 and not is_supported_builtin_method_hir(c, e) {
         unsupported(c, "method call", e.span)

@@ -11,11 +11,6 @@ use types
 use hir
 use check_env
 
-enum TypeProp {
-    Equality
-    Json
-}
-
 const STATE_ACTIVE: i64 = 1
 const STATE_HOLDS: i64 = 2
 const STATE_FAILS: i64 = 3
@@ -23,18 +18,6 @@ const STATE_FAILS: i64 = 3
 // A recursive generic type whose arguments grow at each step (`struct P<T> { next: P<[T]>? }`) has
 // infinitely many instances. No finite program needs a path this long through instances of generics.
 const MAX_INSTANCE_PATH: i64 = 64
-
-fn get_state(c: check_env.Checker, prop: TypeProp, ty: i64) -> i64 {
-    return if prop == TypeProp.Equality { c.equality_states.get(ty) ?? 0 } else { c.json_states.get(ty) ?? 0 }
-}
-
-fn set_state(c: mut check_env.Checker, prop: TypeProp, ty: i64, state: i64) {
-    if prop == TypeProp.Equality {
-        c.equality_states[ty] = state
-    } else {
-        c.json_states[ty] = state
-    }
-}
 
 fn declared_components(c: mut check_env.Checker, ty: i64) -> [i64] {
     let e = c.hir.types.entries[ty]
@@ -97,25 +80,6 @@ fn equality_components(c: mut check_env.Checker, ty: i64) -> [i64]? {
     }
 }
 
-fn json_components(c: mut check_env.Checker, ty: i64) -> [i64]? {
-    if types.type_scope_bound_kind(c.hir.types, ty) != 0 {
-        return none
-    }
-    let e = c.hir.types.entries[ty]
-    return match e.tag {
-        types.TypeTag.Fn => none
-        types.TypeTag.TypeParam => none
-        types.TypeTag.Result => none
-        types.TypeTag.Enum => none
-        types.TypeTag.List => Some([e.arg0])
-        types.TypeTag.Option => Some([e.arg0])
-        types.TypeTag.Map => if e.arg0 == types.TY_STR { Some([e.arg1]) } else { none }
-        types.TypeTag.Tuple => Some(types.type_args_of(c.hir.types, ty))
-        types.TypeTag.Struct => if c.struct_by_name.contains(e.name) { Some(declared_components(c, ty)) } else { none }
-        _ => Some([])
-    }
-}
-
 // Structural equality compares a record's own `T?` fields with a work list, so that cycle is allowed.
 // Every other cycle has no equality (spec: mutually recursive types are E4001).
 fn is_self_optional_cycle(c: check_env.Checker, a: i64, b: i64) -> bool {
@@ -126,11 +90,11 @@ fn is_self_optional_cycle(c: check_env.Checker, a: i64, b: i64) -> bool {
 }
 
 // Depth-first walk with an explicit stack. `kids` holds the pending components of the types on the path.
-fn property_holds(c: mut check_env.Checker, prop: TypeProp, root: i64) -> bool {
+fn has_equality(c: mut check_env.Checker, root: i64) -> bool {
     if root < 0 or root == types.TY_ERROR or root == types.TY_NEVER {
         return true
     }
-    let known = get_state(c, prop, root)
+    let known = c.equality_states.get(root) ?? 0
     if known != 0 {
         return known == STATE_HOLDS
     }
@@ -145,14 +109,13 @@ fn property_holds(c: mut check_env.Checker, prop: TypeProp, root: i64) -> bool {
         if enter >= 0 {
             let ty = enter
             enter = -1
-            set_state(c, prop, ty, STATE_ACTIVE)
+            c.equality_states[ty] = STATE_ACTIVE
             path.push(ty)
             path_next.push(kids.len)
             if c.hir.types.entries[ty].args_len > 0 {
                 instances += 1
             }
-            let parts = if prop == TypeProp.Equality { equality_components(c, ty) } else { json_components(c, ty) }
-            match parts {
+            match equality_components(c, ty) {
                 Some(list) => {
                     for part in list {
                         kids.push(part)
@@ -170,12 +133,12 @@ fn property_holds(c: mut check_env.Checker, prop: TypeProp, root: i64) -> bool {
                 let kid = kids[path_next[top]]
                 path_next[top] += 1
                 if kid >= 0 and kid != types.TY_ERROR and kid != types.TY_NEVER {
-                    let state = get_state(c, prop, kid)
+                    let state = c.equality_states.get(kid) ?? 0
                     if state == 0 {
                         enter = kid
                     } else if state == STATE_FAILS {
                         holds = false
-                    } else if state == STATE_ACTIVE and prop == TypeProp.Equality {
+                    } else if state == STATE_ACTIVE {
                         let direct = path.len >= 2 and path[path.len - 2] == kid
                         if not direct or not is_self_optional_cycle(c, path[top], kid) {
                             holds = false
@@ -183,7 +146,7 @@ fn property_holds(c: mut check_env.Checker, prop: TypeProp, root: i64) -> bool {
                     }
                 }
             } else {
-                set_state(c, prop, path[top], STATE_HOLDS)
+                c.equality_states[path[top]] = STATE_HOLDS
                 if c.hir.types.entries[path[top]].args_len > 0 {
                     instances -= 1
                 }
@@ -199,7 +162,7 @@ fn property_holds(c: mut check_env.Checker, prop: TypeProp, root: i64) -> bool {
     if not holds {
         // Every type on the path reaches the failing one.
         for ty in path {
-            set_state(c, prop, ty, STATE_FAILS)
+            c.equality_states[ty] = STATE_FAILS
         }
     }
     return holds
@@ -207,10 +170,82 @@ fn property_holds(c: mut check_env.Checker, prop: TypeProp, root: i64) -> bool {
 
 // Whether `==` and `!=` are defined for a concrete type (RFC-0019 of the reference compiler).
 pub fn is_type_comparable(c: mut check_env.Checker, ty: i64) -> bool {
-    return property_holds(c, TypeProp.Equality, ty)
+    return has_equality(c, ty)
 }
 
-// Whether the built-in marker traits `std.json.Serialize` and `Deserialize` hold for a type.
-pub fn is_json_marker_derivable(c: mut check_env.Checker, ty: i64) -> bool {
-    return property_holds(c, TypeProp.Json, ty)
+// --- JSON (spec: `std.json`) ---
+
+const MAX_RECORD_LEVELS: i64 = 8
+const NOT_JSON: i64 = 9 // more than the levels that are allowed
+const OPEN_RECORD: i64 = -1
+
+// Every value that a list, a tuple or an optional may hold.
+fn is_json_scalar(ty: i64) -> bool {
+    return ty == types.TY_BOOL or ty == types.TY_STR or ty == types.TY_F32 or ty == types.TY_F64
+        or (types.type_is_int(ty) and ty != types.TY_U64)
+}
+
+// The scalars of records and maps, whose integers are `i64`.
+fn is_json_member(ty: i64) -> bool {
+    return is_json_scalar(ty) and (not types.type_is_int(ty) or ty == types.TY_I64)
+}
+
+fn is_list_of(c: check_env.Checker, ty: i64, member: bool) -> bool {
+    let e = c.hir.types.entries[ty]
+    return e.tag == types.TypeTag.List and (if member { is_json_member(e.arg0) } else { is_json_scalar(e.arg0) })
+}
+
+// The number of record levels in a struct, or NOT_JSON. Each struct is on the stack until its fields are known; a field
+// whose struct is still there closes a cycle.
+fn record_levels(c: mut check_env.Checker, root: i64) -> i64 {
+    let mut pending: [i64] = [root]
+    while not pending.is_empty() {
+        let ty = pending[pending.len - 1]
+        let state = c.json_states.get(ty) ?? 0
+        let e = c.hir.types.entries[ty]
+        let id = c.struct_by_name.get(e.name) ?? -1
+        if state > 0 {
+            let _ = pending.pop()
+        } else if id < 0 or e.args_len > 0 or types.type_scope_bound_kind(c.hir.types, ty) != 0 or c.hir.structs[id].fields_len == 0 {
+            c.json_states[ty] = NOT_JSON
+        } else if state == 0 {
+            c.json_states[ty] = OPEN_RECORD
+            for part in declared_components(c, ty) {
+                if c.hir.types.entries[part].tag == types.TypeTag.Struct and not c.json_states.contains(part) { pending.push(part) }
+            }
+        } else {
+            let mut levels: i64 = 1
+            for part in declared_components(c, ty) {
+                if c.hir.types.entries[part].tag == types.TypeTag.Struct {
+                    let inner = c.json_states[part]
+                    levels = if inner == OPEN_RECORD { NOT_JSON } else { levels.max(inner + 1).min(NOT_JSON) }
+                } else if part != types.TY_ERROR and part != types.TY_UNIT and not is_json_member(part) and not is_list_of(c, part, true) {
+                    levels = NOT_JSON
+                }
+            }
+            c.json_states[ty] = levels
+        }
+    }
+    return c.json_states[root]
+}
+
+// Whether the built-in marker trait `std.json.Serialize`, or `Deserialize` if `decode`, holds for a type.
+pub fn is_json_type(c: mut check_env.Checker, ty: i64, decode: bool) -> bool {
+    if ty < 0 or ty == types.TY_ERROR or ty == types.TY_NEVER or ty == types.TY_UNIT or is_json_scalar(ty) or is_list_of(c, ty, false) { return true }
+    let e = c.hir.types.entries[ty]
+    if e.tag == types.TypeTag.Option { return not decode and (is_json_scalar(e.arg0) or is_list_of(c, e.arg0, false)) }
+    if e.tag == types.TypeTag.Tuple {
+        for part in types.type_args_of(c.hir.types, ty) {
+            if not is_json_scalar(part) and not is_list_of(c, part, false) { return false }
+        }
+        return true
+    }
+    let mut value = ty
+    while c.hir.types.entries[value].tag == types.TypeTag.Map {
+        let map = c.hir.types.entries[value]
+        if map.arg0 != types.TY_STR { return false }
+        value = map.arg1
+    }
+    if value != ty { return value == types.TY_UNIT or is_json_member(value) or is_list_of(c, value, true) }
+    return e.tag == types.TypeTag.Struct and record_levels(c, ty) <= MAX_RECORD_LEVELS
 }

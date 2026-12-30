@@ -107,19 +107,10 @@ static avo_str *lossy_str(const uint8_t *p, uint64_t length) {
 
 /* --- Results --------------------------------------------------------------------------------------------- */
 
-/* The field of the variant `tag` of a tagged type, or NULL if the variant holds nothing. */
-static const avo_field *payload(uint32_t kind, uint32_t tag) {
-    const avo_desc *d = &avo_rt_descs[kind];
-    return d->variants[tag] == d->variants[tag + 1] ? NULL : &d->fields[d->variants[tag]];
-}
-
-enum { TAG_OK, TAG_ERR };
-
-/* An owned value whose payload `value` is moved in; NULL for `()`. */
-static avo_tagged *tagged(uint32_t kind, uint32_t tag, const void *value) {
+avo_tagged *avo_result(uint32_t kind, uint32_t tag, const void *value) {
     avo_tagged *t = avo_obj_new(kind, AVO_C_TAGGED, avo_rt_descs[kind].size);
     t->tag = tag;
-    const avo_field *f = payload(kind, tag);
+    const avo_field *f = avo_payload(kind, tag);
     if (f && value) memcpy((char *)t + f->offset, value, avo_slot_size[avo_rt_descs[f->desc].slot]);
     return t;
 }
@@ -144,7 +135,7 @@ static avo_str *error_str(const char *subject, uint64_t subject_length, const av
 
 static avo_tagged *failure(uint32_t kind, const char *subject, uint64_t length, const avo_os_error *e) {
     avo_str *text = error_str(subject, length, e);
-    return tagged(kind, TAG_ERR, &text);
+    return avo_result(kind, AVO_ERR, &text);
 }
 
 static avo_tagged *path_failure(uint32_t kind, const avo_str *path, const avo_os_error *e) {
@@ -391,7 +382,7 @@ avo_str *avo_path_separator(void) { return avo_str_new(ON_WINDOWS ? "\\" : "/", 
 /* --- std.fs ------------------------------------------------------------------------------------------------ */
 
 static avo_tagged *finish(uint32_t kind, const avo_str *subject, bool ok, const avo_os_error *e) {
-    return ok ? tagged(kind, TAG_OK, NULL) : path_failure(kind, subject, e);
+    return ok ? avo_result(kind, AVO_OK, NULL) : path_failure(kind, subject, e);
 }
 
 /* Runs `call` with the C string `path` of the Avo string `name`. */
@@ -421,7 +412,7 @@ avo_tagged *avo_fs_read_text(const avo_str *name, uint32_t kind) {
     avo_os_error e;
     if (!read_text(name, &bytes, &e)) return path_failure(kind, name, &e);
     avo_str *text = take_str(&bytes);
-    return tagged(kind, TAG_OK, &text);
+    return avo_result(kind, AVO_OK, &text);
 }
 
 avo_tagged *avo_fs_read_lines(const avo_str *name, uint32_t kind) {
@@ -429,9 +420,9 @@ avo_tagged *avo_fs_read_lines(const avo_str *name, uint32_t kind) {
     avo_os_error e;
     if (!read_text(name, &bytes, &e)) return path_failure(kind, name, &e);
     avo_str *text = take_str(&bytes);
-    avo_list *lines = avo_str_lines(text, payload(kind, TAG_OK)->desc);
+    avo_list *lines = avo_str_lines(text, avo_payload(kind, AVO_OK)->desc);
     avo_drop(text);
-    return tagged(kind, TAG_OK, &lines);
+    return avo_result(kind, AVO_OK, &lines);
 }
 
 avo_tagged *avo_fs_read_bytes(const avo_str *name, uint32_t kind) {
@@ -441,8 +432,8 @@ avo_tagged *avo_fs_read_bytes(const avo_str *name, uint32_t kind) {
         avo_bytes_free(&bytes);
         return path_failure(kind, name, &e);
     }
-    avo_list *list = byte_list(payload(kind, TAG_OK)->desc, &bytes);
-    return tagged(kind, TAG_OK, &list);
+    avo_list *list = byte_list(avo_payload(kind, AVO_OK)->desc, &bytes);
+    return avo_result(kind, AVO_OK, &list);
 }
 
 static avo_tagged *write_file(const avo_str *name, avo_os_mode mode, const void *data, uint64_t length, uint32_t kind) {
@@ -485,13 +476,13 @@ bool avo_fs_exists(const avo_str *name) {
 avo_tagged *avo_fs_file_size(const avo_str *name, uint32_t kind) {
     avo_os_info info = {0};
     WITH_PATH(name, avo_os_stat(path, &info, &e))
-    return ok ? tagged(kind, TAG_OK, &info.size) : path_failure(kind, name, &e);
+    return ok ? avo_result(kind, AVO_OK, &info.size) : path_failure(kind, name, &e);
 }
 
 avo_tagged *avo_fs_modified_ms(const avo_str *name, uint32_t kind) {
     avo_os_info info = {0};
     WITH_PATH(name, avo_os_stat(path, &info, &e))
-    return ok ? tagged(kind, TAG_OK, &info.modified_ms) : path_failure(kind, name, &e);
+    return ok ? avo_result(kind, AVO_OK, &info.modified_ms) : path_failure(kind, name, &e);
 }
 
 static bool is_dir(const char *path) {
@@ -537,9 +528,9 @@ avo_tagged *avo_fs_list_dir(const avo_str *name, uint32_t kind) {
         avo_bytes_free(&names);
         return path_failure(kind, name, &e);
     }
-    avo_list *list = str_list(payload(kind, TAG_OK)->desc, &names);
+    avo_list *list = str_list(avo_payload(kind, AVO_OK)->desc, &names);
     if (list->length) qsort(list->data, (size_t)list->length, sizeof(void *), by_bytes);
-    return tagged(kind, TAG_OK, &list);
+    return avo_result(kind, AVO_OK, &list);
 }
 
 avo_tagged *avo_fs_remove_file(const avo_str *name, uint32_t kind) {
@@ -584,7 +575,7 @@ avo_tagged *avo_fs_rename_new(const avo_str *from, const avo_str *to, uint32_t k
 avo_tagged *avo_fs_copy(const avo_str *from, const avo_str *to, uint32_t kind) {
     int64_t size = 0;
     WITH_PATHS(from, to, avo_os_copy(from_path, to_path, &size, &e))
-    return ok ? tagged(kind, TAG_OK, &size) : path_failure(kind, from, &e);
+    return ok ? avo_result(kind, AVO_OK, &size) : path_failure(kind, from, &e);
 }
 
 /* A folder that the system names: `/` as separator and none at the end. */
@@ -608,7 +599,7 @@ avo_tagged *avo_fs_current_dir(uint32_t kind) {
     avo_os_error e;
     if (!avo_os_current_dir(&b, &e)) return failure(kind, ".", 1, &e);
     avo_str *s = folder_str(&b);
-    return tagged(kind, TAG_OK, &s);
+    return avo_result(kind, AVO_OK, &s);
 }
 
 /* --- std.env ------------------------------------------------------------------------------------------------- */
@@ -687,13 +678,13 @@ avo_tagged *avo_io_read_line(uint32_t kind) {
     if (e.kind) {
         avo_bytes_free(&line);
         avo_str *text = error_str("stdin", 5, &e);
-        uint32_t io_error = payload(kind, TAG_ERR)->desc;
+        uint32_t io_error = avo_payload(kind, AVO_ERR)->desc;
         const avo_desc *d = &avo_rt_descs[io_error];
         void *record = avo_obj_new(io_error, AVO_C_RECORD, d->size);
         memcpy((char *)record + d->fields[0].offset, &text, sizeof(text));
-        return tagged(kind, TAG_ERR, &record);
+        return avo_result(kind, AVO_ERR, &record);
     }
-    uint32_t opt = payload(kind, TAG_OK)->desc;
+    uint32_t opt = avo_payload(kind, AVO_OK)->desc;
     avo_tagged *value;
     if (line.length == 0) {
         value = avo_none(opt);
@@ -706,7 +697,7 @@ avo_tagged *avo_io_read_line(uint32_t kind) {
         value = avo_some(opt, &s);
     }
     avo_bytes_free(&line);
-    return tagged(kind, TAG_OK, &value);
+    return avo_result(kind, AVO_OK, &value);
 }
 
 /* --- std.process -------------------------------------------------------------------------------------------------- */
@@ -738,7 +729,7 @@ avo_tagged *avo_process_run(const avo_str *program, const avo_list *args, const 
     }
     avo_os_process p = {.args = (const char *const *)list, .timeout_ms = (uint64_t)timeout_ms, .limit = (uint64_t)limit};
     if (input->tag == AVO_SOME) {
-        const avo_list *bytes = (const avo_list *)avo_slot_obj((const char *)input + payload(input->h.kind, AVO_SOME)->offset);
+        const avo_list *bytes = (const avo_list *)avo_slot_obj((const char *)input + avo_payload(input->h.kind, AVO_SOME)->offset);
         p.input = bytes->data;
         p.input_length = bytes->length;
     }
@@ -746,7 +737,7 @@ avo_tagged *avo_process_run(const avo_str *program, const avo_list *args, const 
     avo_mem_free(list);
     if (!ok) return failure(kind, "subprocess", 10, &e);
 
-    uint32_t output = payload(kind, TAG_OK)->desc;
+    uint32_t output = avo_payload(kind, AVO_OK)->desc;
     const avo_desc *d = &avo_rt_descs[output];
     char *record = avo_obj_new(output, AVO_C_RECORD, d->size);
     avo_list *out = byte_list(d->fields[2].desc, &p.out);
@@ -755,7 +746,7 @@ avo_tagged *avo_process_run(const avo_str *program, const avo_list *args, const 
     memcpy(record + d->fields[1].offset, &p.signal, sizeof(int64_t));
     memcpy(record + d->fields[2].offset, &out, sizeof(out));
     memcpy(record + d->fields[3].offset, &err, sizeof(err));
-    return tagged(kind, TAG_OK, &record);
+    return avo_result(kind, AVO_OK, &record);
 }
 
 _Noreturn void avo_process_exit(int64_t code) { avo_exit((int)(int32_t)(uint32_t)(uint64_t)code); }

@@ -608,6 +608,53 @@ pub fn hir_add_local(h: mut HirProgram, name: str, ty: i64, is_mut: bool, span: 
     return id
 }
 
+// --- Types that nothing determines ---
+
+// Settles the types that are known only in part after the program is checked without errors. Returns the locals and the
+// expressions whose type must be written in the program.
+pub fn hir_settle_types(h: mut HirProgram) -> ([i64], [i64]) {
+    let mut locals: [i64] = []
+    let mut exprs: [i64] = []
+    for i in 0..h.locals.len {
+        let mut l = h.locals[i]
+        if types.type_contains_error(h.types, l.ty) {
+            if l.name != "_" {
+                locals.push(i)
+            }
+            l.ty = types.type_settled(h.types, l.ty)
+            h.locals[i] = l
+        }
+    }
+    for i in 0..h.exprs.len {
+        let mut e = h.exprs[i]
+        if e.kind != HirExprKind.Error and types.type_contains_error(h.types, e.ty) {
+            if types.type_is_error(e.ty) {
+                exprs.push(i)
+            }
+            e.ty = types.type_settled(h.types, e.ty)
+            h.exprs[i] = e
+        }
+        for j in e.targs_start..e.targs_start + e.targs_len {
+            h.id_pool[j] = types.type_settled(h.types, h.id_pool[j])
+        }
+    }
+    for i in 0..h.pats.len {
+        let mut p = h.pats[i]
+        if p.kind != HirPatKind.Error and types.type_contains_error(h.types, p.ty) {
+            p.ty = types.type_settled(h.types, p.ty)
+            h.pats[i] = p
+        }
+    }
+    for i in 0..h.blocks.len {
+        let mut b = h.blocks[i]
+        if types.type_contains_error(h.types, b.ty) {
+            b.ty = types.type_settled(h.types, b.ty)
+            h.blocks[i] = b
+        }
+    }
+    return (locals, exprs)
+}
+
 // --- HIR Verifier (H-01 .. H-09) ---
 
 fn check_slice(start: i64, len: i64, total: i64, what: str, errs: mut [str]) {

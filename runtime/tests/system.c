@@ -21,18 +21,18 @@ static const avo_field f[] = {
     /* 17 */ {V, L_U8}, {V, AVO_T_STR}, {V, OUTPUT}, {V, AVO_T_STR}, {V, O_STR}, {V, IO_ERROR},
 };
 static const uint32_t option[] = {0, 0, 1}, result[] = {0, 1, 2};
-#define TAGGED(name, first, variants, count) {name, f + first, variants, count, 2, sizeof(tagged_word), AVO_S_OBJ, AVO_C_TAGGED, 1}
+#define TAGGED(name, first, variants, count) {name, f + first, variants, count, 2, sizeof(tagged_word), AVO_S_OBJ, AVO_C_TAGGED, 1, 0}
 static const avo_desc table[TABLE_SIZE] = {
-    [1] = {"()", f, option, 0, 0, 0, AVO_S_UNIT, 0, 0},
-    [7] = {"i64", f, option, 0, 0, 0, AVO_S_I64, 0, 0},
-    [8] = {"u8", f, option, 0, 0, 0, AVO_S_U8, 0, 0},
-    [AVO_T_STR] = {"str", f, option, 0, 0, 0, AVO_S_OBJ, AVO_C_STR, 0},
-    [L_STR] = {"[str]", f, option, 1, 0, sizeof(void *), AVO_S_OBJ, AVO_C_LIST, 1},
-    [L_U8] = {"[u8]", f + 1, option, 1, 0, 1, AVO_S_OBJ, AVO_C_LIST, 0},
+    [1] = {"()", f, option, 0, 0, 0, AVO_S_UNIT, 0, 0, 0},
+    [7] = {"i64", f, option, 0, 0, 0, AVO_S_I64, 0, 0, 0},
+    [8] = {"u8", f, option, 0, 0, 0, AVO_S_U8, 0, 0, 0},
+    [AVO_T_STR] = {"str", f, option, 0, 0, 0, AVO_S_OBJ, AVO_C_STR, 0, 0},
+    [L_STR] = {"[str]", f, option, 1, 0, sizeof(void *), AVO_S_OBJ, AVO_C_LIST, 1, 0},
+    [L_U8] = {"[u8]", f + 1, option, 1, 0, 1, AVO_S_OBJ, AVO_C_LIST, 0, 0},
     [O_STR] = TAGGED("str?", 2, option, 1),
     [O_L_U8] = TAGGED("[u8]?", 3, option, 1),
-    [IO_ERROR] = {"IoError", f + 4, option, 1, 0, sizeof(io_error), AVO_S_OBJ, AVO_C_RECORD, 1},
-    [OUTPUT] = {"ProcessOutput", f + 5, option, 4, 0, sizeof(process_output), AVO_S_OBJ, AVO_C_RECORD, 1},
+    [IO_ERROR] = {"IoError", f + 4, option, 1, 0, sizeof(io_error), AVO_S_OBJ, AVO_C_RECORD, 1, 0},
+    [OUTPUT] = {"ProcessOutput", f + 5, option, 4, 0, sizeof(process_output), AVO_S_OBJ, AVO_C_RECORD, 1, 0},
     [R_UNIT] = TAGGED("Result<(), str>", 9, result, 2),
     [R_I64] = TAGGED("Result<i64, str>", 11, result, 2),
     [R_STR] = TAGGED("Result<str, str>", 13, result, 2),

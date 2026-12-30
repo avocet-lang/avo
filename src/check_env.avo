@@ -258,6 +258,7 @@ pub struct Checker {
     pub closure_inferred_ret: i64
     pub closure_tries: [i64] // `?` expressions of closures whose result type is still open
     pub had_error_in_fn: bool
+    pub has_unsupported: bool // a construct that Avo does not support was reported
     pub active_gparam_idx: {str: i64}
     pub active_gbounds: [GenericBoundSpec]
 }
@@ -480,6 +481,7 @@ pub fn checker_new(loaded: loader.LoadedProgram) -> Checker {
         closure_inferred_ret: -1,
         closure_tries: [],
         had_error_in_fn: false,
+        has_unsupported: false,
         active_gparam_idx: {:},
         active_gbounds: [],
     }
@@ -554,6 +556,7 @@ pub fn emit_warning(c: mut Checker, code: str, message: str, span: source.Span, 
 }
 
 pub fn emit_unsupported(c: mut Checker, feature: str, span: source.Span) {
+    c.has_unsupported = true
     emit_error(
         c,
         "E4017",
@@ -770,6 +773,20 @@ pub fn link_open_symbols(c: mut Checker, src_sym: i64, dst_sym: i64) {
     }
 }
 
+// Completes an expression inside one whose type became known, and wraps it if its place holds an optional now.
+fn patch_open_part(c: mut Checker, expr_id: i64, ty: i64) -> i64 {
+    refine_expr_from_expected(c, expr_id, ty)
+    return coerce_if_needed(c, ty, expr_id)
+}
+
+fn patch_open_block(c: mut Checker, block_id: i64, ty: i64) {
+    let mut b = c.hir.blocks[block_id]
+    if b.tail_expr < 0 or b.ty == types.TY_NEVER { return }
+    b.tail_expr = patch_open_part(c, b.tail_expr, ty)
+    b.ty = ty
+    c.hir.blocks[block_id] = b
+}
+
 fn patch_open_expr_ty(c: mut Checker, expr_id: i64, new_ty: i64) {
     if expr_id < 0 or expr_id >= c.hir.exprs.len {
         return
@@ -783,30 +800,41 @@ fn patch_open_expr_ty(c: mut Checker, expr_id: i64, new_ty: i64) {
         return
     }
     e.ty = refined
-    c.hir.exprs[expr_id] = e
-    if e.kind == hir.HirExprKind.Ok {
-        match types.type_unwrap_result(c.hir.types, refined) {
-            Some((ok_ty, _)) => patch_open_expr_ty(c, e.node0, ok_ty)
-            none => {}
+    let parts = c.hir.types.entries[refined]
+    match e.kind {
+        hir.HirExprKind.Ok => { e.node0 = patch_open_part(c, e.node0, parts.arg0) }
+        hir.HirExprKind.Err => { e.node0 = patch_open_part(c, e.node0, parts.arg1) }
+        hir.HirExprKind.Some => { e.node0 = patch_open_part(c, e.node0, parts.arg0) }
+        hir.HirExprKind.CoerceSome => { e.node0 = patch_open_part(c, e.node0, parts.arg0) }
+        hir.HirExprKind.TupleLit => {
+            let args = types.type_args_of(c.hir.types, refined)
+            for i in 0..args.len {
+                c.hir.id_pool[e.list0_start + i] = patch_open_part(c, c.hir.id_pool[e.list0_start + i], args[i])
+            }
         }
-    } else if e.kind == hir.HirExprKind.Err {
-        match types.type_unwrap_result(c.hir.types, refined) {
-            Some((_, err_ty)) => patch_open_expr_ty(c, e.node0, err_ty)
-            none => {}
+        hir.HirExprKind.ListLit => {
+            for i in e.list0_start..e.list0_start + e.list0_len {
+                c.hir.id_pool[i] = patch_open_part(c, c.hir.id_pool[i], parts.arg0)
+            }
         }
-    } else if e.kind == hir.HirExprKind.Some {
-        match types.type_unwrap_option(c.hir.types, refined) {
-            Some(inner) => patch_open_expr_ty(c, e.node0, inner)
-            none => {}
+        hir.HirExprKind.MapLit => {
+            for i in e.list0_start..e.list0_start + e.list0_len {
+                c.hir.map_entries[i].val_expr = patch_open_part(c, c.hir.map_entries[i].val_expr, parts.arg1)
+            }
         }
-    } else if e.kind == hir.HirExprKind.TupleLit {
-        let args = types.type_args_of(c.hir.types, refined)
-        let mut i: i64 = 0
-        while i < e.list0_len and i < args.len {
-            patch_open_expr_ty(c, c.hir.id_pool[e.list0_start + i], args[i])
-            i += 1
+        hir.HirExprKind.Block => patch_open_block(c, e.node0, refined)
+        hir.HirExprKind.If => {
+            patch_open_block(c, e.node1, refined)
+            e.node2 = patch_open_part(c, e.node2, refined)
         }
+        hir.HirExprKind.Match => {
+            for i in e.list0_start..e.list0_start + e.list0_len {
+                c.hir.match_arms[i].body_expr = patch_open_part(c, c.hir.match_arms[i].body_expr, refined)
+            }
+        }
+        _ => {}
     }
+    c.hir.exprs[expr_id] = e
 }
 
 pub fn refine_open_symbol(c: mut Checker, sym_id: i64, target_ty: i64) {
@@ -915,6 +943,8 @@ fn is_unsupported_std_type(full: str) -> bool {
         or full == "std.db.Pool"
         or full == "std.db.Connection"
         or full == "std.db.Transaction"
+        or full.starts_with("std.par.")
+        or full.starts_with("std.tensor.")
         or full == "View"
         or full == "MutRef"
         or full == "PyError"
@@ -1198,7 +1228,10 @@ pub fn coerce_if_needed(c: mut Checker, expected: i64, hir_expr_id: i64) -> i64 
         } else {
             hir_expr_id
         }
-        let mut wrap = hir.hir_make_expr(hir.HirExprKind.CoerceSome, expected, sp)
+        // The part of `expected` that is not known yet is known from the value.
+        let inner_ty = c.hir.exprs[inner_id].ty
+        let ty = types.type_refine_open(c.hir.types, expected, types.type_option(c.hir.types, inner_ty))
+        let mut wrap = hir.hir_make_expr(hir.HirExprKind.CoerceSome, ty, sp)
         wrap.node0 = inner_id
         return hir.hir_add_expr(c.hir, wrap)
     }

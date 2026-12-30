@@ -10,7 +10,7 @@
 
 /* Changes with every incompatible change of this header or of avo_ops.h. The compiler writes the version that it was
    made for into every program. scripts/check-runtime-abi.mjs notices a change without a new version. */
-#define AVO_ABI_VERSION 1
+#define AVO_ABI_VERSION 2
 
 /* Ownership of the objects in arguments and results. Without a mark, an argument is borrowed for the time of the call
    and a returned object is a reference that the caller owns. The marks have no effect on the C code. */
@@ -105,7 +105,8 @@ typedef struct avo_pool {
 
 static inline avo_class avo_class_of(const avo_obj *o) { return (avo_class)(o->flags & AVO_CLASS_MASK); }
 
-/* Descriptor index of `str`; the compiler's primitive type ids 0..14 are the first descriptors. */
+/* Descriptor indexes of `()` and `str`; the compiler's primitive type ids 0..14 are the first descriptors. */
+#define AVO_T_UNIT 1u
 #define AVO_T_STR 14u
 #define AVO_T_FIRST 15u /* first descriptor that is not a primitive type */
 
@@ -125,6 +126,13 @@ typedef struct avo_field {
     uint32_t desc;
 } avo_field;
 
+/* What JSON needs to know about a struct. `invariant` returns the text of the first clause that the object violates, or an
+   empty string; NULL if the struct has no invariant. */
+typedef struct avo_record {
+    const char *const *names; /* of the fields, in the order of the descriptor */
+    void *(*invariant)(void *object);
+} avo_record;
+
 /* One per type, and one per closure body for its captures. `avo_obj.kind` is the index of the descriptor.
    Offsets start at the object (record, tagged), the element (list), the entry (map), the slot (pool) or the captures. */
 typedef struct avo_desc {
@@ -137,6 +145,7 @@ typedef struct avo_desc {
     uint8_t slot;
     uint8_t cls;
     uint8_t counted; /* objects of this type can hold counted references */
+    const avo_record *record; /* of a struct that the program reads or writes as JSON, else NULL */
 } avo_desc;
 
 /* The table that avo_rt_start received. */
@@ -248,6 +257,8 @@ bool avo_equal(uint32_t desc, const void *a, const void *b);
 
 #define AVO_NONE 0u
 #define AVO_SOME 1u
+#define AVO_OK 0u
+#define AVO_ERR 1u
 
 /* Optionals of the type `kind`. `value` points to a slot. */
 avo_tagged *avo_none(uint32_t kind);
@@ -428,6 +439,13 @@ avo_tagged *avo_fs_remove_dir(const avo_str *name, uint32_t kind);
 avo_tagged *avo_fs_remove_dir_all(const avo_str *name, uint32_t kind);
 avo_str *avo_fs_temp_dir(void);
 avo_tagged *avo_fs_current_dir(uint32_t kind);
+
+/* The contract is in docs/design/json-and-url.md. `value` points to a slot of the type `desc`. A decoded struct that violates
+   an invariant traps at `where`. */
+avo_str *avo_json_encode(const void *value, uint32_t desc);
+avo_tagged *avo_json_decode(const avo_str *text, uint32_t kind, const char *where);
+avo_tagged *avo_url_parse(const avo_str *input, uint32_t kind);
+avo_tagged *avo_mime_from_extension(const avo_str *extension, uint32_t opt);
 
 /* --- Test build ------------------------------------------------------------------------------ */
 

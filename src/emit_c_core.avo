@@ -9,7 +9,7 @@ use release
 use ieee754
 
 // AVO_ABI_VERSION of the runtime that this compiler writes programs for.
-pub const RUNTIME_ABI: i64 = 1
+pub const RUNTIME_ABI: i64 = 2
 
 pub struct Emitter {
     pub sources: [source.SourceFile]

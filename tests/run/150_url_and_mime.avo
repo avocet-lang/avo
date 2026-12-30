@@ -1,0 +1,53 @@
+// std.url and std.mime. scripts/compare-codec.mjs compares generated inputs.
+use std.mime
+use std.url
+
+fn show(text: str) {
+    match url.parse(text) {
+        Ok(u) => {
+            let host = u.host ?? "<none>"
+            let port = u.port ?? -1
+            let query = u.query ?? "<none>"
+            let fragment = u.fragment ?? "<none>"
+            println("{u.scheme}|{host}|{port}|{u.path}|{query}|{fragment}")
+        }
+        Err(e) => println("error {e}")
+    }
+}
+
+fn main() {
+    let urls = [
+        "https://user:secret@Example.COM:8443/a/./b/../c?x=1&y='2'#top",
+        "  HTTP://example.com:80 ",
+        "http:example.com\\a b\\%7e?q#",
+        "http://0x7f.1/",
+        "http://256.1.1.1/",
+        "http://[1:0:0:2:0:0:0:3]:81/",
+        "http://[1::2::3]/",
+        "ftp://a\tb.example/\n..",
+        "file:///home/user/note.txt",
+        "file://host/C|/x/../../y",
+        "mailto:someone@example.com?subject=a b",
+        "custom://Host/a/../b//",
+        "custom:/a/..",
+        "data:text/plain,a#b",
+        "http://a b/",
+        "http://a:99999/",
+        "http://",
+        "/relative",
+        "",
+    ]
+    for u in urls { show(u) }
+    // A parsed value is an ordinary record.
+    match url.parse("ws://h/p") {
+        Ok(u) => {
+            let mut other = u
+            other.path = "/q"
+            println("{u.path} {other.path}")
+        }
+        Err(e) => println(e)
+    }
+    for e in ["png", ".JPG", "..png", "html", "wasm", "unknown", ""] {
+        println("{e}: {mime.from_extension(e) ?? "-"}")
+    }
+}

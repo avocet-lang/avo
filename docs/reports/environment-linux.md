@@ -16,9 +16,9 @@
 | 커널 | Linux 6.8.0-151-generic x86_64 |
 | 기준 컴파일러 | avocet 0.1.7 |
 | 기준 컴파일러의 SHA-256 | 15ebba1a4c23d04f6233e847bc0e7a8de26f2bdd24c5c02b04fcfbcd37c82d45 |
-| 런타임 ABI | 버전 1, 지문 deb35db2b6622b5b |
-| `runtime/`의 SHA-256 | e2acbdbf1932583be4b9722a4ba9761e497a423a04c0e58fe10b46f6040cb66f (파일 15개) |
-| `src/`의 SHA-256 | 337dceb08736c886638a49614c09765e5e8a104f995168d72058ecc77a0b1612 (파일 51개) |
+| 런타임 ABI | 버전 2, 지문 b5ecd8b5a1a7e481 |
+| `runtime/`의 SHA-256 | 03a07b44d2a5b31015433ab7b05a71e0f46e8735b7041af8e286b44f6cb5ebb7 (파일 17개) |
+| `src/`의 SHA-256 | c5e901bac2b40bb4848be77a790e88407574e499938c766f57751e4dfdd3def2 (파일 51개) |
 
 SHA-256은 파일 이름과 내용의 해시를 이름순으로 모아 다시 구한 값이다. 줄 끝의 차이는 무시한다.
 

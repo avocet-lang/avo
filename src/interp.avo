@@ -2021,9 +2021,11 @@ pub fn check_supported(p: mir.MirProgram, sources: [source.SourceFile]) -> [diag
     let mut diags: [diag.Diagnostic] = []
     let mut seen: {str: bool} = {:}
     for call in p.calls {
-        // The interpreter runs without a task runtime, which the host library needs to run a program.
-        if call.callee_kind == mir.CalleeKind.Builtin and p.callable_defs[call.callee].id == std_ops.PROCESS_RUN {
-            diags.push(diag.diag_error("E4017", "MIR interpreter does not support 'std.process.run'.", call.span, "unsupported in interpreter"))
+        let builtin = if call.callee_kind == mir.CalleeKind.Builtin { p.callable_defs[call.callee].id } else { -1 }
+        // The interpreter runs without a task runtime, which the host library needs to run a program, and values of the
+        // interpreter have no form that the JSON functions of the host know.
+        if builtin == std_ops.PROCESS_RUN or builtin == std_ops.JSON_ENCODE or builtin == std_ops.JSON_DECODE {
+            diags.push(diag.diag_error("E4017", "MIR interpreter does not support 'std.{std_ops.name_of(builtin)}'.", call.span, "unsupported in interpreter"))
         } else if call.callee_kind != mir.CalleeKind.DirectBody
             and call.callee_kind != mir.CalleeKind.DirectInstance
             and call.callee_kind != mir.CalleeKind.Builtin

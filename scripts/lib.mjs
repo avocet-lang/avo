@@ -111,7 +111,7 @@ export function runNativeExec(bin, args, env, cwd, timeoutMs = 30000) {
     ? ["-c", 'ulimit -v 8000000; exec timeout "$1" "${@:2}"', "_", `${Math.ceil(timeoutMs / 1000)}s`, bin, ...args]
     : args;
   return new Promise((resolve) => {
-    execFile(
+    const child = execFile(
       actualBin,
       actualArgs,
       { env, cwd, encoding: "utf8", maxBuffer: 32 * 1024 * 1024, timeout: timeoutMs + 1000 },
@@ -122,6 +122,9 @@ export function runNativeExec(bin, args, env, cwd, timeoutMs = 30000) {
         resolve({ code, stdout: stdout || "", stderr: stderr || "", err });
       },
     );
+    // A program that reads standard input finds its end at once. One that never starts, or ends first, is reported above.
+    child.stdin?.on("error", () => {});
+    child.stdin?.end();
   });
 }
 
@@ -545,4 +548,10 @@ export function differenceFromInterpreter(native, interp) {
   if (a !== b) return `stdout ${JSON.stringify(a.slice(0, 200))}, interpreter ${JSON.stringify(b.slice(0, 200))}`;
   if (trapOf(native.stderr) !== trapOf(interp.stderr)) return `trap ${JSON.stringify(trapOf(native.stderr))}, interpreter ${JSON.stringify(trapOf(interp.stderr))}`;
   return "";
+}
+
+export function differenceFromPinned(native, pinned, isTest) {
+  if (isTest) return compareTestCase(native, pinned);
+  if (native.code !== pinned.code) return `exit ${native.code}, pinned ${pinned.code}: ${native.stderr.slice(0, 300)}`;
+  return normLf(native.stdout) === normLf(pinned.stdout) ? "" : "stdout differs from pinned";
 }

@@ -1,15 +1,19 @@
 #!/usr/bin/env node
 // Runs translated programs and the runtime as code for Windows x64 on a Linux host (scripts/windows-target.mjs), and
-// compares the programs with `avo interp --rc`. The layer below avo_os.h is that of the host.
+// compares the programs with `avo interp --rc`, or with pinned avocet if the interpreter does not support them. The layer
+// below avo_os.h is that of the host.
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { collectAvoFiles, createContext, differenceFromInterpreter, normLf, parseCommonArgs, repoRoot, runBatch, toTargetPath } from "./lib.mjs";
+import { collectAvoFiles, createContext, differenceFromInterpreter, differenceFromPinned, normLf, parseCommonArgs, repoRoot, runBatch, toTargetPath } from "./lib.mjs";
 import { createWindowsTarget, hostBridge } from "./windows-target.mjs";
 
 const FLAGS = ["-std=c11", "-ffp-contract=off", "-fno-strict-aliasing", "-Wall", "-Wextra", "-Werror", "-Wno-array-bounds"];
 // Paths follow the rules of the host, whose file system the programs use.
 const TARGET = [...FLAGS, "-O2", "-U_WIN32", "-Dmain=target_main"];
-const PORTABLE = ["avo_list.c", "avo_map.c", "avo_mem.c", "avo_num.c", "avo_pool.c", "avo_str.c", "avo_sys.c", "avo_value.c"];
+const PORTABLE = [
+  "avo_json.c", "avo_list.c", "avo_map.c", "avo_mem.c", "avo_num.c", "avo_pool.c", "avo_str.c", "avo_sys.c", "avo_url.c",
+  "avo_value.c",
+];
 // system.c tests the operating system layer with functions of POSIX.
 const SUITES = ["collections", "memory", "numbers", "pool", "strings", "value"];
 
@@ -22,6 +26,7 @@ async function main() {
   const at = (name) => path.join(dir, name);
   const failures = [];
   let equal = 0;
+  let equalToPinned = 0;
   let suites = 0;
   let skipped = "";
   try {
@@ -62,25 +67,29 @@ async function main() {
     if (problem) failures.push(`the runtime does not compile for Windows: ${problem.slice(0, 1500)}`);
     if (failures.length) return;
 
-    const short = programs.filter((p, i) => { p.interp = ran[i]; return !/MIR interpreter does not support/.test(ran[i].stderr); });
-    const emitted = await runBatch(ctx, short.map((p) => ({ bin: ctx.targetAvo, args: ["build", ...p.mode, p.file, "--emit-c", at(`${p.name}.c`)], timeoutMs: 60000 })));
-    emitted.forEach((r, i) => { if (r.code !== 0) failures.push(`${short[i].label}: not translated: ${r.stderr.slice(0, 300)}`); });
+    programs.forEach((p, i) => { p.expected = ran[i]; p.byPinned = /MIR interpreter does not support/.test(ran[i].stderr); });
+    const direct = programs.filter((p) => p.byPinned);
+    const pinned = await runBatch(ctx, direct.map((p) => ({ bin: ctx.targetAvocet, args: [p.mode.length ? "test" : "run", p.file], timeoutMs: 120000 })));
+    direct.forEach((p, i) => { p.expected = pinned[i]; });
+    const emitted = await runBatch(ctx, programs.map((p) => ({ bin: ctx.targetAvo, args: ["build", ...p.mode, p.file, "--emit-c", at(`${p.name}.c`)], timeoutMs: 60000 })));
+    emitted.forEach((r, i) => { if (r.code !== 0) failures.push(`${programs[i].label}: not translated: ${r.stderr.slice(0, 300)}`); });
     if (failures.length) return;
-    const bad = await target.compile(ctx, short.map((p) => ({ source: `${p.name}.c`, object: p.name, flags: [...TARGET, include, "-DAVO_RT_CHECK"] })), bridge.names);
+    const bad = await target.compile(ctx, programs.map((p) => ({ source: `${p.name}.c`, object: p.name, flags: [...TARGET, include, "-DAVO_RT_CHECK"] })), bridge.names);
     if (bad) { failures.push(`a program does not compile for Windows: ${bad.slice(0, 1500)}`); return; }
 
     const host = [at("start.o"), at("bridge.o"), at("system.o"), "-lm", "-no-pie", "-z", "noexecstack"];
     const link = (name, variant) => ({ bin: "gcc", args: [at(`${name}.o`), ...PORTABLE.map((f) => at(`${variant}-${f}.o`)), ...host, "-o", at(name)], timeoutMs: 60000 });
-    const linked = await runBatch(ctx, [...short.map((p) => link(p.name, "run")), ...SUITES.map((f) => link(f, "suite"))]);
-    linked.forEach((r, i) => { if (r.code !== 0) failures.push(`${i < short.length ? short[i].label : SUITES[i - short.length]}: does not link: ${r.stderr.slice(0, 600)}`); });
+    const linked = await runBatch(ctx, [...programs.map((p) => link(p.name, "run")), ...SUITES.map((f) => link(f, "suite"))]);
+    linked.forEach((r, i) => { if (r.code !== 0) failures.push(`${i < programs.length ? programs[i].label : SUITES[i - programs.length]}: does not link: ${r.stderr.slice(0, 600)}`); });
     if (failures.length) return;
     mkdirSync(at("temp"));
-    const results = await runBatch(ctx, [...short.map((p) => p.name), ...SUITES].map((name) => ({ bin: "env", args: [`TMPDIR=${at("temp")}`, at(name)], timeoutMs: 60000 })));
+    const results = await runBatch(ctx, [...programs.map((p) => p.name), ...SUITES].map((name) => ({ bin: "env", args: [`TMPDIR=${at("temp")}`, at(name)], timeoutMs: 60000 })));
     results.forEach((r, i) => {
-      if (i < short.length) {
-        const difference = differenceFromInterpreter(r, short[i].interp);
-        if (difference) failures.push(`${short[i].label}: ${difference}`); else equal++;
-      } else if (r.code !== 0) failures.push(`runtime/tests/${SUITES[i - short.length]}.c: exit ${r.code} ${normLf(r.stdout + r.stderr).slice(0, 600)}`);
+      if (i < programs.length) {
+        const p = programs[i];
+        const difference = p.byPinned ? differenceFromPinned(r, p.expected, p.mode.length > 0) : differenceFromInterpreter(r, p.expected);
+        if (difference) failures.push(`${p.label}: ${difference}`); else if (p.byPinned) equalToPinned++; else equal++;
+      } else if (r.code !== 0) failures.push(`runtime/tests/${SUITES[i - programs.length]}.c: exit ${r.code} ${normLf(r.stdout + r.stderr).slice(0, 600)}`);
       else suites++;
     });
   } catch (err) {
@@ -88,7 +97,7 @@ async function main() {
   } finally {
     rmSync(dir, { recursive: true, force: true });
     for (const f of failures) console.log(`FAIL ${f}`);
-    console.log(`SUMMARY: ${failures.length ? "FAIL" : skipped ? "SKIPPED" : "PASS"} test-windows-target (${skipped || `equal to interpreter=${equal}, runtime suites=${suites}/${SUITES.length}`}, failures=${failures.length}, ${Date.now() - start} ms)`);
+    console.log(`SUMMARY: ${failures.length ? "FAIL" : skipped ? "SKIPPED" : "PASS"} test-windows-target (${skipped || `equal to interpreter=${equal}, equal to pinned=${equalToPinned}, runtime suites=${suites}/${SUITES.length}`}, failures=${failures.length}, ${Date.now() - start} ms)`);
     process.exitCode = failures.length ? 1 : 0;
   }
 }

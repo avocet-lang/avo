@@ -306,7 +306,7 @@ pub fn run_release_plan_file(path: str, emit_c: bool) -> i32 {
         io.eprintln(diag.diag_render_all_files(c.hir.sources, ds))
         return 1
     }
-    if emit_c { print(release.emit_c(r)) } else { println(release.dump(r, c.mir)) }
+    if emit_c { print(release.emit_c(r, [])) } else { println(release.dump(r, c.mir)) }
     return 0
 }
 

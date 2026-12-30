@@ -26,6 +26,8 @@ float sqrtf(float x);
 #define fabsf(x) __builtin_fabsf(x)
 #define signbit(x) __builtin_signbit(x)
 #define isnan(x) __builtin_isnan(x)
+#define isinf(x) __builtin_isinf(x)
+#define isfinite(x) __builtin_isfinite(x)
 #define NAN __builtin_nanf("")
 #define INFINITY __builtin_inff()
 #define HUGE_VAL __builtin_huge_val()

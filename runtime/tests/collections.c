@@ -30,15 +30,15 @@ static const avo_field f[] = {
     /* 22 */ AT(pair_is, number, I64), AT(pair_is, value, P_SI), {0, P_I_SI},
 };
 static const uint32_t option[] = {0, 0, 1};
-#define SCALAR(name, slot) {name, f, option, 0, 0, 0, slot, 0, 0}
-#define LIST(name, first, stride, counted) {name, f + first, option, 1, 0, stride, AVO_S_OBJ, AVO_C_LIST, counted}
-#define OPT(name, first, T, counted) {name, f + first, option, 1, 2, sizeof(T), AVO_S_OBJ, AVO_C_TAGGED, counted}
-#define MAP(name, first, T, counted) {name, f + first, option, 2, 0, sizeof(T), AVO_S_OBJ, AVO_C_MAP, counted}
-#define PAIR(name, first, T) {name, f + first, option, 2, 0, sizeof(T), AVO_S_OBJ, AVO_C_RECORD, 1}
+#define SCALAR(name, slot) {name, f, option, 0, 0, 0, slot, 0, 0, 0}
+#define LIST(name, first, stride, counted) {name, f + first, option, 1, 0, stride, AVO_S_OBJ, AVO_C_LIST, counted, 0}
+#define OPT(name, first, T, counted) {name, f + first, option, 1, 2, sizeof(T), AVO_S_OBJ, AVO_C_TAGGED, counted, 0}
+#define MAP(name, first, T, counted) {name, f + first, option, 2, 0, sizeof(T), AVO_S_OBJ, AVO_C_MAP, counted, 0}
+#define PAIR(name, first, T) {name, f + first, option, 2, 0, sizeof(T), AVO_S_OBJ, AVO_C_RECORD, 1, 0}
 static const avo_desc table[TABLE_SIZE] = {
     [BOOL] = SCALAR("bool", AVO_S_BOOL), [I8] = SCALAR("i8", AVO_S_I8), [I64] = SCALAR("i64", AVO_S_I64),
     [U8] = SCALAR("u8", AVO_S_U8), [F32] = SCALAR("f32", AVO_S_F32), [F64] = SCALAR("f64", AVO_S_F64),
-    [STR] = {"str", f, option, 0, 0, 0, AVO_S_OBJ, AVO_C_STR, 0},
+    [STR] = {"str", f, option, 0, 0, 0, AVO_S_OBJ, AVO_C_STR, 0, 0},
     [L_I64] = LIST("[i64]", 0, 8, 0), [L_STR] = LIST("[str]", 1, 8, 1), [L_L_STR] = LIST("[[str]]", 2, 8, 1),
     [L_F64] = LIST("[f64]", 3, 8, 0), [L_I8] = LIST("[i8]", 4, 1, 0), [L_BOOL] = LIST("[bool]", 5, 1, 0), [L_F32] = LIST("[f32]", 6, 4, 0),
     [O_I64] = OPT("i64?", 7, some_i64, 0), [O_STR] = OPT("str?", 8, some_ptr, 1), [O_U8] = OPT("u8?", 10, some_u8, 0),

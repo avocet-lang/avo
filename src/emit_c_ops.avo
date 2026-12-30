@@ -476,10 +476,11 @@ fn time_builtin(id: i64, a: [str], at: str) -> str {
 
 // The runtime function has the name of the library function. It takes the descriptor of the result after the arguments
 // if it builds a container.
-fn std_builtin(id: i64, a: [str], ret_ty: i64, kind: i64) -> str {
+fn std_builtin(id: i64, a: [str], ret_ty: i64, kind: i64, at: str) -> str {
     let name = std_ops.name_of(id)
     if name.is_empty() { return "" }
     if name.starts_with("io.eprint") { return "avo_io_eprint({a[0]}, {name.ends_with("ln")})" }
+    if id == std_ops.JSON_DECODE { return "avo_json_decode({a[0]}, {kind}, {at})" }
     let mut args = a
     if kind >= 0 and ret_ty != types.TY_STR { args.push("{kind}") }
     let list = args.join(", ")
@@ -544,7 +545,10 @@ pub fn builtin(e: mut emit_c_core.Emitter, call: mir.MirCall, ret_ty: i64) -> st
     }
     let at = emit_c_core.position(e, call.span)
     let kind = if emit_c_core.is_counted(e, ret_ty) { emit_c_core.desc_of(e, ret_ty) } else { -1 }
-    let text = if id < mir.BUILTIN_STR_IS_EMPTY {
+    let text = if id == std_ops.JSON_ENCODE {
+        let ty = e.p.operands[first[call.args[0]].id].ty
+        "avo_json_encode({emit_c_core.address(e, ty, args[0])}, {emit_c_core.desc_of(e, ty)})"
+    } else if id < mir.BUILTIN_STR_IS_EMPTY {
         number_builtin(e, id, e.p.operands[first[call.args[0]].id].ty, args, at)
     } else if id < mir.BUILTIN_LIST_IS_EMPTY {
         string_builtin(id, args, kind)
@@ -559,7 +563,7 @@ pub fn builtin(e: mut emit_c_core.Emitter, call: mir.MirCall, ret_ty: i64) -> st
     } else if id < std_ops.FIRST_FUNCTION {
         time_builtin(id, args, at)
     } else {
-        std_builtin(id, args, ret_ty, kind)
+        std_builtin(id, args, ret_ty, kind, at)
     }
     if text.is_empty() { e.errors.push("built-in operation {id} has no C form") }
     return text

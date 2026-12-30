@@ -277,7 +277,7 @@ pub fn type_satisfies_trait(c: mut check_env.Checker, ty: i64, trait_id: i64, de
 
     let tr = c.hir.traits[trait_id]
     if tr.canonical_name == "std.json.Serialize" or tr.canonical_name == "std.json.Deserialize" {
-        return check_props.is_json_marker_derivable(c, ty)
+        return check_props.is_json_type(c, ty, tr.canonical_name == "std.json.Deserialize")
     }
 
     let head_slot = c.impl_index.trait_slots.get(trait_key(trait_id, types.type_head_key(c.hir.types, ty))) ?? -1

@@ -10,9 +10,9 @@ enum { O_F64 = AVO_T_FIRST, TABLE_SIZE };
 static const avo_field f[] = {{offsetof(some_f64, value), 13}};
 static const uint32_t option[] = {0, 0, 1};
 static const avo_desc table[TABLE_SIZE] = {
-    [13] = {"f64", f, option, 0, 0, 0, AVO_S_F64, 0, 0},
-    [AVO_T_STR] = {"str", f, option, 0, 0, 0, AVO_S_OBJ, AVO_C_STR, 0},
-    [O_F64] = {"f64?", f, option, 1, 2, sizeof(some_f64), AVO_S_OBJ, AVO_C_TAGGED, 0},
+    [13] = {"f64", f, option, 0, 0, 0, AVO_S_F64, 0, 0, 0},
+    [AVO_T_STR] = {"str", f, option, 0, 0, 0, AVO_S_OBJ, AVO_C_STR, 0, 0},
+    [O_F64] = {"f64?", f, option, 1, 2, sizeof(some_f64), AVO_S_OBJ, AVO_C_TAGGED, 0, 0},
 };
 
 static bool is(avo_str *s, const char *want) {

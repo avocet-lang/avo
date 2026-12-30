@@ -8,10 +8,10 @@ enum { L_STR = AVO_T_FIRST, O_I64, TABLE_SIZE };
 static const avo_field f[] = {{0, AVO_T_STR}, {offsetof(some_i64, value), 7}};
 static const uint32_t option[] = {0, 0, 1};
 static const avo_desc table[TABLE_SIZE] = {
-    [7] = {"i64", f, option, 0, 0, 0, AVO_S_I64, 0, 0},
-    [AVO_T_STR] = {"str", f, option, 0, 0, 0, AVO_S_OBJ, AVO_C_STR, 0},
-    [L_STR] = {"[str]", f, option, 1, 0, 8, AVO_S_OBJ, AVO_C_LIST, 1},
-    [O_I64] = {"i64?", f + 1, option, 1, 2, sizeof(some_i64), AVO_S_OBJ, AVO_C_TAGGED, 0},
+    [7] = {"i64", f, option, 0, 0, 0, AVO_S_I64, 0, 0, 0},
+    [AVO_T_STR] = {"str", f, option, 0, 0, 0, AVO_S_OBJ, AVO_C_STR, 0, 0},
+    [L_STR] = {"[str]", f, option, 1, 0, 8, AVO_S_OBJ, AVO_C_LIST, 1, 0},
+    [O_I64] = {"i64?", f + 1, option, 1, 2, sizeof(some_i64), AVO_S_OBJ, AVO_C_TAGGED, 0, 0},
 };
 
 /* Arguments of the operation under test. They stay alive until the check is over. */

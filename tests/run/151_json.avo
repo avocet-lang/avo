@@ -1,0 +1,95 @@
+// std.json: every kind of type in both directions, messages with positions, and invariants of decoded records.
+// scripts/compare-codec.mjs compares generated inputs.
+use std.json
+
+struct Point { x: i64, y: f64, invariant x >= 0 }
+struct Values { single: f32, on: bool, nothing: () }
+struct Document {
+    name: str
+    at: Point
+    values: Values
+    tags: [str]
+    reals: [f64]
+}
+
+fn read<T: json.Deserialize>(text: str) -> Result<T, json.JsonError> { return json.decode<T>(text) }
+fn write<T: json.Serialize>(value: T) -> str { return json.encode(value) }
+
+fn point(text: str) {
+    match json.decode<Point>(text) {
+        Ok(p) => println("{p.x} {p.y}")
+        Err(e) => println("{e.line}:{e.column} {e.msg}")
+    }
+}
+
+fn numbers(text: str) {
+    match json.decode<[f64]>(text) {
+        Ok(v) => println(json.encode(v))
+        Err(e) => println("{e.line}:{e.column} {e.msg}")
+    }
+    match json.decode<[u8]>(text) {
+        Ok(v) => println(json.encode(v))
+        Err(e) => println("{e.line}:{e.column} {e.msg}")
+    }
+}
+
+fn main() {
+    let d = Document {
+        name: "quote \" slash \\ line \n tab \t bell \u{7} é 😀",
+        at: Point { x: 1, y: -0.5 },
+        values: Values { single: 0.1, on: true, nothing: () },
+        tags: ["a", ""],
+        reals: [1.0e300, 0.1, -0.0, 5.0e-324],
+    }
+    let text = json.encode(d)
+    println(text)
+    match json.decode<Document>(text) {
+        Ok(back) => println("{back == d} {write(back) == text}")
+        Err(e) => println(e.msg)
+    }
+    let small: Result<(i8, [str], u32), json.JsonError> = read("[-128, [\"\\u00e9\\ud83d\\ude00\", \"\\/\"], 4294967295]")
+    match small {
+        Ok(v) => println("{v.0} {v.1.join("|")} {v.2} {write(v)}")
+        Err(e) => println(e.msg)
+    }
+    println(write({ "b": { "z": [1.0, 0.0 / 0.0], "": [] }, "a": {:} }))
+    match json.decode<{str: {str: [i64]}}>("{{\"k\": {{\"l\": [1, -2]}}, \"\": {{}}}}") {
+        Ok(m) => println(write(m))
+        Err(e) => println(e.msg)
+    }
+    match json.decode<{str: i64}>("{{\"k\": 1, \"\\u006b\": 2}}") {
+        Ok(m) => println(write(m))
+        Err(e) => println("{e.line}:{e.column} {e.msg}")
+    }
+    let absent: i64? = none
+    println("{json.encode(absent)} {json.encode(Some([1, 2]))} {json.encode(Some(true))}")
+
+    point("{{\"y\": 2, \"x\": 3}}")
+    point("{{\"x\": 3}}")
+    point("{{\"x\": 3, \"y\": 1, \"z\": 1}}")
+    point("{{\"x\": 3, \"x\": 4, \"y\": 1}}")
+    point("{{\"x\": 3.5, \"y\": 1}}")
+    point("{{\"x\": 9223372036854775808, \"y\": 1}}")
+    point("{{\"x\": 1,\n \"y\": \"1\"}}")
+    point("[1, 2]")
+    point("{{\"x\": 1, \"y\": 2}} 3")
+    point("{{\"x\": 1, \"y\": 2")
+    point("")
+    numbers("[0, 1, 255]")
+    numbers("[-0, 1.0, 1e2]")
+    numbers("[256]")
+    numbers("[1e400]")
+    numbers("[01]")
+    numbers("[1,]")
+    numbers("[true, 1")
+}
+
+test "an invariant is checked after a complete decode" {
+    let r = json.decode<Point>("{{\"x\":-1,\"y\":0}}")
+}
+test "an error in the text comes before the invariant" {
+    match json.decode<Point>("{{\"x\":-1,\"y\":0}},") {
+        Ok(_) => { assert false }
+        Err(e) => { assert e.msg.len > 0 }
+    }
+}

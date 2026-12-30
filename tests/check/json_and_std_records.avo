@@ -1,0 +1,41 @@
+use std.io
+use std.json
+use std.process
+use std.time
+use std.url
+
+struct Plain { a: i64, b: [str], c: {str: f64} }
+struct Nested { p: Plain, f: fn(i64) -> i64 }
+struct Wide { w: u64 }
+struct Maybe { m: i64? }
+enum Choice { A, B(i64) }
+
+fn urls(a: url.Url, b: url.Url) -> bool { return a == b }
+fn errors(a: [io.IoError], b: [io.IoError]) -> bool { return a != b }
+fn parse_errors(a: json.JsonError?, b: json.JsonError?) -> bool { return a == b }
+fn outputs(a: (process.ProcessOutput, i64), b: (process.ProcessOutput, i64)) -> bool { return a == b }
+fn durations(a: time.Duration, b: time.Duration) -> bool { return a == b }
+fn parsed(a: Result<url.Url, str>, b: Result<url.Url, str>) -> bool { return a == b }
+
+fn write<T: json.Serialize>(value: T) -> str { return json.encode(value) }
+
+fn encode(p: Plain, n: Nested, w: Wide, m: Maybe, c: Choice) {
+    let a = json.encode(p)
+    let b = json.encode(n)
+    let d = json.encode(w)
+    let e = json.encode(m)
+    let f = json.encode(c)
+    let g = json.encode([p])
+    let h = write(p)
+    let i = write(c)
+    let j = json.encode({ 1: 2 })
+    let k = json.encode((1, "a"))
+}
+
+fn decode(text: str) {
+    let a = json.decode<Plain>(text)
+    let b = json.decode<Maybe>(text)
+    let c = json.decode<Choice>(text)
+    let d = json.decode(text)
+    let e = json.decode<[Plain]>(text)
+}

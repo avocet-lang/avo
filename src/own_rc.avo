@@ -1797,6 +1797,7 @@ pub fn insert_rc(p: mir.MirProgram, borrow: own_borrow.BorrowAnalysis) -> mir.Mi
         values: [],
         formats: p.formats,
         format_digits: p.format_digits,
+        invariants: p.invariants,
         statements: [],
         terminators: [],
         signatures: p.signatures,

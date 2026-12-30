@@ -76,7 +76,7 @@
 | 곳 | 찾는 방법 | 결과 |
 | --- | --- | --- |
 | `avo build` | `runtime/avo_rt.h`의 버전을 읽는다. | C 컴파일러를 부르기 전에 오류, 종료 코드 1 |
-| C 컴파일러 | 생성된 코드의 `#if AVO_ABI_VERSION != 1` | `#error` |
+| C 컴파일러 | 생성된 코드의 `#if AVO_ABI_VERSION != 2` | `#error` |
 | 링커 | 없는 기호 | 링크 오류 |
 | 프로그램의 시작 | `avo_rt_start`의 첫 인자 | 표준 오류에 두 버전을 쓰고 종료 코드 101 |
 
@@ -89,9 +89,9 @@
 | 헤더 | 기능 |
 | --- | --- |
 | `stdlib.h` | `calloc`, `realloc`, `free`, `exit`, `abort`, `strtod`, `qsort` |
-| `string.h` | `memcpy`, `memmove`, `memset`, `memcmp`, `memchr`, `strlen`, `strcmp` |
+| `string.h` | `memcpy`, `memmove`, `memset`, `memcmp`, `memchr`, `strchr`, `strlen`, `strcmp` |
 | `stdio.h` | `printf` 계열, `fwrite`, `putc`, `getc`, `fflush`, `ferror`, `clearerr` |
-| `math.h` | `floor`, `sqrt`, 부호와 NaN의 확인 |
+| `math.h` | `floor`, `sqrt`, 부호, 무한대, NaN의 확인 |
 | `setjmp.h` | `avo test`가 트랩을 테스트 하나로 가둘 때만 쓴다. |
 
 ## 대안과 트레이드오프
@@ -127,5 +127,6 @@
 
 ## 논의와 결정 이력
 
+- 2026-12-30: 버전 2. JSON이 구조체의 필드 이름과 불변식을 알아야 하므로 `avo_record`와 `avo_desc.record`를 더하고, JSON·URL·MIME 함수를 추가했다.
 - 2026-12-30: 쓰는 곳이 없는 함수를 찾아 `avo_list_at_unsigned`와 `avo_index_trap_unsigned`를 없애고, 런타임 안에서만 쓰는 `avo_out_of_memory`와 `avo_sb_bytes`를 `avo_internal.h`로 옮겼다.
 - 2026-12-30: 정수 버전 하나와 지문의 조합을 골랐다.

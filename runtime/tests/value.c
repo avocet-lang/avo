@@ -73,10 +73,10 @@ static void wrong_descriptors_are_reported(void) {
 }
 
 int main(void) {
-    table[AVO_T_STR] = (avo_desc){"str", fields, no_variants, 0, 0, 0, AVO_S_OBJ, AVO_C_STR, 0};
-    table[NODE] = (avo_desc){"Node", fields, no_variants, 2, 0, sizeof(node), AVO_S_OBJ, AVO_C_RECORD, 1};
-    table[NODES] = (avo_desc){"[Node]", fields + 2, no_variants, 1, 0, sizeof(void *), AVO_S_OBJ, AVO_C_LIST, 1};
-    table[STALE] = (avo_desc){"E", fields, no_variants, 0, 0, sizeof(avo_tagged), AVO_S_OBJ, AVO_C_TAGGED, 0};
+    table[AVO_T_STR] = (avo_desc){"str", fields, no_variants, 0, 0, 0, AVO_S_OBJ, AVO_C_STR, 0, 0};
+    table[NODE] = (avo_desc){"Node", fields, no_variants, 2, 0, sizeof(node), AVO_S_OBJ, AVO_C_RECORD, 1, 0};
+    table[NODES] = (avo_desc){"[Node]", fields + 2, no_variants, 1, 0, sizeof(void *), AVO_S_OBJ, AVO_C_LIST, 1, 0};
+    table[STALE] = (avo_desc){"E", fields, no_variants, 0, 0, sizeof(avo_tagged), AVO_S_OBJ, AVO_C_TAGGED, 0, 0};
     avo_rt_start(AVO_ABI_VERSION, table, TABLE_SIZE);
     RUN(only_the_last_owner_releases);
     RUN(static_values_are_never_released);

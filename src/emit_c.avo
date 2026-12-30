@@ -6,6 +6,7 @@ use hir
 use mir
 use layout
 use release
+use std_ops
 use check
 use lower
 use own
@@ -421,6 +422,8 @@ fn recursive_bodies(p: mir.MirProgram) -> [bool] {
             let body = p.locals[p.places[s.place].local].body
             let call = p.calls[s.call]
             if call.callee_kind == mir.CalleeKind.Indirect { indirect[body] = true }
+            // The runtime calls the invariants of the structs that it decodes.
+            if call.callee_kind == mir.CalleeKind.Builtin and p.callable_defs[call.callee].id == std_ops.JSON_DECODE { indirect[body] = true }
             if call.callee_kind == mir.CalleeKind.DirectBody {
                 from.push(body)
                 to.push(call.callee)
@@ -470,6 +473,7 @@ pub fn emit(sources: [source.SourceFile], p: mir.MirProgram, r: release.ReleaseP
     let mut e = emit_c_core.emitter_new(sources, p, r)
     e.can_recurse = recursive_bodies(p)
     for id in roots { emit_c_core.want(e, id) }
+    for record in r.records { if record.check_body >= 0 { emit_c_core.want(e, record.check_body) } }
     write_wanted(e)
     if entry == Entry.Tests {
         for id in roots {
@@ -482,7 +486,9 @@ pub fn emit(sources: [source.SourceFile], p: mir.MirProgram, r: release.ReleaseP
     for src in sources {
         if e.files.contains(src.id) { out.push("#define F{src.id} {release.c_string(src.name)}") }
     }
-    out.push(release.emit_c(r))
+    let mut invariants: [str] = []
+    for record in r.records { invariants.push(if record.check_body >= 0 { emit_c_core.body_name(e, record.check_body) } else { "" }) }
+    out.push(release.emit_c(r, invariants))
     for section in [e.statics, e.prototypes, e.closures, e.functions, main_lines] {
         for line in section { out.push(line) }
         out.push("")

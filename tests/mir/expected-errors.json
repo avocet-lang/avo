@@ -2,8 +2,8 @@
   "unsupported_const_cycle.avo": [
     { "code": "E4017", "line": 1, "column": 1, "message": "cyclic constant initializer" }
   ],
-  "unsupported_std_call.avo": [
-    { "code": "E4017", "line": 9, "column": 13, "message": "standard library call" },
-    { "code": "E4017", "line": 10, "column": 13, "message": "standard library call" }
+  "unsupported_function_reference.avo": [
+    { "code": "E4017", "line": 11, "column": 13, "message": "function reference with mut parameter" },
+    { "code": "E4017", "line": 12, "column": 14, "message": "function reference with mut parameter" }
   ]
 }

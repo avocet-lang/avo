@@ -21,7 +21,7 @@
 
 ## 진행 현황
 
-Week 04–26을 마쳤습니다. 주차마다의 검증 결과와 미완 사항은 [개발 로그](logs/)에 있습니다.
+Week 04–27을 마쳤습니다. 주차마다의 검증 결과와 미완 사항은 [개발 로그](logs/)에 있습니다.
 
 | 주차 | 결과 | 문서 |
 | --- | --- | --- |
@@ -35,6 +35,7 @@ Week 04–26을 마쳤습니다. 주차마다의 검증 결과와 미완 사항�
 | 24 | 오류 전파와 정리, 계약 절과 불변식의 실행 시 검사, 스택 넘침, 최적화 수준별 비교 | [오류와 정리](design/errors-and-cleanup.md), [실행 단계 보고서](design/execution-phase-report.md) |
 | 25 | 두 대상의 배치와 호출 규약, 따로 컴파일한 C 코드와의 호출 시험 | [RFC-0006](rfcs/0006-target-abi.md) |
 | 26 | 런타임 인터페이스의 소유권 표시와 버전, Windows용 코드의 실행, 검증 환경 기록 | [RFC-0007](rfcs/0007-runtime-abi.md), [기호 목록](design/runtime-symbols.md) |
+| 27 | 백엔드의 입력·출력·실패 규칙, `std.json`·`url`·`mime`, 기준 저장소의 프로그램 전체 비교 | [백엔드 인터페이스](design/backend-interface.md), [백엔드 비교](reports/backend-equivalence.md) |
 
 Phase 4는 Week 23의 파일과 프로세스 정리 시험으로, Phase 5는 Week 24로 Linux에서 끝났습니다. Phase 7의 실행 시 계약 검사는 Week 24에서 앞당겨 구현했습니다. 계약의 상속과 정적 검증은 Week 33–35에 남아 있습니다. Week 07부터는 Linux에서 작업해 Windows 결과를 검증하지 못했습니다. Windows에서 다시 실행해야 합니다. 이후 기간은 재산정 상태로 둡니다.
 

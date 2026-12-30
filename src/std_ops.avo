@@ -24,10 +24,14 @@ pub const INSTANT_PLUS: i64 = 118
 
 // Library functions whose name in the runtime follows from their name in Avocet.
 pub const FIRST_FUNCTION: i64 = 120
-pub const END: i64 = 172
+pub const END: i64 = 176
 
 pub const PROCESS_EXIT: i64 = 129
 pub const PROCESS_RUN: i64 = 130
+
+// These two depend on the type of a value.
+pub const JSON_ENCODE: i64 = 172
+pub const JSON_DECODE: i64 = 173
 
 // The name without `std.`, or "" for an ID that no operation has.
 pub fn name_of(id: i64) -> str {
@@ -94,6 +98,10 @@ pub fn name_of(id: i64) -> str {
         169 => "fs.remove_dir_all"
         170 => "fs.temp_dir"
         171 => "fs.current_dir"
+        172 => "json.encode"
+        173 => "json.decode"
+        174 => "url.parse"
+        175 => "mime.from_extension"
         _ => ""
     }
 }
@@ -130,8 +138,9 @@ test "every operation has one ID" {
             assert is_std(id) and all["std." + name] == id
         }
     }
-    assert count == all.keys().len and count == 62
+    assert count == all.keys().len and count == 66
     assert all["std.process.exit"] == PROCESS_EXIT and all["std.process.run"] == PROCESS_RUN and all["std.time.now"] == FIRST_FUNCTION
+    assert all["std.json.encode"] == JSON_ENCODE and all["std.json.decode"] == JSON_DECODE
 }
 
 test "methods of time values" {

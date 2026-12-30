@@ -1,6 +1,7 @@
 // Expression, statement, block, and const checking with typed HIR lowering,
 // delayed inference, CoerceSome insertion, and built-in method/stdlib dispatch.
 
+use diag
 use source
 use types
 use ast
@@ -197,12 +198,15 @@ fn check_binary_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64)
         let lt0 = c.hir.exprs[l_hir].ty
         let r_hir = check_expr(c, right_ast, lt0)
         let rt0 = c.hir.exprs[r_hir].ty
-        // Refine open side from concrete side (e.g. `none == opt`, `opt == none`, `[] == xs`).
-        if types.type_contains_error(c.hir.types, lt0) and not types.type_contains_error(c.hir.types, rt0) {
-            check_env.refine_expr_from_expected(c, l_hir, rt0)
-        }
-        if types.type_contains_error(c.hir.types, rt0) and not types.type_contains_error(c.hir.types, lt0) {
-            check_env.refine_expr_from_expected(c, r_hir, lt0)
+        // Each side can know what the other leaves open (`none == opt`, `[] == xs`, `Ok(1) == Err("e")`).
+        if types.type_contains_error(c.hir.types, lt0) or types.type_contains_error(c.hir.types, rt0) {
+            match types.type_unify(c.hir.types, lt0, rt0) {
+                Some(both) => {
+                    check_env.refine_expr_from_expected(c, l_hir, both)
+                    check_env.refine_expr_from_expected(c, r_hir, both)
+                }
+                none => {}
+            }
         }
         let lt = c.hir.exprs[l_hir].ty
         let rt = c.hir.exprs[r_hir].ty
@@ -606,6 +610,33 @@ fn check_discarded_args(c: mut check_env.Checker, args_start: i64, args_len: i64
     while k < args_len {
         let _ = check_expr(c, c.cur_ast.id_pool[args_start + k], -1)
         k += 1
+    }
+}
+
+// Arguments of a method whose receiver has no known type. What they should be is not known either, so the parameters of a
+// lambda have no type to report about. If the receiver comes from a construct that Avo does not support, no other error
+// about types (E4001) counts either.
+fn check_unjudged_args(c: mut check_env.Checker, args_start: i64, args_len: i64) {
+    for k in 0..args_len {
+        let arg = c.cur_ast.id_pool[args_start + k]
+        let before = c.diagnostics.len
+        let _ = check_expr(c, arg, -1)
+        let trusted = if c.has_unsupported or c.cur_ast.exprs[arg].kind == ast.ExprKind.Lambda { before } else { c.diagnostics.len }
+        let mut kept: [diag.Diagnostic] = []
+        while c.diagnostics.len > trusted {
+            match c.diagnostics.pop() {
+                Some(d) => {
+                    if d.code != "E4001" { kept.push(d) }
+                }
+                none => {}
+            }
+        }
+        while not kept.is_empty() {
+            match kept.pop() {
+                Some(d) => c.diagnostics.push(d)
+                none => {}
+            }
+        }
     }
 }
 
@@ -1258,7 +1289,7 @@ fn check_method_call(
 ) -> i64 {
     let mut recv_ty = c.hir.exprs[recv_hir].ty
     if recv_ty == types.TY_ERROR or recv_ty == types.TY_NEVER {
-        check_discarded_args(c, args_start, args_len)
+        check_unjudged_args(c, args_start, args_len)
         return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, call_span))
     }
 
@@ -1335,6 +1366,10 @@ fn check_method_call(
             he.list0_start = ls
             he.list0_len = ll
             return hir.hir_add_expr(c.hir, he)
+        }
+        if method_name == "cancel" and args_len == 0 {
+            check_env.emit_unsupported(c, "'TaskScope.cancel'", call_span)
+            return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_UNIT, call_span))
         }
     }
 
@@ -2076,7 +2111,7 @@ fn check_task_namespace_call(c: mut check_env.Checker, ast_id: i64, e: ast.ExprN
     }
     if callee.text == "timeout" {
         let mut arg_hirs: [i64] = []
-        let mut out_ty = if expect_ty >= 0 and expect_ty != types.TY_ERROR { expect_ty } else { types.TY_UNIT }
+        let mut out_ty = if expect_ty >= 0 and expect_ty != types.TY_ERROR { expect_ty } else { types.TY_ERROR }
         if e.list1_len == 2 {
             let ms_ast = c.cur_ast.id_pool[e.list1_start]
             let ms_hir = check_expr(c, ms_ast, types.TY_I64)
@@ -3011,7 +3046,7 @@ fn check_map_lit_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64
         (-1, -1)
     }
     let k_hint = if rk >= 0 and rk != types.TY_ERROR { rk } else { -1 }
-    let v_hint = if rv >= 0 and rv != types.TY_ERROR { rv } else { -1 }
+    let v_hint = if rv >= 0 and not types.type_contains_error(c.hir.types, rv) { rv } else { -1 }
 
     if e.list0_len == 0 {
         let kt = if k_hint >= 0 { k_hint } else { types.TY_ERROR }
@@ -3105,7 +3140,7 @@ fn check_tuple_lit_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i
             let actual = c.hir.exprs[ih].ty
             if types.type_is_compatible(c.hir.types, hint, actual) {
                 ih_final = check_env.coerce_if_needed(c, hint, ih)
-                elem_tys.push(hint)
+                elem_tys.push(c.hir.exprs[ih_final].ty)
             } else {
                 elem_tys.push(actual)
             }

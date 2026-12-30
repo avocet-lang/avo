@@ -37,13 +37,20 @@ void avo_sb_bytes(avo_sb *b, const void *bytes, uint64_t count) {
     if (count) memcpy(extend(b, count), bytes, (size_t)count);
 }
 
+void avo_sb_drop(avo_sb *b) {
+    if (b->data != b->small) avo_mem_free(b->data);
+    avo_sb_start(b);
+}
+
 avo_str *avo_sb_finish(avo_sb *b) {
     avo_str *s = avo_str_new(b->data, b->length);
-    if (b->data != b->small) avo_mem_free(b->data);
+    avo_sb_drop(b);
     return s;
 }
 
 static void put_byte(avo_sb *b, char c) { *extend(b, 1) = (uint8_t)c; }
+
+static void put_text(avo_sb *b, const char *text) { avo_sb_bytes(b, text, strlen(text)); }
 
 static void put_times(avo_sb *b, const char *text, uint64_t times) {
     size_t width = strlen(text);
@@ -284,12 +291,18 @@ static void round_digits(decimal *d, int64_t keep) {
     strip_zeros(d);
 }
 
-/* The shortest digits that no other f64 is closer to, and of these the closest to the value (Steele and White,
-   Dragon4). The value is r / s, and m_low and m_high are the distances to the neighbours, halved. */
-static void shortest_digits(double x, decimal *d) {
-    int exponent;
+/* The shortest digits that no other f64, or f32 if `single`, is closer to, and of these the closest to the value (Steele
+   and White, Dragon4). The value is r / s, and `low` and `high` are the distances to the neighbours, halved. */
+static void shortest_digits(double x, bool single, decimal *d) {
+    int exponent, smallest = single ? -149 : -1074;
     uint64_t mantissa = split(x, &exponent);
-    bool narrow = mantissa == UINT64_C(1) << 52 && exponent > -1074; /* the lower neighbour is closer */
+    if (single) {
+        /* Every f32 is a normal f64 whose last 29 bits are zero, and more of them if the f32 is subnormal. */
+        int shift = exponent + 29 < smallest ? smallest - exponent : 29;
+        mantissa >>= shift;
+        exponent += shift;
+    }
+    bool narrow = mantissa == UINT64_C(1) << (single ? 23 : 52) && exponent > smallest; /* the lower neighbour is closer */
     bool inclusive = mantissa % 2 == 0;
     uint32_t extra = narrow ? 2 : 1;
     big r = big_from(mantissa), s = big_from(1), low = big_from(1), high = big_from(1);
@@ -366,7 +379,7 @@ static void put_magnitude(avo_sb *b, double x, bool scientific, int64_t precisio
     decimal d;
     d.length = d.point = 0;
     if (x != 0) {
-        if (precision < 0) shortest_digits(x, &d);
+        if (precision < 0) shortest_digits(x, false, &d);
         else exact_digits(x, &d);
     }
     if (!scientific) {
@@ -397,6 +410,28 @@ void avo_sb_f64(avo_sb *b, double value, const avo_format *f) {
     uint64_t from = b->length, sign = put_sign(b, f, negative && value != 0);
     put_magnitude(b, fabs(value), f->kind == 'e', f->precision);
     pad(b, f, from, sign, true);
+}
+
+void avo_sb_json_float(avo_sb *b, double value, bool single) {
+    if (!isfinite(value)) {
+        put_text(b, "null");
+        return;
+    }
+    if (signbit(value)) put_byte(b, '-');
+    decimal d;
+    d.length = d.point = 0;
+    if (value != 0) shortest_digits(fabs(value), single, &d);
+    if (value == 0 || (d.point > (single ? -6 : -5) && d.point <= (single ? 13 : 16))) {
+        put_positional(b, &d, d.length > d.point ? d.length - d.point : 1);
+        return;
+    }
+    put_digits(b, &d, 0, 1);
+    if (d.length > 1) {
+        put_byte(b, '.');
+        put_digits(b, &d, 1, d.length - 1);
+    }
+    put_text(b, d.point > 0 ? "e+" : "e");
+    avo_sb_i64(b, d.point - 1, NULL);
 }
 
 /* --- Strings of single values ------------------------------------------------------------------------- */
@@ -484,8 +519,6 @@ static _Noreturn void trap_text(avo_sb *b, const char *code, const char *where) 
     put_byte(b, '\0');
     avo_trap(code, (const char *)b->data, where);
 }
-
-static void put_text(avo_sb *b, const char *text) { avo_sb_bytes(b, text, strlen(text)); }
 
 #define VALUE_TRAPS(suffix, name, T)                                                                                \
     void avo_clamp_trap##suffix(T low, T high, const char *type, const char *where) {                               \

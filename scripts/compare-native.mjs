@@ -6,7 +6,7 @@
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import {
-  collectAvoFiles, compareTestCase, createContext, differenceFromInterpreter, normLf, parseCommonArgs, repoRoot, runBatch, toTargetPath,
+  collectAvoFiles, createContext, differenceFromInterpreter, differenceFromPinned, parseCommonArgs, repoRoot, runBatch, toTargetPath,
 } from "./lib.mjs";
 
 // The flags of `avo build` (src/build.avo), but with warnings as errors: a warning in translated code is a defect.
@@ -23,12 +23,6 @@ function configurations(ctx, hasClang) {
   all.push({ name: "gcc-O0", cc: "gcc", flags: ["-O0"] });
   if (hasClang) all.push({ name: "clang-O2", cc: "clang", flags: ["-O2"] });
   return all;
-}
-
-function differenceFromPinned(native, pinned, isTest) {
-  if (isTest) return compareTestCase(native, pinned);
-  if (native.code !== pinned.code) return `exit ${native.code}, pinned ${pinned.code}: ${native.stderr.slice(0, 300)}`;
-  return normLf(native.stdout) === normLf(pinned.stdout) ? "" : "stdout differs from pinned";
 }
 
 async function main() {

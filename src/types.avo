@@ -239,6 +239,9 @@ pub fn type_option(t: mut TypeTable, inner: i64) -> i64 {
     return if found >= 0 { found } else { add_type(t, key, TypeTag.Option, inner, -1, [], "") }
 }
 
+// The type `inner?` if the program has it, else -1.
+pub fn type_option_of(t: TypeTable, inner: i64) -> i64 { return find_type(t, "opt:" + inner.to_str()) }
+
 pub fn type_result(t: mut TypeTable, ok_ty: i64, err_ty: i64) -> i64 {
     let key = "res:" + ok_ty.to_str() + ":" + err_ty.to_str()
     let found = find_type(t, key)
@@ -409,7 +412,18 @@ pub fn type_is_heap(t: TypeTable, id: i64) -> bool {
 }
 
 fn is_non_comparable_builtin_name(name: str) -> bool {
-    return name == "TaskScope" or name == "TaskHandle" or name == "ffi.View" or name == "ffi.PinGuard" or name == "std.arena.Pool"
+    return match name {
+        "TaskScope" => true
+        "TaskHandle" => true
+        "ffi.View" => true
+        "ffi.PinGuard" => true
+        "std.arena.Pool" => true
+        "std.io.IoError" => true
+        "std.json.JsonError" => true
+        "std.process.ProcessOutput" => true
+        "std.url.Url" => true
+        _ => false
+    }
 }
 
 // Returns 1 for task scope-bound types (E2044), 2 for FFI scope-bound types (E6010), 0 otherwise.
@@ -989,8 +1003,22 @@ pub fn type_contains_param(t: TypeTable, id: i64) -> bool {
 }
 
 pub fn type_substitute(t: mut TypeTable, id: i64, subst: [i64]) -> i64 {
-    if subst.is_empty() or not type_contains_param(t, id) {
+    return type_replace(t, id, subst, TY_ERROR)
+}
+
+// A type whose unknown parts are `()`. No value of these parts exists, such as the error in `Ok(1) == Ok(1)`.
+pub fn type_settled(t: mut TypeTable, id: i64) -> i64 {
+    return type_replace(t, id, [], TY_UNIT)
+}
+
+// Replaces the type parameters by `subst`, and the parts that are not known by `unknown` unless it is TY_ERROR.
+fn type_replace(t: mut TypeTable, id: i64, subst: [i64], unknown: i64) -> i64 {
+    let has_param = not subst.is_empty() and type_contains_param(t, id)
+    if not has_param and (unknown == TY_ERROR or not type_contains_error(t, id)) {
         return id
+    }
+    if id == TY_ERROR {
+        return unknown
     }
     let e = t.entries[id]
     return match e.tag {
@@ -1001,24 +1029,24 @@ pub fn type_substitute(t: mut TypeTable, id: i64, subst: [i64]) -> i64 {
             return id
         }
         TypeTag.List => {
-            let el = type_substitute(t, e.arg0, subst)
+            let el = type_replace(t, e.arg0, subst, unknown)
             if el == e.arg0 { return id }
             return type_list(t, el)
         }
         TypeTag.Option => {
-            let inner = type_substitute(t, e.arg0, subst)
+            let inner = type_replace(t, e.arg0, subst, unknown)
             if inner == e.arg0 { return id }
             return type_option(t, inner)
         }
         TypeTag.Map => {
-            let k = type_substitute(t, e.arg0, subst)
-            let v = type_substitute(t, e.arg1, subst)
+            let k = type_replace(t, e.arg0, subst, unknown)
+            let v = type_replace(t, e.arg1, subst, unknown)
             if k == e.arg0 and v == e.arg1 { return id }
             return type_map(t, k, v)
         }
         TypeTag.Result => {
-            let ok = type_substitute(t, e.arg0, subst)
-            let err = type_substitute(t, e.arg1, subst)
+            let ok = type_replace(t, e.arg0, subst, unknown)
+            let err = type_replace(t, e.arg1, subst, unknown)
             if ok == e.arg0 and err == e.arg1 { return id }
             return type_result(t, ok, err)
         }
@@ -1027,7 +1055,7 @@ pub fn type_substitute(t: mut TypeTable, id: i64, subst: [i64]) -> i64 {
             let mut out: [i64] = []
             let mut changed = false
             for a in orig {
-                let sa = type_substitute(t, a, subst)
+                let sa = type_replace(t, a, subst, unknown)
                 if sa != a { changed = true }
                 out.push(sa)
             }
@@ -1039,11 +1067,11 @@ pub fn type_substitute(t: mut TypeTable, id: i64, subst: [i64]) -> i64 {
             let mut out: [i64] = []
             let mut changed = false
             for a in orig {
-                let sa = type_substitute(t, a, subst)
+                let sa = type_replace(t, a, subst, unknown)
                 if sa != a { changed = true }
                 out.push(sa)
             }
-            let ret = type_substitute(t, e.arg0, subst)
+            let ret = type_replace(t, e.arg0, subst, unknown)
             if not changed and ret == e.arg0 { return id }
             return type_fn(t, out, ret)
         }
@@ -1053,7 +1081,7 @@ pub fn type_substitute(t: mut TypeTable, id: i64, subst: [i64]) -> i64 {
             let mut out: [i64] = []
             let mut changed = false
             for a in orig {
-                let sa = type_substitute(t, a, subst)
+                let sa = type_replace(t, a, subst, unknown)
                 if sa != a { changed = true }
                 out.push(sa)
             }
@@ -1066,7 +1094,7 @@ pub fn type_substitute(t: mut TypeTable, id: i64, subst: [i64]) -> i64 {
             let mut out: [i64] = []
             let mut changed = false
             for a in orig {
-                let sa = type_substitute(t, a, subst)
+                let sa = type_replace(t, a, subst, unknown)
                 if sa != a { changed = true }
                 out.push(sa)
             }

@@ -1,0 +1,22 @@
+// A part of a type that nothing determines is `()` in an expression, but a variable needs a complete type.
+fn use_i64(a: i64) { println(a) }
+fn same<T>(x: T) -> T { return x }
+
+fn accepted() {
+    println(Ok(1) == Ok(1))
+    println(Err("a") == Err("a"))
+    println([Ok(1)] == [Ok(1)])
+    println(Some(Ok(1)) == Some(Ok(1)))
+    println(Ok(1) ?? 3)
+    println(none == none)
+    let _ = same(Ok(1))
+    match Ok(1) {
+        Ok(v) => use_i64(v)
+        Err(_) => use_i64(0)
+    }
+    Ok(1)
+}
+
+fn rejected() {
+    println("{Ok(1)}")
+}

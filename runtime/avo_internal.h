@@ -10,6 +10,14 @@
 _Noreturn void avo_out_of_memory(uint64_t count, uint64_t size);
 
 void avo_sb_bytes(avo_sb *b, const void *bytes, uint64_t count);
+void avo_sb_drop(avo_sb *b);
+
+/* The shortest digits that name the value, with an exponent if it is far from 1; `null` if it is not finite. `single` asks
+   for the digits that name it as f32. */
+void avo_sb_json_float(avo_sb *b, double value, bool single);
+
+/* Writes a character as UTF-8 unless `out` is NULL, and returns the number of its bytes. */
+uint64_t avo_put_char(uint8_t *out, uint32_t c);
 
 /* Bytes of a value slot, by avo_slot. */
 extern const uint8_t avo_slot_size[];
@@ -46,6 +54,15 @@ void *avo_object_buffer(void *object, uint64_t count, uint64_t size);
 
 /* A new map with the same bytes, whose values are not shared yet. */
 avo_map *avo_map_copy(const avo_map *m, const avo_desc *d);
+
+/* The field of the variant `tag` of a tagged type, or NULL if the variant holds nothing. */
+static inline const avo_field *avo_payload(uint32_t kind, uint32_t tag) {
+    const avo_desc *d = &avo_rt_descs[kind];
+    return d->variants[tag] == d->variants[tag + 1] ? NULL : &d->fields[d->variants[tag]];
+}
+
+/* An owned value of a tagged type whose payload is moved in from a slot; NULL for `()`. */
+avo_tagged *avo_result(uint32_t kind, uint32_t tag, const void *value);
 
 /* An owned Some with a shared value from a slot, or none for NULL. */
 avo_tagged *avo_some_shared(uint32_t kind, uint32_t desc, const void *slot);

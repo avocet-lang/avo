@@ -24,7 +24,7 @@ static uint32_t previous_char(const uint8_t *p, uint64_t *at) {
     return next_char(p, &start);
 }
 
-static uint64_t put_char(uint8_t *out, uint32_t c) {
+uint64_t avo_put_char(uint8_t *out, uint32_t c) {
     if (c < 0x80) {
         if (out) out[0] = (uint8_t)c;
         return 1;
@@ -205,7 +205,7 @@ static avo_str *map_case(const avo_str *s, bool upper) {
             uint32_t c = next_char(s->data, &at), to[3];
             uint32_t n = upper ? upper_of(c, to) : lower_of(c, to);
             if (!upper && c == 0x3a3 && is_final_sigma(s, start, at)) to[0] = 0x3c2;
-            for (uint32_t i = 0; i < n; i++) length += put_char(out ? out + length : NULL, to[i]);
+            for (uint32_t i = 0; i < n; i++) length += avo_put_char(out ? out + length : NULL, to[i]);
         }
         if (!result) result = avo_str_uninit(length, &out);
     }

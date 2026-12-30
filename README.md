@@ -9,7 +9,7 @@ Avo는 Avocet 언어로 작성하는 Avocet 컴파일러 프로젝트입니다. 
 
 ## 현재 상태
 
-Avo는 소스를 C11로 옮기고 외부 C 컴파일러로 실행 파일을 만듭니다. 표준 라이브러리의 일부(JSON, 네트워크 등), FFI, 태스크는 아직 지원하지 않아 Avo 자신을 컴파일하지는 못합니다. 주차별 진행은 [개발 일정](docs/schedule.md#진행-현황)에 있습니다. Week 07부터의 결과는 Linux에서만 검증했습니다. 구현된 부분은 다음과 같습니다.
+Avo는 소스를 C11로 옮기고 외부 C 컴파일러로 실행 파일을 만듭니다. FFI, 태스크, 네트워크 등 표준 라이브러리의 일부는 아직 지원하지 않습니다. Avo 자신을 컴파일한 결과는 아직 검증하지 않았습니다. 주차별 진행은 [개발 일정](docs/schedule.md#진행-현황)에 있습니다. Week 07부터의 결과는 Linux에서만 검증했습니다. 구현된 부분은 다음과 같습니다.
 
 - `src/source.avo`, `src/diag.avo`: 바이트 오프셋 기반 소스 위치, 줄·열(1-based Unicode scalar) 매핑, 진단 구조와 결정적 텍스트 출력
 - `src/token.avo`, `src/lexer.avo`: Avocet 전체 어휘 문법(식별자·키워드·수치 리터럴·이스케이프·삼중 문자열·보간 중첩·중첩 블록/문서 주석·shebang·연산자·어휘 진단)을 처리하는 선형 시간 렉서
@@ -25,12 +25,13 @@ Avo는 소스를 C11로 옮기고 외부 C 컴파일러로 실행 파일을 만�
 - `src/layout.avo`: 두 x86-64 대상의 값 슬롯·객체·필드·태그·리스트 stride·맵 엔트리·클로저 캡처 레이아웃 계산
 - `src/release.avo`: 타입별 값 기술자와 해제 지점 계산, C 표 출력([RFC-0004](docs/rfcs/0004-value-descriptors.md))
 - `runtime/avo_rt.h`, `runtime/*.c`: 할당과 트랩([RFC-0003](docs/rfcs/0003-runtime-memory.md)), 참조 계수와 COW, 리스트·맵·문자열·pool 연산([RC와 COW](docs/design/rc-cow.md#런타임-계약))을 맡는 C11 런타임
-- `src/emit_c*.avo`: 소유권 변환을 마친 MIR을 C11로 변환([호출과 패턴](docs/design/calls-and-patterns.md))
+- `src/emit_c*.avo`: 소유권 변환을 마친 MIR을 C11로 변환([백엔드 인터페이스](docs/design/backend-interface.md), [호출과 패턴](docs/design/calls-and-patterns.md))
 - `src/build.avo`: 생성한 C 코드와 런타임을 C 컴파일러로 빌드하고 실행([링크 노트](docs/design/link-notes.md))
 - `src/std_ops.avo`, `src/interp_std.avo`, `runtime/avo_sys.c`, `runtime/avo_os_*.c`: `std.fs`(비동기 함수 제외)·`path`·`env`·`io`·`process`·`time`([클로저와 외부 효과](docs/design/closures-and-effects.md))
+- `runtime/avo_json.c`, `runtime/avo_url.c`: `std.json`·`url`·`mime`([JSON과 URL](docs/design/json-and-url.md))
 - `src/driver.avo`, `src/main.avo`: 컴파일 단계의 실행, 진단 출력, CLI
 
-`std.url`·`std.mime`·`std.json`과 비동기 파일 함수, 트레이트 메서드 선언의 계약 절, 태스크와 `async` 블록, FFI는 `E4017`로 거부합니다. `Avocet.toml`의 패키지 버전은 컴파일러 기능의 완성을 뜻하지 않습니다.
+비동기 파일 함수, `std.par`·`tensor`·`net`·`http`·`db`, 트레이트 메서드 선언의 계약 절, 태스크와 `async` 블록, FFI는 `E4017`로 거부합니다. `Avocet.toml`의 패키지 버전은 컴파일러 기능의 완성을 뜻하지 않습니다.
 
 ## 시작하기
 
@@ -66,6 +67,8 @@ node scripts/check-own.mjs --no-build         # 소유권·별칭·공유·RC �
 node scripts/check-mir.mjs --no-build         # MIR 덤프·검증 회귀 확인
 node scripts/compare-run.mjs --no-build       # 기준 컴파일러와 RC 검사 모드 실행·트랩 대조
 node scripts/compare-native.mjs --no-build    # C 백엔드의 실행 결과를 인터프리터·기준 컴파일러와 대조
+node scripts/compare-programs.mjs --no-build  # 기준 저장소의 시험·예제를 두 구현으로 빌드해 대조 (--list: 파일별 결과)
+node scripts/compare-codec.mjs --no-build     # JSON·URL·MIME의 무작위 입력 대조 (--seed, --rounds)
 node scripts/test-abi.mjs --no-build          # 따로 컴파일한 C 코드와의 호출 규약 대조(Linux·Windows)
 node scripts/check-runtime-abi.mjs --no-build # 런타임 기호·소유권 표시·버전 검사 (--write: 기호 목록 갱신)
 node scripts/test-windows-target.mjs --no-build # Windows x64용 코드를 Linux에서 실행해 인터프리터와 대조
@@ -78,7 +81,7 @@ node scripts/check-layout.mjs --no-build --sanitize # Linux ASan/UBSan 실행 (L
 node scripts/env-info.mjs --no-build          # 도구와 입력의 버전·해시 출력 (--write: docs/reports/에 기록)
 ```
 
-`avo`는 기존 `avocet`으로 빌드합니다. `avo build`의 옵션과 환경 변수는 [링크 노트](docs/design/link-notes.md)에 있습니다.
+`avo`는 기존 `avocet`으로 빌드합니다. `avocet build`와 `avocet run`에 `src/main.avo`처럼 파일을 지정하면 그 파일 옆에 캐시 폴더 `src/target`이 생기므로, 저장소 루트에서 위와 같이 파일 없이 실행합니다. `avo build`의 옵션과 환경 변수는 [링크 노트](docs/design/link-notes.md)에 있습니다.
 
 ## 개발 방향
 

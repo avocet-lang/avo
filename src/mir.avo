@@ -371,10 +371,11 @@ pub struct MirProgram {
     pub call_arguments: [MirCallArgument]
     pub switch_cases: [MirSwitchCase]
     pub local_escapes: [EscapeClass]
+    pub invariants: {i64: i64} // struct type to the body that returns its first violated clause or ""
 }
 
 pub fn mir_new(tt: types.TypeTable) -> MirProgram {
-    return MirProgram { types: tt, definitions: [], variants: [], field_types: [], bodies: [], locals: [], blocks: [], projections: [], places: [], operands: [], values: [], formats: [], format_digits: [], statements: [], terminators: [], signatures: [], callable_defs: [], instance_bodies: [], calls: [], call_arguments: [], switch_cases: [], local_escapes: [] }
+    return MirProgram { types: tt, definitions: [], variants: [], field_types: [], bodies: [], locals: [], blocks: [], projections: [], places: [], operands: [], values: [], formats: [], format_digits: [], statements: [], terminators: [], signatures: [], callable_defs: [], instance_bodies: [], calls: [], call_arguments: [], switch_cases: [], local_escapes: [], invariants: {:} }
 }
 
 pub fn add_definition(p: mut MirProgram, x: MirAggregateDef) -> i64 { let id = p.definitions.len p.definitions.push(x) return id }

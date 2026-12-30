@@ -121,15 +121,15 @@ test "lower retains typed string format settings" {
 }
 
 test "lower reports nested unsupported constructs separately" {
-    let src = "use std.url\nuse std.mime\nfn main() \{ if true \{ return \} let u = url.parse(\"a:\") println(mime.from_extension(\"a\") ?? \"\") \}\n"
+    let src = "fn inc(n: mut i64) \{ n += 1 \}\nfn main() \{ if true \{ return \} let f = inc let g = [inc] \}\n"
     let checked = check.check_source(source.source_new(0, "test.avo", src))
     assert checked.diagnostics.is_empty()
     let result = lower.lower(checked.hir)
     assert result.diagnostics.len == 2
     let first = result.diagnostics[0]
     let second = result.diagnostics[1]
-    assert first.code == "E4017" and first.message.contains("standard library call")
-    assert second.code == "E4017" and second.message.contains("standard library call") and second.span.start > first.span.start
+    assert first.code == "E4017" and first.message.contains("function reference with mut parameter")
+    assert second.code == "E4017" and second.message.contains("function reference with mut parameter") and second.span.start > first.span.start
 }
 
 test "lower gives generic function instances their own local const bodies" {
@@ -165,7 +165,7 @@ test "lower rejects cyclic constant initializers" {
 }
 
 test "cyclic constants are reported alongside unrelated unsupported constructs" {
-    let input = source.source_new(0, "test.avo", "use std.mime\nconst A: i64 = A\nfn main() \{ let d = mime.from_extension(\"a\") \}\n")
+    let input = source.source_new(0, "test.avo", "const A: i64 = A\nfn inc(n: mut i64) \{ n += 1 \}\nfn main() \{ let f = inc \}\n")
     let checked = check.check_source(input)
     assert checked.diagnostics.is_empty()
     let result = lower.lower(checked.hir)
@@ -173,7 +173,7 @@ test "cyclic constants are reported alongside unrelated unsupported constructs" 
     let first = result.diagnostics[0]
     let second = result.diagnostics[1]
     assert first.message.contains("cyclic constant")
-    assert second.message.contains("standard library call")
+    assert second.message.contains("function reference with mut parameter")
 }
 
 test "lower compound assignment preserves spec section 5 order" {
