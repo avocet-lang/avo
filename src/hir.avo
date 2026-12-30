@@ -223,6 +223,7 @@ pub enum HirStmtKind {
     ForStr
     Assign
     Expr
+    Defer
 }
 
 pub struct HirStmt {
@@ -863,6 +864,11 @@ pub fn hir_verify(h: HirProgram) -> [str] {
                 }
                 if s.node1 < 0 or s.node1 >= h.exprs.len {
                     errs.push("H-02: assign stmt#{sti} invalid value {s.node1}")
+                }
+            }
+            HirStmtKind.Defer => {
+                if s.node0 < 0 or s.node0 >= h.exprs.len {
+                    errs.push("H-02: defer stmt#{sti} invalid body {s.node0}")
                 }
             }
             _ => {}
@@ -1536,6 +1542,10 @@ fn dump_stmt(h: HirProgram, stmt_id: i64, depth: i64, out: mut [str]) {
         }
         HirStmtKind.Expr => {
             out.push("{ind}ExprStmt")
+            dump_expr(h, s.node0, depth + 1, out)
+        }
+        HirStmtKind.Defer => {
+            out.push("{ind}Defer")
             dump_expr(h, s.node0, depth + 1, out)
         }
     }

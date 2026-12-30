@@ -125,8 +125,8 @@ Phase 3(Week 15) 기준 다음 기능은 구현 범위 밖이며, 조용히 통�
 - `async fn` 선언·메서드, `async { ... }` 블록, 일반 `await` 식(RFC-0001 자기 빌드 예외인 `await std.process.run(...)`만 예외 허용).
 - `task.scope`, `s.spawn`, `task.timeout`, `task.sleep_ms`, `task.is_cancelled`의 런타임·MIR 실행(`check` 단계에서 `E2044` 스코프 탈출 검사를 수행한 뒤 실행 미지원으로 `E4017` 보고).
 - `std.par` 데이터 병렬 커널(`E5010` GPU 커널 검사 포함)과 원자적 RC 승격 런타임.
-- `ffi { ... }` 블록, `ffi.View`/`ffi.PinGuard`/`ffi.Callback` 런타임 핀닝, `py.*` 런타임 및 `defer`.
-- MIR lowering 미구현 구문: `match`, `?`, 맵/문자열 `for`, 사용자 `impl` 메서드 및 트레이트 디스패치(`CallMethod` 사용자 메서드, `CallTrait`), `Pool`/`Id` 런타임, 계약 절(`requires`/`ensures`/`invariant`).
+- `ffi { ... }` 블록, `ffi.View`/`ffi.PinGuard`/`ffi.Callback` 런타임 핀닝, `py.*` 런타임.
+- MIR lowering 미구현 구문: `match`, `?`, 맵/문자열 `for`, 사용자 `impl` 메서드 및 트레이트 디스패치(`CallMethod` 사용자 메서드, `CallTrait`), 계약 절(`requires`/`ensures`/`invariant`).
 
 
 ### 4.4 태스크 호출의 정적 오류

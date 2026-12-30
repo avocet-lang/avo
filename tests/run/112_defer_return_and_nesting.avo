@@ -1,0 +1,70 @@
+// Avo runs every pending `defer`, also after a `return` in a deferred body and for a `defer` that is
+// itself registered by a deferred body (RFC-0005). The pinned compiler skips those bodies.
+struct Big { name: str, xs: [i64] }
+
+fn replaced(log: mut [str]) -> Big {
+    let mut b = Big { name: "one", xs: [1] }
+    defer { b.name = "two" log.push(b.name) }
+    defer { return Big { name: "three", xs: [] } }
+    return b
+}
+
+fn conditional(n: i64, log: mut [str]) -> str {
+    let s = "s{n}"
+    defer log.push(s)
+    if n > 2 {
+        defer { if n == 4 { return "four" } }
+        return s + "!"
+    }
+    while n < 2 {
+        defer log.push("loop")
+        if n == 1 { return "in loop" }
+        return "zero"
+    }
+    return "end"
+}
+
+fn nested(log: mut [str]) {
+    defer {
+        defer {
+            defer log.push("n1")
+            log.push("n2")
+        }
+        defer log.push("n3")
+        log.push("n4")
+    }
+    log.push("body")
+}
+
+// Each level can leave its body early, so every level has two exits.
+fn exits(k: i64, log: mut [str]) -> i64 {
+    defer {
+        log.push("a")
+        defer {
+            log.push("b")
+            defer { log.push("c") if k == 3 { return 30 } log.push("C") }
+            if k == 2 { return 20 }
+            log.push("B")
+        }
+        if k == 1 { return 10 }
+        log.push("A")
+    }
+    if k == 0 { return 1 }
+    return 2
+}
+
+fn main() {
+    let mut log: [str] = []
+    let r = replaced(log)
+    println("{r.name} {r.xs.len}")
+    for n in 0..5 { println(conditional(n, log)) }
+    println(log.join(","))
+    log.clear()
+    nested(log)
+    println(log.join(","))
+    for k in 0..5 {
+        log.clear()
+        let v = exits(k, log)
+        println("{v} {log.join("")}")
+    }
+}

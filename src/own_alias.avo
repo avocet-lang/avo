@@ -799,10 +799,14 @@ fn is_mutating_builtin_id(bid: i64) -> bool {
         or bid == mir.BUILTIN_LIST_REMOVE
         or bid == mir.BUILTIN_LIST_CLEAR
         or bid == mir.BUILTIN_MAP_REMOVE
+        or bid == mir.BUILTIN_POOL_INSERT
+        or bid == mir.BUILTIN_POOL_SET
+        or bid == mir.BUILTIN_POOL_REMOVE
+        or bid == mir.BUILTIN_POOL_CLEAR
 }
 
 fn is_unconditional_mut_builtin_id(bid: i64) -> bool {
-    return bid == mir.BUILTIN_LIST_PUSH or bid == mir.BUILTIN_LIST_INSERT
+    return bid == mir.BUILTIN_LIST_PUSH or bid == mir.BUILTIN_LIST_INSERT or bid == mir.BUILTIN_POOL_INSERT
 }
 
 fn is_fresh_alloc_builtin_id(bid: i64) -> bool {
@@ -816,6 +820,8 @@ fn is_fresh_alloc_builtin_id(bid: i64) -> bool {
         or bid == mir.BUILTIN_LIST_ENUMERATE
         or bid == mir.BUILTIN_MAP_KEYS
         or bid == mir.BUILTIN_MAP_ENUMERATE
+        or bid == mir.BUILTIN_POOL_NEW
+        or bid == mir.BUILTIN_POOL_WITH_CAPACITY
 }
 
 // Builtins that allocate a new outer collection/string or only inspect inputs without sharing
@@ -835,6 +841,10 @@ fn is_non_escaping_builtin_id(bid: i64) -> bool {
         or bid == mir.BUILTIN_MAP_CONTAINS
         or bid == mir.BUILTIN_MAP_KEYS
         or bid == mir.BUILTIN_MAP_ENUMERATE
+        or bid == mir.BUILTIN_POOL_NEW
+        or bid == mir.BUILTIN_POOL_WITH_CAPACITY
+        or bid == mir.BUILTIN_POOL_CONTAINS
+        or bid == mir.BUILTIN_POOL_IS_EMPTY
 }
 
 fn rvalue_allocates_fresh_heap(k: mir.RvalueKind) -> bool {

@@ -1,5 +1,5 @@
 /* Avo runtime interface. Contracts: docs/rfcs/0002-value-layout.md (layout), 0003-runtime-memory.md (memory),
-   0004-value-descriptors.md (descriptors and release). */
+   0004-value-descriptors.md (descriptors and release), 0005-resources-and-pool-id.md (pools). */
 #ifndef AVO_RT_H
 #define AVO_RT_H
 
@@ -23,7 +23,8 @@ typedef enum avo_class {
     AVO_C_STR = 3,    /* bytes stored directly behind the object */
     AVO_C_LIST = 4,   /* owns the buffer `data` */
     AVO_C_MAP = 5,    /* owns the buffer `entries` */
-    AVO_C_CLOSURE = 6 /* owns the buffer `captures` */
+    AVO_C_CLOSURE = 6, /* owns the buffer `captures` */
+    AVO_C_POOL = 7     /* owns the buffer `slots` */
 } avo_class;
 
 #define AVO_CLASS_MASK 0xffu
@@ -72,6 +73,24 @@ typedef struct avo_id {
     uint32_t generation;
 } avo_id;
 
+/* A slot starts with this and holds the value behind it. A live slot points to itself, a vacant one to the next vacant
+   slot. Generation 0 marks a retired slot, which is never used again. */
+typedef struct avo_pool_slot {
+    uint32_t generation;
+    uint32_t next;
+} avo_pool_slot;
+
+typedef struct avo_pool {
+    avo_obj h;
+    uint64_t pool_id;  /* identity, shared by all copies */
+    uint64_t length;   /* live slots */
+    uint64_t used;     /* slots that ever held a value */
+    uint64_t capacity;
+    uint64_t vacant;   /* slots in the list that starts at `first_vacant` */
+    uint32_t first_vacant;
+    void *slots;
+} avo_pool;
+
 static inline avo_class avo_class_of(const avo_obj *o) { return (avo_class)(o->flags & AVO_CLASS_MASK); }
 
 /* Descriptor index of `str`; the compiler's primitive type ids 0..14 are the first descriptors. */
@@ -95,14 +114,14 @@ typedef struct avo_field {
 } avo_field;
 
 /* One per type, and one per closure body for its captures. `avo_obj.kind` is the index of the descriptor.
-   Offsets start at the object (record, tagged), the element (list), the entry (map) or the captures. */
+   Offsets start at the object (record, tagged), the element (list), the entry (map), the slot (pool) or the captures. */
 typedef struct avo_desc {
     const char *name;
-    const avo_field *fields;  /* list: the element; map: key and value; tagged: grouped by variant */
+    const avo_field *fields;  /* list, pool: the element; map: key and value; tagged: grouped by variant */
     const uint32_t *variants; /* tagged: variant v owns the fields variants[v] .. variants[v + 1] */
     uint32_t field_count;
     uint32_t variant_count;
-    uint32_t size; /* object (record, tagged), element (list), entry (map) or all captures (closure) */
+    uint32_t size; /* object (record, tagged), element (list), entry (map), slot (pool) or all captures (closure) */
     uint8_t slot;
     uint8_t cls;
     uint8_t counted; /* objects of this type can hold counted references */
@@ -235,6 +254,21 @@ avo_tagged *avo_map_remove(avo_map *m, const void *key, uint32_t opt);
 avo_list *avo_map_keys(const avo_map *m, uint32_t kind);
 avo_list *avo_map_enumerate(const avo_map *m, uint32_t kind);
 
+/* --- Pools ----------------------------------------------------------------------------------- */
+
+#define AVO_POOL_MAX_SLOTS (UINT64_C(1) << 32)
+#define AVO_POOL_DEFAULT INT64_MIN /* the capacity of `Pool.new` */
+
+/* Ids that do not name a live slot of the pool find nothing. Functions that change a pool need one that the caller
+   owns alone. */
+avo_pool *avo_pool_new(uint32_t kind, int64_t capacity, const char *where);
+avo_id avo_pool_insert(avo_pool *p, const void *value, const char *where); /* moves the value in */
+bool avo_pool_contains(const avo_pool *p, avo_id id);
+avo_tagged *avo_pool_get(const avo_pool *p, avo_id id, uint32_t opt);
+bool avo_pool_set(avo_pool *p, avo_id id, const void *value); /* moves the value in, or drops it and returns false */
+avo_tagged *avo_pool_remove(avo_pool *p, avo_id id, uint32_t opt);
+void avo_pool_clear(avo_pool *p);
+
 /* --- Strings --------------------------------------------------------------------------------- */
 
 /* Strings are valid UTF-8 and never change. Offsets and lengths count bytes, widths count characters. */
@@ -266,7 +300,11 @@ uint64_t avo_str_char_count(const uint8_t *bytes, uint64_t length);
 void avo_test_fail_alloc(uint64_t nth);
 /* While set, a trap or a failed allocation jumps here instead of ending the process. */
 extern jmp_buf *avo_test_trap;
-extern const char *avo_test_trap_text;
+extern const char *avo_test_trap_text; /* the code of the trap */
+extern char avo_test_trap_message[128];
+/* The identity of the next pool (0: none left) and the bound of the slot indexes. */
+extern uint64_t avo_test_next_pool_id;
+extern uint64_t avo_test_pool_slots;
 #endif
 
 #endif

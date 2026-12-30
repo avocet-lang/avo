@@ -139,6 +139,15 @@ fn builtin_extracts_children(bid: i64) -> bool {
         or bid == mir.BUILTIN_STR_TRIM
         or bid == mir.BUILTIN_STR_TRIM_START
         or bid == mir.BUILTIN_STR_TRIM_END
+        or bid == mir.BUILTIN_POOL_GET
+        or bid == mir.BUILTIN_POOL_REMOVE
+}
+
+// Index of the argument that a builtin stores in its receiver, 0 for none.
+fn stored_argument(bid: i64) -> i64 {
+    if bid == mir.BUILTIN_LIST_PUSH or bid == mir.BUILTIN_POOL_INSERT { return 1 }
+    if bid == mir.BUILTIN_LIST_INSERT or bid == mir.BUILTIN_POOL_SET { return 2 }
+    return 0
 }
 
 fn builtin_is_non_escaping_observer(bid: i64) -> bool {
@@ -172,6 +181,8 @@ fn builtin_is_non_escaping_observer(bid: i64) -> bool {
         or bid == mir.BUILTIN_LIST_SUM
         or bid == mir.BUILTIN_LIST_JOIN
         or bid == mir.BUILTIN_MAP_CONTAINS
+        or (bid >= mir.BUILTIN_POOL_NEW and bid <= mir.BUILTIN_POOL_WITH_CAPACITY)
+        or (bid >= mir.BUILTIN_POOL_CONTAINS and bid <= mir.BUILTIN_POOL_CLEAR)
 }
 
 fn scan_call(p: mir.MirProgram, g: mut EscapeGraph, st: mir.MirStatement) {
@@ -227,23 +238,13 @@ fn scan_call(p: mir.MirProgram, g: mut EscapeGraph, st: mir.MirStatement) {
 
     if call.callee_kind == mir.CalleeKind.Builtin {
         let bid = p.callable_defs[call.callee].id
-        if bid == mir.BUILTIN_LIST_PUSH and call.args.len == 2 {
-            let list_loc = p.places[p.call_arguments[call.args[0]].id].local
-            let elem_loc = operand_local(p, p.call_arguments[call.args[1]].id)
+        let stored = stored_argument(bid)
+        if stored > 0 and stored < call.args.len {
+            let container = p.places[p.call_arguments[call.args[0]].id].local
+            let elem_loc = operand_local(p, p.call_arguments[call.args[stored]].id)
             if elem_loc >= 0 {
-                add_rev_edge(g, list_loc, elem_loc)
-                if list_loc >= 0 and list_loc < g.n_locals and g.is_mut_param[list_loc] {
-                    seed_local(g, elem_loc, RANK_RETURN_OR_STORE)
-                }
-            }
-            return
-        }
-        if bid == mir.BUILTIN_LIST_INSERT and call.args.len == 3 {
-            let list_loc = p.places[p.call_arguments[call.args[0]].id].local
-            let elem_loc = operand_local(p, p.call_arguments[call.args[2]].id)
-            if elem_loc >= 0 {
-                add_rev_edge(g, list_loc, elem_loc)
-                if list_loc >= 0 and list_loc < g.n_locals and g.is_mut_param[list_loc] {
+                add_rev_edge(g, container, elem_loc)
+                if container >= 0 and container < g.n_locals and g.is_mut_param[container] {
                     seed_local(g, elem_loc, RANK_RETURN_OR_STORE)
                 }
             }

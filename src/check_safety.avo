@@ -881,6 +881,7 @@ fn walk_hir_stmt_mono(
             walk_hir_expr_mono(c, mc, s.node1, subst, depth, in_generic_inst)
         }
         hir.HirStmtKind.Expr => walk_hir_expr_mono(c, mc, s.node0, subst, depth, in_generic_inst)
+        hir.HirStmtKind.Defer => walk_hir_expr_mono(c, mc, s.node0, subst, depth, in_generic_inst)
         hir.HirStmtKind.Const => {}
     }
 }
@@ -1655,6 +1656,7 @@ fn analyze_captures_block(
                 }
             }
             hir.HirStmtKind.Expr => analyze_captures_expr(c, st, s.node0, lam_depth, active_lam_id, caps, cap_seen)
+            hir.HirStmtKind.Defer => analyze_captures_expr(c, st, s.node0, lam_depth, active_lam_id, caps, cap_seen)
             hir.HirStmtKind.Assert => {
                 analyze_captures_expr(c, st, s.node0, lam_depth, active_lam_id, caps, cap_seen)
                 if s.node1 >= 0 {

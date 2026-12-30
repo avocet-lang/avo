@@ -1,5 +1,10 @@
 {
-  "run_known_mismatches": {},
+  "run_known_mismatches": {
+    "run/112_defer_return_and_nesting.avo": {
+      "reason": "Spec section 6.1 runs every `defer` in LIFO order on scope exit. Pinned skips a `defer` registered by a deferred body and the pending outer bodies after a `return` in a deferred body (RFC-0005).",
+      "avo_stdout": "three 0\nzero\nin loop\nend\ns3!\nfour\ntwo,loop,s0,loop,s1,s2,s3,s4\nbody,n4,n3,n2,n1\n1 aAbBcC\n10 abBcC\n20 aAbcC\n30 aAbBc\n2 aAbBcC\n"
+    }
+  },
   "pass_test_known_mismatches": {
     "pass/bank_alias.avo": {
       "reason": "Both compilers reject transfer(acc, acc, 300) with E2041 and exit 1 (Avo also reports E4017 for contracts); pinned `avocet test` prints a 0 passed / 1 failed summary while Avo stops at compile error."

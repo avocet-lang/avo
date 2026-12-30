@@ -32,6 +32,10 @@ const AXES = {
   mut_calls: [2000, (n) => `fn inc(v: mut i64, d: i64) { v += d }\nfn g(x: i64) -> i64 {\n    let mut a = x\n${rep(n, (i) => `    inc(a, ${i})`)}\n    return a\n}${MAIN}`],
   nested_mut_reborrow: [1000, (n) => `fn append(xs: mut [i64], n: i64) { xs.push(n) }\nfn update(xs: mut [i64], snapshot: [i64]) -> i64 { append(xs, snapshot.len)\n return snapshot.len }\nfn g() -> i64 {\n let mut xs = [1]\n let mut result = 0\n${rep(n, () => ` result += update(xs, xs)`)}\n return result\n}${MAIN}`],
   nested_scopes: [12, (n) => rep(100, (f) => `fn g${f}() {\n${rep(n, (i) => ` if true { let s${i} = "${i}"`)}\n println("inside")\n${rep(n, () => ` }`)}\n}`) + MAIN],
+  many_defers: [400, (n) => `fn g(k: i64) -> str {\n let mut s = "a"\n${rep(n, (i) => ` defer { s = s + "${i}" println(s) }\n if k == ${i} { return s }`)}\n return s\n}` + MAIN],
+  // Every level can leave its body early; copying the inner body per exit would double it at each level.
+  nested_defers: [15, (n) => `fn g(k: i64) -> i64 {\n${rep(n, (i) => ` defer {\n if k == ${i} { return ${i} }`)}\n${" }".repeat(n)}\n return 0\n}` + MAIN],
+  pool_updates: [1500, (n) => `fn g(p: mut Pool<str>, q: mut Pool<str>) {\n${rep(n, (i) => ` let a${i} = p.insert("x")\n let r${i} = q.remove(a${i})\n let s${i} = p.set(a${i}, r${i} ?? "y")`)}\n}` + MAIN],
   early_returns: [500, (n) => `fn g(x: i64) -> str {\n${rep(n, (i) => ` if x == ${i} { let s = "v${i}"\n return s }`)}\n return "end"\n}${MAIN}`],
   nested_loop_returns: [100, (n) => `fn g(xs: [str]) -> str {\n${rep(n, (i) => ` for s in xs { for t in xs { if s == "${i}" { return t } } }`)}\n return "none"\n}${MAIN}`],
   call_borrow_regions: [1000, (n) => `fn f(xs: mut [str], snapshot: [str]) { xs.push(snapshot[0]) }\nfn g() {\n let mut xs = ["x"]\n${rep(n, () => ` f(xs, xs)`)}\n}${MAIN}`],
@@ -132,7 +136,7 @@ const AXES = {
 
 // Axes that must be rejected. The others must pass, or stop only at lowering that is not written yet.
 const REJECTED = { nested_scope_diagnostics: "E2044", nested_capture_reports: "E", scope_callable_instances: "E2044", scope_callable_fields: "E2044", task_capture_checks: "E4017", task_scope_checks: "E4017", recursive_type: "E4001", type_errors: "E4001", name_errors: "E4002", syntax_errors: "E102" };
-const MUST_SUCCEED = new Set(["release_descriptors", "release_closures", "layout_map_entries", "layout_closure_envs", "layout_generic_envs", "layout_records", "layout_generic", "layout_variants", "many_nested_escape_stores", "nested_escape_stores", "closure_values", "escape_flow", "exit_cleanup_product", "nested_mut_reborrow", "nested_scopes", "early_returns", "nested_loop_returns", "call_borrow_regions", "many_borrowed_args", "disjoint_mut_borrows", "many_mut_places", "shared_mutations", "cross_block_move_share", "scope_release_edges", "loop_move_reassign", "loop_return_fixed_live", "loop_live_fixed_returns", "branch_chain_moves", "rc_dup_drop_chain", "rc_cow_mutations", "rc_branch_asymmetric_drops", "rc_loop_cow_snapshots"]);
+const MUST_SUCCEED = new Set(["many_defers", "nested_defers", "pool_updates", "release_descriptors", "release_closures", "layout_map_entries", "layout_closure_envs", "layout_generic_envs", "layout_records", "layout_generic", "layout_variants", "many_nested_escape_stores", "nested_escape_stores", "closure_values", "escape_flow", "exit_cleanup_product", "nested_mut_reborrow", "nested_scopes", "early_returns", "nested_loop_returns", "call_borrow_regions", "many_borrowed_args", "disjoint_mut_borrows", "many_mut_places", "shared_mutations", "cross_block_move_share", "scope_release_edges", "loop_move_reassign", "loop_return_fixed_live", "loop_live_fixed_returns", "branch_chain_moves", "rc_dup_drop_chain", "rc_cow_mutations", "rc_branch_asymmetric_drops", "rc_loop_cow_snapshots"]);
 const MULTI_COMMANDS = {
   layout_map_entries: ["layout"],
   layout_closure_envs: ["layout"],
@@ -142,6 +146,9 @@ const MULTI_COMMANDS = {
   layout_variants: ["layout"],
   release_descriptors: ["release-plan"],
   release_closures: ["release-plan"],
+  many_defers: ["rc"],
+  nested_defers: ["rc"],
+  pool_updates: ["rc", "escape"],
   closure_values: ["rc", "escape"],
   escape_flow: ["escape"],
   exit_cleanup_product: ["mir", "own", "rc"],

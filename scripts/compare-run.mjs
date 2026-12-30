@@ -211,6 +211,11 @@ async function main() {
     } else if (Object.hasOwn(runKnown, label)) {
       seenRunKnown.add(label);
       runCounts.knownMismatch++;
+      // A program that differs on purpose still has one correct output.
+      const expected = runKnown[label].avo_stdout;
+      if (runAvoRes[i].code !== 0 || normLf(runAvoRes[i].stdout) !== expected) {
+        errors.push(`FAIL ${label}: known mismatch, but avo printed ${JSON.stringify(normLf(runAvoRes[i].stdout).slice(0, 300))}`);
+      }
     } else {
       runCounts.mismatch++;
       errors.push(`FAIL ${label}: ${diff}`);

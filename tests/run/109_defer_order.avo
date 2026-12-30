@@ -1,0 +1,85 @@
+// `defer` bodies run in reverse order at the end of their scope and see the values of that moment.
+fn step(x: i64, log: mut [str]) -> i64? {
+    defer log.push("s{x}")
+    if x < 0 { return none }
+    return Some(x)
+}
+
+fn nested(log: mut [str]) -> i64 {
+    let mut x = 1
+    defer log.push("a{x}")
+    defer { x = 50 log.push("b") }
+    x += step(3, log) ?? 100
+    {
+        defer log.push("inner{x}")
+        x += 1
+        if step(-1, log) == none { return x }
+        x = 1000
+    }
+    return -1
+}
+
+// The result is computed before the deferred bodies run.
+fn returned() -> i64 { let mut x = 1 defer { x = 9 } return x }
+fn tail() -> i64 { let mut x = 1 defer { x = 9 } x }
+fn tail_len(log: mut [str]) -> i64 { defer log.push("t") log.len }
+
+fn block_value() -> str {
+    let mut s = "a"
+    defer { s = s + "z" println(s) }
+    let v = { defer println("in") s = s + "b" s }
+    return v + "!"
+}
+
+fn loops(stop: i64) -> i64 {
+    let mut i = 0
+    while i < 3 { defer println("w{i}") i += 1 }
+    for k in 0..4 {
+        defer println("f{k}")
+        if k == stop { return k }
+    }
+    for c in ["x", "y"] { let copy = c + c defer println(copy) println(c) }
+    return -1
+}
+
+fn conditional(b: bool) { if b { defer println("cond") } println("after") }
+
+fn moved(log: mut [str]) -> [str] {
+    let xs = ["q", "r"]
+    defer log.push(xs[1])
+    return xs
+}
+
+fn two_exits(n: i64, log: mut [str]) -> str {
+    let name = "n{n}"
+    defer log.push(name)
+    if n == 0 { return "zero" }
+    defer log.push(name + "?")
+    if n == 1 { return "one" }
+    let items = [name, name]
+    defer log.push("{items.len}")
+    return items.join("+")
+}
+
+fn main() {
+    let mut log: [str] = []
+    println(nested(log))
+    println(log.join(","))
+    println("{returned()} {tail()} {block_value()}")
+    println(loops(1))
+    println(loops(9))
+    conditional(true)
+    conditional(false)
+    println("{tail_len(log)} {log.len}")
+    println(moved(log).len)
+    for n in 0..3 { println(two_exits(n, log)) }
+    println(log.join(","))
+    let x = 1
+    defer println("o{x}")
+    let x = 2
+    defer println("n{x}")
+    let add = |a: i64| a + x
+    defer println(add(5))
+    let y = if x == 2 { defer println("e") x * 10 } else { 0 }
+    println(y)
+}

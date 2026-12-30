@@ -84,6 +84,17 @@ static void build(uint32_t desc, avo_obj **owner, int depth) {
         if (d->size) fill_fields(d, 0, d->field_count, c->captures, depth);
         break;
     }
+    case AVO_C_POOL: {
+        avo_pool *p = avo_pool_new(desc, (int64_t)rnd(3), NULL);
+        *owner = &p->h;
+        for (uint32_t n = depth ? rnd(5) : 0; n; n--) {
+            /* Clearing leaves vacant slots, whose old bytes are not references any more. */
+            if (rnd(4) == 0) avo_pool_clear(p);
+            avo_id id = avo_pool_insert(p, (uint64_t[2]){0, 0}, NULL);
+            fill(d->fields[0].desc, (char *)p->slots + id.index * d->size + d->fields[0].offset, depth - 1);
+        }
+        break;
+    }
     default:
         CHECK(!"a described object has a storage class");
     }
@@ -130,6 +141,7 @@ static void the_table_describes_whole_objects(void) {
     case AVO_C_RECORD: check_placement(d, 0, d->field_count, sizeof(avo_obj), d->size, true); break;
     case AVO_C_LIST: CHECK(d->field_count == 1); check_placement(d, 0, 1, 0, d->size, true); break;
     case AVO_C_MAP: CHECK(d->field_count == 2); check_placement(d, 0, 2, 8, d->size, true); break;
+    case AVO_C_POOL: CHECK(d->field_count == 1); check_placement(d, 0, 1, sizeof(avo_pool_slot), d->size, true); break;
     case AVO_C_CLOSURE: check_placement(d, 0, d->field_count, 0, d->size, true); break;
     case AVO_C_TAGGED:
         CHECK(d->variants[0] == 0 && d->variants[d->variant_count] == d->field_count);
@@ -157,10 +169,10 @@ static void every_value_is_released_once(void) {
     }
 }
 
-/* Closures have no equality; the comparison reports that instead of answering. */
+/* Closures and pools have no equality; the comparison reports that instead of answering. */
 static bool comparable(uint32_t desc, int depth) {
     const avo_desc *d = &avo_descs[desc];
-    if (d->cls == AVO_C_CLOSURE) return false;
+    if (d->cls == AVO_C_CLOSURE || d->cls == AVO_C_POOL) return false;
     for (uint32_t i = 0; depth && i < d->field_count; i++) if (!comparable(d->fields[i].desc, depth - 1)) return false;
     return true;
 }

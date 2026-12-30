@@ -61,6 +61,14 @@ static inline avo_obj *visit_children(visit action, const avo_obj *o, const avo_
     }
     case AVO_C_CLOSURE:
         return visit_fields(action, d, 0, d->field_count, ((const avo_closure *)o)->captures, work);
+    case AVO_C_POOL: {
+        const avo_pool *p = (const avo_pool *)o;
+        for (uint64_t i = 0; i < p->used; i++) {
+            const avo_pool_slot *s = avo_pool_slot_at(p, d, i);
+            if (avo_pool_is_live(s, i)) work = visit_fields(action, d, 0, 1, s, work);
+        }
+        return work;
+    }
     case AVO_C_STR:
         break;
     }
@@ -107,6 +115,19 @@ void *avo_clone(const void *object) {
         const avo_closure *c = object;
         avo_closure *n = avo_closure_new(o->kind, c->code, c->capture_count, d->size);
         if (d->size) memcpy(n->captures, c->captures, d->size);
+        copy = &n->h;
+        break;
+    }
+    case AVO_C_POOL: {
+        const avo_pool *p = object;
+        avo_pool *n = avo_obj_new(o->kind, AVO_C_POOL, sizeof(avo_pool));
+        n->slots = avo_object_buffer(n, p->used, d->size);
+        if (p->used) memcpy(n->slots, p->slots, (size_t)(p->used * d->size));
+        n->pool_id = p->pool_id;
+        n->length = p->length;
+        n->used = n->capacity = p->used;
+        n->vacant = p->vacant;
+        n->first_vacant = p->first_vacant;
         copy = &n->h;
         break;
     }
@@ -201,6 +222,7 @@ static bool objects_equal(const avo_obj *a, const avo_obj *b, pairs *p) {
         return true;
     }
     case AVO_C_CLOSURE:
+    case AVO_C_POOL:
     case AVO_C_STR:
         break;
     }

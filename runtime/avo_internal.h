@@ -29,6 +29,12 @@ static inline void avo_slot_drop(uint32_t desc, const void *slot) {
     if (avo_rt_descs[desc].slot == AVO_S_OBJ) avo_drop(avo_slot_obj(slot));
 }
 
+static inline avo_pool_slot *avo_pool_slot_at(const avo_pool *p, const avo_desc *d, uint64_t index) {
+    return (avo_pool_slot *)(void *)((char *)p->slots + index * d->size);
+}
+
+/* The generation of a live slot is never 0. */
+static inline bool avo_pool_is_live(const avo_pool_slot *s, uint64_t index) { return s->next == index && s->generation != 0; }
 
 /* Allocates a buffer for a new object. On failure the object does not outlive the call. */
 void *avo_object_buffer(void *object, uint64_t count, uint64_t size);

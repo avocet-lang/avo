@@ -1,0 +1,70 @@
+// Pools in records, lists, maps, closures and parameters are values like any other.
+struct S { p: Pool<[str]>, k: Id<[str]> }
+struct Tree { nodes: Pool<Node>, root: Id<Node>? }
+struct Node { v: i64, left: Id<Node>?, right: Id<Node>? }
+
+fn make() -> S {
+    let mut p = Pool.with_capacity<[str]>(100)
+    let k = p.insert(["seven"])
+    return S { p: p, k: k }
+}
+
+fn add(t: mut Tree, v: i64) {
+    let fresh = t.nodes.insert(Node { v: v, left: none, right: none })
+    if t.root == none { t.root = Some(fresh) return }
+    let mut at = t.root ?? fresh
+    let mut done = false
+    while not done {
+        let mut n = t.nodes.get(at) ?? Node { v: 0, left: none, right: none }
+        let next = if v < n.v { n.left } else { n.right }
+        if next == none {
+            if v < n.v { n.left = Some(fresh) } else { n.right = Some(fresh) }
+            assert t.nodes.set(at, n)
+            done = true
+        }
+        at = next ?? at
+    }
+}
+
+fn walk(t: Tree, at: Id<Node>?, out: mut [str]) {
+    let found = at.map(|id| t.nodes.get(id) ?? Node { v: -1, left: none, right: none })
+    if found == none { return }
+    let n = found ?? Node { v: -2, left: none, right: none }
+    walk(t, n.left, out)
+    out.push("{n.v}")
+    walk(t, n.right, out)
+}
+
+fn drain(p: mut Pool<[str]>) -> i64 { let n = p.len p.clear() return n }
+
+fn main() {
+    let mut s = make()
+    assert s.p.set(s.k, ["eight", "8"])
+    println((s.p.get(s.k) ?? []).join(" "))
+    let t = s
+    let x = s.p.remove(s.k)
+    println("{(x ?? []).len} {(t.p.get(t.k) ?? []).len} {s.p.len()} {t.p.len()}")
+    let xs = [s, t]
+    println(xs[1].p.len())
+    for v in xs { println(v.p.contains(v.k)) }
+    let mut m: {str: Pool<[str]>} = {:}
+    m["k"] = t.p
+    println("{drain(m["k"])} {m["k"].len} {t.p.len}")
+    let shared = t.p
+    let has = |id: Id<[str]>| shared.contains(id)
+    println("{has(t.k)} {has(s.k)}")
+    // Two copies that change on their own can hand out equal ids for different values.
+    let mut left = shared
+    let mut right = shared
+    let l = left.insert(["l"])
+    let r = right.insert(["r"])
+    println("{l == r} {left.get(r) == Some(["l"])} {right.get(l) == Some(["r"])} {shared.len}")
+    let mut tree = Tree { nodes: Pool.new<Node>(), root: none }
+    for v in [5, 2, 8, 1, 9, 3] { add(tree, v) }
+    let before = tree
+    add(tree, 7)
+    let mut out: [str] = []
+    walk(tree, tree.root, out)
+    println(out.join(","))
+    println("{before.nodes.len} {tree.nodes.len}")
+}

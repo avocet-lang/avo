@@ -22,6 +22,7 @@ _Static_assert(sizeof(avo_code) == sizeof(void *), "code pointers have the size 
 #ifdef AVO_RT_TEST
 jmp_buf *avo_test_trap;
 const char *avo_test_trap_text;
+char avo_test_trap_message[128];
 #define TEST_TRAP(text)                       \
     do {                                      \
         if (avo_test_trap) {                  \
@@ -56,6 +57,9 @@ _Noreturn void avo_exit(int code) {
 }
 
 _Noreturn void avo_trap(const char *code, const char *message, const char *where) {
+#ifdef AVO_RT_TEST
+    snprintf(avo_test_trap_message, sizeof(avo_test_trap_message), "%s", message);
+#endif
     TEST_TRAP(code);
     fflush(stdout);
     fprintf(stderr, "error[%s]: %s\n", code, message);
@@ -280,6 +284,9 @@ void avo_obj_free(avo_obj *o) {
         break;
     case AVO_C_CLOSURE:
         avo_mem_free(((avo_closure *)o)->captures);
+        break;
+    case AVO_C_POOL:
+        avo_mem_free(((avo_pool *)o)->slots);
         break;
     default:
         avo_internal_error("an object has an unknown storage class");

@@ -32,6 +32,8 @@ fn call_arg_is_consuming(p: mir.MirProgram, call: mir.MirCall, arg_idx: i64) -> 
         let def = p.callable_defs[call.callee]
         if def.id == mir.BUILTIN_LIST_PUSH and arg_idx == 1 { return true }
         if def.id == mir.BUILTIN_LIST_INSERT and arg_idx == 2 { return true }
+        if def.id == mir.BUILTIN_POOL_INSERT and arg_idx == 1 { return true }
+        if def.id == mir.BUILTIN_POOL_SET and arg_idx == 2 { return true }
     }
     return false
 }

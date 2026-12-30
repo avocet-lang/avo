@@ -18,16 +18,16 @@ Phase 2(Week 08–10)를 완료하고 Phase 3의 Week 11 소유권 분석, Week 
 - `src/ieee754.avo`: RFC-0001 자기 빌드 부분집합을 준수하는 순수 정수(`u64`/`i64`) 기반 IEEE 754 `f32`/`f64` 연산·비교·변환·파싱·Dragon4 최단/고정/과학 형식화 엔진
 - `src/loader.avo`, `src/check*.avo`: 다중 모듈 적재, 이름·타입 분석, 제네릭·트레잇·`impl`, 가변성(`E2042`), 배타적 가변 별칭(`E2041`, 제네릭 트레이트 경계 `mut` 메서드·교차 모듈 상수·진법 정규화 포함), 패턴 완전성, 전체 스칼라 `const` 평가(`E3020`/`E3021`/`E3024`/`E3025`), 불변 리스트 정적 범위 검사(`E3023`), 알려진 0 범위 보폭 거부(`E4001`), 형식 지정자 검사(`E4016`)
 - `src/hir.avo`: 타입이 확정된 HIR과 불변식 검증기
-- `src/mir.avo`, `src/lower.avo`, `src/verify.avo`: 값 생성·초기화, 변수·중첩 place 대입, 복합 대입(명세 §5 순서), 일반/`mut` 인자 직접 호출, 반환, 인덱스 읽기/쓰기, `.len`, `if`/`else`·`while`·범위/리스트 `for`·`and`/`or`·`??`/`unwrap_or`·`assert`, 전체 내장 메서드(`str`/`[T]`/`{K: V}`/수치/`bool`/`Option`/`Result`/`std.math.sqrt`/`range.enumerate`), 인라인 람다/`FnRef` 컬렉션 어댑터, 어휘 스코프 `StorageLive`/`StorageDead` 마커의 HIR → MIR 변환과 희소 데이터 흐름 MIR·스코프 검증기(M-01–M-06)
+- `src/mir.avo`, `src/lower.avo`, `src/verify.avo`: 값 생성·초기화, 변수·중첩 place 대입, 복합 대입(명세 §5 순서), 일반/`mut` 인자 직접 호출, 반환, 인덱스 읽기/쓰기, `.len`, `if`/`else`·`while`·범위/리스트 `for`·`and`/`or`·`??`/`unwrap_or`·`assert`, 전체 내장 메서드(`str`/`[T]`/`{K: V}`/수치/`bool`/`Option`/`Result`/`std.math.sqrt`/`range.enumerate`), 인라인 람다/`FnRef` 컬렉션 어댑터, `defer`, `Pool<T>`/`Id<T>`([RFC-0005](docs/rfcs/0005-resources-and-pool-id.md)), 어휘 스코프 `StorageLive`/`StorageDead` 마커의 HIR → MIR 변환과 희소 데이터 흐름 MIR·스코프 검증기(M-01–M-06)
 - `src/interp_val.avo`, `src/interp_ops.avo`, `src/interp_builtins.avo`, `src/interp.avo`: 세대 번호(`gen`)와 활성 객체 수(`live_objects`)를 추적하는 COW 평탄 아레나, 8종 정수 폭(`u64` 전 범위 포함)과 IEEE 754 `f32`/`f64` 연산·변환·형식화, 구조적 동등성(NaN 비반사성), 전체 내장 메서드, 트랩(`E3020`/`E3021`/`E3023`/`E3024`/`E3025`/`E3099`, 종료 코드 `101`), 단계·호출 깊이 제한(100,000 프레임) 및 명시적 RC 검사 모드(`--rc`: 누수·이중 해제·해제 후 사용·공유 객체 제자리 변경 검출)를 갖춘 MIR 참조 인터프리터
 - `src/own.avo`, `src/own_alias.avo`, `src/own_borrow.avo`, `src/own_rc.avo`, `src/own_rc_verify.avo`, `src/own_escape.avo`, `src/own_test.avo`: 타입별 소유권 분류, 희소 CFG 생존 분석과 MIR `Copy`/`Move`/`Borrow` 표시, 이동 상태 불변식 검사, 공유 CFG(`MirCfg`)·메모화 상수 본문 평가(`ConstBodyCache`) 기반 MIR `E2041` 경로 충돌 분석, 비트 병렬 공유·유일성 분석 및 변경 지점 COW 분류(`MutationSite`), 호출·재빌림·반복 빌림 영역 분석, 해제 계획(`ReleasePlan`), 명시적 `Dup`/`Drop`/`MakeUnique` 삽입 패스(`own_rc.insert_rc`, 공유 종료 정리 및 비대칭 임계 간선 분할), 보수적 탈출 분류와 변환 후 모든 CFG 경로의 소유권 균형·유일성·스코프 검증기(`own_rc_verify.verify_rc_program`)
 - `src/layout.avo`: 두 x86-64 대상의 값 슬롯·객체·필드·태그·리스트 stride·맵 엔트리·클로저 캡처 레이아웃 계산
 - `src/release.avo`: 타입별 값 기술자와 해제 지점 계산, C 표 출력([RFC-0004](docs/rfcs/0004-value-descriptors.md))
-- `runtime/avo_rt.h`, `runtime/*.c`: 할당과 트랩([RFC-0003](docs/rfcs/0003-runtime-memory.md)), 참조 계수와 COW, 리스트·맵·문자열 연산([RC와 COW](docs/design/rc-cow.md#런타임-계약))을 맡는 C11 런타임
+- `runtime/avo_rt.h`, `runtime/*.c`: 할당과 트랩([RFC-0003](docs/rfcs/0003-runtime-memory.md)), 참조 계수와 COW, 리스트·맵·문자열·pool 연산([RC와 COW](docs/design/rc-cow.md#런타임-계약))을 맡는 C11 런타임
 - `src/main.avo`: `avo lex|parse|check|hir|mir|own|rc|escape|layout|release-plan|interp [--own|--rc] [--test] <file>` CLI
 - `src/driver.avo`: 컴파일 단계를 순서대로 실행하고 진단을 출력
 
-`match`, `?`, 맵/문자열 `for`, 사용자 `impl` 메서드·트레이트·`std.math.sqrt` 외 표준 라이브러리, `Pool<T>`/`Id<T>` 런타임, 계약, `defer`, 비동기, FFI는 MIR/인터프리터에서 `E4017`로 거부합니다. 네이티브 실행 파일 빌드와 C11 코드 생성·런타임(Phase 4/6), 셀프 호스팅은 미구현입니다. `Avocet.toml`의 패키지 버전은 컴파일러 기능의 완성을 뜻하지 않습니다.
+`match`, `?`, 맵/문자열 `for`, 사용자 `impl` 메서드·트레이트·`std.math.sqrt` 외 표준 라이브러리, 계약, 비동기, FFI는 MIR/인터프리터에서 `E4017`로 거부합니다. 네이티브 실행 파일 빌드와 C11 코드 생성·런타임(Phase 4/6), 셀프 호스팅은 미구현입니다. `Avocet.toml`의 패키지 버전은 컴파일러 기능의 완성을 뜻하지 않습니다.
 
 ## 시작하기
 

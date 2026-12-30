@@ -1,0 +1,8 @@
+// A trap inside a deferred body stops the bodies that are still pending.
+fn main() {
+    let xs = [1]
+    defer println("outer")
+    defer println(xs[xs.len])
+    defer println("first")
+    println("body")
+}

@@ -342,6 +342,15 @@ fn buffer_object(r: mut LayoutResult, l: mut TypeLayout, entry: types.TypeEntry)
     }
 }
 
+// The slots behind the pointer of a pool.
+fn pool_slot(r: mut LayoutResult, l: mut TypeLayout, element: i64) {
+    push_field(r, "generation", types.TY_U32, 0, 4, 4, -2)
+    push_field(r, "next", types.TY_U32, 4, 4, 4, -2)
+    let (_, value_align) = slot(r.types, element, r.target)
+    l.entry_align = if value_align > 4 { value_align } else { 4 }
+    l.entry_size = finalize_size(r, append_typed_field(r, "value", element, 8, -2), l.entry_align)
+}
+
 fn pointer_field(r: mut LayoutResult, name: str, offset: i64) {
     push_field(r, name, -1, offset, r.target.pointer_size, r.target.pointer_align, -1)
 }
@@ -447,9 +456,13 @@ fn add_object(r: mut LayoutResult, l: mut TypeLayout, h: hir.HirProgram, index: 
                 add_header(r)
                 push_field(r, "pool_id", types.TY_U64, 16, 8, 8, -1)
                 push_field(r, "length", types.TY_U64, 24, 8, 8, -1)
-                push_field(r, "capacity", types.TY_U64, 32, 8, 8, -1)
-                pointer_field(r, "slots", 40)
-                l.object_size = 48
+                push_field(r, "used", types.TY_U64, 32, 8, 8, -1)
+                push_field(r, "capacity", types.TY_U64, 40, 8, 8, -1)
+                push_field(r, "vacant", types.TY_U64, 48, 8, 8, -1)
+                push_field(r, "first_vacant", types.TY_U32, 56, 4, 4, -1)
+                pointer_field(r, "slots", 64)
+                l.object_size = 72
+                pool_slot(r, l, r.types.type_args[entry.args_start])
             } else {
                 match index.structs.get(entry.name) {
                     Some(sid) => { add_header(r) record_object(r, l, h, h.structs[sid]) }
@@ -673,7 +686,7 @@ test "target slots records recursion tagged objects and generics" {
     let src = "struct Box<T> \{ a: u8, b: T \}\n"
         + "struct Node \{ next: [Node], value: i64 \}\n"
         + "enum E \{ Empty, Byte(u8), Pair \{ a: u8, b: i64 \} \}\n"
-        + "fn use_types(x: Box<i64>, n: Node, e: E, a: u8?, b: Id<i64>, c: [Id<i64>]) \{\}\n"
+        + "fn use_types(x: Box<i64>, n: Node, e: E, a: u8?, b: Id<i64>, c: [Id<i64>], d: Pool<u8>) \{\}\n"
         + "fn main() \{\}\n"
     let checked = check.check_source(source.source_new(0, "layout.avo", src))
     assert checked.diagnostics.is_empty()
@@ -694,6 +707,8 @@ test "target slots records recursion tagged objects and generics" {
     assert o.payload_offset == 20 and o.object_size == 24
     let id = test_layout_by_name(linux, "std.arena.Id<i64>") ?? linux.layouts[0]
     assert id.size == 16 and id.align == 8 and id.fields_len == 3
+    let small = test_layout_by_name(linux, "std.arena.Pool<u8>") ?? linux.layouts[0]
+    assert small.object_size == 72 and small.entry_size == 12 and small.entry_align == 4
     let ids = test_layout_by_name(linux, "[std.arena.Id<i64>]") ?? linux.layouts[0]
     assert ids.stride == 16
     let bw = test_layout_by_name(windows, "Box<i64>") ?? windows.layouts[0]

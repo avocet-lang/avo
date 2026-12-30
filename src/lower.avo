@@ -46,9 +46,12 @@ struct Lowerer {
     subst: [i64]
     ended: bool
     scope_starts: [i64]
-    scope_places: [i64]
+    // Cleanup nodes of the open scopes, outermost first. A node ends the storage of a local
+    // (`cleanup_places`) or runs a deferred body (`cleanup_defers`, a HIR expression).
     scope_nodes: [i64]
+    cleanup_ids: {i64: i64}
     cleanup_places: [i64]
+    cleanup_defers: [i64]
     cleanup_parents: [i64]
     cleanup_blocks: [i64]
     return_block: i64
@@ -160,42 +163,51 @@ fn emit_stmt(c: mut Lowerer, stmt: mir.MirStatement) {
 }
 
 fn open_scope(c: mut Lowerer) {
-    c.scope_starts.push(c.scope_places.len)
+    c.scope_starts.push(c.scope_nodes.len)
+}
+
+// Opens a cleanup node under the innermost one. Equal nodes are shared: a deferred body that is
+// lowered for several exits then has one cleanup chain for the `return`s inside it.
+fn push_cleanup(c: mut Lowerer, place: i64, body_expr: i64) {
+    let parent = if c.scope_nodes.is_empty() { -1 } else { c.scope_nodes[c.scope_nodes.len - 1] }
+    let what = if body_expr >= 0 { 2 * body_expr + 1 } else { 2 * c.p.places[place].local }
+    let key = ((parent + 1) << 32) | what
+    let known = c.cleanup_ids.get(key) ?? -1
+    if known >= 0 {
+        c.scope_nodes.push(known)
+        return
+    }
+    let node = c.cleanup_places.len
+    c.cleanup_ids[key] = node
+    c.cleanup_places.push(place)
+    c.cleanup_defers.push(body_expr)
+    c.cleanup_parents.push(parent)
+    c.cleanup_blocks.push(-1)
+    c.scope_nodes.push(node)
 }
 
 fn register_scope_local(c: mut Lowerer, mir_local: i64, span: source.Span) {
     let ty = c.p.locals[mir_local].ty
     let pl = place_local(c, mir_local, ty, span)
     emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.StorageLive, place: pl, value: -1, call: -1, span: span })
-    c.scope_places.push(pl)
-    let parent = if c.scope_nodes.is_empty() { -1 } else { c.scope_nodes[c.scope_nodes.len - 1] }
-    let node = c.cleanup_places.len
-    c.cleanup_places.push(pl)
-    c.cleanup_parents.push(parent)
-    c.cleanup_blocks.push(-1)
-    c.scope_nodes.push(node)
-}
-
-fn emit_storage_dead_from(c: mut Lowerer, start_idx: i64, span: source.Span) {
-    let mut i = c.scope_places.len - 1
-    while i >= start_idx {
-        // Storage marker identity is the local; the statement retains this occurrence's span.
-        let pl = c.scope_places[i]
-        emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: pl, value: -1, call: -1, span: span })
-        i -= 1
-    }
+    push_cleanup(c, pl, -1)
 }
 
 fn close_scope(c: mut Lowerer, span: source.Span) {
     let start = c.scope_starts[c.scope_starts.len - 1]
-    let _ = c.scope_starts.pop()
-    if not c.ended {
-        emit_storage_dead_from(c, start, span)
-    }
-    while c.scope_places.len > start {
-        let _ = c.scope_places.pop()
+    while c.scope_nodes.len > start {
+        let node = c.scope_nodes[c.scope_nodes.len - 1]
         let _ = c.scope_nodes.pop()
+        if not c.ended {
+            if c.cleanup_defers[node] >= 0 {
+                let _ = lower_expr(c, c.cleanup_defers[node])
+            } else {
+                // Storage marker identity is the local; the statement retains this occurrence's span.
+                emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: c.cleanup_places[node], value: -1, call: -1, span: span })
+            }
+        }
     }
+    let _ = c.scope_starts.pop()
 }
 
 fn switch_block(c: mut Lowerer, blk: i64) {
@@ -293,22 +305,33 @@ fn shared_return(c: mut Lowerer, op: i64, span: source.Span) {
     if ty != types.TY_UNIT {
         assign(c, c.return_place, make_value(mir.RvalueKind.Use, ty, [op], span))
     }
-    let mut node = if c.scope_nodes.is_empty() { -1 } else { c.scope_nodes[c.scope_nodes.len - 1] }
     let mut missing: [i64] = []
-    while node >= 0 and c.cleanup_blocks[node] < 0 {
-        missing.push(node)
-        node = c.cleanup_parents[node]
+    while not c.scope_nodes.is_empty() and c.cleanup_blocks[c.scope_nodes[c.scope_nodes.len - 1]] < 0 {
+        missing.push(c.scope_nodes[c.scope_nodes.len - 1])
+        let _ = c.scope_nodes.pop()
     }
-    let mut next = if node < 0 { c.return_block } else { c.cleanup_blocks[node] }
+    let saved_block = c.block
+    let saved_statements = c.pending_statements
+    let mut next = if c.scope_nodes.is_empty() { c.return_block } else { c.cleanup_blocks[c.scope_nodes[c.scope_nodes.len - 1]] }
     while not missing.is_empty() {
         let current = missing[missing.len - 1]
         let _ = missing.pop()
-        let pl = c.cleanup_places[current]
-        let st = mir.add_statement(c.p, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: pl, value: -1, call: -1, span: span })
-        let tid = mir.add_terminator(c.p, mir.MirTerminator { kind: mir.TerminatorKind.Goto, operand: -1, target0: next, target1: -1, text: "", trap_code: "", cases: [], span: span })
-        next = mir.add_block(c.p, mir.MirBlock { body: c.body, statements: [st], terminator: tid, span: span })
-        c.cleanup_blocks[current] = next
+        let entry = add_block(c, span)
+        switch_block(c, entry)
+        if c.cleanup_defers[current] >= 0 {
+            // The scope stack holds exactly the nodes outside this one, so a `return` in the body
+            // replaces the result and continues with the remaining outer cleanups.
+            let _ = lower_expr(c, c.cleanup_defers[current])
+        } else {
+            emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.StorageDead, place: c.cleanup_places[current], value: -1, call: -1, span: span })
+        }
+        if not c.ended { let _ = terminate_goto(c, next, span) }
+        next = entry
+        c.cleanup_blocks[current] = entry
+        c.scope_nodes.push(current)
     }
+    switch_block(c, saved_block)
+    c.pending_statements = saved_statements
     let _ = terminate_goto(c, next, span)
 }
 
@@ -334,8 +357,19 @@ fn local_place(c: mut Lowerer, hir_id: i64, ty: i64, span: source.Span) -> i64 {
     return place_local(c, c.mir_locals_start + hir_id - c.hir_locals_start, ty, span)
 }
 
-fn def_id(c: Lowerer, ty: i64) -> i64 {
-    match c.definitions.get(ty) { Some(id) => return id none => return -1 }
+fn def_id(c: mut Lowerer, ty: i64) -> i64 {
+    let known = c.definitions.get(ty) ?? -1
+    let entry = c.p.types.entries[ty]
+    if known >= 0 or entry.tag != types.TypeTag.Struct or entry.name != "std.arena.Id" { return known }
+    // `Id<T>` is a built-in generic record, so no collected instance brings its definition.
+    for st in c.h.structs {
+        if st.canonical_name == entry.name {
+            c.definitions[ty] = c.p.definitions.len
+            mir.copy_struct_definition(c.p, c.h, st.id, types.type_args_of(c.p.types, ty))
+            return c.p.definitions.len - 1
+        }
+    }
+    return -1
 }
 
 fn projection(c: mut Lowerer, base: i64, kind: mir.ProjectionKind, index: i64, ty: i64, definition: i64, variant: i64, span: source.Span) -> i64 {
@@ -642,6 +676,7 @@ fn lower_composite(c: mut Lowerer, id: i64, e: hir.HirExpr, ty: i64) -> i64 {
     if e.kind == hir.HirExprKind.Lambda { return lower_closure_lambda(c, id, e, ty) }
     if e.kind == hir.HirExprKind.CallPrint { return lower_print(c, e) }
     if e.kind == hir.HirExprKind.CallStd and e.text == "std.math.sqrt" { return lower_math_sqrt(c, e, ty) }
+    if is_pool_constructor(e) { return lower_pool_constructor(c, e, ty) }
     if e.kind == hir.HirExprKind.CallMethod and e.extra_id < 0 { return lower_builtin_method(c, id, e, ty) }
     if e.kind == hir.HirExprKind.StringInterp {
         let mut args: [i64] = []
@@ -1053,6 +1088,19 @@ fn lower_math_sqrt(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
     return emit_builtin_call(c, mir.BUILTIN_FLOAT_SQRT, [ty], [false], [arg], ty, e.span)
 }
 
+// `Pool.new<T>()` and `Pool.with_capacity<T>(n)`.
+fn lower_pool_constructor(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
+    if e.list0_len == 0 { return emit_builtin_call(c, mir.BUILTIN_POOL_NEW, [], [], [], ty, e.span) }
+    let n = lower_expr(c, c.h.id_pool[e.list0_start])
+    if c.ended or n < 0 { return -1 }
+    let arg = mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: n, span: e.span })
+    return emit_builtin_call(c, mir.BUILTIN_POOL_WITH_CAPACITY, [types.TY_I64], [false], [arg], ty, e.span)
+}
+
+fn is_pool_constructor(e: hir.HirExpr) -> bool {
+    return e.kind == hir.HirExprKind.CallStd and (e.text == "std.arena.Pool.new" or e.text == "std.arena.Pool.with_capacity")
+}
+
 fn lower_coalesce(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
     let lhs = lower_expr(c, e.node0)
     if c.ended or lhs < 0 {
@@ -1229,6 +1277,16 @@ fn lookup_regular_builtin_id(c: Lowerer, recv_ty: i64, method: str) -> (i64, boo
         if method == "enumerate" { return (mir.BUILTIN_MAP_ENUMERATE, false) }
         return (-1, false)
     }
+    if types.type_is_pool(c.p.types, recv_ty) {
+        if method == "insert" { return (mir.BUILTIN_POOL_INSERT, true) }
+        if method == "get" { return (mir.BUILTIN_POOL_GET, false) }
+        if method == "set" { return (mir.BUILTIN_POOL_SET, true) }
+        if method == "remove" { return (mir.BUILTIN_POOL_REMOVE, true) }
+        if method == "contains" { return (mir.BUILTIN_POOL_CONTAINS, false) }
+        if method == "is_empty" { return (mir.BUILTIN_POOL_IS_EMPTY, false) }
+        if method == "clear" { return (mir.BUILTIN_POOL_CLEAR, true) }
+        return (-1, false)
+    }
     return (-1, false)
 }
 
@@ -1240,6 +1298,7 @@ fn is_supported_builtin_method_hir(c: mut Lowerer, e: hir.HirExpr) -> bool {
     if types.type_contains_error(c.p.types, recv_ty) or types.type_contains_param(c.p.types, recv_ty) { return false }
     let (bid, _) = lookup_regular_builtin_id(c, recv_ty, e.text)
     if bid >= 0 { return true }
+    if types.type_is_pool(c.p.types, recv_ty) and e.text == "len" { return true }
     if types.type_is_option(c.p.types, recv_ty) and e.text == "map" and e.list0_len == 1 {
         return true
     }
@@ -1784,6 +1843,12 @@ fn lower_builtin_method(c: mut Lowerer, id: i64, e: hir.HirExpr, ty: i64) -> i64
         return lower_list_adapter(c, e, recv_ty, ty)
     }
 
+    if types.type_is_pool(c.p.types, recv_ty) and e.text == "len" {
+        let pool = lower_expr(c, e.node0)
+        if c.ended or pool < 0 { return -1 }
+        return materialize(c, make_value(mir.RvalueKind.Len, ty, [pool], e.span))
+    }
+
     let (bid, is_mut_recv) = lookup_regular_builtin_id(c, recv_ty, e.text)
     if bid < 0 {
         scan_expr(c, id)
@@ -1869,6 +1934,7 @@ fn stmt_name(kind: hir.HirStmtKind) -> str {
         hir.HirStmtKind.ForMap => return "map for statement"
         hir.HirStmtKind.ForStr => return "string for statement"
         hir.HirStmtKind.Assign => return "assignment statement"
+        hir.HirStmtKind.Defer => return "defer statement"
         _ => return "statement"
     }
 }
@@ -2174,6 +2240,8 @@ fn lower_stmt(c: mut Lowerer, id: i64) {
         lower_for_list(c, st)
     } else if st.kind == hir.HirStmtKind.Expr {
         let _ = lower_expr(c, st.node0)
+    } else if st.kind == hir.HirStmtKind.Defer {
+        push_cleanup(c, -1, st.node0)
     } else { scan_stmt(c, id) }
 }
 
@@ -2212,9 +2280,10 @@ fn lower_plan(c: mut Lowerer, id: i64) {
     c.ended = false
     c.pending_statements = []
     c.scope_starts = []
-    c.scope_places = []
     c.scope_nodes = []
+    c.cleanup_ids = {:}
     c.cleanup_places = []
+    c.cleanup_defers = []
     c.cleanup_parents = []
     c.cleanup_blocks = []
     c.return_block = -1
@@ -2377,7 +2446,7 @@ fn reject_const_cycles(c: mut Lowerer) {
 }
 
 pub fn lower(h: hir.HirProgram) -> LowerResult {
-    let mut c = Lowerer { h: h, p: mir.mir_new(h.types), diagnostics: [], reported: {:}, plans: [], fn_bodies: {:}, const_bodies: {:}, ctor_bodies: {:}, definitions: {:}, closure_seq: 0, body: -1, block: -1, pending_statements: [], hir_locals_start: 0, hir_locals_len: 0, mir_locals_start: 0, use_local_map: false, local_map: {:}, subst: [], ended: false, scope_starts: [], scope_places: [], scope_nodes: [], cleanup_places: [], cleanup_parents: [], cleanup_blocks: [], return_block: -1, return_place: -1 }
+    let mut c = Lowerer { h: h, p: mir.mir_new(h.types), diagnostics: [], reported: {:}, plans: [], fn_bodies: {:}, const_bodies: {:}, ctor_bodies: {:}, definitions: {:}, closure_seq: 0, body: -1, block: -1, pending_statements: [], hir_locals_start: 0, hir_locals_len: 0, mir_locals_start: 0, use_local_map: false, local_map: {:}, subst: [], ended: false, scope_starts: [], scope_nodes: [], cleanup_ids: {:}, cleanup_places: [], cleanup_defers: [], cleanup_parents: [], cleanup_blocks: [], return_block: -1, return_place: -1 }
     mir.copy_hir_definitions(c.p, h)
     let mut i: i64 = 0
     for definition in c.p.definitions { c.definitions[definition.ty] = i i += 1 }
@@ -2503,7 +2572,7 @@ fn scan_expr(c: mut Lowerer, id: i64) {
     if k == hir.HirExprKind.Lambda and e.extra_id == 1 {
         unsupported(c, "task scope callback", e.span)
     }
-    if k == hir.HirExprKind.CallStd and e.text != "std.math.sqrt" {
+    if k == hir.HirExprKind.CallStd and e.text != "std.math.sqrt" and not is_pool_constructor(e) {
         unsupported(c, expr_name(k), e.span)
     }
     if k == hir.HirExprKind.CallMethod and not is_supported_builtin_method_hir(c, e) {
@@ -2569,7 +2638,7 @@ fn scan_stmt(c: mut Lowerer, id: i64) {
     let s = c.h.stmts[id]
     if s.kind == hir.HirStmtKind.Let { scan_pattern(c, s.node0) scan_expr(c, s.node1) }
     else if s.kind == hir.HirStmtKind.Const { }
-    else if s.kind == hir.HirStmtKind.Return or s.kind == hir.HirStmtKind.Expr { scan_expr(c, s.node0) }
+    else if s.kind == hir.HirStmtKind.Return or s.kind == hir.HirStmtKind.Expr or s.kind == hir.HirStmtKind.Defer { scan_expr(c, s.node0) }
     else if s.kind == hir.HirStmtKind.Assert or s.kind == hir.HirStmtKind.Assign {
         scan_expr(c, s.node0)
         scan_expr(c, s.node1)

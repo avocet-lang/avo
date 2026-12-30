@@ -21,6 +21,8 @@ pub enum ValKind {
     Option
     Result
     Closure
+    Pool
+    Id
 }
 
 // Compact scalar-friendly value handle (no heap fields on Val itself).
@@ -36,6 +38,8 @@ pub enum ValKind {
 // - Enum:   i = active variant index, ref_id = enum payload slot (-1 if unit variant)
 // - Option: i = 0 (none, ref_id = -1) or 1 (Some, ref_id = box slot)
 // - Result: i = 0 (Ok) or 1 (Err), ref_id = box slot
+// - Pool:   ref_id = pool slot in ValueArena.pools
+// - Id:     i = pool identity, u = (generation << 32) | index
 pub struct Val {
     pub kind: ValKind
     pub ty: i64
@@ -89,6 +93,18 @@ pub struct ValueArena {
     pub closure_gen: [i64]
     pub closure_free: [i64]
 
+    // One entry per pool slot: value (Uninit when not live) and generation (0 when retired).
+    // `pool_vacant` lists the free slots, the next one to reuse last.
+    pub pools: [[Val]]
+    pub pool_generations: [[i64]]
+    pub pool_vacant: [[i64]]
+    pub pool_live: [i64]
+    pub pool_identity: [i64]
+    pub pool_rc: [i64]
+    pub pool_gen: [i64]
+    pub pool_free: [i64]
+    pub next_pool_identity: i64
+
     pub next_gen: i64
     pub live_objects: i64
 
@@ -133,6 +149,15 @@ pub fn arena_new() -> ValueArena {
         closure_rc: [],
         closure_gen: [],
         closure_free: [],
+        pools: [],
+        pool_generations: [],
+        pool_vacant: [],
+        pool_live: [],
+        pool_identity: [],
+        pool_rc: [],
+        pool_gen: [],
+        pool_free: [],
+        next_pool_identity: 1,
         next_gen: 0,
         live_objects: 0,
         list_cow_copies: 0,
@@ -445,6 +470,10 @@ pub fn val_rc(a: ValueArena, v: Val) -> i64 {
         if id >= a.closure_rc.len or a.closure_gen[id] != v.gen { return 0 }
         return a.closure_rc[id]
     }
+    if v.kind == ValKind.Pool {
+        if id >= a.pool_rc.len or a.pool_gen[id] != v.gen { return 0 }
+        return a.pool_rc[id]
+    }
     return 1
 }
 
@@ -481,6 +510,7 @@ pub fn val_retain(a: mut ValueArena, v: Val) {
         ValKind.Option => { a.box_rc[v.ref_id] += 1 }
         ValKind.Result => { a.box_rc[v.ref_id] += 1 }
         ValKind.Closure => { a.closure_rc[v.ref_id] += 1 }
+        ValKind.Pool => { a.pool_rc[v.ref_id] += 1 }
         _ => {}
     }
 }
@@ -614,6 +644,24 @@ pub fn val_release(a: mut ValueArena, root: Val) {
                 a.live_objects -= 1
                 a.closure_free.push(id)
             }
+        } else if v.kind == ValKind.Pool {
+            let id = v.ref_id
+            a.pool_rc[id] -= 1
+            if a.pool_rc[id] == 0 {
+                let mut i: i64 = 0
+                let n = a.pools[id].len
+                while i < n {
+                    let elem = a.pools[id][i]
+                    if elem.ref_id >= 0 { work.push(elem) }
+                    i += 1
+                }
+                a.pools[id] = []
+                a.pool_generations[id] = []
+                a.pool_vacant[id] = []
+                a.pool_gen[id] = 0
+                a.live_objects -= 1
+                a.pool_free.push(id)
+            }
         }
     }
 }
@@ -715,6 +763,147 @@ pub fn map_make_unique(a: mut ValueArena, v: Val) -> Val {
     return fresh
 }
 
+// --- Pools (RFC-0005) ---
+
+pub const MAX_GENERATION: i64 = 4294967295
+pub const MAX_POOL_SLOTS: i64 = 4294967296
+
+// Bound on the slots of one pool. Tests lower it to reach the end of the index space.
+pub struct PoolLimits {
+    pub slots: i64
+}
+
+fn arena_add_pool(a: mut ValueArena, ty: i64, identity: i64, live: i64, values: [Val], generations: [i64], vacant: [i64]) -> Val {
+    a.next_gen += 1
+    let g = a.next_gen
+    a.live_objects += 1
+    let id = if not a.pool_free.is_empty() {
+        let slot = a.pool_free[a.pool_free.len - 1]
+        let _ = a.pool_free.pop()
+        a.pools[slot] = values
+        a.pool_generations[slot] = generations
+        a.pool_vacant[slot] = vacant
+        a.pool_live[slot] = live
+        a.pool_identity[slot] = identity
+        a.pool_rc[slot] = 1
+        a.pool_gen[slot] = g
+        slot
+    } else {
+        let slot = a.pools.len
+        a.pools.push(values)
+        a.pool_generations.push(generations)
+        a.pool_vacant.push(vacant)
+        a.pool_live.push(live)
+        a.pool_identity.push(identity)
+        a.pool_rc.push(1)
+        a.pool_gen.push(g)
+        slot
+    }
+    return Val { kind: ValKind.Pool, ty: ty, i: 0, u: u64(0), ref_id: id, gen: g }
+}
+
+// Every new pool gets an identity that no pool of this run had before; copies keep it.
+pub fn arena_new_pool(a: mut ValueArena, ty: i64) -> Val {
+    let identity = a.next_pool_identity
+    a.next_pool_identity += 1
+    return arena_add_pool(a, ty, identity, 0, [], [], [])
+}
+
+pub fn pool_make_unique(a: mut ValueArena, v: Val) -> Val {
+    let id = v.ref_id
+    if a.pool_rc[id] == 1 { return v }
+    for value in a.pools[id] { val_retain(a, value) }
+    a.pool_rc[id] -= 1
+    return arena_add_pool(a, v.ty, a.pool_identity[id], a.pool_live[id], a.pools[id], a.pool_generations[id], a.pool_vacant[id])
+}
+
+pub fn pool_len(a: ValueArena, id: i64) -> i64 {
+    return a.pool_live[id]
+}
+
+fn id_parts(id: Val) -> (i64, i64) {
+    return (i64(id.u & u64(4294967295)), i64(id.u >> 32))
+}
+
+pub fn id_field(id: Val, field: i64) -> Val {
+    let (index, generation) = id_parts(id)
+    return val_uint(types.TY_U32, u64(if field == 0 { index } else { generation }))
+}
+
+// The live slot that an id names in this pool, or -1.
+pub fn pool_slot_of(a: ValueArena, pool: i64, id: Val) -> i64 {
+    if id.i != a.pool_identity[pool] { return -1 }
+    let (index, generation) = id_parts(id)
+    if index >= a.pools[pool].len or a.pool_generations[pool][index] != generation { return -1 }
+    return if a.pools[pool][index].kind == ValKind.Uninit { -1 } else { index }
+}
+
+// Moves `value` into a slot of a unique pool. Returns an uninitialised value when no slot index is left.
+pub fn pool_insert_unique(a: mut ValueArena, limits: PoolLimits, pool: i64, id_ty: i64, value: Val) -> Val {
+    let mut index: i64 = a.pools[pool].len
+    if not a.pool_vacant[pool].is_empty() {
+        index = a.pool_vacant[pool][a.pool_vacant[pool].len - 1]
+        let _ = a.pool_vacant[pool].pop()
+        a.pools[pool][index] = value
+    } else {
+        if index >= limits.slots { return val_uninit() }
+        a.pools[pool].push(value)
+        a.pool_generations[pool].push(1)
+    }
+    a.pool_live[pool] += 1
+    let word = (u64(a.pool_generations[pool][index]) << 32) | u64(index)
+    return Val { kind: ValKind.Id, ty: id_ty, i: a.pool_identity[pool], u: word, ref_id: -1, gen: 0 }
+}
+
+// Moves the value out of a live slot of a unique pool. A slot whose generations are used up is retired.
+pub fn pool_take_unique(a: mut ValueArena, pool: i64, index: i64) -> Val {
+    let value = a.pools[pool][index]
+    a.pools[pool][index] = val_uninit()
+    a.pool_live[pool] -= 1
+    if a.pool_generations[pool][index] == MAX_GENERATION {
+        a.pool_generations[pool][index] = 0
+    } else {
+        a.pool_generations[pool][index] += 1
+        a.pool_vacant[pool].push(index)
+    }
+    return value
+}
+
+test "pool slots follow the generation rules up to retirement" {
+    let mut a = arena_new()
+    let limits = PoolLimits { slots: 2 }
+    let p = arena_new_pool(a, types.TY_I64)
+    let pid = p.ref_id
+    let first = pool_insert_unique(a, limits, pid, types.TY_I64, val_int(types.TY_I64, 7))
+    assert id_field(first, 0).u == u64(0) and id_field(first, 1).u == u64(1) and pool_len(a, pid) == 1
+    assert pool_slot_of(a, pid, first) == 0
+    assert pool_take_unique(a, pid, 0).i == 7 and pool_len(a, pid) == 0
+    assert pool_slot_of(a, pid, first) == -1
+    // The last generation of a slot is issued once, then the slot is never used again.
+    a.pool_generations[pid][0] = MAX_GENERATION
+    let last = pool_insert_unique(a, limits, pid, types.TY_I64, val_int(types.TY_I64, 8))
+    assert id_field(last, 0).u == u64(0) and id_field(last, 1).u == u64(4294967295)
+    assert pool_take_unique(a, pid, 0).i == 8
+    assert a.pool_generations[pid][0] == 0 and a.pool_vacant[pid].is_empty() and pool_len(a, pid) == 0
+    assert pool_slot_of(a, pid, last) == -1
+    let next = pool_insert_unique(a, limits, pid, types.TY_I64, val_int(types.TY_I64, 9))
+    assert id_field(next, 0).u == u64(1) and pool_len(a, pid) == 1
+    // Slot 0 is retired and slot 1 is live, so no index is left.
+    let full = pool_insert_unique(a, limits, pid, types.TY_I64, val_int(types.TY_I64, 10))
+    assert full.kind == ValKind.Uninit and pool_len(a, pid) == 1
+    // A copy keeps the identity and the retired slot.
+    val_retain(a, p)
+    let copy = pool_make_unique(a, p)
+    assert copy.ref_id != pid and pool_slot_of(a, copy.ref_id, next) == 1 and pool_len(a, copy.ref_id) == 1
+    let other = arena_new_pool(a, types.TY_I64)
+    let _ = pool_insert_unique(a, limits, other.ref_id, types.TY_I64, val_int(types.TY_I64, 1))
+    assert pool_slot_of(a, other.ref_id, first) == -1
+    val_release(a, p)
+    val_release(a, copy)
+    val_release(a, other)
+    assert a.live_objects == 0
+}
+
 test "tagged make unique copies one level and retains its children" {
     let mut a = arena_new()
     let child = arena_new_list(a, types.TY_I64, [val_int(types.TY_I64, 3)])
@@ -779,6 +968,8 @@ pub fn val_eq(a: ValueArena, lhs: Val, rhs: Val) -> bool {
             if x.i != y.i { return false }
         } else if x.kind == ValKind.UInt {
             if x.u != y.u { return false }
+        } else if x.kind == ValKind.Id {
+            if x.i != y.i or x.u != y.u { return false }
         } else if x.kind == ValKind.Str {
             if a.strings[x.ref_id] != a.strings[y.ref_id] { return false }
         } else if x.kind == ValKind.Float {

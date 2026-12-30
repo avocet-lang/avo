@@ -501,7 +501,9 @@ fn read_resolved_path(rt: mut Interp, root_slot: i64, steps: [ResolvedStep], sta
     let mut i: i64 = 0
     while i < len {
         let st = steps[start + i]
-        if st.kind == StepKind.Field {
+        if st.kind == StepKind.Field and cur.kind == interp_val.ValKind.Id {
+            cur = interp_val.id_field(cur, st.index)
+        } else if st.kind == StepKind.Field {
             if cur.kind != interp_val.ValKind.Struct or st.index < 0 or st.index >= rt.arena.structs[cur.ref_id].len {
                 fail_internal(rt, "invalid struct field projection", st.span)
                 return interp_val.val_uninit()
@@ -708,6 +710,7 @@ fn make_unique_val(rt: mut Interp, v: interp_val.Val) -> interp_val.Val {
     if v.kind == interp_val.ValKind.Map { return interp_val.map_make_unique(rt.arena, v) }
     if v.kind == interp_val.ValKind.Tuple { return interp_val.tuple_make_unique(rt.arena, v) }
     if v.kind == interp_val.ValKind.Struct { return interp_val.struct_make_unique(rt.arena, v) }
+    if v.kind == interp_val.ValKind.Pool { return interp_val.pool_make_unique(rt.arena, v) }
     if v.kind == interp_val.ValKind.Enum { return interp_val.enum_make_unique(rt.arena, v) }
     if v.kind == interp_val.ValKind.Option or v.kind == interp_val.ValKind.Result { return interp_val.box_make_unique(rt.arena, v) }
     return v
@@ -1160,6 +1163,7 @@ fn eval_rvalue(rt: mut Interp, base: i64, locals_start: i64, rv_id: i64) -> inte
         if v.kind == interp_val.ValKind.List { n = rt.arena.lists[v.ref_id].len }
         else if v.kind == interp_val.ValKind.Map { n = rt.arena.map_keys[v.ref_id].len }
         else if v.kind == interp_val.ValKind.Str { n = rt.arena.strings[v.ref_id].len }
+        else if v.kind == interp_val.ValKind.Pool { n = interp_val.pool_len(rt.arena, v.ref_id) }
         else {
             if operand_is_owned_eval(rt, oid0) and v.ref_id >= 0 { interp_val.val_release(rt.arena, v) }
             fail_internal(rt, "len on unsupported runtime value", rv.span)

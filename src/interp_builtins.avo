@@ -551,5 +551,58 @@ pub fn exec_builtin(
         }
     }
 
+    // --- Pools ---
+    if builtin_id == mir.BUILTIN_POOL_NEW or builtin_id == mir.BUILTIN_POOL_WITH_CAPACITY {
+        // A capacity is only a hint for the storage; values below zero mean zero.
+        return br_ok(interp_val.arena_new_pool(a, ret_ty))
+    }
+    if builtin_id >= mir.BUILTIN_POOL_INSERT and builtin_id <= mir.BUILTIN_POOL_CLEAR {
+        let pv = args[0]
+        let pid = pv.ref_id
+        if builtin_id == mir.BUILTIN_POOL_IS_EMPTY { return br_ok(interp_val.val_bool(interp_val.pool_len(a, pid) == 0)) }
+        if builtin_id == mir.BUILTIN_POOL_INSERT {
+            let uniq = interp_val.pool_make_unique(a, pv)
+            let id = interp_val.pool_insert_unique(a, interp_val.PoolLimits { slots: interp_val.MAX_POOL_SLOTS }, uniq.ref_id, ret_ty, args[1])
+            if id.kind == interp_val.ValKind.Uninit { return br_trap("E3026", "kind=pool_slot_identity_exhausted operation=Pool.insert") }
+            if args[1].ref_id >= 0 { interp_val.val_retain(a, args[1]) }
+            return br_ok_mut(uniq, id)
+        }
+        if builtin_id == mir.BUILTIN_POOL_CLEAR {
+            if interp_val.pool_len(a, pid) == 0 { return br_ok_mut(pv, interp_val.val_unit()) }
+            let uniq = interp_val.pool_make_unique(a, pv)
+            let uid = uniq.ref_id
+            let mut i: i64 = 0
+            let n = a.pools[uid].len
+            while i < n {
+                if a.pools[uid][i].kind != interp_val.ValKind.Uninit {
+                    interp_val.val_release(a, interp_val.pool_take_unique(a, uid, i))
+                }
+                i += 1
+            }
+            return br_ok_mut(uniq, interp_val.val_unit())
+        }
+        let slot = interp_val.pool_slot_of(a, pid, args[1])
+        if builtin_id == mir.BUILTIN_POOL_CONTAINS { return br_ok(interp_val.val_bool(slot >= 0)) }
+        if builtin_id == mir.BUILTIN_POOL_GET {
+            if slot < 0 { return br_ok(interp_val.val_none(ret_ty)) }
+            let value = a.pools[pid][slot]
+            interp_val.val_retain(a, value)
+            return br_ok(interp_val.arena_new_some(a, ret_ty, value))
+        }
+        if builtin_id == mir.BUILTIN_POOL_SET {
+            if slot < 0 { return br_ok_mut(pv, interp_val.val_bool(false)) }
+            let uniq = interp_val.pool_make_unique(a, pv)
+            let previous = a.pools[uniq.ref_id][slot]
+            interp_val.val_retain(a, args[2])
+            a.pools[uniq.ref_id][slot] = args[2]
+            interp_val.val_release(a, previous)
+            return br_ok_mut(uniq, interp_val.val_bool(true))
+        }
+        if slot < 0 { return br_ok_mut(pv, interp_val.val_none(ret_ty)) }
+        let uniq = interp_val.pool_make_unique(a, pv)
+        let taken = interp_val.pool_take_unique(a, uniq.ref_id, slot)
+        return br_ok_mut(uniq, interp_val.arena_new_some(a, ret_ty, taken))
+    }
+
     return br_internal("unknown builtin id #{builtin_id}")
 }

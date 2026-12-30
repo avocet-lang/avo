@@ -3988,9 +3988,10 @@ fn check_stmt(c: mut check_env.Checker, stmt_id: i64) -> i64 {
             return hir.hir_add_stmt(c.hir, hs)
         }
         ast.StmtKind.Defer => {
-            check_env.emit_unsupported(c, "'defer' statement", s.span)
-            let mut hs = hir.hir_make_stmt(hir.HirStmtKind.Expr, s.span)
-            hs.node0 = hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, s.span))
+            // The body runs at scope exit but sees the names that are visible here.
+            let body = check_expr(c, s.node0, -1)
+            let mut hs = hir.hir_make_stmt(hir.HirStmtKind.Defer, s.span)
+            hs.node0 = body
             return hir.hir_add_stmt(c.hir, hs)
         }
         ast.StmtKind.Assign => {

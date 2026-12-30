@@ -386,6 +386,8 @@ pub fn type_storage_class(t: TypeTable, id: i64) -> StorageClass {
         TypeTag.F32 => StorageClass.Scalar
         TypeTag.F64 => StorageClass.Scalar
         TypeTag.TypeParam => StorageClass.Unresolved
+        // Pool ids and foreign pointers are plain bit patterns without a counted object behind them.
+        TypeTag.Struct => if e.name == "std.arena.Id" or e.name == "ffi.Ptr" { StorageClass.Scalar } else { StorageClass.Heap }
         _ => StorageClass.Heap
     }
 }
@@ -399,7 +401,7 @@ pub fn type_is_heap(t: TypeTable, id: i64) -> bool {
 }
 
 fn is_non_comparable_builtin_name(name: str) -> bool {
-    return name == "TaskScope" or name == "TaskHandle" or name == "ffi.View" or name == "ffi.PinGuard"
+    return name == "TaskScope" or name == "TaskHandle" or name == "ffi.View" or name == "ffi.PinGuard" or name == "std.arena.Pool"
 }
 
 // Returns 1 for task scope-bound types (E2044), 2 for FFI scope-bound types (E6010), 0 otherwise.
@@ -734,6 +736,11 @@ pub fn type_is_list(t: TypeTable, id: i64) -> bool {
 pub fn type_is_map(t: TypeTable, id: i64) -> bool {
     let e = t.entries[id]
     return e.tag == TypeTag.Map
+}
+
+pub fn type_is_pool(t: TypeTable, id: i64) -> bool {
+    let e = t.entries[id]
+    return e.tag == TypeTag.Struct and e.name == "std.arena.Pool"
 }
 
 pub fn type_is_tuple(t: TypeTable, id: i64) -> bool {

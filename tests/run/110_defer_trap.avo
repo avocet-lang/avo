@@ -1,0 +1,14 @@
+// A trap ends the program at once: pending `defer` bodies do not run.
+fn inner(xs: [i64]) -> i64 {
+    defer println("inner")
+    return xs[xs.len]
+}
+
+fn main() {
+    defer println("main")
+    {
+        defer println("done")
+        println("start")
+    }
+    println(inner([1, 2]))
+}

@@ -595,11 +595,9 @@ pub fn lookup_builtin_method(c: mut check_env.Checker, recv_ty: i64, method: str
             if method == "len" { return reg_method([], types.TY_I64, false) }
             if method == "is_empty" { return reg_method([], types.TY_BOOL, false) }
             if method == "clear" { return reg_method([], types.TY_UNIT, true) }
-            if method == "clone" { return reg_method([], recv_ty, false) }
             return unknown_method_sig()
         }
         if e.name == "std.arena.Id" {
-            if method == "clone" { return reg_method([], recv_ty, false) }
             return unknown_method_sig()
         }
         if e.name == "std.time.Duration" {

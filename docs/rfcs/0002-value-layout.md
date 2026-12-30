@@ -20,7 +20,7 @@ Windows x86-64(LLP64)와 Linux x86-64(LP64)의 레이아웃을 정의한다. 운
 
 필드가 선언된 표준 라이브러리 레코드(`IoError`, `ProcessOutput`, `Url`, `JsonError`)는 사용자 레코드와 같은 규칙을 따른다. 내부 표현이 아직 정해지지 않은 `Duration`, `Instant`, `TaskHandle<T>`, `TaskScope`, `ffi.View<T>`, `ffi.PinGuard<T>`는 추측해 배치하지 않고 `E4017`로 거부한다.
 
-문자열·리스트·맵·레코드·튜플·enum·Optional·Result·클로저·Pool은 8바이트 포인터 슬롯이다. 객체 공통 헤더는 `u64 rc`, `u32 kind`, `u32 flags` 순서로 16바이트·정렬 8이다. 문자열 객체는 헤더 다음 `u64 length`, `u64 capacity`, `u8 *data`; 리스트는 헤더 다음 `u64 length`, `u64 capacity`, `void *data`; 맵은 헤더 다음 `u64 length`, `u64 capacity`, `void *entries`; 클로저는 헤더 다음 코드 포인터, `u64 capture_count`, 캡처 저장소 포인터를 둔다. Pool은 헤더 다음 `u64 pool_id`, `u64 length`, `u64 capacity`, 슬롯 배열 포인터를 둔다. 맵 엔트리는 `u64 hash`, 정렬된 키 슬롯과 값 슬롯 순서이며 엔트리 stride는 최종 크기다. 엔트리는 앞에서부터 `length`개가 빈틈없이 놓인다. 같은 버퍼에서 `capacity`개의 엔트리 뒤에 `u32` 해시 색인이 이어진다. 탐사와 재해시는 [RC와 COW](../design/rc-cow.md)의 런타임 계약이 정한다. 클로저 캡처 저장소는 헤더 없이 캡처 순서의 슬롯을 정렬해 배치하며 빈 캡처는 크기 0·정렬 1이다. 각 구체 제네릭 인스턴스의 캡처를 따로 계산한다.
+문자열·리스트·맵·레코드·튜플·enum·Optional·Result·클로저·Pool은 8바이트 포인터 슬롯이다. 객체 공통 헤더는 `u64 rc`, `u32 kind`, `u32 flags` 순서로 16바이트·정렬 8이다. 문자열 객체는 헤더 다음 `u64 length`, `u64 capacity`, `u8 *data`; 리스트는 헤더 다음 `u64 length`, `u64 capacity`, `void *data`; 맵은 헤더 다음 `u64 length`, `u64 capacity`, `void *entries`; 클로저는 헤더 다음 코드 포인터, `u64 capture_count`, 캡처 저장소 포인터를 둔다. Pool은 헤더 다음 `u64 pool_id`, `u64 length`, `u64 used`, `u64 capacity`, `u64 vacant`, `u32 first_vacant`, 슬롯 배열 포인터를 두며 72바이트다. Pool 슬롯은 `u32 generation`, `u32 next`, 오프셋 8의 값 슬롯 순서다. 필드의 뜻은 [RFC-0005](0005-resources-and-pool-id.md)가 정한다. 맵 엔트리는 `u64 hash`, 정렬된 키 슬롯과 값 슬롯 순서이며 엔트리 stride는 최종 크기다. 엔트리는 앞에서부터 `length`개가 빈틈없이 놓인다. 같은 버퍼에서 `capacity`개의 엔트리 뒤에 `u32` 해시 색인이 이어진다. 탐사와 재해시는 [RC와 COW](../design/rc-cow.md)의 런타임 계약이 정한다. 클로저 캡처 저장소는 헤더 없이 캡처 순서의 슬롯을 정렬해 배치하며 빈 캡처는 크기 0·정렬 1이다. 각 구체 제네릭 인스턴스의 캡처를 따로 계산한다.
 
 레코드와 튜플 객체는 헤더 뒤에 선언 순서로 값 슬롯을 정렬해 둔다. enum·Optional·Result 객체는 헤더 뒤 `u32 tag`, 그 다음 최대 정렬에 맞춘 variant 페이로드를 둔다. 페이로드는 각 variant의 필드를 선언 순서로 배치하고 최대 크기와 정렬을 취한다. 태그는 선언 순서의 0부터 시작하며 Optional은 `none=0`, `Some=1`, Result는 `Ok=0`, `Err=1`이다. 모든 최종 객체 크기는 객체 정렬의 배수다. 리스트 원소 stride는 원소 슬롯 크기를 원소 정렬로 올림한 값이다. 포인터 슬롯은 재귀 전개를 끊는다. 덧셈과 정렬 올림이 표현 가능한 범위를 넘으면 오류다.
 
@@ -44,7 +44,7 @@ Windows x86-64(LLP64)와 Linux x86-64(LP64)의 레이아웃을 정의한다. 운
 
 ## 미결 사항
 
-Pool 슬롯 내부 표현, `Duration`·`Instant`의 표현, 외부 ABI와 원자적 RC는 후속 RFC에서 정한다.
+`Duration`·`Instant`의 표현, 외부 ABI와 원자적 RC는 후속 RFC에서 정한다.
 
 ## 논의와 결정 이력
 

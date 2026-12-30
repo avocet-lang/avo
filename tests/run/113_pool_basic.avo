@@ -1,0 +1,52 @@
+// Pool slots, ids and generations.
+struct N { name: str, next: Id<N>? }
+
+fn node(name: str, next: Id<N>?) -> N { return N { name: name, next: next } }
+fn show(p: Pool<N>, id: Id<N>) -> str { return (p.get(id) ?? node("-", none)).name }
+fn taken(n: N?) -> str { return (n ?? node("none", none)).name }
+fn add(p: mut Pool<str>) -> Id<str> { return p.insert("added") }
+
+fn main() {
+    let mut p = Pool.new<N>()
+    let a = p.insert(node("a", none))
+    let b = p.insert(node("b", Some(a)))
+    println("{a.index} {a.generation} {b.index} {b.generation} {p.len()} {p.is_empty()} {p.len}")
+    println("{a == b} {a == a} {a != b} {p.contains(a)} {p.contains(b)}")
+    println(p.set(a, node("A", Some(b))))
+    println(show(p, a) + show(p, b))
+    // Copies share the identity: ids made before the copy work in both.
+    let q = p
+    println(taken(p.remove(a)))
+    println(taken(p.remove(a)))
+    println("{p.contains(a)} {q.contains(a)} {show(q, a)} {show(p, a)} {p.set(a, node("x", none))} {p.len()} {q.len()}")
+    // The slot is reused with the next generation, so the old id stays invalid.
+    let c = p.insert(node("c", none))
+    println("{c.index} {c.generation} {c == a} {show(p, a)} {show(p, c)}")
+    let d = p.insert(node("d", none))
+    println("{d.index} {d.generation}")
+    p.clear()
+    println("{p.len()} {p.contains(b)} {p.contains(c)} {p.contains(d)} {p.is_empty()}")
+    p.clear()
+    for name in ["e", "f", "g", "h"] {
+        let n = p.insert(node(name, none))
+        println("{name} {n.index}/{n.generation}")
+    }
+    // Ids of another pool are never valid.
+    let mut r = Pool.with_capacity<N>(-5)
+    println("{r.contains(b)} {r.len()} {r.is_empty()}")
+    let r0 = r.insert(node("r", none))
+    println("{r0 == a} {p.contains(r0)} {show(p, r0)} {p.set(r0, node("no", none))} {taken(p.remove(r0))}")
+    let mut s = Pool.new<str>()
+    let s0 = add(s)
+    println(s.get(s0) ?? "?")
+    // Ids are values that work in every container.
+    let ids: [Id<str>] = [s0, s0]
+    println("{ids.contains(s0)} {ids[1] == s0} {ids.len}")
+    let o: Id<str>? = Some(s0)
+    println("{o == Some(s0)} {o == none}")
+    let mut z = Pool.new<Id<str>?>()
+    let z0 = z.insert(none)
+    println("{z.get(z0) == Some(none)} {z.get(z0) == none}")
+    let index: u32 = b.index
+    println(u64(index) + u64(b.generation))
+}
