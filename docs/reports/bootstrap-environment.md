@@ -1,7 +1,7 @@
 # 부트스트랩 환경과 재현 절차
 
 - **기준 컴파일러**: `avocet 0.1.7`, 커밋 `40cfdffa1e694b59bf4f99f11788d460498d6a71`
-- **관련 문서**: [자기 빌드 범위](../design/bootstrap-scope.md), [2세대 검증 결과](bootstrap-stage2.md), [기준 커밋의 실행 기준선](../research/baseline/pinned-40cfdff.md)
+- **관련 문서**: [자기 빌드 범위](../design/bootstrap-scope.md), [2세대 검증 결과](bootstrap-stage2.md), [3세대와 재현성](bootstrap-reproducibility.md), [기준 커밋의 실행 기준선](../research/baseline/pinned-40cfdff.md)
 
 첫 `avo`를 만드는 데 쓰는 입력과 도구를 고정하고, 같은 결과를 다시 만드는 절차를 적는다. `scripts/bootstrap-env.mjs`가 입력이 고정한 것과 같은지 확인하고 아래 표를 만든다.
 

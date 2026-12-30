@@ -71,7 +71,7 @@
 | K-01 AST·HIR·MIR과 단계 경계 | [컴파일러 구조](../../../avocet/docs/architecture/compiler.md), [MIR 파이프라인](../../../avocet/docs/design/mir/optimization-pipeline.md) | AST/HIR/MIR 불변식의 정식 목록과 검증기 존재 여부: W02, 전 단계 |
 | K-02 lowering·소유권 변환·최적화의 의미 보존 | 명세 §5 평가·산술 규칙; MIR 파이프라인 | 변환별 불변식과 검증 범위: W02–03, 전 단계 |
 | K-03 백엔드 동등성과 미지원 경로: 지원되지 않는 기능은 `E4017` | 명세 §6 Current backend limitations, §5 수치 규칙 | 기준 구현과의 알려진 차이는 [백엔드 비교](../reports/backend-equivalence.md)에 기록했다. Linux에서 1·2세대의 결과가 같았으며 Windows 호스트 검증이 남아 있다. [2세대 보고서](../reports/bootstrap-stage2.md) |
-| K-04 부트스트랩 독립성, 빌드 결정성과 재현성 | [셀프 호스팅 RFC-0006](../../../avocet/docs/rfcs/0006-self-hosting-compiler.md), [개발 일정](../schedule.md#부트스트랩-마일스톤) | W31에서 Linux의 2세대 빌드와 산출물의 링크 독립성을 확인했다. Windows의 독립성 및 W32의 대상별 바이너리 재현성 판정은 미완료다. [2세대 보고서](../reports/bootstrap-stage2.md) |
+| K-04 부트스트랩 독립성, 빌드 결정성과 재현성 | [셀프 호스팅 RFC-0006](../../../avocet/docs/rfcs/0006-self-hosting-compiler.md), [개발 일정](../schedule.md#부트스트랩-마일스톤) | W31에서 Linux의 링크 독립성을 확인했다. W32에서 고정된 입력과 도구 체인으로 빌드한 2·3세대의 생성 C와 실행 파일이 일치했다. Windows의 독립성과 재현성 검증이 남아 있다. [재현성 보고서](../reports/bootstrap-reproducibility.md) |
 
 ## 조사 원칙과 후속 작업
 

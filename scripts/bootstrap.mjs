@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Builds Avo with the pinned reference compiler, compares it with the recorded Week 03 baseline and runs the suites.
-// --self-build also builds and checks the next generation. See docs/reports/bootstrap-stage2.md.
+// --self-build builds and checks stage 2. --reproducible compares stage 2 with the stage 3 build it produces.
 //
-// usage: bootstrap.mjs [--self-build] [--jobs n] [--no-suites]
+// usage: bootstrap.mjs [--self-build | --reproducible] [--jobs n] [--no-suites]
 import { copyFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -42,7 +42,44 @@ function within(dir, root) {
   return relative === "" || (!path.isAbsolute(relative) && relative.split(path.sep)[0] !== "..");
 }
 
-async function selfBuild(ctx, output) {
+function publishExecutable(file, output) {
+  mkdirSync(path.dirname(output), { recursive: true });
+  const pending = `${output}.${process.pid}.tmp`;
+  try {
+    copyFileSync(file, pending);
+    renameSync(pending, output);
+  } finally {
+    rmSync(pending, { force: true });
+  }
+}
+
+function compareFiles(stage2, stage3) {
+  const first = readFileSync(stage2);
+  const next = readFileSync(stage3);
+  const equal = first.equals(next);
+  let firstDifference = 0;
+  if (!equal) {
+    const common = Math.min(first.length, next.length);
+    while (firstDifference < common && first[firstDifference] === next[firstDifference]) firstDifference++;
+  }
+  const describeBytes = (file) => ({ bytes: file.length, sha256: sha256(file) });
+  return { equal, stage2: describeBytes(first), stage3: describeBytes(next), ...(!equal ? { firstDifference } : {}) };
+}
+
+async function reproducibleToolchain(ctx, env, dir) {
+  const settings = { LC_ALL: "C", TZ: "UTC", SOURCE_DATE_EPOCH: "0" };
+  Object.assign(env, settings, { AVO_CC: "gcc" });
+  const probes = [["--version"], ["-dumpmachine"], ["-Wl,--version"]];
+  const [gcc, target, linker] = (await Promise.all(probes.map((args) => runNativeExec("gcc", args, env, dir)))).map(firstLine);
+  const native = ctx.targetLinux ? /^x86_64-.*linux/ : /^x86_64-.*mingw32$/;
+  if (gcc === "없음" || !native.test(target) || !linker.startsWith("GNU ld ")) {
+    throw new Error(`reproducibility checks need native x86-64 GCC and GNU ld (target: ${target}, linker: ${linker})`);
+  }
+  const linkerFlags = ctx.targetLinux ? [] : ["-Wl,--no-insert-timestamp"];
+  return { gcc, target, linker, kernel: os.release(), node: process.version, settings, linkerFlags };
+}
+
+async function selfBuild(ctx, output, lastOutput) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "avo-self-"));
   try {
     const temp = path.join(dir, "tmp");
@@ -69,10 +106,18 @@ async function selfBuild(ctx, output) {
     }
     copyFileSync(path.join(cases, "good.avo"), path.join(dir, "good.avo"));
 
-    const build = async (compiler, source, file) => {
+    const toolchain = lastOutput ? await reproducibleToolchain(ctx, env, dir) : null;
+    const inputs = toolchain && {
+      src: hashOfFolder(path.join(dir, "src"), (file) => file.endsWith(".avo"), { normalizeLineEndings: false }),
+      runtime: hashOfFolder(runtime, (file) => /\.[ch]$/.test(file), { normalizeLineEndings: false }),
+    };
+    const build = async (compiler, source, file, emit) => {
       const map = path.basename(file) + ".map";
+      const flags = ["-Wl,-Map," + map, ...(toolchain?.linkerFlags ?? [])];
+      const args = ["build", source, "-o", file];
+      if (emit) args.push("--emit-c", emit);
       const start = Date.now();
-      const r = await runNativeExec(compiler, ["build", source, "-o", file], { ...env, AVO_CFLAGS: "-Wl,-Map," + map }, dir, 600000);
+      const r = await runNativeExec(compiler, args, { ...env, AVO_CFLAGS: flags.join(" ") }, dir, 600000);
       if (r.code !== 0) throw new Error(`${path.basename(compiler)} could not build ${source} (exit ${r.code}):\n${r.stdout}${r.stderr}`);
       const elapsed = seconds(start);
       const linked = normLf(readFileSync(path.join(dir, map), "utf8"));
@@ -93,10 +138,26 @@ async function selfBuild(ctx, output) {
       };
     };
 
-    const stage2 = await build(first, ".", next);
+    // Both links use the same output name and working directory. The published names identify the generations.
+    const buildOutput = toolchain ? path.join(dir, "compiler" + exe) : next;
+    const c2 = toolchain ? path.join(dir, "stage2.c") : null;
+    const stage2 = await build(first, ".", buildOutput, c2);
     console.log(`stage 2: ${stage2.bytes} bytes, ${stage2.sha256}, built in ${stage2.seconds} s`);
+    const compilers = [first, next];
+    let reproducibility;
+    if (toolchain) {
+      renameSync(buildOutput, next);
+      const c3 = path.join(dir, "stage3.c");
+      const stage3 = await build(next, ".", buildOutput, c3);
+      console.log(`stage 3: ${stage3.bytes} bytes, ${stage3.sha256}, built in ${stage3.seconds} s`);
+      const comparison = { c: compareFiles(c2, c3), executable: compareFiles(next, buildOutput) };
+      const last = path.join(dir, "avo3" + exe);
+      renameSync(buildOutput, last);
+      compilers.push(last);
+      reproducibility = { toolchain, inputs, stage3, comparison };
+    }
     const programs = [];
-    for (const [i, compiler] of [first, next].entries()) {
+    for (const [i, compiler] of compilers.entries()) {
       const file = path.join(dir, `good-${i + 1}${exe}`);
       const binary = await build(compiler, "good.avo", file);
       const r = await runNativeExec(file, [], env, dir);
@@ -106,16 +167,10 @@ async function selfBuild(ctx, output) {
       }
       programs.push({ ...binary, exit: r.code, stdout });
     }
-    mkdirSync(path.dirname(output), { recursive: true });
-    const pending = `${output}.${process.pid}.tmp`;
-    try {
-      copyFileSync(next, pending);
-      renameSync(pending, output);
-    } finally {
-      rmSync(pending, { force: true });
-    }
-    console.log("independence: stage 2 and both generated programs passed linker and executable inspection");
-    return { stage2, programs };
+    publishExecutable(next, output);
+    if (lastOutput) publishExecutable(compilers.at(-1), lastOutput);
+    console.log(`independence: ${compilers.length - 1} self-built compilers and ${programs.length} generated programs passed linker and executable inspection`);
+    return { stage2, programs, ...(reproducibility ? { reproducibility } : {}) };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -179,12 +234,12 @@ async function compareWithBaseline(ctx, dir) {
   return { rows, observations };
 }
 
-function differences(first, next) {
+function differences(first, next, stages) {
   return [...new Set([...Object.keys(first), ...Object.keys(next)])].map((name) => {
-    const stage1 = first[name] ?? null;
-    const stage2 = next[name] ?? null;
-    const equal = JSON.stringify(stage1) === JSON.stringify(stage2);
-    return { case: name, equal, ...(equal ? {} : { stage1, stage2 }) };
+    const left = first[name] ?? null;
+    const right = next[name] ?? null;
+    const equal = JSON.stringify(left) === JSON.stringify(right);
+    return { case: name, equal, ...(equal ? {} : { [stages[0]]: left, [stages[1]]: right }) };
   });
 }
 
@@ -222,17 +277,19 @@ async function runSuites(ctx, jobs, includeReference = true) {
 async function main() {
   const start = Date.now();
   const opts = parseCommonArgs(process.argv);
-  const self = process.argv.includes("--self-build");
+  const reproducible = process.argv.includes("--reproducible");
+  const self = reproducible || process.argv.includes("--self-build");
   const noSuites = process.argv.includes("--no-suites");
   if (opts.useWsl || !["linux", "win32"].includes(process.platform) || process.arch !== "x64") {
     throw new Error("run this script on Linux x86-64 or Windows x64");
   }
   const failures = [];
-  const inputs = await runNativeExec(process.execPath, ["scripts/bootstrap-env.mjs", "--no-build"], process.env, repoRoot, 120000);
+  const probe = await createContext(opts, { referenceOnly: true });
+  const inputs = await runNativeExec(process.execPath, ["scripts/bootstrap-env.mjs", "--no-build", "--avocet", path.resolve(probe.avocetHost)],
+    probe.env, repoRoot, 120000);
   if (inputs.code !== 0) throw new Error(`the inputs are not the pinned ones:\n${inputs.stdout}${inputs.stderr}`);
 
   // Built in every run, whatever the times of the files say.
-  const probe = await createContext({ ...opts, avo: process.execPath });
   const system = probe.targetLinux ? "linux" : "windows";
   const avo = path.join(repoRoot, probe.targetLinux ? "target-linux" : "target", "debug", probe.targetLinux ? "avo" : "avo.exe");
   mkdirSync(path.dirname(avo), { recursive: true });
@@ -245,63 +302,84 @@ async function main() {
   const stage1 = { builtBy: version, seconds: buildSeconds, ...await describe(ctx, avo) };
   console.log(`stage 1: ${stage1.bytes} bytes, ${stage1.sha256}, built in ${stage1.seconds} s`);
 
-  const next = path.join(path.dirname(path.dirname(avo)), "bootstrap", probe.targetLinux ? "avo2" : "avo2.exe");
-  const independence = self ? await selfBuild(ctx, next) : null;
-  const nextCtx = self ? { ...ctx, avoHost: next, targetAvo: next } : null;
+  const exe = ctx.targetLinux ? "" : ".exe";
+  const buildDir = path.join(path.dirname(path.dirname(avo)), "bootstrap");
+  const next = path.join(buildDir, "avo2" + exe);
+  const last = reproducible ? path.join(buildDir, "avo3" + exe) : null;
+  const independence = self ? await selfBuild(ctx, next, last) : null;
+  const stages = reproducible ? [[2, next], [3, last]] : self ? [[1, avo], [2, next]] : [[1, avo]];
+  const checks = stages.map(([number, file]) => ({
+    number, ctx: { ...ctx, avoHost: file, targetAvo: file }, baseline: null, suites: [],
+  }));
   const base = path.join(repoRoot, ".avocet", "tmp");
   mkdirSync(base, { recursive: true });
   const dir = mkdtempSync(path.join(base, "bootstrap-"));
-  let baseline;
-  let nextBaseline;
   try {
-    baseline = await compareWithBaseline(ctx, dir);
-    if (nextCtx) {
+    for (const check of checks) {
       // Reusing the output paths makes diagnostic text directly comparable.
-      for (const name of ["good", "trap", "precedence"]) rmSync(path.join(dir, name + (ctx.targetLinux ? "" : ".exe")), { force: true });
-      nextBaseline = await compareWithBaseline(nextCtx, dir);
+      for (const name of ["good", "trap", "precedence"]) rmSync(path.join(dir, name + exe), { force: true });
+      check.baseline = await compareWithBaseline(check.ctx, dir);
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-  const suites = [];
-  const nextSuites = [];
-  const verify = async (label, compiler, rows, results, includeReference) => {
+  for (const check of checks) {
+    const label = `stage ${check.number}`;
+    const rows = check.baseline.rows;
     for (const b of rows) if (!b.equal) failures.push(`${label}: ${b.case} differs from the baseline of ${b.recordedOn}: expected ${JSON.stringify(b.expected)}, got ${JSON.stringify(b.actual)}`);
     console.log(`${label} baseline: ${rows.filter((b) => b.equal).length} of ${rows.length} results equal`);
-    if (noSuites) return;
-    results.push(...await runSuites(compiler, opts.jobs, includeReference));
-    for (const s of results) {
+    if (noSuites) continue;
+    check.suites = await runSuites(check.ctx, opts.jobs, check.number === 1);
+    for (const s of check.suites) {
       console.log(`${label} ${s.result.padEnd(8)}${s.seconds.toFixed(1).padStart(6)} s  ${s.name}: ${s.summary}`);
       if (s.result === "fail") failures.push(`${label}: ${s.name} failed`);
     }
-  };
-  await verify("stage 1", ctx, baseline.rows, suites, true);
-  if (nextCtx) await verify("stage 2", nextCtx, nextBaseline.rows, nextSuites, false);
+  }
 
-  const commands = nextBaseline ? differences(baseline.observations, nextBaseline.observations) : [];
+  const [left, right] = checks;
+  const comparedStages = checks.map(({ number }) => `stage${number}`);
+  const commands = right ? differences(left.baseline.observations, right.baseline.observations, comparedStages) : [];
   const sharedSuites = (rows) => Object.fromEntries(rows
     .filter((s) => s.name !== REFERENCE_SUITE)
     .map(({ name, seconds, ...result }) => [name, result]));
-  const suiteComparison = nextCtx ? differences(sharedSuites(suites), sharedSuites(nextSuites)) : [];
+  const suiteComparison = right ? differences(sharedSuites(left.suites), sharedSuites(right.suites), comparedStages) : [];
   for (const row of [...commands, ...suiteComparison]) {
-    if (!row.equal) failures.push(`${row.case} differs between stages: ${JSON.stringify(row.stage1)} != ${JSON.stringify(row.stage2)}`);
+    if (!row.equal) failures.push(`${row.case} differs between stages: ${JSON.stringify(row[comparedStages[0]])} != ${JSON.stringify(row[comparedStages[1]])}`);
   }
-  if (nextCtx) console.log(`stage comparison: ${commands.filter((row) => row.equal).length}/${commands.length} commands, ${suiteComparison.filter((row) => row.equal).length}/${suiteComparison.length} suites equal`);
+  if (right) console.log(`stage comparison: ${commands.filter((row) => row.equal).length}/${commands.length} commands, ${suiteComparison.filter((row) => row.equal).length}/${suiteComparison.length} suites equal`);
+  if (reproducible) {
+    for (const [artifact, result] of Object.entries(independence.reproducibility.comparison)) {
+      if (!result.equal) failures.push(`${artifact} differs at byte ${result.firstDifference}: ${result.stage2.sha256} != ${result.stage3.sha256}`);
+      else console.log(`reproducible ${artifact}: ${result.stage2.bytes} bytes, ${result.stage2.sha256}`);
+    }
+  }
 
   if (!noSuites) {
     const folder = (name, pattern) => hashOfFolder(path.join(repoRoot, name), (f) => pattern.test(f)).hash;
     const record = {
       system: `${system} x86-64`, date: new Date().toISOString().slice(0, 10),
       sources: { src: folder("src", /\.avo$/), runtime: folder("runtime", /^[^/]*\.[ch]$/) },
-      stage1, baseline: baseline.rows, notCompared: NOT_COMPARED, suites,
-      ...(nextCtx ? { ...independence, stage2Baseline: nextBaseline.rows, stage2Suites: nextSuites, comparison: { commands, suites: suiteComparison } } : {}),
+      stage1, notCompared: NOT_COMPARED,
     };
+    if (reproducible) {
+      Object.assign(record, independence, {
+        stage2Baseline: left.baseline.rows, stage2Suites: left.suites, stage3Baseline: right.baseline.rows, stage3Suites: right.suites,
+        comparison: { commands, suites: suiteComparison },
+      });
+    } else {
+      Object.assign(record, { baseline: left.baseline.rows, suites: left.suites });
+      if (right) Object.assign(record, independence, {
+        stage2Baseline: right.baseline.rows, stage2Suites: right.suites, comparison: { commands, suites: suiteComparison },
+      });
+    }
     const results = path.join(repoRoot, "docs", "reports", "results");
     mkdirSync(results, { recursive: true });
-    writeFileSync(path.join(results, `bootstrap-${self ? "self-" : ""}${system}.json`), `${JSON.stringify(record, null, 2)}\n`);
+    const mode = reproducible ? "repro-" : self ? "self-" : "";
+    writeFileSync(path.join(results, `bootstrap-${mode}${system}.json`), `${JSON.stringify(record, null, 2)}\n`);
   }
   for (const f of failures) console.log(`FAIL ${f}`);
-  const counts = ["pass", "skipped", "fail"].map((r) => `${r}=${[...suites, ...nextSuites].filter((s) => s.result === r).length}`).join(", ");
+  const suites = checks.flatMap((check) => check.suites);
+  const counts = ["pass", "skipped", "fail"].map((r) => `${r}=${suites.filter((s) => s.result === r).length}`).join(", ");
   console.log(`SUMMARY: ${failures.length ? "FAIL" : "PASS"} bootstrap (${system}, suites ${counts}, failures=${failures.length}, ${seconds(start)} s)`);
   process.exitCode = failures.length ? 1 : 0;
 }

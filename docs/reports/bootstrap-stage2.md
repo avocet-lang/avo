@@ -34,4 +34,4 @@
 ## 남은 검증
 
 - Windows의 새 1·2세대 빌드, PE 링크 및 실행은 Windows x64 호스트와 MinGW-w64가 필요하다. Linux에서 수행한 Windows 호출 규약 시험은 생성 코드의 ABI를 확인했다. [Windows 절차](bootstrap-environment.md#windows)
-- 바이너리 해시는 이번 실행의 산출물 식별에 사용했다. 후속 세대를 재빌드해 해시를 비교하는 기준은 [Week 32](../weekplan/weekplan-32.md)에서 다룬다.
+- 후속 세대의 바이트 비교 범위와 Linux 결과는 [Week 32 재현성 보고서](bootstrap-reproducibility.md)에 기록했다.

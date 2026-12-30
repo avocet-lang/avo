@@ -90,6 +90,7 @@ node scripts/check-layout.mjs --no-build --sanitize # Linux ASan/UBSan 실행 (L
 node scripts/env-info.mjs --no-build          # 도구와 입력의 버전·해시 출력 (--write: docs/reports/에 기록)
 node scripts/bootstrap.mjs                    # 기준 컴파일러로 Avo를 빌드하고 기준선 비교와 모든 시험을 실행, 결과 기록 (약 2분)
 node scripts/bootstrap.mjs --self-build       # 두 세대의 동작을 비교하고 2세대와 생성 프로그램의 링크 독립성을 검사
+node scripts/bootstrap.mjs --reproducible     # 2·3세대의 생성 C, 실행 파일과 시험 결과를 비교
 node scripts/bootstrap-env.mjs --no-build     # 부트스트랩 입력이 고정한 것과 같은지 검사 (--write: docs/reports/에 기록)
 ```
 
@@ -103,7 +104,7 @@ Windows와 Linux를 우선 지원하고, 다른 환경은 안정성과 효율성
 
 기존 Avocet의 기준 버전은 커밋 `40cfdffa1e694b59bf4f99f11788d460498d6a71` (`v0.1.7`)이며, 이 저장소의 언어 명세는 해당 커밋의 `0.4.21`입니다.
 
-Linux에서는 Rust `avocet`으로 빌드한 1세대 Avo로 자기 소스를 다시 빌드하고, 세대 간 동작과 2세대 산출물의 링크 독립성을 확인했습니다. Windows 호스트 검증이 남아 있습니다. 후속 세대의 바이너리 재현성 기준은 32주차에서 다룹니다. [2세대 검증 보고서](docs/reports/bootstrap-stage2.md)
+Linux에서는 Rust `avocet`에서 시작해 Avo를 3세대까지 빌드했습니다. 고정한 도구 체인과 입력에서 2·3세대의 생성 C, 전체 실행 파일과 시험 결과가 일치했고 링크 독립성도 확인했습니다. Windows 호스트 검증이 남아 있습니다. [부트스트랩 재현성 보고서](docs/reports/bootstrap-reproducibility.md)
 
 ## 저장소 구성
 

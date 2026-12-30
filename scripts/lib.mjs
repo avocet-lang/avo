@@ -282,7 +282,7 @@ export async function runBatch(ctx, specs) {
   return results;
 }
 
-export async function createContext(opts) {
+export async function createContext(opts, { referenceOnly = false } = {}) {
   const isTargetLinux = opts.targetLinux;
   const exe = isTargetLinux ? "" : ".exe";
 
@@ -309,8 +309,8 @@ export async function createContext(opts) {
   const targetAvocet = opts.useWsl ? toWslPath(avocetHost) : avocetHost;
   const targetRtDir = opts.useWsl ? toWslPath(rtDirHost) : rtDirHost;
 
-  let avoHost = opts.avo;
-  if (!avoHost) {
+  let avoHost = referenceOnly ? "" : opts.avo;
+  if (!referenceOnly && !avoHost) {
     // Keep Linux build outputs separate from Windows ones.
     const defaultAvoHost = isTargetLinux
       ? path.join(repoRoot, "target-linux", "debug", "avo")
@@ -349,11 +349,11 @@ export async function createContext(opts) {
       path.join(repoRoot, "target", "release", `avo${exe}`),
     ]);
   }
-  if (!avoHost || !existsSync(avoHost)) {
+  if (!referenceOnly && (!avoHost || !existsSync(avoHost))) {
     throw new Error("could not find built `avo` binary. Run `avocet build` first or pass --avo.");
   }
 
-  const targetAvo = opts.useWsl ? toWslPath(avoHost) : avoHost;
+  const targetAvo = opts.useWsl && avoHost ? toWslPath(avoHost) : avoHost;
   const testsRoot =
     opts.testsRoot ||
     path.join(repoRoot, ".avocet", "week03-pinned-40cfdff", "source", "tests", "ui");
@@ -578,14 +578,18 @@ export function collectFfiPrograms() {
 export const sha256 = (data) => createHash("sha256").update(data).digest("hex");
 
 // One hash for the files of a folder that `chosen` accepts: of their names and contents, ordered by name. CRLF counts as
-// LF, so a copy that git converted for Windows has the same hash.
-export function hashOfFolder(dir, chosen) {
+// LF by default, so a copy that git converted for Windows has the same hash.
+export function hashOfFolder(dir, chosen, { normalizeLineEndings = true } = {}) {
   const files = readdirSync(dir, { recursive: true, withFileTypes: true })
     .filter((f) => f.isFile())
     .map((f) => path.relative(dir, path.join(f.parentPath, f.name)).replace(/\\/g, "/"))
     .filter(chosen)
     .sort();
-  const rows = files.map((f) => `${f} ${sha256(Buffer.from(readFileSync(path.join(dir, f), "latin1").replace(/\r\n/g, "\n"), "latin1"))}\n`);
+  const rows = files.map((file) => {
+    const bytes = readFileSync(path.join(dir, file));
+    const data = normalizeLineEndings ? Buffer.from(bytes.toString("latin1").replace(/\r\n/g, "\n"), "latin1") : bytes;
+    return `${file} ${sha256(data)}\n`;
+  });
   return { hash: sha256(rows.join("")), count: files.length };
 }
 

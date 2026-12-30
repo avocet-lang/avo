@@ -25,7 +25,7 @@ const doc = path.join(repoRoot, "docs", "reports", "bootstrap-environment.md");
 
 async function main() {
   const write = process.argv.includes("--write");
-  const ctx = await createContext(parseCommonArgs(process.argv.filter((a) => a !== "--write")));
+  const ctx = await createContext(parseCommonArgs(process.argv.filter((a) => a !== "--write")), { referenceOnly: true });
   const system = ctx.targetLinux ? "linux" : "windows";
   const failures = [];
   const tools = TOOLS.map(([name, command]) => [name, Array.isArray(command) ? command : command[system]]).filter(([, command]) => command);
