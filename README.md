@@ -9,7 +9,7 @@ Avo는 Avocet 언어로 작성하는 Avocet 컴파일러 프로젝트입니다. 
 
 ## 현재 상태
 
-Avo는 소스를 C11로 옮기고 외부 C 컴파일러로 실행 파일을 만듭니다. 표준 라이브러리의 일부(JSON, 네트워크 등), 계약, FFI, 태스크는 아직 지원하지 않아 Avo 자신을 컴파일하지는 못합니다. 주차별 진행은 [개발 일정](docs/schedule.md#진행-현황)에 있습니다. Week 07부터의 결과는 Linux에서만 검증했습니다. 구현된 부분은 다음과 같습니다.
+Avo는 소스를 C11로 옮기고 외부 C 컴파일러로 실행 파일을 만듭니다. 표준 라이브러리의 일부(JSON, 네트워크 등), FFI, 태스크는 아직 지원하지 않아 Avo 자신을 컴파일하지는 못합니다. 주차별 진행은 [개발 일정](docs/schedule.md#진행-현황)에 있습니다. Week 07부터의 결과는 Linux에서만 검증했습니다. 구현된 부분은 다음과 같습니다.
 
 - `src/source.avo`, `src/diag.avo`: 바이트 오프셋 기반 소스 위치, 줄·열(1-based Unicode scalar) 매핑, 진단 구조와 결정적 텍스트 출력
 - `src/token.avo`, `src/lexer.avo`: Avocet 전체 어휘 문법(식별자·키워드·수치 리터럴·이스케이프·삼중 문자열·보간 중첩·중첩 블록/문서 주석·shebang·연산자·어휘 진단)을 처리하는 선형 시간 렉서
@@ -17,6 +17,7 @@ Avo는 소스를 C11로 옮기고 외부 C 컴파일러로 실행 파일을 만�
 - `src/ast.avo`, `src/parser*.avo`: 전체 문법의 파서와 평탄한 배열 AST, 구문 진단과 오류 복구
 - `src/ieee754.avo`: RFC-0001 자기 빌드 부분집합을 준수하는 순수 정수(`u64`/`i64`) 기반 IEEE 754 `f32`/`f64` 연산·비교·변환·파싱·Dragon4 최단/고정/과학 형식화 엔진
 - `src/loader.avo`, `src/check*.avo`: 다중 모듈 적재, 이름·타입 분석, 제네릭·트레잇·`impl`, 가변성(`E2042`), 배타적 가변 별칭(`E2041`, 제네릭 트레이트 경계 `mut` 메서드·교차 모듈 상수·진법 정규화 포함), 패턴 완전성, 전체 스칼라 `const` 평가(`E3020`/`E3021`/`E3024`/`E3025`), 불변 리스트 정적 범위 검사(`E3023`), 알려진 0 범위 보폭 거부(`E4001`), 형식 지정자 검사(`E4016`)
+- `src/check_contract.avo`: 계약 절(`requires`·`ensures`·`old`)과 구조체 불변식의 실행 시 검사(`E3012`–`E3014`, [오류와 정리](docs/design/errors-and-cleanup.md))
 - `src/hir.avo`: 타입이 확정된 HIR과 불변식 검증기
 - `src/mir.avo`, `src/lower.avo`, `src/verify.avo`: 값 생성·초기화, 변수·중첩 place 대입, 복합 대입(명세 §5 순서), 일반/`mut` 인자 직접 호출, 반환, 인덱스 읽기/쓰기, `.len`, `if`/`else`·`while`·`match`·범위/리스트/맵/문자열 `for`·`?`·`and`/`or`·`??`/`unwrap_or`·`assert`([실행 순서](docs/design/execution-order.md)), 사용자 메서드와 트레이트 호출, 전체 내장 메서드(`str`/`[T]`/`{K: V}`/수치/`bool`/`Option`/`Result`/`std.math.sqrt`/`range.enumerate`), 인라인 람다/`FnRef` 컬렉션 어댑터, `defer`, `Pool<T>`/`Id<T>`([RFC-0005](docs/rfcs/0005-resources-and-pool-id.md)), 어휘 스코프 `StorageLive`/`StorageDead` 마커의 HIR → MIR 변환과 희소 데이터 흐름 MIR·스코프 검증기(M-01–M-06)
 - `src/interp_val.avo`, `src/interp_ops.avo`, `src/interp_builtins.avo`, `src/interp.avo`: 세대 번호(`gen`)와 활성 객체 수(`live_objects`)를 추적하는 COW 평탄 아레나, 8종 정수 폭(`u64` 전 범위 포함)과 IEEE 754 `f32`/`f64` 연산·변환·형식화, 구조적 동등성(NaN 비반사성), 전체 내장 메서드, 트랩(`E3020`/`E3021`/`E3023`/`E3024`/`E3025`/`E3099`, 종료 코드 `101`), 단계·호출 깊이 제한(100,000 프레임) 및 명시적 RC 검사 모드(`--rc`: 누수·이중 해제·해제 후 사용·공유 객체 제자리 변경 검출)를 갖춘 MIR 참조 인터프리터
@@ -29,7 +30,7 @@ Avo는 소스를 C11로 옮기고 외부 C 컴파일러로 실행 파일을 만�
 - `src/std_ops.avo`, `src/interp_std.avo`, `runtime/avo_sys.c`, `runtime/avo_os_*.c`: `std.fs`(비동기 함수 제외)·`path`·`env`·`io`·`process`·`time`([클로저와 외부 효과](docs/design/closures-and-effects.md))
 - `src/driver.avo`, `src/main.avo`: 컴파일 단계의 실행, 진단 출력, CLI
 
-`std.url`·`std.mime`·`std.json`과 비동기 파일 함수, 계약, 태스크와 `async` 블록, FFI는 `E4017`로 거부합니다. `Avocet.toml`의 패키지 버전은 컴파일러 기능의 완성을 뜻하지 않습니다.
+`std.url`·`std.mime`·`std.json`과 비동기 파일 함수, 트레이트 메서드 선언의 계약 절, 태스크와 `async` 블록, FFI는 `E4017`로 거부합니다. `Avocet.toml`의 패키지 버전은 컴파일러 기능의 완성을 뜻하지 않습니다.
 
 ## 시작하기
 

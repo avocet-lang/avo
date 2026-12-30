@@ -46,6 +46,7 @@ pub struct HirStruct {
     pub gparams_count: i64
     pub fields_start: i64
     pub fields_len: i64
+    pub invariant_fn: i64 // takes the struct and returns the first violated clause or ""; NO_ID without clauses
     pub span: source.Span
 }
 
@@ -234,6 +235,10 @@ pub enum HirStmtKind {
     Assign
     Expr
     Defer
+    // Contract clauses: node0 condition, node1 text of the clause. They stand in a block around the body of the function,
+    // whose tail is the body. `Ensures` is checked when the function returns; `extra_id` is the local of `result`.
+    Requires
+    Ensures
 }
 
 pub struct HirStmt {
@@ -649,6 +654,17 @@ fn is_valid_place_kind(kind: HirExprKind) -> bool {
         or kind == HirExprKind.Index
 }
 
+fn verify_condition(h: HirProgram, s: HirStmt, sti: i64, errs: mut [str]) {
+    if s.node0 < 0 or s.node0 >= h.exprs.len {
+        errs.push("H-02: assert stmt#{sti} invalid cond {s.node0}")
+        return
+    }
+    let cty = h.exprs[s.node0].ty
+    if cty != types.TY_BOOL and cty != types.TY_NEVER {
+        errs.push("H-08: assert stmt#{sti} cond type is not bool")
+    }
+}
+
 pub fn hir_verify(h: HirProgram) -> [str] {
     let mut errs: [str] = []
 
@@ -855,15 +871,11 @@ pub fn hir_verify(h: HirProgram) -> [str] {
                     errs.push("H-02: while stmt#{sti} invalid body {s.node1}")
                 }
             }
-            HirStmtKind.Assert => {
-                if s.node0 < 0 or s.node0 >= h.exprs.len {
-                    errs.push("H-02: assert stmt#{sti} invalid cond {s.node0}")
-                } else {
-                    let cty = h.exprs[s.node0].ty
-                    if cty != types.TY_BOOL and cty != types.TY_NEVER {
-                        errs.push("H-08: assert stmt#{sti} cond type is not bool")
-                    }
-                }
+            HirStmtKind.Assert => verify_condition(h, s, sti, errs)
+            HirStmtKind.Requires => verify_condition(h, s, sti, errs)
+            HirStmtKind.Ensures => {
+                verify_condition(h, s, sti, errs)
+                if s.extra_id < 0 or s.extra_id >= h.locals.len { errs.push("H-02: ensures stmt#{sti} invalid result {s.extra_id}") }
             }
             HirStmtKind.Assign => {
                 if s.node0 < 0 or s.node0 >= h.exprs.len {
@@ -1505,6 +1517,14 @@ fn dump_stmt(h: HirProgram, stmt_id: i64, depth: i64, out: mut [str]) {
             if s.node0 >= 0 {
                 dump_expr(h, s.node0, depth + 1, out)
             }
+        }
+        HirStmtKind.Requires => {
+            out.push("{ind}Requires")
+            dump_expr(h, s.node0, depth + 1, out)
+        }
+        HirStmtKind.Ensures => {
+            out.push("{ind}Ensures result=L{s.extra_id}")
+            dump_expr(h, s.node0, depth + 1, out)
         }
         HirStmtKind.Assert => {
             out.push("{ind}Assert")

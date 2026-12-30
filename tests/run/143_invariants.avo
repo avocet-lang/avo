@@ -1,0 +1,62 @@
+// Invariants are checked after construction, after each assignment to a field, and after a call that may change a field.
+struct Span {
+    lo: i64
+    hi: i64 = 3
+    invariant lo <= hi
+    invariant hi < 100
+}
+
+struct Inner { v: i64 }
+
+impl Inner {
+    fn down(mut self) { self.v -= 1 }
+}
+
+struct Outer {
+    inner: Inner
+    k: i64
+    invariant k > 0
+}
+
+struct Box<T> {
+    value: T
+    n: i64
+    invariant n >= 0
+}
+
+fn set(a: mut i64, n: i64) { a = n }
+
+fn widen(s: mut Span) { s.hi += 1 }
+
+fn swap(a: mut Span, b: mut Span) {
+    let t = a
+    a = b
+    b = t
+}
+
+fn make(lo: i64) -> Span? {
+    if lo > 5 { return none }
+    return Some(Span { lo: lo, hi: 5 })
+}
+
+fn main() {
+    let mut s = Span { lo: 1 }
+    s.lo = 3
+    s.hi += 4
+    set(s.hi, 8)
+    widen(s)
+    println("{s.lo} {s.hi}")
+    let mut t = Span { hi: 20, lo: 10 }
+    swap(s, t)
+    println("{s.lo} {t.lo}")
+    let mut outer = Outer { inner: Inner { v: 1 }, k: 1 }
+    outer.inner.v = -4
+    outer.inner.down()
+    println(outer.inner.v)
+    let mut all = {"a": [Span { lo: 1 }]}
+    all["a"][0].hi = 9
+    println(all["a"][0].hi)
+    println("{Box { value: "x", n: 0 }.value} {make(9) == none} {(make(2) ?? s).lo}")
+    all["a"][0].lo = 10
+    println("unreachable")
+}

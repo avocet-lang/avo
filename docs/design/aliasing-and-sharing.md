@@ -172,6 +172,6 @@ L6 소유권 파이프라인과 런타임 사이의 책임은 다음과 같이 �
 
 ## 5. 미지원·후속 범위 경계
 
-- 계약 절(`requires`/`ensures`), `async`/`task.scope`, `View`/`MutRef` 기반 `E2043` 탈출 검사는 각각 Week 15 및 Phase 6·8 범위다.
+- `async`/`task.scope`, `View`/`MutRef` 기반 `E2043` 탈출 검사는 각각 Phase 8과 Phase 6 범위다.
 - `avo own` 출력은 `mutation-site ...` 줄을 추가해 각 힙 변경 지점의 `unique`/`may-share` 상태와 `skip-root-cow`/`check-cow-path` 판정을 결정적으로 노출하며, Week 14가 `MutationSite` 구조체를 직접 소비한다.
 - 허용·거부 및 실행 동등성은 `tests/check/aliasing_nested_branches_calls.avo`, `tests/check/aliasing_contexts_and_generics.avo`, `tests/check/modules/aliasing_cross.avo`, `tests/check/aliasing_spec_soundness.avo`, `tests/own/aliasing_and_sharing.avo`, `tests/run/83_*`–`86_*`와 `scripts/compare-check.mjs`, `scripts/check-own.mjs`, `scripts/compare-run.mjs`, `scripts/check-scale.mjs`로 검증한다.

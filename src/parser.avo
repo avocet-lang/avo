@@ -624,15 +624,20 @@ fn parse_contract_clauses(p: mut parser_core.ParserState) -> (i64, i64) {
             contracts.push(ast.ContractClause {
                 kind: kind,
                 cond_expr: err_expr,
+                olds_start: 0,
+                olds_len: 0,
                 raw_text: source.source_span_text(p.src, tok.span).trim(),
                 span: tok.span,
             })
         } else {
+            let first_old = p.ast.olds.len
             let cond_id = parser_expr.parse_expr_no_struct_lit(p)
             let csp = source.span_merge(tok.span, p.ast.exprs[cond_id].span)
             contracts.push(ast.ContractClause {
                 kind: kind,
                 cond_expr: cond_id,
+                olds_start: first_old,
+                olds_len: p.ast.olds.len - first_old,
                 raw_text: source.source_span_text(p.src, csp).trim(),
                 span: csp,
             })

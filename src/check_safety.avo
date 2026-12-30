@@ -268,6 +268,7 @@ struct MonoCollector {
     scope_report_spans: {str: source.Span}
     seen_eq_diags: {str: bool}
     queue: [MonoWorkItem]
+    fn_depth: i64 // of the function whose body is walked
 }
 
 fn targs_key(def_id: i64, targs: [i64]) -> str {
@@ -353,6 +354,9 @@ fn record_concrete_type_instances(
                                     targs_len: tl,
                                     origin_span: origin_span,
                                 })
+                                if st.invariant_fn >= 0 {
+                                    enqueue_fn_instance(c, mc, st.invariant_fn, args, mc.fn_depth + 1, origin_span)
+                                }
                             }
                         }
                     }
@@ -848,6 +852,8 @@ fn walk_hir_stmt_mono(
                 walk_hir_expr_mono(c, mc, s.node0, subst, depth, in_generic_inst)
             }
         }
+        hir.HirStmtKind.Requires => walk_hir_expr_mono(c, mc, s.node0, subst, depth, in_generic_inst)
+        hir.HirStmtKind.Ensures => walk_hir_expr_mono(c, mc, s.node0, subst, depth, in_generic_inst)
         hir.HirStmtKind.Assert => {
             walk_hir_expr_mono(c, mc, s.node0, subst, depth, in_generic_inst)
             if s.node1 >= 0 {
@@ -920,6 +926,7 @@ pub fn collect_monomorphization_instances(c: mut check_env.Checker) {
         scope_report_spans: {:},
         seen_eq_diags: {:},
         queue: [],
+        fn_depth: 0,
     }
 
     // Roots: non-generic structs, enums, consts, functions/methods, and tests.
@@ -1009,6 +1016,7 @@ pub fn collect_monomorphization_instances(c: mut check_env.Checker) {
     while head < mc.queue.len {
         let item = mc.queue[head]
         head += 1
+        mc.fn_depth = item.depth
         let f = c.hir.fns[item.fn_id]
         let inst_ret = types.type_substitute(c.hir.types, f.ret_ty, item.subst)
         record_concrete_type_instances(c, mc, inst_ret, item.origin_span, 0)
@@ -1033,6 +1041,16 @@ pub fn check_hir_place_mutable(c: mut check_env.Checker, hir_expr_id: i64, repor
     }
     if e.kind == hir.HirExprKind.Local {
         let loc = c.hir.locals[e.sym_id]
+        if e.sym_id < c.contract_floor {
+            check_env.emit_error(
+                c,
+                "E2042",
+                "A contract clause cannot change the values it checks.",
+                report_span,
+                "cannot mutate in a contract clause",
+            )
+            return false
+        }
         if not loc.is_mut {
             check_env.emit_error(
                 c,
@@ -1659,6 +1677,11 @@ fn analyze_captures_block(
             }
             hir.HirStmtKind.Expr => analyze_captures_expr(c, st, s.node0, lam_depth, active_lam_id, caps, cap_seen)
             hir.HirStmtKind.Defer => analyze_captures_expr(c, st, s.node0, lam_depth, active_lam_id, caps, cap_seen)
+            hir.HirStmtKind.Requires => analyze_captures_expr(c, st, s.node0, lam_depth, active_lam_id, caps, cap_seen)
+            hir.HirStmtKind.Ensures => {
+                st.decl_depth[s.extra_id] = lam_depth
+                analyze_captures_expr(c, st, s.node0, lam_depth, active_lam_id, caps, cap_seen)
+            }
             hir.HirStmtKind.Assert => {
                 analyze_captures_expr(c, st, s.node0, lam_depth, active_lam_id, caps, cap_seen)
                 if s.node1 >= 0 {

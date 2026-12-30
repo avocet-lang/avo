@@ -162,6 +162,14 @@ _Noreturn void avo_clamp_trap_float(double low, double high, const char *type, c
 /* `message`, followed by the text of the program if it is not empty. */
 _Noreturn void avo_trap_with(const char *code, const char *message, const avo_str *detail, const char *where);
 
+/* Functions that can call themselves compare their frame with this address, which leaves AVO_STACK_RESERVE bytes for the
+   functions that do not check. Zero if the stack has no limit. */
+extern uintptr_t avo_stack_limit;
+#define AVO_STACK_RESERVE (256 * 1024)
+
+/* Ends the process, or the test, like a trap. */
+_Noreturn void avo_stack_overflow(const char *function, const char *where);
+
 /* Reports exhausted memory or an unrepresentable size and exits with AVO_EXIT_TRAP. */
 _Noreturn void avo_out_of_memory(uint64_t count, uint64_t size);
 

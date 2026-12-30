@@ -1,5 +1,6 @@
 /* Process control, memory and the storage of single objects (RFC-0003). */
 #include "avo_internal.h"
+#include "avo_os.h"
 
 #include <inttypes.h>
 #include <setjmp.h>
@@ -38,6 +39,8 @@ char avo_test_trap_message[128];
 const avo_desc *avo_rt_descs;
 uint32_t avo_rt_desc_count;
 
+uintptr_t avo_stack_limit;
+
 static void prepare_strings(void);
 
 /* Allocations that are not freed yet. */
@@ -47,6 +50,9 @@ void avo_rt_start(const avo_desc *descs, uint32_t count) {
     avo_rt_descs = descs;
     avo_rt_desc_count = count;
     prepare_strings();
+    uintptr_t bottom;
+    uint64_t size;
+    if (avo_os_stack(&bottom, &size)) avo_stack_limit = bottom + (size / 4 < AVO_STACK_RESERVE ? size / 4 : AVO_STACK_RESERVE);
 #ifdef _WIN32
     /* Text mode would turn "\n" into "\r\n" and stop reading at Ctrl-Z. */
     _setmode(0, _O_BINARY);
@@ -102,6 +108,14 @@ _Noreturn void avo_trap(const char *code, const char *message, const char *where
     fflush(stdout);
     fprintf(stderr, "error[%s]: %s\n", code, message);
     if (where) fprintf(stderr, " --> %s\n", where);
+    if (in_test) longjmp(test_exit, 1);
+    exit(AVO_EXIT_TRAP);
+}
+
+_Noreturn void avo_stack_overflow(const char *function, const char *where) {
+    TEST_TRAP("stack");
+    fflush(stdout);
+    fprintf(stderr, "error: stack overflow: '%s' was called too deeply\n --> %s\n", function, where);
     if (in_test) longjmp(test_exit, 1);
     exit(AVO_EXIT_TRAP);
 }

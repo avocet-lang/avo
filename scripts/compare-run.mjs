@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Compares `avo interp` against pinned `avocet run` on tests/run/*.avo, and compares
-// `avo interp --test` against pinned `avocet test` on inline test files under tests/ui/pass.
+// `avo interp --test` against pinned `avocet test` on inline test files under tests/ui/pass and tests/ui/fail_runtime.
 // Enforces tests/run/expected-differences.json: fails on any unlisted mismatch or stale entry.
 
 import { existsSync, readFileSync } from "node:fs";
@@ -104,7 +104,11 @@ async function main() {
     /^\s*test\s+"/m.test(readFileSync(f, "utf8")),
   );
 
+  // Every test of this suite ends in a trap; both compilers must report the same code.
+  const trapFiles = collectAvoFiles(path.join(ctx.testsRoot, "fail_runtime"));
+
   const errors = [];
+  if (trapFiles.length === 0) errors.push("pinned tests/ui/fail_runtime suite is empty");
   if (runFiles.length === 0) errors.push("tests/run suite is empty");
   if (passTestFiles.length === 0) errors.push("pinned tests/ui/pass inline test suite is empty");
 
@@ -129,10 +133,24 @@ async function main() {
     timeoutMs: 120000,
   }));
 
-  const batch1 = await runBatch(ctx, [...runAvoSpecs, ...runRefSpecs, ...passAvoSpecs]);
+  const trapSpecs = trapFiles.flatMap((file) => [
+    { bin: ctx.targetAvo, args: ["interp", "--rc", "--test", toTargetPath(ctx, file)], captureStdout: true, timeoutMs: 120000 },
+    { bin: ctx.targetAvocet, args: ["test", toTargetPath(ctx, file)], captureStdout: true, timeoutMs: 30000 },
+  ]);
+
+  const batch1 = await runBatch(ctx, [...runAvoSpecs, ...runRefSpecs, ...passAvoSpecs, ...trapSpecs]);
   const runAvoRes = batch1.slice(0, runFiles.length);
   const runRefRes = batch1.slice(runFiles.length, runFiles.length * 2);
-  const passAvoRes = batch1.slice(runFiles.length * 2);
+  const passAvoRes = batch1.slice(runFiles.length * 2, runFiles.length * 2 + passTestFiles.length);
+  const trapRes = batch1.slice(runFiles.length * 2 + passTestFiles.length);
+  const trapCodes = (r) => (normLf(r.stderr + r.stdout).match(/^error\[E\d+\]/gm) || []).join();
+  let trapMatches = 0;
+  trapFiles.forEach((file, i) => {
+    const [avoRes, refRes] = [trapRes[i * 2], trapRes[i * 2 + 1]];
+    const diff = compareTestCase(avoRes, refRes) || (trapCodes(avoRes) === trapCodes(refRes) && trapCodes(refRes) ? "" : `avo=${trapCodes(avoRes)} pinned=${trapCodes(refRes)}`);
+    if (diff) errors.push(`FAIL fail_runtime/${path.basename(file)}: ${diff}`);
+    else trapMatches++;
+  });
 
   // Judge tests/run/*.avo
   const runCounts = { match: 0, knownMismatch: 0, mismatch: 0, nativeOnly: 0 };
@@ -222,10 +240,11 @@ async function main() {
   console.log(`mode: ${ctx.useWsl ? "wsl-linux" : ctx.targetLinux ? "native-linux" : "windows"}; jobs=${ctx.jobs}`);
   console.log(`tests/run: match=${runCounts.match}/${runFiles.length}, known_mismatch=${runCounts.knownMismatch}, mismatch=${runCounts.mismatch}`);
   console.log(`tests/ui/pass inline tests: match=${passCounts.match}/${passTestFiles.length}, unsupported(E4017)=${passCounts.unsupported}, known_mismatch=${passCounts.knownMismatch}, mismatch=${passCounts.mismatch}`);
+  console.log(`tests/ui/fail_runtime: match=${trapMatches}/${trapFiles.length}`);
   for (const err of errors) console.log(err);
   const ok = errors.length === 0;
   console.log(
-    `SUMMARY: ${ok ? "PASS" : "FAIL"} compare-run (run=${runCounts.match}/${runFiles.length}, native_only=${runCounts.nativeOnly}, pass_match=${passCounts.match}, pass_unsupported=${passCounts.unsupported}, known_mismatch=${runCounts.knownMismatch + passCounts.knownMismatch}, mismatch=${runCounts.mismatch + passCounts.mismatch}, errors=${errors.length}, ${elapsed} ms)`,
+    `SUMMARY: ${ok ? "PASS" : "FAIL"} compare-run (run=${runCounts.match}/${runFiles.length}, native_only=${runCounts.nativeOnly}, pass_match=${passCounts.match}, pass_unsupported=${passCounts.unsupported}, trap_match=${trapMatches}/${trapFiles.length}, known_mismatch=${runCounts.knownMismatch + passCounts.knownMismatch}, mismatch=${runCounts.mismatch + passCounts.mismatch}, errors=${errors.length}, ${elapsed} ms)`,
   );
   if (!ok) process.exitCode = 1;
 }

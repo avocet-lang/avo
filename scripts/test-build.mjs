@@ -19,6 +19,22 @@ test "good" { assert at([1], 0) == 1 }
 test "bad" { assert at([1], 0) == 2 }
 `;
 
+const DEEP = `fn down(n: i64) -> i64 {
+    if n < 0 { return 0 }
+    return down(n + 1) + 1
+}
+enum List { End Node(i64, List) }
+fn main() {
+    let mut list = List.End
+    for i in 0..1000000 { list = List.Node(i, list) }
+    list = List.End
+    println("before")
+    println(down(1))
+}
+test "deep" { assert down(1) == 0 }
+test "after" { assert down(-1) == 0 }
+`;
+
 // Output, errors, input and the exit in the order of the program. The test sees its source file as the program.
 const EFFECTS = `use std.env
 use std.io
@@ -81,6 +97,7 @@ async function main() {
     writeFileSync(file("hello.avo"), HELLO);
     writeFileSync(file("trap.avo"), TRAP);
     writeFileSync(file("effects.avo"), EFFECTS);
+    writeFileSync(file("deep.avo"), DEEP);
     writeFileSync(file("wrong.avo"), 'fn main() { let x: i64 = "a" }\n');
     writeFileSync(file("library.avo"), "fn helper() -> i64 { return 1 }\n");
     writeFileSync(file("app folder", "src", "main.avo"), "use part\nfn main() { println(part.text()) }\n");
@@ -115,6 +132,8 @@ async function main() {
       (async () => check("run", await avo(["run", target("hello.avo")]), 7, "hello \uac00\n", ""))(),
       (async () => check("run a folder", await avo(["run", target("app folder")]), 0, "from a folder\n", ""))(),
       (async () => check("run with a trap", await avo(["run", target("trap.avo")]), 101, "before\n", /^error\[E3023\]: .*\n --> .*trap\.avo:1:44\n$/))(),
+      (async () => check("too many calls", await avo(["run", target("deep.avo")]), 101, "before\n", /^error: stack overflow: 'down' was called too deeply\n --> .*deep\.avo:1:1\n$/))(),
+      (async () => check("a test with too many calls", await avo(["test", target("deep.avo")]), 1, /^test "deep" \.\.\. FAILED\ntest "after" \.\.\. ok\ntest result: FAILED\. 1 passed; 1 failed/, /^error: stack overflow/))(),
       (async () => check("test", await avo(["test", target("hello.avo")]), 0, /^test "sum" \.\.\. ok\ntest result: ok\. 1 passed; 0 failed/, ""))(),
       (async () => check("test with a failure", await avo(["test", target("trap.avo")]), 1, /1 passed; 1 failed/, /error\[E3099\]/))(),
       (async () => check("a folder needs a name", await avo(["build", target("app folder")]), 2, "", /has no default output name/))(),

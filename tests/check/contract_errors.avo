@@ -1,0 +1,52 @@
+// Clauses with a wrong type, an unknown name, a changed value, or `old` and `result` where they have no meaning.
+fn change(n: mut i64) -> bool {
+    n += 1
+    return true
+}
+
+fn types(n: i64) -> i64
+    requires n
+    ensures "a"
+{
+    return n
+}
+
+fn names(n: i64) -> i64
+    requires zz > 0
+    requires result > 0
+    ensures qq > 0
+{
+    return result
+}
+
+fn changes(n: mut i64, xs: mut [i64]) -> i64
+    requires change(n)
+    ensures xs.pop() == none
+{
+    return n
+}
+
+fn at_entry(n: i64, xs: [i64]) -> i64
+    requires old(n) > 0
+    ensures old(old(n)) > 0
+    ensures old(result) > 0
+    ensures xs.all(|x| old(x) > 0)
+{
+    return old(n)
+}
+
+fn leaves(n: Result<i64, str>) -> Result<i64, str>
+    requires n? > 0
+{
+    return n
+}
+
+struct Bad {
+    a: i64
+    xs: [i64]
+    invariant b > 0
+    invariant a
+    invariant self.a > 0
+    invariant old(a) > 0
+    invariant xs.pop() == none
+}

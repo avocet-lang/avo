@@ -1,0 +1,15 @@
+// A deferred change comes before the postcondition.
+fn reset(n: mut i64) -> i64
+    ensures result == old(n) + 3
+    ensures n == old(n) + 3
+{
+    defer { if n > 5 { n = 0 } }
+    n += 3
+    return n
+}
+
+fn main() {
+    let mut a = 1
+    println("{reset(a)} {a}")
+    println("{reset(a)} {a}")
+}

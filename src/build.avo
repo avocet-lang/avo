@@ -22,6 +22,7 @@ const RUN_MS: i64 = 86400000
 const MESSAGE_BYTES: i64 = 16777216
 const OUTPUT_BYTES: i64 = 1073741824
 
+const STACK_BYTES: i64 = 8388608
 const C_FLAGS: str = "-std=c11 -O2 -ffp-contract=off -fno-strict-aliasing -w"
 
 // `text` is the C code of the program if `code` is 0.
@@ -168,6 +169,8 @@ async fn compile_c(source_file: str, output: str, work: str) -> i32 {
     args.push(source_file)
     args = args.concat(c_sources(runtime))
     args = args.concat(["-o", output, "-lm"])
+    // The linker of Windows stores the size of the stack in the program; Linux takes it from `ulimit -s`.
+    if path.separator() == "\\" { args.push("-Wl,--stack,{STACK_BYTES}") }
     let chosen = env.var("AVO_CC") ?? ""
     let compilers = if chosen.is_empty() { ["cc", "gcc", "clang"] } else { [chosen] }
     for compiler in compilers {

@@ -13,11 +13,21 @@
       "avo_stdout": "9223372036.854775807s\n",
       "avo_exit": 101,
       "avo_trap": "error[E3021]: Integer overflow: the value does not fit in 'i64'."
+    },
+    "run/146_contracts_beyond_baseline.avo": {
+      "reason": "Clauses may use everything that does not change the checked values. Pinned accepts the program in `check` but cannot translate calls, closures and `match` in clauses, or lists in a struct with an invariant (docs/design/errors-and-cleanup.md).",
+      "avo_stdout": "qr,s\n1 42\nleft pick 1\nc\nleft pick 7\nnone\n?\nstart end start end\n8\n2 1 2 T!\n499\nT!\nbefore\n",
+      "avo_exit": 101,
+      "avo_trap": "error[E3014]: Invariant of 'Doc' failed: title.len > 0 and not tags.any(|t| t == title)"
+    },
+    "run/147_contract_clause_order.avo": {
+      "reason": "Pinned accepts the program in `check` but cannot translate calls in contract clauses (docs/design/errors-and-cleanup.md).",
+      "avo_stdout": "argument\nr1\nr2\no1\no2\no3\nbody\ndeferred\ne2\ne3\n1\n120\n"
     }
   },
   "pass_test_known_mismatches": {
     "pass/bank_alias.avo": {
-      "reason": "Both compilers reject transfer(acc, acc, 300) with E2041 and exit 1 (Avo also reports E4017 for contracts); pinned `avocet test` prints a 0 passed / 1 failed summary while Avo stops at compile error."
+      "reason": "Both compilers reject transfer(acc, acc, 300) with E2041 and exit 1; pinned `avocet test` prints a 0 passed / 1 failed summary while Avo stops at compile error."
     },
     "pass/remediation_r2_memory.avo": {
       "reason": "Native memory-reclamation stress test runs 1,000,000 iterations of 32-element list + string interpolation (~55M MIR statements), exceeding the interpreter's 50M step limit."

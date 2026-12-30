@@ -23,6 +23,7 @@ pub struct Emitter {
     pub used: [bool] // by local ID: the C variable exists
     pub read: [bool] // by local ID: the C variable is read
     pub by_pointer: [bool] // by local ID: a `mut` parameter
+    pub can_recurse: [bool] // by body ID: its calls can lead back to it
     pub wanted: [i64] // bodies in the order of their first use
     pub is_wanted: [bool]
     pub constants: [i64] // bodies of constants with a cached value
@@ -45,7 +46,7 @@ pub fn emitter_new(sources: [source.SourceFile], p: mir.MirProgram, r: release.R
     for _ in p.bodies { bodies.push(false) }
     return Emitter {
         sources: sources, p: p, r: r, statics: [], functions: [], prototypes: [], closures: [], lines: [], pre: [], temps: 0, locals_start: 0,
-        used: flags, read: flags, by_pointer: flags, wanted: [], is_wanted: bodies, constants: [], files: {:}, strings: {:}, declared: {:}, errors: [],
+        used: flags, read: flags, by_pointer: flags, can_recurse: bodies, wanted: [], is_wanted: bodies, constants: [], files: {:}, strings: {:}, declared: {:}, errors: [],
     }
 }
 

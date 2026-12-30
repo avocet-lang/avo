@@ -57,6 +57,9 @@ bool avo_os_variable(const char *name, avo_bytes *out); /* false if it does not 
 /* The arguments of the process, each followed by a zero byte. */
 void avo_os_arguments(int count, char **args, avo_bytes *out);
 
+/* The lowest address and the size of the stack of this thread. False if the system does not limit it. */
+bool avo_os_stack(uintptr_t *bottom, uint64_t *size);
+
 uint64_t avo_os_monotonic_ns(void);
 int64_t avo_os_unix_ms(void);
 void avo_os_sleep_ns(uint64_t ns);

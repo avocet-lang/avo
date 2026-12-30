@@ -1275,7 +1275,9 @@ fn parse_old_expr(p: mut parser_core.ParserState) -> i64 {
             let mut node = ast.ast_make_expr(ast.ExprKind.Old, sp)
             node.node0 = inner
             node.text = source.source_span_text(p.src, sp).trim()
-            return ast.ast_add_expr(p.ast, node)
+            let id = ast.ast_add_expr(p.ast, node)
+            p.ast.olds.push(id)
+            return id
         }
         none => {
             let found = parser_core.current(p)

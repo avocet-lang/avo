@@ -10,6 +10,13 @@
 
 typedef uint8_t avo_unit; /* the only value is 0 */
 
+/* Stands at the start of a function that can call itself. */
+#define AVO_ENTER(name, where)                                                                \
+    do {                                                                                      \
+        if (__builtin_expect((uintptr_t)__builtin_frame_address(0) < avo_stack_limit, 0))     \
+            avo_stack_overflow(name, where);                                                  \
+    } while (0)
+
 /* --- Places ------------------------------------------------------------------------------------ */
 
 /* The value slot of type T at a byte offset of an object. Offsets come from the layout of the compiler. */

@@ -13,6 +13,7 @@ use check_attr
 use check_gen
 use check_safety
 use check_expr
+use check_contract
 
 // --- Public signature privacy check (E4028) ---
 
@@ -344,6 +345,7 @@ fn collect_module_type_names(c: mut check_env.Checker, mod_id: i64) {
                 gparams_count: d.gparams_len,
                 fields_start: 0,
                 fields_len: 0,
+                invariant_fn: hir.NO_ID,
                 span: d.span,
             })
             let (ns, nl) = check_env.push_gparam_names(c, gp_names)
@@ -590,6 +592,10 @@ fn collect_module_signatures(c: mut check_env.Checker, mod_id: i64) {
                         check_env.emit_error(c, "E4004", "Duplicate method '{sig.name.name}' in trait '{d.name.name}'.", sig.name.span, "duplicate method")
                     }
                     seen_methods[sig.name.name] = true
+                    // The specification does not say whether the implementations inherit them.
+                    if sig.contracts_len > 0 {
+                        check_env.emit_unsupported(c, "Contract clauses on a trait method", a.contracts[sig.contracts_start].span)
+                    }
                     let mut mgp = tgp_map
                     let mut gi: i64 = 0
                     while gi < sig.gparams_len {
@@ -673,9 +679,6 @@ fn collect_module_signatures(c: mut check_env.Checker, mod_id: i64) {
                 let bounds = check_gen.resolve_generic_bounds(c, d.gbounds_start, d.gbounds_len, gp_map)
                 c.active_gbounds = bounds
 
-                if d.contracts_len > 0 {
-                    check_env.emit_unsupported(c, "Contract clauses ('requires'/'ensures')", d.span)
-                }
                 let p_start = c.hir.fn_params.len
                 let mut param_tys: [i64] = []
                 let mut pi: i64 = 0
@@ -823,10 +826,6 @@ fn collect_module_impls(c: mut check_env.Checker, mod_id: i64) {
                 let md = a.fn_decls[fn_ast_idx]
                 let attr_tgt = if is_trait_impl { check_attr.AttrTarget.TraitImplMethod } else { check_attr.AttrTarget.InherentMethod }
                 let vattrs = check_attr.validate_decl_attrs(c, md.attrs_start, md.attrs_len, attr_tgt, md.name.name, md.name.span)
-
-                if md.contracts_len > 0 {
-                    check_env.emit_unsupported(c, "Contract clauses ('requires'/'ensures')", md.span)
-                }
 
                 if seen_impl_methods.contains(md.name.name) {
                     check_env.emit_error(c, "E4004", "Duplicate method '{md.name.name}' in 'impl' block.", md.name.span, "duplicate method")
@@ -1131,22 +1130,16 @@ fn check_module_bodies(c: mut check_env.Checker, mod_id: i64) {
                 fi += 1
             }
             if d.invs_len > 0 {
-                check_env.push_scope(c)
-                let mut k: i64 = 0
-                while k < st.fields_len {
-                    let f = c.hir.struct_fields[st.fields_start + k]
-                    let lid = hir.hir_add_local(c.hir, f.name, f.ty, false, f.span)
-                    let _ = check_env.define_symbol(c, f.name, check_env.SymbolKind.Local, f.ty, false, false, lid, f.span, k)
-                    k += 1
-                }
-                let mut ii: i64 = 0
-                while ii < d.invs_len {
-                    let inv = a.invariants[d.invs_start + ii]
-                    let ch = check_expr.check_expr(c, inv.cond_expr, types.TY_BOOL)
-                    let _ = check_env.expect_compatible(c, types.TY_BOOL, ch, a.exprs[inv.cond_expr].span, "struct invariant")
-                    ii += 1
-                }
-                check_env.pop_scope(c)
+                check_contract.check_invariants(c, st_id, d.invs_start, d.invs_len, check_env.FnGenericMeta {
+                    gparam_names_start: smeta.gparam_names_start,
+                    gparam_names_len: smeta.gparam_names_len,
+                    bounds_start: smeta.bounds_start,
+                    bounds_len: smeta.bounds_len,
+                    ast_fn_idx: -1,
+                    decl_mod_id: mod_id,
+                    trait_id: -1,
+                    trait_method_idx: -1,
+                })
             }
             clear_gparams(c)
         } else if item.kind == ast.ItemKind.Enum {
@@ -1311,6 +1304,7 @@ fn check_hir_fn_body(c: mut check_env.Checker, fn_id: i64, fn_ast_idx: i64, self
         pi += 1
     }
 
+    let clauses = check_contract.check_function_clauses(c, d.contracts_start, d.contracts_len, f.ret_ty)
     let expected_body = if f.ret_ty == types.TY_UNIT { -1 } else { f.ret_ty }
     let body_blk = check_expr.check_block(c, d.body_block, expected_body)
     let needs_ret = f.ret_ty != types.TY_UNIT and f.ret_ty != types.TY_ERROR
@@ -1344,7 +1338,7 @@ fn check_hir_fn_body(c: mut check_env.Checker, fn_id: i64, fn_ast_idx: i64, self
     let mut uf = c.hir.fns[fn_id]
     uf.locals_start = loc_start
     uf.locals_len = loc_len
-    uf.body_block = body_blk
+    uf.body_block = if clauses.is_empty() { body_blk } else { check_contract.wrap_body(c, clauses, body_blk) }
     c.hir.fns[fn_id] = uf
 
     clear_gparams(c)
@@ -1583,6 +1577,7 @@ pub fn check_loaded_program(loaded: loader.LoadedProgram) -> check_env.CheckResu
             check_env.SymbolKind.Trait => hir.HirSymbolKind.Trait
             check_env.SymbolKind.Param => hir.HirSymbolKind.Param
             check_env.SymbolKind.Local => hir.HirSymbolKind.Local
+            check_env.SymbolKind.Field => hir.HirSymbolKind.Local
         }
         c.hir.symbols.push(hir.HirSymbol {
             id: s.id,

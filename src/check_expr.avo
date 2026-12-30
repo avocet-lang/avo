@@ -520,9 +520,11 @@ fn check_lambda_expr_mode(
     let saved_esc = c.inline_closure_escaped
     let saved_ret_ty = c.current_ret_ty
     let saved_infer = c.in_closure_ret_infer
+    let saved_contract = c.in_contract
     let saved_inferred = c.closure_inferred_ret
     let first_try = c.closure_tries.len
     if not is_inline_adapter {
+        c.in_contract = false
         c.in_inline_closure = 0
         c.inline_closure_escaped = false
         if is_task_scope_cb {
@@ -571,6 +573,7 @@ fn check_lambda_expr_mode(
         }
     }
     if not is_inline_adapter {
+        c.in_contract = saved_contract
         c.in_inline_closure = saved_in_inline
         c.inline_closure_escaped = saved_esc
         c.current_ret_ty = saved_ret_ty
@@ -2303,6 +2306,35 @@ fn check_print_call(c: mut check_env.Checker, e: ast.ExprNode, name: str) -> i64
     return hir.hir_add_expr(c.hir, he)
 }
 
+fn is_value_symbol(sym: check_env.Symbol) -> bool {
+    return sym.kind == check_env.SymbolKind.Local or sym.kind == check_env.SymbolKind.Param or sym.kind == check_env.SymbolKind.Field
+}
+
+// A local or, in an invariant, a field of the struct that is checked.
+fn check_value_symbol(c: mut check_env.Checker, sym_id: i64, sym: check_env.Symbol, span: source.Span) -> i64 {
+    let is_field = sym.kind == check_env.SymbolKind.Field
+    let local = if is_field { c.invariant_self } else { sym.def_idx }
+    let mut value = hir.hir_make_expr(hir.HirExprKind.Local, if is_field { c.hir.locals[local].ty } else { sym.ty }, span)
+    value.sym_id = local
+    let id = hir.hir_add_expr(c.hir, value)
+    if not is_field {
+        check_env.record_open_use(c, sym_id, id)
+        return id
+    }
+    let mut field = hir.hir_make_expr(hir.HirExprKind.Field, sym.ty, span)
+    field.node0 = id
+    field.extra_id = sym.def_idx
+    field.text = sym.name
+    return hir.hir_add_expr(c.hir, field)
+}
+
+// `return` and `?` leave the function, which a contract clause cannot do.
+fn check_clause_exit(c: mut check_env.Checker, what: str, span: source.Span) {
+    if c.in_contract and c.in_inline_closure == 0 {
+        check_env.emit_error(c, "E4001", "'{what}' cannot be used in a contract clause.", span, "cannot leave the function here")
+    }
+}
+
 // Call through a plain name: function, function-typed variable or built-in.
 fn check_named_call(c: mut check_env.Checker, e: ast.ExprNode, callee: ast.ExprNode, expect_ty: i64) -> i64 {
     let name = callee.text
@@ -2312,12 +2344,8 @@ fn check_named_call(c: mut check_env.Checker, e: ast.ExprNode, callee: ast.ExprN
         if sym.kind == check_env.SymbolKind.Fn {
             return check_user_fn_call(c, sym_id, name, callee.span, e.list0_start, e.list0_len, e.list1_start, e.list1_len, expect_ty, e.span)
         }
-        if sym.kind == check_env.SymbolKind.Param or sym.kind == check_env.SymbolKind.Local {
-            let mut lref = hir.hir_make_expr(hir.HirExprKind.Local, sym.ty, callee.span)
-            lref.sym_id = sym.def_idx
-            let lref_id = hir.hir_add_expr(c.hir, lref)
-            check_env.record_open_use(c, sym_id, lref_id)
-            return check_indirect_call(c, lref_id, e.list1_start, e.list1_len, e.span)
+        if is_value_symbol(sym) {
+            return check_indirect_call(c, check_value_symbol(c, sym_id, sym, callee.span), e.list1_start, e.list1_len, e.span)
         }
         check_env.emit_error(c, "E4005", "Cannot call non-function '{name}'.", callee.span, "not callable")
         check_discarded_args(c, e.list1_start, e.list1_len)
@@ -3324,6 +3352,7 @@ fn check_try_expr(c: mut check_env.Checker, ast_expr_id: i64) -> i64 {
 
 // `?` applied to an operand that is checked already.
 fn check_try_checked(c: mut check_env.Checker, op_hir: i64, span: source.Span) -> i64 {
+    check_clause_exit(c, "?", span)
     let op_ty = c.hir.exprs[op_hir].ty
     if op_ty == types.TY_ERROR {
         return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, span))
@@ -3610,13 +3639,7 @@ pub fn check_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) ->
                 return hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
             }
             let sym = c.symbols[sym_id]
-            if sym.kind == check_env.SymbolKind.Local or sym.kind == check_env.SymbolKind.Param {
-                let mut he = hir.hir_make_expr(hir.HirExprKind.Local, sym.ty, e.span)
-                he.sym_id = sym.def_idx
-                let hid = hir.hir_add_expr(c.hir, he)
-                check_env.record_open_use(c, sym_id, hid)
-                return hid
-            }
+            if is_value_symbol(sym) { return check_value_symbol(c, sym_id, sym, e.span) }
             if sym.kind == check_env.SymbolKind.Const {
                 check_env.record_api_use_key(c, "const:" + sym.def_idx.to_str(), e.span)
                 let mut he = hir.hir_make_expr(hir.HirExprKind.ConstRef, sym.ty, e.span)
@@ -3700,6 +3723,7 @@ pub fn check_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) ->
             hir.hir_add_expr(c.hir, he)
         }
         ast.ExprKind.Return => {
+            check_clause_exit(c, "return", e.span)
             if c.in_inline_closure > 0 {
                 c.inline_closure_escaped = true
             }
@@ -3718,7 +3742,16 @@ pub fn check_expr(c: mut check_env.Checker, ast_expr_id: i64, expect_ty: i64) ->
         }
         ast.ExprKind.Instantiate => check_resolve.check_instantiate_expr(c, ast_expr_id)
         ast.ExprKind.Old => {
-            check_env.emit_unsupported(c, "'old(...)' contract expression", e.span)
+            match c.old_locals.get(ast_expr_id) {
+                Some(local) => {
+                    let mut value = hir.hir_make_expr(hir.HirExprKind.Local, c.hir.locals[local].ty, e.span)
+                    value.sym_id = local
+                    return hir.hir_add_expr(c.hir, value)
+                }
+                none => {}
+            }
+            let why = if c.in_old { "'old(...)' cannot contain another 'old(...)'." } else { "'old(...)' can only be used in an 'ensures' clause." }
+            check_env.emit_error(c, "E1027", why, e.span, "invalid 'old'")
             hir.hir_add_expr(c.hir, hir.hir_make_expr(hir.HirExprKind.Error, types.TY_ERROR, e.span))
         }
         ast.ExprKind.AsyncBlock => {
@@ -3918,6 +3951,7 @@ fn check_stmt(c: mut check_env.Checker, stmt_id: i64) -> i64 {
             return hir.hir_add_stmt(c.hir, hs)
         }
         ast.StmtKind.Return => {
+            check_clause_exit(c, "return", s.span)
             if c.in_inline_closure > 0 {
                 c.inline_closure_escaped = true
             }

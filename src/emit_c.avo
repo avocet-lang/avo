@@ -310,6 +310,7 @@ fn function(e: mut emit_c_core.Emitter, id: i64) {
         let name = emit_c_core.local_name(e, local)
         params.push(emit_c_core.declare(e, e.p.locals[local].ty, if is_mut { "*" + name } else { name }))
     }
+    if e.can_recurse[id] { e.lines.push("    AVO_ENTER({release.c_string(body.name)}, {emit_c_core.position(e, body.span)});") }
     let is_closure = body.kind == mir.BodyKind.Closure
     if is_closure { params.push("void *env") }
     let order = block_order(e.p, body)
@@ -408,9 +409,66 @@ fn release_constants(e: mut emit_c_core.Emitter, out: mut [str]) {
     out.push("#endif")
 }
 
+// Bodies whose calls can lead back to themselves; these check the stack. A cycle consists of direct calls or passes a body
+// that calls a function value. Bodies that only connect two cycles are included as well.
+fn recursive_bodies(p: mir.MirProgram) -> [bool] {
+    let mut from: [i64] = []
+    let mut to: [i64] = []
+    let mut indirect: [bool] = []
+    for _ in p.bodies { indirect.push(false) }
+    for s in p.statements {
+        if s.kind == mir.StatementKind.Call {
+            let body = p.locals[p.places[s.place].local].body
+            let call = p.calls[s.call]
+            if call.callee_kind == mir.CalleeKind.Indirect { indirect[body] = true }
+            if call.callee_kind == mir.CalleeKind.DirectBody {
+                from.push(body)
+                to.push(call.callee)
+            }
+        }
+    }
+    let called = keep_reachable_cycles(p.bodies.len, from, to)
+    let calling = keep_reachable_cycles(p.bodies.len, to, from)
+    let mut out: [bool] = []
+    for i in 0..p.bodies.len { out.push(indirect[i] or (called[i] and calling[i])) }
+    return out
+}
+
+// The nodes that stay when nodes without an incoming edge are removed again and again.
+fn keep_reachable_cycles(count: i64, from: [i64], to: [i64]) -> [bool] {
+    let mut incoming: [i64] = []
+    let mut first: [i64] = []
+    let mut next: [i64] = []
+    for _ in 0..count {
+        incoming.push(0)
+        first.push(-1)
+    }
+    for i in 0..from.len {
+        next.push(first[from[i]])
+        first[from[i]] = i
+        incoming[to[i]] += 1
+    }
+    let mut free: [i64] = []
+    for i in 0..count { if incoming[i] == 0 { free.push(i) } }
+    let mut done: i64 = 0
+    while done < free.len {
+        let mut edge = first[free[done]]
+        while edge >= 0 {
+            incoming[to[edge]] -= 1
+            if incoming[to[edge]] == 0 { free.push(to[edge]) }
+            edge = next[edge]
+        }
+        done += 1
+    }
+    let mut out: [bool] = []
+    for n in incoming { out.push(n > 0) }
+    return out
+}
+
 // `p` is the MIR after `own_rc` and `r` its release plan. `roots` are the bodies that `main` runs.
 pub fn emit(sources: [source.SourceFile], p: mir.MirProgram, r: release.ReleaseProgram, entry: Entry, roots: [i64]) -> CProgram {
     let mut e = emit_c_core.emitter_new(sources, p, r)
+    e.can_recurse = recursive_bodies(p)
     for id in roots { emit_c_core.want(e, id) }
     write_wanted(e)
     if entry == Entry.Tests {
@@ -452,6 +510,12 @@ fn test_emit(text: str) -> str {
 test "only bodies that main reaches are translated, each once" {
     let c = test_emit("fn used(n: i64) -> i64 \{ return n \}\nfn unused(n: i64) -> i64 \{ return n \}\nfn main() \{ println(used(1) + used(2)) \}\n")
     assert c.split("_used(int64_t v0_n) \{").len == 2 and not c.contains("unused")
+}
+
+test "only functions that can call themselves check the stack" {
+    let c = test_emit("fn a(n: i64) -> i64 \{ return b(n) \}\nfn b(n: i64) -> i64 \{ return if n > 0 \{ a(n - 1) \} else \{ c(n) \} \}\nfn c(n: i64) -> i64 \{ return n \}\nfn d(f: fn(i64) -> i64) -> i64 \{ return f(1) \}\nfn main() \{ println(a(3) + d(c)) \}\n")
+    assert c.split("AVO_ENTER(").len == 4
+    assert c.contains("AVO_ENTER(\"a\", ") and c.contains("AVO_ENTER(\"b\", ") and c.contains("AVO_ENTER(\"d\", ")
 }
 
 test "mut parameters are pointers and other parameters are values" {

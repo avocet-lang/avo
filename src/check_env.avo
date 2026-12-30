@@ -18,6 +18,7 @@ pub enum SymbolKind {
     Trait
     Param
     Local
+    Field // of the struct whose invariants are checked
 }
 
 pub struct Symbol {
@@ -242,6 +243,13 @@ pub struct Checker {
     pub current_fn_id: i64
     pub in_fn: bool
     pub in_async: bool
+    // While a contract clause is checked: no `return` or `?` may leave it, and it may change only the locals from
+    // `contract_floor` on, which are its own.
+    pub in_contract: bool
+    pub contract_floor: i64
+    pub old_locals: {i64: i64} // AST `old(...)` expression -> local of its value at entry
+    pub in_old: bool
+    pub invariant_self: i64 // the struct whose fields `SymbolKind.Field` names
     pub awaited_call: i64
     pub implicit_task_await: i64
     pub in_inline_closure: i64
@@ -356,6 +364,7 @@ fn register_builtin_struct(
         gparams_count: gparams.len,
         fields_start: f_start,
         fields_len: fields.len,
+        invariant_fn: hir.NO_ID,
         span: sp,
     })
     let (gs, gl) = push_gparam_names(c, gparams)
@@ -458,6 +467,11 @@ pub fn checker_new(loaded: loader.LoadedProgram) -> Checker {
         current_fn_id: -1,
         in_fn: false,
         in_async: false,
+        in_contract: false,
+        contract_floor: 0,
+        old_locals: {:},
+        in_old: false,
+        invariant_self: -1,
         awaited_call: -1,
         implicit_task_await: -1,
         in_inline_closure: 0,

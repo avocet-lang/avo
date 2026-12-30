@@ -1,0 +1,110 @@
+// The values at entry and every way to leave a function with postconditions.
+// The value of the result is fixed before the deferred code, and the clause sees the parameter after it.
+fn add(n: mut i64) -> i64
+    ensures result == old(n) + 5 and n == old(n) + 105
+{
+    n += 5
+    defer { n += 100 }
+    return n
+}
+
+fn step(n: mut i64)
+    ensures n == old(n) + 1 or n > 5
+{
+    if n > 5 { return }
+    n += 1
+}
+
+fn check(k: i64) -> Result<i64, str> {
+    if k > 0 { return Ok(k) }
+    return Err("small {k}")
+}
+
+fn both(k: i64) -> Result<i64, str>
+    ensures k == old(k) and k > -5
+{
+    let a = check(k)?
+    let b = check(k - 1)?
+    return Ok(a + b)
+}
+
+fn leave(n: i64) -> i64
+    ensures result != 3
+{
+    let mut i = 0
+    while true {
+        i += 1
+        match i {
+            2 => { if n == 0 { return i } }
+            5 => { return i }
+            _ => {}
+        }
+    }
+    return 0
+}
+
+fn tail(n: i64) -> i64
+    ensures result > 0
+{
+    if n > 0 { n } else { 1 - n }
+}
+
+fn pick<T>(xs: [T], i: i64) -> T
+    requires i >= 0 and i < xs.len
+    ensures xs.len == old(xs.len)
+{
+    return xs[i]
+}
+
+struct Counter { count: i64, name: str }
+
+impl Counter {
+    fn add(mut self, n: i64) -> i64
+        requires n > 0
+        ensures self.count == old(self.count) + n
+    {
+        self.count += n
+        self.name = self.name + "+"
+        return self.count
+    }
+}
+
+trait Scale { fn scale(self, n: i64) -> i64 }
+
+struct By { k: i64 }
+
+impl Scale for By {
+    fn scale(self, n: i64) -> i64
+        requires n > self.k
+        ensures result > n
+    {
+        return n * self.k
+    }
+}
+
+fn scaled<T: Scale>(t: T, n: i64) -> i64 { return t.scale(n) }
+
+async fn later(n: i64) -> i64
+    requires n > 0
+    ensures result > n
+{
+    return n + 1
+}
+
+async fn main() {
+    let mut a = 1
+    println("{add(a)} {a}")
+    let mut b = 4
+    step(b)
+    step(b)
+    step(b)
+    println(b)
+    println("{both(3) ?? 0} {both(-1) ?? -1}")
+    println("{leave(1)} {leave(0)} {tail(4)} {tail(-4)}")
+    println("{pick([1, 2], 1)} {pick(["x" + "y"], 0)}")
+    let mut c = Counter { count: 1, name: "c" }
+    println("{c.add(2)} {c.add(3)} {c.name}")
+    println(scaled(By { k: 2 }, 3))
+    println(await later(9))
+    println([1, -2].map(tail).len)
+}

@@ -103,4 +103,4 @@
 
 ## 아직 실행하지 않는 구문
 
-`std.url`·`std.mime`·`std.json`과 비동기 파일 함수([클로저와 외부 효과](closures-and-effects.md#표준-라이브러리의-연결)), 계약 절(Week 24), FFI(Week 28), 태스크와 `async` 블록(Phase 8)은 `E4017`로 거부한다. 서로를 참조하는 상수도 `E4017`이다.
+`std.url`·`std.mime`·`std.json`과 비동기 파일 함수([클로저와 외부 효과](closures-and-effects.md#표준-라이브러리의-연결)), 트레이트 메서드 선언의 계약 절([오류와 정리](errors-and-cleanup.md#계약-절)), FFI(Week 28), 태스크와 `async` 블록(Phase 8)은 `E4017`로 거부한다. 서로를 참조하는 상수도 `E4017`이다.

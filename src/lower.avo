@@ -57,6 +57,10 @@ struct Lowerer {
     cleanup_blocks: [i64]
     return_block: i64
     return_place: i64
+    // Clauses of the body to check when it returns. `return_block` then stays open until they are lowered into it.
+    postconditions: [i64]
+    result_local: i64 // HIR local that stands for `return_place`, -1 outside postconditions
+    invariant_fns: {str: i64} // by the canonical name of the structs that have invariants
 }
 
 fn fn_key(id: i64, args: [i64]) -> str {
@@ -304,8 +308,12 @@ fn shared_return(c: mut Lowerer, op: i64, span: source.Span) {
             c.return_place = temp_mut(c, ty, span)
             ret_op = operand_place(c, c.return_place, span)
         }
-        let tid = mir.add_terminator(c.p, mir.MirTerminator { kind: mir.TerminatorKind.Return, operand: ret_op, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: span })
-        c.return_block = mir.add_block(c.p, mir.MirBlock { body: c.body, statements: [], terminator: tid, span: span })
+        if c.postconditions.is_empty() {
+            let tid = mir.add_terminator(c.p, mir.MirTerminator { kind: mir.TerminatorKind.Return, operand: ret_op, target0: -1, target1: -1, text: "", trap_code: "", cases: [], span: span })
+            c.return_block = mir.add_block(c.p, mir.MirBlock { body: c.body, statements: [], terminator: tid, span: span })
+        } else {
+            c.return_block = add_block(c, span)
+        }
     }
     if ty != types.TY_UNIT {
         assign(c, c.return_place, make_value(mir.RvalueKind.Use, ty, [op], span))
@@ -341,6 +349,7 @@ fn shared_return(c: mut Lowerer, op: i64, span: source.Span) {
 }
 
 fn local_place(c: mut Lowerer, hir_id: i64, ty: i64, span: source.Span) -> i64 {
+    if hir_id >= 0 and hir_id == c.result_local and not c.use_local_map { return place_local(c, c.p.places[c.return_place].local, ty, span) }
     if c.use_local_map {
         match c.local_map.get(hir_id) {
             Some(mid) => return place_local(c, mid, ty, span)
@@ -791,7 +800,9 @@ fn lower_composite(c: mut Lowerer, id: i64, e: hir.HirExpr, ty: i64) -> i64 {
             value.variant = e.node0
             if value.definition < 0 { unsupported(c, "aggregate without a concrete definition", e.span) return -1 }
         }
-        return materialize(c, value)
+        let made = materialize(c, value)
+        if kind == mir.RvalueKind.Struct { check_invariants(c, c.p.operands[made].place, e.span) }
+        return made
     }
     scan_expr(c, id)
     return -1
@@ -1015,7 +1026,49 @@ fn lower_call(c: mut Lowerer, e: hir.HirExpr, ty: i64, fn_id: i64, targs: [i64])
     let dest = temp(c, ty, e.span)
     let call = mir.add_call(c.p, mir.MirCall { signature: c.p.bodies[body].signature, callee_kind: mir.CalleeKind.DirectBody, callee: body, args: args, span: e.span })
     emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.Call, place: dest, value: -1, call: call, span: e.span })
+    if c.invariant_fns.len > 0 {
+        for arg in args {
+            let a = c.p.call_arguments[arg]
+            if a.kind == mir.CallArgumentKind.MutPlace { check_owner(c, a.id, a.span) }
+        }
+    }
     return operand_place(c, dest, e.span)
+}
+
+// The struct at `place` has been made or changed: evaluates its invariants.
+fn check_invariants(c: mut Lowerer, place: i64, span: source.Span) {
+    let ty = c.p.places[place].ty
+    let id = c.invariant_fns.get(c.p.types.entries[ty].name) ?? -1
+    if id < 0 or c.p.types.entries[ty].tag != types.TypeTag.Struct { return }
+    let body = c.fn_bodies.get(fn_key(id, types.type_args_of(c.p.types, ty))) ?? -1
+    if body < 0 {
+        unsupported(c, "unavailable function instance", span)
+        return
+    }
+    let arg = mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: operand_place(c, place, span), span: span })
+    let text = temp(c, types.TY_STR, span)
+    let call = mir.add_call(c.p, mir.MirCall { signature: c.p.bodies[body].signature, callee_kind: mir.CalleeKind.DirectBody, callee: body, args: [arg], span: span })
+    emit_stmt(c, mir.MirStatement { kind: mir.StatementKind.Call, place: text, value: -1, call: call, span: span })
+    let size = materialize(c, make_value(mir.RvalueKind.Len, types.TY_I64, [operand_place(c, text, span)], span))
+    let none_violated = mir.add_switch_case(c.p, mir.MirSwitchCase { constant: constant(c, mir.ConstantKind.Int, types.TY_I64, "0", false, -1, span), target: add_block(c, span) })
+    let ok_bb = c.p.switch_cases[none_violated].target
+    let fail_bb = add_block(c, span)
+    terminate_switch(c, size, [none_violated], fail_bb, span)
+    switch_block(c, fail_bb)
+    let _ = terminate_trap(c, "E3014", "Invariant of '{types.type_display(c.p.types, ty)}' failed", operand_place(c, text, span), span)
+    switch_block(c, ok_bb)
+}
+
+// A field was assigned or passed as a `mut` argument: evaluates the invariants of the struct that it belongs to.
+fn check_owner(c: mut Lowerer, place: i64, span: source.Span) {
+    if c.invariant_fns.len == 0 { return }
+    let p = c.p.places[place]
+    if p.projections.is_empty() or c.p.projections[p.projections[p.projections.len - 1]].kind != mir.ProjectionKind.Field { return }
+    let outer = p.projections.len - 1
+    let ty = if outer == 0 { c.p.locals[p.local].ty } else { c.p.projections[p.projections[outer - 1]].ty }
+    if not c.invariant_fns.contains(c.p.types.entries[ty].name) { return }
+    let owner = mir.add_place(c.p, mir.MirPlace { local: p.local, projections: p.projections.slice(0, outer), ty: ty, span: span })
+    check_invariants(c, owner, span)
 }
 
 fn lower_direct_call(c: mut Lowerer, e: hir.HirExpr, ty: i64) -> i64 {
@@ -2257,8 +2310,11 @@ fn lower_builtin_method(c: mut Lowerer, id: i64, e: hir.HirExpr, ty: i64) -> i64
         call_args.push(mir.add_call_argument(c.p, mir.MirCallArgument { kind: mir.CallArgumentKind.Value, id: rop, span: c.h.exprs[e.node0].span }))
     }
 
+    let receiver = call_args[0]
     if not lower_builtin_args(c, e.list0_start, e.list0_len, param_tys, mut_modes, call_args) { return -1 }
-    return emit_builtin_call(c, bid, param_tys, mut_modes, call_args, ty, e.span)
+    let value = emit_builtin_call(c, bid, param_tys, mut_modes, call_args, ty, e.span)
+    if is_mut_recv { check_owner(c, c.p.call_arguments[receiver].id, e.span) }
+    return value
 }
 
 fn lower_assign(c: mut Lowerer, st: hir.HirStmt) {
@@ -2273,6 +2329,7 @@ fn lower_assign(c: mut Lowerer, st: hir.HirStmt) {
         let rhs = lower_expr(c, st.node1)
         if c.ended or rhs < 0 { return }
         assign(c, target, make_value(mir.RvalueKind.Use, target_ty, [rhs], st.span))
+        check_owner(c, target, target_span)
         return
     }
     // Spec section 5 compound assignment: locate once -> read old (1st check) -> eval RHS -> checked op -> re-check & store.
@@ -2291,6 +2348,63 @@ fn lower_assign(c: mut Lowerer, st: hir.HirStmt) {
     rv.checked = true
     let res_op = materialize(c, rv)
     assign(c, target, make_value(mir.RvalueKind.Use, target_ty, [res_op], st.span))
+    check_owner(c, target, target_span)
+}
+
+// A condition of the function's contract.
+fn lower_clause(c: mut Lowerer, st: hir.HirStmt, code: str, what: str) {
+    let cond = lower_expr(c, st.node0)
+    if c.ended or cond < 0 { return }
+    let ok_bb = add_block(c, st.span)
+    let fail_bb = add_block(c, st.span)
+    let _ = terminate_branch(c, cond, ok_bb, fail_bb, st.span)
+    switch_block(c, fail_bb)
+    let _ = terminate_trap(c, code, "{what} of '{c.p.bodies[c.body].name}' failed: {c.h.exprs[st.node1].text}", -1, st.span)
+    switch_block(c, ok_bb)
+}
+
+// A function with postconditions. `block` holds the clauses, with the body as its tail. Every way out of the body ends
+// in `return_block` after the cleanups of the body have run, so the conditions see what the caller will see.
+fn lower_with_postconditions(c: mut Lowerer, block: hir.HirBlock, span: source.Span) {
+    let ret_ty = c.p.bodies[c.body].ret_ty
+    open_scope(c)
+    for i in 0..block.stmts_len {
+        let sid = c.h.id_pool[block.stmts_start + i]
+        if c.h.stmts[sid].kind == hir.HirStmtKind.Ensures { c.postconditions.push(sid) }
+        if c.ended { scan_stmt(c, sid) } else { lower_stmt(c, sid) }
+    }
+    if c.ended {
+        scan_expr(c, block.tail_expr)
+        close_scope(c, span)
+        return
+    }
+    // The values of `old` outlive the scopes of the body.
+    let starts = c.scope_starts
+    let nodes = c.scope_nodes
+    c.scope_starts = []
+    c.scope_nodes = []
+    let op = lower_expr(c, block.tail_expr)
+    if not c.ended {
+        if ret_ty == types.TY_UNIT or (op >= 0 and c.p.operands[op].ty == ret_ty) { shared_return(c, op, span) }
+        else { terminate(c, mir.TerminatorKind.Unreachable, -1, span) }
+    }
+    c.scope_starts = starts
+    c.scope_nodes = nodes
+    if c.return_block >= 0 { switch_block(c, c.return_block) }
+    if ret_ty == types.TY_UNIT and not c.ended {
+        let unit = materialize_operand(c, constant(c, mir.ConstantKind.Unit, types.TY_UNIT, "", false, -1, span), span)
+        c.return_place = c.p.operands[unit].place
+    }
+    for sid in c.postconditions {
+        let st = c.h.stmts[sid]
+        if c.ended { scan_expr(c, st.node0) } else {
+            c.result_local = st.extra_id
+            lower_clause(c, st, "E3013", "Postcondition")
+        }
+    }
+    let result = if ret_ty != types.TY_UNIT and not c.ended { operand_place(c, c.return_place, span) } else { -1 }
+    close_scope(c, span)
+    if not c.ended { terminate(c, mir.TerminatorKind.Return, result, span) }
 }
 
 fn lower_assert(c: mut Lowerer, st: hir.HirStmt) {
@@ -2617,6 +2731,10 @@ fn lower_stmt(c: mut Lowerer, id: i64) {
         lower_assign(c, st)
     } else if st.kind == hir.HirStmtKind.Assert {
         lower_assert(c, st)
+    } else if st.kind == hir.HirStmtKind.Requires {
+        lower_clause(c, st, "E3012", "Precondition")
+    } else if st.kind == hir.HirStmtKind.Ensures {
+        // Lowered where the function returns.
     } else if st.kind == hir.HirStmtKind.While {
         lower_while(c, st)
     } else if st.kind == hir.HirStmtKind.ForRange {
@@ -2658,6 +2776,11 @@ fn lower_block(c: mut Lowerer, id: i64) -> i64 {
     return unit_res
 }
 
+// The checker puts the postconditions last.
+fn has_postconditions(c: Lowerer, block: hir.HirBlock) -> bool {
+    return block.stmts_len > 0 and c.h.stmts[c.h.id_pool[block.stmts_start + block.stmts_len - 1]].kind == hir.HirStmtKind.Ensures
+}
+
 fn lower_plan(c: mut Lowerer, id: i64) {
     let plan = c.plans[id]
     c.body = id
@@ -2673,6 +2796,8 @@ fn lower_plan(c: mut Lowerer, id: i64) {
     c.cleanup_blocks = []
     c.return_block = -1
     c.return_place = -1
+    c.postconditions = []
+    c.result_local = -1
     c.hir_locals_start = 0
     c.hir_locals_len = 0
     c.use_local_map = false
@@ -2759,6 +2884,10 @@ fn lower_plan(c: mut Lowerer, id: i64) {
         mir.add_local(c.p, mir.MirLocal { body: id, name: local.name, ty: ty, origin: origin, is_mut: local.is_mut, span: local.span })
         i += 1
     }
+    if plan.kind == mir.BodyKind.Function and has_postconditions(c, c.h.blocks[block_id]) {
+        lower_with_postconditions(c, c.h.blocks[block_id], b.span)
+        return
+    }
     let op = if block_id >= 0 { lower_block(c, block_id) } else { lower_expr(c, expr_id) }
     if not c.ended {
         if b.ret_ty == types.TY_UNIT { terminate(c, mir.TerminatorKind.Return, -1, b.span) }
@@ -2831,12 +2960,15 @@ fn reject_const_cycles(c: mut Lowerer) {
 }
 
 pub fn lower(h: hir.HirProgram) -> LowerResult {
-    let mut c = Lowerer { h: h, p: mir.mir_new(h.types), diagnostics: [], reported: {:}, plans: [], fn_bodies: {:}, const_bodies: {:}, ctor_bodies: {:}, trait_targets: {:}, definitions: {:}, closure_seq: 0, body: -1, block: -1, pending_statements: [], hir_locals_start: 0, hir_locals_len: 0, mir_locals_start: 0, use_local_map: false, local_map: {:}, subst: [], ended: false, std_ids: std_ops.ids(), scope_starts: [], scope_nodes: [], cleanup_ids: {:}, cleanup_places: [], cleanup_defers: [], cleanup_parents: [], cleanup_blocks: [], return_block: -1, return_place: -1 }
+    let mut c = Lowerer { h: h, p: mir.mir_new(h.types), diagnostics: [], reported: {:}, plans: [], fn_bodies: {:}, const_bodies: {:}, ctor_bodies: {:}, trait_targets: {:}, definitions: {:}, closure_seq: 0, body: -1, block: -1, pending_statements: [], hir_locals_start: 0, hir_locals_len: 0, mir_locals_start: 0, use_local_map: false, local_map: {:}, subst: [], ended: false, std_ids: std_ops.ids(), scope_starts: [], scope_nodes: [], cleanup_ids: {:}, cleanup_places: [], cleanup_defers: [], cleanup_parents: [], cleanup_blocks: [], return_block: -1, return_place: -1, postconditions: [], result_local: -1, invariant_fns: {:} }
     mir.copy_hir_definitions(c.p, h)
     let mut i: i64 = 0
     for definition in c.p.definitions { c.definitions[definition.ty] = i i += 1 }
     i = 0
     for target in h.trait_targets { c.trait_targets["{target.expr_id}:{target.recv_ty}"] = i i += 1 }
+    for st in h.structs {
+        if st.invariant_fn >= 0 { c.invariant_fns[st.canonical_name] = st.invariant_fn }
+    }
     init_plans(c)
     i = 0
     while i < c.plans.len { lower_plan(c, i) i += 1 }
@@ -2959,7 +3091,7 @@ fn scan_stmt(c: mut Lowerer, id: i64) {
     let s = c.h.stmts[id]
     if s.kind == hir.HirStmtKind.Let { scan_expr(c, s.node1) }
     else if s.kind == hir.HirStmtKind.Const { }
-    else if s.kind == hir.HirStmtKind.Return or s.kind == hir.HirStmtKind.Expr or s.kind == hir.HirStmtKind.Defer { scan_expr(c, s.node0) }
+    else if s.kind == hir.HirStmtKind.Return or s.kind == hir.HirStmtKind.Expr or s.kind == hir.HirStmtKind.Defer or s.kind == hir.HirStmtKind.Requires or s.kind == hir.HirStmtKind.Ensures { scan_expr(c, s.node0) }
     else if s.kind == hir.HirStmtKind.Assert or s.kind == hir.HirStmtKind.Assign {
         scan_expr(c, s.node0)
         scan_expr(c, s.node1)

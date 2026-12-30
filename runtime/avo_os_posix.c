@@ -12,6 +12,9 @@
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/auxv.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -254,6 +257,20 @@ void avo_os_arguments(int count, char **args, avo_bytes *out) {
 }
 
 /* --- Time ------------------------------------------------------------------------------------------------ */
+
+bool avo_os_stack(uintptr_t *bottom, uint64_t *size) {
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_STACK, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY) return false;
+    /* The kernel puts the path of the program at the upper end of the stack, above the arguments and the environment. */
+    const char *path = (const char *)getauxval(AT_EXECFN);
+    if (!path) return false;
+    uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    uintptr_t top = ((uintptr_t)path + strlen(path) + page) / page * page;
+    if (top <= limit.rlim_cur) return false;
+    *bottom = top - (uintptr_t)limit.rlim_cur;
+    *size = limit.rlim_cur;
+    return true;
+}
 
 uint64_t avo_os_monotonic_ns(void) {
     struct timespec t;

@@ -300,6 +300,14 @@ void avo_os_arguments(int count, char **args, avo_bytes *out) {
 
 /* --- Time -------------------------------------------------------------------------------------------------- */
 
+bool avo_os_stack(uintptr_t *bottom, uint64_t *size) {
+    ULONG_PTR low = 0, high = 0;
+    GetCurrentThreadStackLimits(&low, &high);
+    *bottom = low;
+    *size = high - low;
+    return true;
+}
+
 uint64_t avo_os_monotonic_ns(void) {
     LARGE_INTEGER now, frequency;
     QueryPerformanceFrequency(&frequency);

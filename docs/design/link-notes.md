@@ -60,7 +60,7 @@
 | 수학 함수 | `-lm` | MinGW는 빈 `libm`을 제공하므로 같은 옵션을 쓴다. |
 | 실수 해석 | glibc의 `strtod`는 바르게 반올림한다. | UCRT의 `strtod`가 바르게 반올림한다고 가정한다. 실수 출력은 런타임이 직접 계산해 플랫폼에 기대지 않는다. |
 | ASan·UBSan | 사용 | MinGW에 없다. 참조 계수 검사 빌드만 쓴다. |
-| 깊은 재귀 | 스택 크기 8 MiB(`ulimit -s`) | 기본 1 MiB. 넘침의 처리와 크기는 Week 24에서 정한다. |
+| 깊은 재귀 | 스택 크기 8 MiB(`ulimit -s`) | `avo build`가 링커 옵션으로 8 MiB를 정한다. 두 쪽 모두 넘치면 [오류로 끝난다](errors-and-cleanup.md#스택-넘침). |
 
 ## `avo run`과 `avo test`의 한계
 

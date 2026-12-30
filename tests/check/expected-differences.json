@@ -160,6 +160,51 @@
           "reason": "docs/spec.md §2: const EXPR_ONE = 1 + 0 evaluates to compile-time constant 1 != EXPR_ZERO (0); pinned only folds literal/neg-literal consts in its aliasing table."
         }
       ]
+    },
+    "check/contract_errors.avo": {
+      "extra_avo": [
+        {
+          "diag": "contract_errors.avo:E2042@23:21",
+          "reason": "A clause that changes a parameter would change the program that it checks; pinned accepts the call. (docs/design/errors-and-cleanup.md)"
+        },
+        {
+          "diag": "contract_errors.avo:E2042@24:13",
+          "reason": "A clause that changes a parameter would change the program that it checks; pinned accepts the call. (docs/design/errors-and-cleanup.md)"
+        },
+        {
+          "diag": "contract_errors.avo:E1027@30:14",
+          "reason": "`old` has a meaning only in an `ensures` clause; pinned accepts it and fails or reads a wrong value later. (docs/design/errors-and-cleanup.md)"
+        },
+        {
+          "diag": "contract_errors.avo:E1027@31:17",
+          "reason": "Inside `old` there is no earlier state to refer to; pinned accepts it. (docs/design/errors-and-cleanup.md)"
+        },
+        {
+          "diag": "contract_errors.avo:E4002@32:17",
+          "reason": "The result does not exist when `old` is evaluated; pinned accepts it. (docs/design/errors-and-cleanup.md)"
+        },
+        {
+          "diag": "contract_errors.avo:E4002@33:28",
+          "reason": "A closure parameter does not exist when `old` is evaluated; pinned accepts it. (docs/design/errors-and-cleanup.md)"
+        },
+        {
+          "diag": "contract_errors.avo:E1027@35:12",
+          "reason": "`old` has a meaning only in an `ensures` clause; pinned accepts it in a function body. (docs/design/errors-and-cleanup.md)"
+        },
+        {
+          "diag": "contract_errors.avo:E4001@39:14",
+          "reason": "A clause cannot leave the function; pinned accepts `?`. (docs/design/errors-and-cleanup.md)"
+        },
+        {
+          "diag": "contract_errors.avo:E1027@50:15",
+          "reason": "An invariant has no earlier state; pinned accepts `old`. (docs/design/errors-and-cleanup.md)"
+        },
+        {
+          "diag": "contract_errors.avo:E2042@51:15",
+          "reason": "A clause that changes a field would change the value that it checks; pinned accepts the call. (docs/design/errors-and-cleanup.md)"
+        }
+      ],
+      "missing_avo": []
     }
   },
   "ui_known_mismatches": {
@@ -170,20 +215,15 @@
       ],
       "missing_avo": []
     },
-    "pass/bank_alias.avo": {
-      "cause": "Week 15 contracts: matches E2041@15:30, plus E4017 on requires/ensures contract clauses at line 2",
-      "extra_avo": [
-        "bank_alias.avo:E4017@2:1"
-      ],
-      "missing_avo": []
-    },
-    "fail_mir/err_immut_mut_arg.avo": {
-      "cause": "Week 15 contracts: matches E2042@11:21, plus E4017 on requires contract clause at line 1"
-    },
     "fail_hir/err_await_outside_async.avo": {
       "cause": "The pinned compiler reports its missing native lowering of an 'await' outside async code or of a function value on top of E4018 or E4029; Avo reports only the rule that was broken.",
-      "expected_avo": ["err_await_outside_async.avo:E4018@6:13"],
-      "expected_ref": ["err_await_outside_async.avo:E4018@6:13", "err_await_outside_async.avo:E4017@6:13"]
+      "expected_avo": [
+        "err_await_outside_async.avo:E4018@6:13"
+      ],
+      "expected_ref": [
+        "err_await_outside_async.avo:E4018@6:13",
+        "err_await_outside_async.avo:E4017@6:13"
+      ]
     },
     "fail_mir/err_orphan_task_escape.avo": {
       "cause": "Phase 8 concurrency: matches E2044@2:5, E2044@5:8, E2044@12:9, E2044@17:5, E2044@20:9 (plus E2044@20:24 on Some(h)); remaining lines use unsupported async fn / await / task.scope / spawn / async block (E4017)"

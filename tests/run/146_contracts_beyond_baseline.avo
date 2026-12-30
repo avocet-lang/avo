@@ -1,0 +1,136 @@
+// Clauses that call functions and closures, match, and read the values at entry. Pinned cannot translate them.
+use std.process
+
+struct Doc {
+    title: str
+    tags: [str]
+    size: i64 = 0
+    invariant size >= 0
+    invariant title.len > 0 and not tags.any(|t| t == title)
+}
+
+struct Range<T> {
+    items: [T]
+    lo: i64
+    hi: i64
+    invariant lo <= hi
+    invariant fits(items, hi)
+}
+
+fn fits<T>(items: [T], hi: i64) -> bool {
+    return hi <= items.len
+}
+
+impl<T> Range<T> {
+    fn shrink(mut self, by: i64) -> [T]
+        requires by >= 0 and self.lo + by <= self.hi
+        ensures self.hi == old(self.hi) - by
+        ensures result.len == by and old(self).items.len == self.items.len
+    {
+        let from = self.hi - by
+        let mut out: [T] = []
+        let mut i = from
+        while i < self.hi {
+            out.push(self.items[i])
+            i += 1
+        }
+        self.hi = from
+        return out
+    }
+}
+
+fn apply(f: fn(i64) -> i64, n: i64) -> i64 { return f(n) }
+
+// First-class closures capture `result` and the value at entry.
+fn twice(n: i64) -> i64
+    ensures apply(|k: i64| k - n, result) == n
+    ensures apply(|k: i64| k + old(n * 2), 0) == result
+{
+    return n * 2
+}
+
+fn pick(xs: [str], i: i64) -> str?
+    ensures match result {
+        Some(s) => s == xs[i]
+        none => i < 0 or i >= xs.len
+    }
+{
+    defer println("left pick {i}")
+    if i < 0 { return none }
+    return xs.get(i)
+}
+
+fn later(log: mut [str], n: i64) -> Result<str, str>
+    ensures log.len == old(log.len) + 2
+    ensures old(log) != log
+{
+    defer log.push("end")
+    log.push("start")
+    let word = pick(["a" + "b", "c"], n)
+    match word {
+        Some(w) => return Ok(w)
+        none => {}
+    }
+    defer { println("none") }
+    return Err("no {n}")
+}
+
+fn stop(n: i64) -> i64
+    ensures result > 0
+{
+    process.exit(n)
+}
+
+fn total(docs: {str: Doc}) -> i64
+    requires docs.len > 0
+    ensures result >= docs["x"].size
+{
+    let mut sum = 0
+    for (_, d) in docs { sum += d.size }
+    sum
+}
+
+fn drop_last(d: mut Doc) -> Doc
+    ensures result.title == old(d.title)
+    ensures d.tags.len + 1 == old(d).tags.len
+{
+    let before = d
+    let _ = d.tags.pop()
+    return before
+}
+
+fn grow(n: mut i64, s: mut str) { n += 1
+    s = s + "!" }
+
+pub fn main() {
+    let mut r = Range { items: ["p", "q" + "r", "s"], lo: 0, hi: 3 }
+    println(r.shrink(2).join(","))
+    println("{r.hi} {twice(21)}")
+    let mut log: [str] = []
+    println(later(log, 1) ?? "?")
+    println(later(log, 7) ?? "?")
+    println(log.join(" "))
+    let mut docs = {"x": Doc { title: "T", tags: ["a", "b"], size: 4 }}
+    docs["y"] = Doc { title: "U", tags: [] }
+    docs["y"].size += 3
+    grow(docs["y"].size, docs["x"].title)
+    println(total(docs))
+    let mut one = docs["x"]
+    let kept = drop_last(one)
+    println("{kept.tags.len} {one.tags.len} {docs["x"].tags.len} {one.title}")
+    one.tags.push("c")
+    let mut i = 0
+    while i < 500 {
+        one.size = i
+        one.tags = ["{i}"]
+        i += 1
+    }
+    println(one.tags[0])
+    let shared = one
+    one.title = "499" + "x"
+    println(shared.title)
+    if one.size > 0 { println("before") }
+    one.tags.push(one.title)
+    println("unreachable")
+    println(stop(3))
+}

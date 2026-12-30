@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Runs programs translated by the C backend in several compiler configurations.
-// tests/run and the tests of tests/ui/pass: the same output, exit code, trap and trap position as `avo interp --rc`,
+// tests/run and the tests of tests/ui/pass and tests/ui/fail_runtime: the same output, exit code, trap and trap position as `avo interp --rc`,
 // which `compare-run.mjs` compares with pinned avocet. The `main` programs of tests/ui/pass run for many steps, so they
 // and programs that the interpreter cannot run to the end are compared with pinned avocet directly.
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
@@ -19,6 +19,8 @@ function configurations(ctx, hasClang) {
   if (ctx.targetLinux && !ctx.useWsl) {
     all.push({ name: "gcc-asan", cc: "gcc", flags: ["-O1", "-DAVO_RT_CHECK", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"] });
   }
+  // Undefined behavior that the optimizer happens to hide, or to expose, makes this one differ from the others.
+  all.push({ name: "gcc-O0", cc: "gcc", flags: ["-O0"] });
   if (hasClang) all.push({ name: "clang-O2", cc: "clang", flags: ["-O2"] });
   return all;
 }
@@ -53,7 +55,7 @@ async function main() {
   mkdirSync(base, { recursive: true });
   const dir = mkdtempSync(path.join(base, "native-"));
   const failures = [];
-  const counts = { interpreter: 0, pinned: 0, unsupported: 0 };
+  const counts = { interpreter: 0, pinned: 0, unsupported: 0, rejected: 0 };
   let configs = [];
   let programs = [];
   try {
@@ -65,6 +67,7 @@ async function main() {
       if (/^\s*test\s+"/m.test(text)) cases.push({ file, isTest: true });
       if (/^\s*(pub\s+)?(async\s+)?fn\s+main\b/m.test(text)) cases.push({ file, isTest: false, long: true });
     }
+    for (const file of collectAvoFiles(path.join(ctx.testsRoot, "fail_runtime"))) cases.push({ file, isTest: true });
     cases.forEach((c, i) => {
       c.label = `${path.relative(repoRoot, c.file).replace(/^.*[\\/]ui[\\/]/, "")}${c.isTest ? " [tests]" : ""}`;
       c.c = path.join(dir, `p${i}.c`);
@@ -89,8 +92,13 @@ async function main() {
       c.long = /Step limit \(\d+\) exceeded|error\[E4017\]: MIR interpreter does not support/.test(c.interp.stderr);
     });
     const ours = path.join(repoRoot, "tests", "run") + path.sep;
+    // The suite holds a program that pinned rejects as well; compare-check.mjs compares the diagnostics.
+    const invalid = cases.filter((c, i) => emitted[i].code === 1 && !c.file.startsWith(ours));
+    const verdicts = await runBatch(ctx, invalid.map((c) => ({ bin: ctx.targetAvocet, args: ["check", toTargetPath(ctx, c.file)], timeoutMs: 60000 })));
+    const rejected = new Set(invalid.filter((c, i) => verdicts[i].code === 1));
     cases.forEach((c, i) => {
       const r = emitted[i];
+      if (rejected.has(c)) { counts.rejected++; return; }
       const known = r.code === 1 && /^error\[E4017\]/m.test(r.stderr) && !/^internal compiler error/m.test(r.stderr);
       if (r.code === 0) programs.push(c);
       else if (known && !c.file.startsWith(ours)) counts.unsupported++;
@@ -112,7 +120,13 @@ async function main() {
       if (compiled[i].code !== 0) failures.push(`${j.c.label} [${j.config.name}]: does not compile: ${compiled[i].stderr.slice(0, 400)}`);
       return compiled[i].code === 0;
     });
-    const results = await runBatch(ctx, ready.map((j) => ({ bin: j.exe, args: [], timeoutMs: 60000 })));
+    // Programs that use files in the temporary folder run once per configuration at the same time.
+    for (const config of configs) mkdirSync(path.join(dir, config.name));
+    const command = (j) => {
+      const temp = toTargetPath(ctx, path.join(dir, j.config.name));
+      return ctx.targetLinux ? { bin: "env", args: [`TMPDIR=${temp}`, j.exe] } : { bin: j.exe, args: [] };
+    };
+    const results = await runBatch(ctx, ready.map((j) => ({ ...command(j), timeoutMs: 60000 })));
     ready.forEach((j, i) => {
       const { c } = j;
       const difference = c.pinned ? differenceFromPinned(results[i], c.pinned, c.isTest) : differenceFromInterpreter(results[i], c.interp);
@@ -126,7 +140,7 @@ async function main() {
     rmSync(dir, { recursive: true, force: true });
   }
   for (const f of failures) console.log(`FAIL ${f}`);
-  console.log(`SUMMARY: ${failures.length ? "FAIL" : "PASS"} compare-native (${programs.length} programs x ${configs.map((c) => c.name).join("/")}, equal to interpreter=${counts.interpreter}, equal to pinned=${counts.pinned}, unsupported(E4017)=${counts.unsupported}, failures=${failures.length}, ${Date.now() - start} ms)`);
+  console.log(`SUMMARY: ${failures.length ? "FAIL" : "PASS"} compare-native (${programs.length} programs x ${configs.map((c) => c.name).join("/")}, equal to interpreter=${counts.interpreter}, equal to pinned=${counts.pinned}, unsupported(E4017)=${counts.unsupported}, rejected as pinned=${counts.rejected}, failures=${failures.length}, ${Date.now() - start} ms)`);
   process.exitCode = failures.length ? 1 : 0;
 }
 

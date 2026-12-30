@@ -706,7 +706,7 @@ test "MIR copies concrete aggregate definitions from HIR" {
     let generic = types.type_struct(tt, "Box", [param])
     let mut h = hir.hir_program_new([], tt)
     h.struct_fields.push(hir.HirStructField { name: "value", ty: param, is_pub: false, default_expr: -1, span: s })
-    h.structs.push(hir.HirStruct { id: 0, module_id: 0, name: "Box", canonical_name: "Box", ty: generic, is_pub: false, gparams_count: 1, fields_start: 0, fields_len: 1, span: s })
+    h.structs.push(hir.HirStruct { id: 0, module_id: 0, name: "Box", canonical_name: "Box", ty: generic, is_pub: false, gparams_count: 1, fields_start: 0, fields_len: 1, invariant_fn: hir.NO_ID, span: s })
     h.id_pool.push(types.TY_I64)
     h.mono_instances.push(hir.HirMonoInstance { id: 0, kind: hir.HirMonoKind.Struct, def_id: 0, targs_start: 0, targs_len: 1, origin_span: s })
     let mut p = mir_new(h.types)

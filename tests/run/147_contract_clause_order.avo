@@ -1,0 +1,29 @@
+// All `requires`, the values at entry, the body, the deferred code, all `ensures`. Pinned does not translate calls in clauses.
+fn note(s: str) -> i64 {
+    println(s)
+    return 1
+}
+
+fn order(n: i64) -> i64
+    requires note("r1") == 1
+    ensures old(note("o1")) == 1
+    requires note("r2") == 1
+    ensures old(note("o2")) == note("e2") and note("e3") == old(note("o3"))
+{
+    defer println("deferred")
+    println("body")
+    return n
+}
+
+fn factorial(n: i64) -> i64
+    requires n >= 0
+    ensures n == 0 or result == n * factorial(n - 1)
+{
+    if n == 0 { return 1 }
+    return n * factorial(n - 1)
+}
+
+fn main() {
+    println(order(note("argument")))
+    println(factorial(5))
+}

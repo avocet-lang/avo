@@ -73,6 +73,8 @@ pub enum ContractKind {
 pub struct ContractClause {
     pub kind: ContractKind
     pub cond_expr: i64
+    pub olds_start: i64 // `old(...)` expressions of the condition in `Ast.olds`, inner ones first
+    pub olds_len: i64
     pub raw_text: str
     pub span: source.Span
 }
@@ -497,6 +499,7 @@ pub struct Ast {
     pub generic_bounds: [GenericBound]
     pub params: [Param]
     pub contracts: [ContractClause]
+    pub olds: [i64]
     pub invariants: [InvariantClause]
     pub struct_fields: [StructField]
     pub enum_variants: [EnumVariant]
@@ -540,6 +543,7 @@ pub fn ast_new(file_id: i64) -> Ast {
         generic_bounds: [],
         params: [],
         contracts: [],
+        olds: [],
         invariants: [],
         struct_fields: [],
         enum_variants: [],
