@@ -1456,6 +1456,8 @@ pub fn check_loaded_program(loaded: loader.LoadedProgram) -> check_env.CheckResu
         }
     }
 
+    c.hir.module_order = c.prog.order
+
     // Pass 0: register imports for every module.
     let mut mi: i64 = 0
     while mi < c.prog.modules.len {

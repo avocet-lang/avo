@@ -1,0 +1,19 @@
+// Every feature outside the self-build subset that Avo supports. scripts/check-subset.mjs must find each of them.
+trait Shape { fn area(self) -> f64 }
+struct Box<T> { v: T }
+struct Sq { s: f64 }
+impl Shape for Sq { fn area(self) -> f64 { return self.s * 2.0 } }
+impl Sq { fn twice(self) -> f64 { return self.s + self.s } }
+fn id<T>(x: T) -> T { return x }
+fn fill(xs: mut [i64], n: i64) requires n > 0 { xs.push(n) }
+fn show<S: Shape>(s: S) -> f64 { return s.area() }
+async fn go() -> i64 { return 1 }
+async fn main() {
+    defer { println("end") }
+    let f = |x: i64| x + 1
+    let mut xs = [1]
+    fill(xs, f(id(2)))
+    let b = Box { v: 1 }
+    println(show(Sq { s: 1.0 }) + Sq { s: 1.0 }.twice())
+    println(await go() + b.v)
+}

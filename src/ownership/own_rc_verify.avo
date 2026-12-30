@@ -367,7 +367,22 @@ fn flow_state_at(iu: u64, io: u64, ib: u64, im: u64, bit: u64) -> i64 {
     return s
 }
 
-fn verify_body_rc(p: mir.MirProgram, bid: i64, errors: mut [str]) {
+// The position of every statement inside its block. The table covers the whole
+// program and is built once: a table per body would cost bodies x statements.
+fn statement_positions(p: mir.MirProgram) -> [i64] {
+    let mut out: [i64] = []
+    for _ in 0..p.statements.len { out.push(-1) }
+    for block in p.blocks {
+        let mut pos: i64 = 0
+        for sid in block.statements {
+            out[sid] = pos
+            pos += 1
+        }
+    }
+    return out
+}
+
+fn verify_body_rc(p: mir.MirProgram, bid: i64, stmt_pos: [i64], errors: mut [str]) {
     let body = p.bodies[bid]
     if body.blocks_len == 0 { return }
     let cfg = own_alias.build_mir_cfg(p, bid)
@@ -1031,36 +1046,6 @@ fn verify_body_rc(p: mir.MirProgram, bid: i64, errors: mut [str]) {
     own_alias.analyze_body_sharing(p, cfg, mutations)
     if mutations.is_empty() { return }
 
-    let mut need_nested_pos = false
-    for m in mutations {
-        if m.cow == own_alias.CowRequirement.CheckCowPath {
-            if (m.kind == own_alias.MutationKind.MutBuiltinMethod and m.projection_depth >= 1)
-                or (m.kind != own_alias.MutationKind.MutBuiltinMethod and m.projection_depth >= 2)
-            {
-                need_nested_pos = true
-            }
-        }
-    }
-
-    // Build flat statement-position table only if nested CheckCowPath sites exist.
-    let mut stmt_pos: [i64] = []
-    if need_nested_pos {
-        let mut si_init: i64 = 0
-        while si_init < p.statements.len { stmt_pos.push(-1) si_init += 1 }
-        b = 0
-        while b < cfg.bcount {
-            if cfg.reachable[b] {
-                let stmts = p.blocks[cfg.blocks_start + b].statements
-                let mut si: i64 = 0
-                while si < stmts.len {
-                    stmt_pos[stmts[si]] = si
-                    si += 1
-                }
-            }
-            b += 1
-        }
-    }
-
     for m in mutations {
         if m.cow == own_alias.CowRequirement.CheckCowPath {
             let need_depth = if m.kind == own_alias.MutationKind.MutBuiltinMethod {
@@ -1107,9 +1092,10 @@ pub fn verify_rc_program(p: mir.MirProgram) -> [str] {
     }
     let mut errors = verify_instruction_types(p)
     if not errors.is_empty() { return errors }
+    let stmt_pos = statement_positions(p)
     let mut bid: i64 = 0
     while bid < p.bodies.len {
-        verify_body_rc(p, bid, errors)
+        verify_body_rc(p, bid, stmt_pos, errors)
         bid += 1
     }
     if not errors.is_empty() { return errors }

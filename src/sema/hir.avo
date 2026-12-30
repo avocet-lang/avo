@@ -1,5 +1,6 @@
 // L4 Typed HIR in flat arrays, invariant verifier, and deterministic dumper (RFC-0001).
 
+use std.path
 use base.source
 use sema.types
 use syntax.ast
@@ -434,6 +435,7 @@ pub struct HirProgram {
     pub sources: [source.SourceFile]
     pub types: types.TypeTable
     pub modules: [HirModule]
+    pub module_order: [i64] // each module after the modules that it uses
     pub symbols: [HirSymbol]
     pub structs: [HirStruct]
     pub struct_fields: [HirStructField]
@@ -475,6 +477,7 @@ pub fn hir_program_new(sources: [source.SourceFile], tt: types.TypeTable) -> Hir
         sources: sources,
         types: tt,
         modules: [],
+        module_order: [],
         symbols: [],
         structs: [],
         struct_fields: [],
@@ -505,6 +508,12 @@ pub fn hir_program_new(sources: [source.SourceFile], tt: types.TypeTable) -> Hir
         struct_inits: [],
         id_pool: [],
     }
+}
+
+// The name of a test for the user: the path of its module and its own name. The path of the entry module is the name of its file.
+pub fn test_label(h: HirProgram, module_id: i64, name: str) -> str {
+    let module = if module_id == 0 { path.stem(h.sources[0].name) ?? "main" } else { h.modules[module_id].name }
+    return "{module}::{name}"
 }
 
 // --- Contiguous slice push helpers ---

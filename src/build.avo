@@ -63,12 +63,12 @@ pub fn entry_file(name: str) -> str {
     return if fs.is_dir(name) { path.join(path.join(name, "src"), "main.avo") } else { name }
 }
 
-pub fn translate(file: str, native: driver.Native, entry: emit_c.Entry) -> Translation {
+pub fn translate(file: str, native: driver.Native, entry: emit_c.Entry, tests: driver.TestChoice) -> Translation {
     let c = driver.compile(file, native, driver.Stage.Rc)
     if c.code != 0 { return stopped(c.code) }
     let mut roots: [i64] = []
     if entry == emit_c.Entry.Tests {
-        roots = interp.find_entry_test_bodies(c.mir)
+        roots = driver.find_tests(c.hir, c.mir, tests)
     } else {
         let main_id = interp.find_main_body(c.mir)
         if main_id < 0 { io.eprintln("error: no 'fn main()' entry point found") return stopped(2) }
@@ -241,14 +241,14 @@ fn default_output(file: str) -> str {
     return if path.separator() == "\\" { name + ".exe" } else { name }
 }
 
-// `avo build`. With `Entry.Tests` the program runs the tests of the entry file. With `emit_path` the C code is kept there, and the program is only linked if `output` is given too.
+// `avo build`. With `Entry.Tests` the program runs the tests of the file, or of all modules if `name` is a folder. With `emit_path` the C code is kept there, and the program is only linked if `output` is given too.
 pub async fn build(name: str, native: driver.Native, entry: emit_c.Entry, output: str, emit_path: str) -> i32 {
     let file = entry_file(name)
     if file != name and output.is_empty() and emit_path.is_empty() {
         io.eprintln("error: a folder has no default output name; use '-o <file>'")
         return 2
     }
-    let t = translate(file, native, entry)
+    let t = translate(file, native, entry, driver.TestChoice { all_modules: file != name, filter: "" })
     if t.code != 0 { return t.code }
     if not emit_path.is_empty() {
         match fs.write_text(emit_path, t.text) {
@@ -267,8 +267,10 @@ pub async fn build(name: str, native: driver.Native, entry: emit_c.Entry, output
 }
 
 // `avo run` and `avo test`. The output of the program appears when it has ended, and it reads no input.
-pub async fn run(name: str, native: driver.Native, entry: emit_c.Entry) -> i32 {
-    let t = translate(entry_file(name), native, entry)
+// `filter` selects tests by a part of their names.
+pub async fn run(name: str, native: driver.Native, entry: emit_c.Entry, filter: str) -> i32 {
+    let file = entry_file(name)
+    let t = translate(file, native, entry, driver.TestChoice { all_modules: file != name, filter: filter })
     if t.code != 0 { return t.code }
     let work = match make_work_folder() {
         Ok(dir) => dir

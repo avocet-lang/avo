@@ -1,10 +1,9 @@
 #!/usr/bin/env node
 // Prints the versions of the tools and the hashes of the inputs that the ABI checks depend on. With --write, records
 // them in docs/reports/. The record holds no names of the machine, of its user, or of folders.
-import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { createContext, parseCommonArgs, repoRoot, runBatch } from "./lib.mjs";
+import { createContext, firstLine, hashOfFolder, parseCommonArgs, repoRoot, runBatch, sha256 } from "./lib.mjs";
 
 const write = process.argv.includes("--write");
 const TOOLS = [
@@ -19,28 +18,21 @@ const TOOLS = [
 ];
 const CHECKS = ["test-abi", "check-layout", "check-runtime-abi", "test-windows-target", "test-runtime", "compare-native"];
 
-const hash = (data) => createHash("sha256").update(data).digest("hex");
-
-// One hash for a set of text files, independent of line endings.
-function hashOf(dir, pattern, recursive = false) {
-  const files = readdirSync(dir, { recursive }).map((f) => f.replace(/\\/g, "/")).filter((f) => pattern.test(f)).sort();
-  return `${hash(files.map((f) => `${f} ${hash(readFileSync(path.join(dir, f), "utf8").replace(/\r\n/g, "\n"))}\n`).join(""))} (파일 ${files.length}개)`;
-}
+const listed = (dir, pattern) => { const { hash, count } = hashOfFolder(dir, (f) => pattern.test(f)); return `${hash} (파일 ${count}개)`; };
 
 async function main() {
   const ctx = await createContext(parseCommonArgs(process.argv.filter((a) => a !== "--write")));
   const versions = await runBatch(ctx, TOOLS.map(([, bin, args]) => ({ bin, args })));
   const own = await runBatch(ctx, [{ bin: ctx.targetAvocet, args: ["--version"] }]);
-  const first = (r) => (r.code === 0 && r.stdout.trim() ? r.stdout.trim().split("\n")[0].trim() : "없음");
   const symbols = readFileSync(path.join(repoRoot, "docs", "design", "runtime-symbols.md"), "utf8");
   const [, version, print] = /\*\*버전\*\*: (\d+)\r?\n- \*\*지문\*\*: `(\w+)`/.exec(symbols);
   const rows = [
-    ...TOOLS.map(([name], i) => [name, first(versions[i])]),
-    ["기준 컴파일러", first(own[0])],
-    ["기준 컴파일러의 SHA-256", hash(readFileSync(ctx.avocetHost))],
+    ...TOOLS.map(([name], i) => [name, firstLine(versions[i])]),
+    ["기준 컴파일러", firstLine(own[0])],
+    ["기준 컴파일러의 SHA-256", sha256(readFileSync(ctx.avocetHost))],
     ["런타임 ABI", `버전 ${version}, 지문 ${print}`],
-    ["`runtime/`의 SHA-256", hashOf(path.join(repoRoot, "runtime"), /\.[ch]$/)],
-    ["`src/`의 SHA-256", hashOf(path.join(repoRoot, "src"), /\.avo$/, true)],
+    ["`runtime/`의 SHA-256", listed(path.join(repoRoot, "runtime"), /^[^/]*\.[ch]$/)],
+    ["`src/`의 SHA-256", listed(path.join(repoRoot, "src"), /\.avo$/)],
   ];
   const system = ctx.targetLinux ? "linux" : "windows";
   const text = [

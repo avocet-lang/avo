@@ -43,6 +43,22 @@ const AXES = {
   for_maps_and_strings: [300, (n) => `fn g(m: {str: [i64]}, s: str) -> i64 {\n let mut a = 0\n${rep(n, () => ` for (k, v) in m { a += k.len + v.len }\n for c in s { a += c.len }`)}\n return a\n}` + MAIN],
   trait_calls: [500, (n) => `trait T { fn t(self, x: i64) -> i64 }\nfn b<X: T>(x: X) -> i64 { return ${rep(20, (i) => `x.t(${i})`, " + ")} }\n` + rep(n, (i) => `struct C${i} { s: str }\nimpl T for C${i} { fn t(self, x: i64) -> i64 { return self.s.len + x } }\nfn u${i}(c: C${i}) -> i64 { return b(c) }`) + MAIN],
   // Only code that `main` reaches is translated to C.
+  // The verifier of reference counts needs the statements before a change of a nested value.
+  nested_mutation_functions: [2000, (n) => `struct Row { cells: [i64] }\nstruct Grid { rows: [Row] }\n` + rep(n, (i) => `fn f${i}(g: mut Grid) { g.rows[0].cells[0] = ${i} }`) + MAIN],
+  // Many functions that each use most constructs: finds work on the whole program that is repeated for every function.
+  emit_mixed_functions: [250, (n) => `struct Row { cells: [i64], names: {str: i64} }\nstruct Grid { rows: [Row], title: str }\nenum Step { Add(i64) Rename(str) Stop }\n` + rep(n, (i) => `fn f${i}(g: mut Grid, step: Step, at: i64) -> Result<i64, str> {
+    let before = g
+    g.rows[at].cells[0] = ${i}
+    g.rows[at].cells.push(at)
+    g.rows[at].names["k${i}"] = at
+    match step { Step.Add(k) => { g.rows[0].cells[0] += k } Step.Rename(t) => { g.title = "{t}-${i}" } Step.Stop => return Err("stop ${i}") }
+    let mut sum = 0
+    for row in before.rows { for c in row.cells { if c > ${i} { sum += c } } }
+    while sum > 100 { sum -= before.rows[0].names.get("k${i}") ?? 7 }
+    let total = sum
+    let add = |v: i64| v + total
+    return Ok(add(${i ? `f${i - 1}(g, step, at)?` : "at"}))
+}`) + `\nfn main() {\n    let mut g = Grid { rows: [Row { cells: [1], names: {:} }], title: "t" }\n    println(f${n - 1}(g, Step.Add(1), 0) ?? 0)\n}\n`],
   emit_functions: [1000, (n) => `fn f0(a: i64) -> i64 { return a }\n` + rep(n, (i) => `fn f${i + 1}(a: i64) -> i64 { let b = a * 2\n return f${i}(b) - a }`) + `\nfn main() { println(f${n}(1)) }\n`],
   emit_strings: [1500, (n) => `fn main() {\n let mut s = ""\n${rep(n, (i) => ` s = "{s} text ${i} {s.len:0>5}"`)}\n}\n`],
   emit_literals: [2000, (n) => `fn main() {\n let xs = [${rep(n, (i) => `("k${i}", ${i}.5, [${i}])`, ", ")}]\n let m = {${rep(n, (i) => `"k${i}": ${i}`, ", ")}}\n println(xs.len + m.len)\n}\n`],
@@ -184,6 +200,7 @@ const REJECTED = { nested_scope_diagnostics: "E2044", nested_capture_reports: "E
 const EMITTED = Object.fromEntries(Object.keys(AXES).filter((axis) => axis.startsWith("emit_")).map((axis) => [axis, ["build"]]));
 const MULTI_COMMANDS = {
   ...EMITTED,
+  nested_mutation_functions: ["rc"],
   layout_map_entries: ["layout"],
   layout_closure_envs: ["layout"],
   layout_generic_envs: ["layout"],

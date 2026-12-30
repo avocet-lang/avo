@@ -131,6 +131,27 @@ pub fn compile(file: str, native: Native, stage: Stage) -> Compiled {
     return Compiled { code: 0, hir: h, mir: counted, borrow: none }
 }
 
+// The tests of a program that a command runs. A file stands for its own tests, a folder for those of all modules.
+pub struct TestChoice {
+    pub all_modules: bool
+    pub filter: str // a part of the name that the user sees
+}
+
+// The bodies of the chosen tests. Tests of a module come after the tests of the modules that it uses.
+pub fn find_tests(h: hir.HirProgram, p: mir.MirProgram, choice: TestChoice) -> [i64] {
+    let mut by_module: [[i64]] = []
+    for _ in h.modules { by_module.push([]) }
+    for id in 0..p.bodies.len {
+        let b = p.bodies[id]
+        if b.kind == mir.BodyKind.Test and (choice.all_modules or b.module_id == 0) and hir.test_label(h, b.module_id, b.name).contains(choice.filter) {
+            by_module[b.module_id].push(id)
+        }
+    }
+    let mut out: [i64] = []
+    for module_id in h.module_order { for id in by_module[module_id] { out.push(id) } }
+    return out
+}
+
 test "options for C libraries stand anywhere, joined or apart" {
     let (rest, n) = take_native(["avo", "run", "-Iinc", "a.avo", "-L", "lib", "--include-dir", "more", "-lz", "--link", "m", "--lib-dir", "x", "--test"]) ?? ([], no_native())
     assert rest.join(" ") == "avo run a.avo --test"

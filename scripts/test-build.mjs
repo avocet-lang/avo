@@ -109,6 +109,12 @@ async function main() {
     writeFileSync(file("library.avo"), "fn helper() -> i64 { return 1 }\n");
     writeFileSync(file("app folder", "src", "main.avo"), "use part\nfn main() { println(part.text()) }\n");
     writeFileSync(file("app folder", "src", "part.avo"), 'pub fn text() -> str { return "from a folder" }\n');
+    // `part` is used by both other modules, `unused` by none. Only the tests of a folder include those of `part` and `sub.deep`.
+    mkdirSync(file("tested", "src", "sub"), { recursive: true });
+    writeFileSync(file("tested", "src", "main.avo"), 'use std.env\nuse sub.deep\nuse part\ntest "same" { println(env.args()[0]) }\nfn main() { println(deep.one() + part.one()) }\n');
+    writeFileSync(file("tested", "src", "part.avo"), 'pub fn one() -> i64 { return 1 }\ntest "same" { assert one() == 1 }\ntest "wrong" { assert one() == 2 }\n');
+    writeFileSync(file("tested", "src", "sub", "deep.avo"), 'use part\npub fn one() -> i64 { return part.one() }\ntest "same" { assert one() == 1 }\n');
+    writeFileSync(file("tested", "src", "unused.avo"), 'test "never" { assert false }\n');
     for (const d of ["headers", "libs"]) mkdirSync(file(d));
     writeFileSync(file("headers", "twice.h"), "int twice(int x);\n");
     writeFileSync(file("twice.c"), TWICE_C);
@@ -136,21 +142,34 @@ async function main() {
       })(),
       (async () => {
         check("build the tests", await avo(["build", "--test", target("trap.avo"), "-o", target(`tests${exe}`)]), 0, "", "");
-        check("the built tests", await run(target(`tests${exe}`), []), 1, /^test "good" \.\.\. ok\ntest "bad" \.\.\. FAILED\ntest result: FAILED\. 1 passed; 1 failed/, /error\[E3099\]/);
+        check("the built tests", await run(target(`tests${exe}`), []), 1, /^test "trap::good" \.\.\. ok\ntest "trap::bad" \.\.\. FAILED\ntest result: FAILED\. 1 passed; 1 failed/, /error\[E3099\]/);
       })(),
       (async () => {
         check("build a program with effects", await avo(["build", target("effects.avo")]), 0, "", "");
         const expected = "3 a b|\u00e9|first? ? ? ? [x][][last][end]\nbefore the child second\nbefore the end";
         if (ctx.targetLinux) check("the order of effects", await run("sh", ["-c", 'printf "x\\r\\n\\nlast" | "$0" "a b" \u00e9 2>&1', target("effects")]), 5, expected, "");
       })(),
-      (async () => check("a test with arguments", await avo(["test", target("effects.avo")]), 0, /^1\ntest "the program is the source file" \.\.\. ok/, ""))(),
+      (async () => check("a test with arguments", await avo(["test", target("effects.avo")]), 0, /^1\ntest "effects::the program is the source file" \.\.\. ok/, ""))(),
       (async () => check("run", await avo(["run", target("hello.avo")]), 7, "hello \uac00\n", ""))(),
       (async () => check("run a folder", await avo(["run", target("app folder")]), 0, "from a folder\n", ""))(),
       (async () => check("run with a trap", await avo(["run", target("trap.avo")]), 101, "before\n", /^error\[E3023\]: .*\n --> .*trap\.avo:1:44\n$/))(),
       (async () => check("too many calls", await avo(["run", target("deep.avo")]), 101, "before\n", /^error: stack overflow: 'down' was called too deeply\n --> .*deep\.avo:1:1\n$/))(),
-      (async () => check("a test with too many calls", await avo(["test", target("deep.avo")]), 1, /^test "deep" \.\.\. FAILED\ntest "after" \.\.\. ok\ntest result: FAILED\. 1 passed; 1 failed/, /^error: stack overflow/))(),
-      (async () => check("test", await avo(["test", target("hello.avo")]), 0, /^test "sum" \.\.\. ok\ntest result: ok\. 1 passed; 0 failed/, ""))(),
+      (async () => check("a test with too many calls", await avo(["test", target("deep.avo")]), 1, /^test "deep::deep" \.\.\. FAILED\ntest "deep::after" \.\.\. ok\ntest result: FAILED\. 1 passed; 1 failed/, /^error: stack overflow/))(),
+      (async () => check("test", await avo(["test", target("hello.avo")]), 0, /^test "hello::sum" \.\.\. ok\ntest result: ok\. 1 passed; 0 failed/, ""))(),
       (async () => check("test with a failure", await avo(["test", target("trap.avo")]), 1, /1 passed; 1 failed/, /error\[E3099\]/))(),
+      (async () => {
+        const all = /^test "part::same" \.\.\. ok\ntest "part::wrong" \.\.\. FAILED\ntest "sub\.deep::same" \.\.\. ok\n.*tested\/src\/main\.avo\ntest "main::same" \.\.\. ok\ntest result: FAILED\. 3 passed; 1 failed\n$/;
+        check("the tests of a folder", await avo(["test", target("tested")]), 1, all, /^error\[E3099\][^]*part\.avo:3:16\n$/);
+        check("build the tests of a folder", await avo(["build", target("tested"), "--test", "-o", target(`tested/out${exe}`)]), 0, "", "");
+        check("the built tests of a folder", await run(target(`tested/out${exe}`), []), 1, all, /^error\[E3099\]/);
+      })(),
+      (async () => check("the tests of the current folder", await run("sh", ["-c", 'cd "$1" && "$0" test', ctx.targetAvo, target("tested")]), 1, /3 passed; 1 failed\n$/, /^error\[E3099\]/))(),
+      (async () => check("the tests of a file in a folder", await avo(["test", target("tested/src/sub/deep.avo")]), 1, "", /^error\[E4002\]: Module .part./))(),
+      (async () => check("tests chosen by module", await avo(["test", target("tested"), "--filter", "deep::"]), 0, 'test "sub.deep::same" ... ok\ntest result: ok. 1 passed; 0 failed\n', ""))(),
+      (async () => check("tests chosen by name", await avo(["test", "--filter", "wrong", target("tested")]), 1, 'test "part::wrong" ... FAILED\ntest result: FAILED. 0 passed; 1 failed\n', /^error\[E3099\]/))(),
+      (async () => check("no test has the name", await avo(["test", target("tested"), "--filter", "none"]), 0, "test result: ok. 0 passed; 0 failed\n", ""))(),
+      (async () => check("a filter without a value", await avo(["test", target("tested"), "--filter"]), 2, "", /^usage: avo test/))(),
+      (async () => check("`run` has no filter", await avo(["run", target("tested"), "--filter", "x"]), 2, "", /^usage: avo run/))(),
       (async () => check("a folder needs a name", await avo(["build", target("app folder")]), 2, "", /has no default output name/))(),
       (async () => check("an invalid program", await avo(["build", target("wrong.avo")]), 1, "", /^error\[E4001\]/))(),
       (async () => check("no main", await avo(["build", target("library.avo")]), 2, "", /no 'fn main\(\)' entry point/))(),

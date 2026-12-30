@@ -9,7 +9,7 @@ Avo는 Avocet 언어로 작성하는 Avocet 컴파일러 프로젝트입니다. 
 
 ## 현재 상태
 
-Avo는 소스를 C11로 옮기고 외부 C 컴파일러로 실행 파일을 만듭니다. C 라이브러리도 헤더를 가져와 쓸 수 있습니다. Python FFI, 태스크, 네트워크 등 표준 라이브러리의 일부는 아직 지원하지 않습니다. Avo 자신을 컴파일한 결과는 아직 검증하지 않았습니다. 주차별 진행은 [개발 일정](docs/schedule.md#진행-현황)에 있습니다. Week 07부터의 결과는 Linux에서만 검증했습니다. 구현된 부분은 다음과 같습니다.
+Avo는 소스를 C11로 옮기고 외부 C 컴파일러로 실행 파일을 만듭니다. C 라이브러리도 헤더를 가져와 쓸 수 있습니다. Python FFI, 태스크, 네트워크 등 표준 라이브러리의 일부는 아직 지원하지 않습니다. Avo로 Avo 자신을 빌드할 수 있고, 그 결과가 Linux에서 같은 시험을 모두 통과합니다([자기 빌드 범위](docs/design/bootstrap-scope.md)). 주차별 진행은 [개발 일정](docs/schedule.md#진행-현황)에 있습니다. Week 07부터의 결과는 Linux에서만 검증했습니다. 구현된 부분은 다음과 같습니다.
 
 - `src/base/source.avo`, `src/base/diag.avo`: 바이트 오프셋 기반 소스 위치, 줄·열(1-based Unicode scalar) 매핑, 진단 구조와 결정적 텍스트 출력
 - `src/syntax/token.avo`, `src/syntax/lexer.avo`: Avocet 전체 어휘 문법(식별자·키워드·수치 리터럴·이스케이프·삼중 문자열·보간 중첩·중첩 블록/문서 주석·shebang·연산자·어휘 진단)을 처리하는 선형 시간 렉서
@@ -50,6 +50,8 @@ timeout 180 "$AVOCET_BIN" build -o target-linux/debug/avo # avo 실행 파일 �
 ./target-linux/debug/avo build <file> -o <program> # 실행 파일 빌드 (GCC나 clang 필요)
 ./target-linux/debug/avo run <file>      # 빌드해서 실행
 ./target-linux/debug/avo test <file>     # 인라인 test를 빌드해서 실행
+./target-linux/debug/avo test --filter sema.check # Avo 자신의 테스트를 Avo로 실행 (폴더를 생략하면 현재 폴더)
+./target-linux/debug/avo build . -o target-linux/bootstrap/avo2 # Avo로 Avo를 빌드
 ./target-linux/debug/avo run <file> -I <헤더 폴더> -L <라이브러리 폴더> -l <이름> # C 라이브러리와 함께 실행
 ./target-linux/debug/avo header <file.h>  # C 헤더에서 읽은 선언과 상수를 C 코드로 출력
 ./target-linux/debug/avo check <file>    # 이름·타입·상수·정적 경계·HIR 검사
@@ -79,12 +81,14 @@ node scripts/test-windows-target.mjs --no-build # Windows x64용 코드를 Linux
 node scripts/test-ffi.mjs --no-build          # C 라이브러리를 부르는 프로그램과 헤더 읽기 대조
 node scripts/test-build.mjs --no-build        # avo build·run·test 명령 검사
 node scripts/check-modules.mjs                # src/의 폴더와 import 방향 검사
+node scripts/check-subset.mjs --no-build      # src/가 자기 빌드 부분집합 안에 있는지 검사 (--write: 기능 목록 갱신)
 node scripts/check-scale.mjs --no-build       # 컴파일 시간 증가율 검증
 node scripts/check-layout.mjs --no-build      # GCC·clang(Windows 대상 포함) C11 정적 크기·정렬·오프셋 검증
 node scripts/test-runtime.mjs --no-build      # C 런타임 시험(GCC·clang, 검사 빌드, ASan/UBSan)
 node scripts/check-release.mjs --no-build     # 값 기술자 표를 런타임과 컴파일해 중첩·부분 값 해제 검증
 node scripts/check-layout.mjs --no-build --sanitize # Linux ASan/UBSan 실행 (LSan 제외)
 node scripts/env-info.mjs --no-build          # 도구와 입력의 버전·해시 출력 (--write: docs/reports/에 기록)
+node scripts/bootstrap-env.mjs --no-build     # 부트스트랩 입력이 고정한 것과 같은지 검사 (--write: docs/reports/에 기록)
 ```
 
 `avo`는 기존 `avocet`으로 빌드합니다. `avocet build`와 `avocet run`에 `src/main.avo`처럼 파일을 지정하면 그 파일 옆에 캐시 폴더 `src/target`이 생기므로, 저장소 루트에서 위와 같이 파일 없이 실행합니다. `use` 경로의 기준은 진입 파일의 폴더이므로 `src/sema/check.avo` 같은 하위 모듈은 진입 파일로 쓸 수 없습니다. 한 모듈의 테스트는 `--filter`로 고릅니다. `avo build`의 옵션과 환경 변수는 [링크 노트](docs/design/link-notes.md)에 있습니다.

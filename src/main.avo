@@ -257,23 +257,24 @@ pub fn run_interp_file(path: str, native: driver.Native, run_tests: bool, run_ow
         return render_interp_failure(res.hir.sources, r)
     }
 
-    let tests = interp.find_entry_test_bodies(exec_prog)
+    let tests = driver.find_tests(res.hir, exec_prog, driver.TestChoice { all_modules: false, filter: "" })
     let mut passed: i64 = 0
     let mut failed: i64 = 0
     let mut fail_diags: [diag.Diagnostic] = []
     let mut internal_errors: [str] = []
     for tid in tests {
         let tb = exec_prog.bodies[tid]
+        let label = hir.test_label(res.hir, tb.module_id, tb.name)
         let r = interp.run_body(exec_prog, tid, opts)
         if not r.stdout.is_empty() {
             print(r.stdout)
         }
         if r.status == interp.InterpStatus.Exit { return exit_status(r.exit_code) }
         if r.status == interp.InterpStatus.Ok {
-            println("test \"{tb.name}\" ... ok")
+            println("test \"{label}\" ... ok")
             passed += 1
         } else {
-            println("test \"{tb.name}\" ... FAILED")
+            println("test \"{label}\" ... FAILED")
             failed += 1
             if r.status == interp.InterpStatus.Trap {
                 fail_diags.push(diag.diag_error(r.trap_code, r.trap_msg, r.trap_span, "failed in test \"{tb.name}\""))
@@ -381,9 +382,34 @@ async fn run_build_command(args: [str], native: driver.Native) -> i32 {
     return await build.build(name, native, entry, output, emit_path)
 }
 
+const RUN_USAGE: str = "usage: avo run [<file|folder>]"
+const TEST_USAGE: str = "usage: avo test [<file|folder>] [--filter <part of a name>]"
+
+// `avo run` and `avo test`. Without a name they take the current folder.
+async fn run_program_command(args: [str], native: driver.Native, is_test: bool) -> i32 {
+    let mut name = ""
+    let mut filter = ""
+    let mut is_valid = true
+    let mut i: i64 = 2
+    while i < args.len {
+        if is_test and args[i] == "--filter" and i + 1 < args.len {
+            filter = args[i + 1]
+            i += 1
+        } else if name.is_empty() and not args[i].starts_with("-") {
+            name = args[i]
+        } else {
+            is_valid = false
+        }
+        i += 1
+    }
+    if not is_valid { io.eprintln(if is_test { TEST_USAGE } else { RUN_USAGE }) return 2 }
+    return await build.run(if name.is_empty() { "." } else { name }, native, if is_test { emit_c.Entry.Tests } else { emit_c.Entry.Main }, filter)
+}
+
 fn print_usage() {
     io.eprintln(BUILD_USAGE)
-    io.eprintln("       avo <run|test> <file|folder>")
+    io.eprintln("       avo run [<file|folder>]")
+    io.eprintln("       avo test [<file|folder>] [--filter <part of a name>]")
     io.eprintln("       avo <lex|parse|check|hir|mir|own|rc|escape|layout|interp [--own|--rc] [--test]> <file>")
     io.eprintln("       avo release-plan <file> [--emit-c]")
     io.eprintln("       avo header <file.h>")
@@ -399,8 +425,7 @@ pub async fn main() -> i32 {
     let cmd = args[1]
     if cmd == "build" { return await run_build_command(args, native) }
     if cmd == "run" or cmd == "test" {
-        if args.len != 3 { io.eprintln("usage: avo {cmd} <file|folder>") return 2 }
-        return await build.run(args[2], native, if cmd == "test" { emit_c.Entry.Tests } else { emit_c.Entry.Main })
+        return await run_program_command(args, native, cmd == "test")
     }
     if cmd == "lex" {
         if args.len != 3 {

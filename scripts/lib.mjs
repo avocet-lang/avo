@@ -1,6 +1,7 @@
 // Shared execution, WSL/Linux mode, batching, and diagnostic helpers for scripts/*.mjs.
 
 import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -571,3 +572,22 @@ export function collectFfiPrograms() {
     return [{ file, isTest, output: output[path.basename(file)] }];
   });
 }
+
+// --- Records of the environment ---
+
+export const sha256 = (data) => createHash("sha256").update(data).digest("hex");
+
+// One hash for the files of a folder that `chosen` accepts: of their names and contents, ordered by name. CRLF counts as
+// LF, so a copy that git converted for Windows has the same hash.
+export function hashOfFolder(dir, chosen) {
+  const files = readdirSync(dir, { recursive: true, withFileTypes: true })
+    .filter((f) => f.isFile())
+    .map((f) => path.relative(dir, path.join(f.parentPath, f.name)).replace(/\\/g, "/"))
+    .filter(chosen)
+    .sort();
+  const rows = files.map((f) => `${f} ${sha256(Buffer.from(readFileSync(path.join(dir, f), "latin1").replace(/\r\n/g, "\n"), "latin1"))}\n`);
+  return { hash: sha256(rows.join("")), count: files.length };
+}
+
+// The first line that a command printed, or "없음" if it did not run.
+export const firstLine = (r) => (r.code === 0 && r.stdout.trim() ? r.stdout.trim().split("\n")[0].trim() : "없음");
